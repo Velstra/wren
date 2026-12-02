@@ -47,6 +47,15 @@ bash scripts/bgp-large-community-smoke.sh
 These are not run in CI (they need `CAP_NET_RAW`), so please run the relevant
 ones locally when you touch a protocol runner.
 
+## Branches and releases
+
+There are no release branches: open pull requests against `main`, and crate
+releases (`vA.B.C`) are cut from `main`. Sentinel pins this repository by
+commit; the commit each Sentinel release ships carries a signed
+`sentinel-vX.Y.Z` tag. The full policy, including when a maintenance branch
+would be cut here, is in Sentinel's [branch policy](https://github.com/Velstra/sentinel/blob/main/docs/branches.md). Release
+pull requests may come from velstra[bot] ([what it does](https://github.com/Velstra/sentinel/blob/main/docs/bot.md)).
+
 ## Commit style
 
 Conventional, imperative commit subjects (`bgp: add large communities (RFC 8092)`)
