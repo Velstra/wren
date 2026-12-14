@@ -22,15 +22,24 @@
 //! A restarted engine drops and re-forms its adjacencies (its routes are re-learned
 //! as it reconverges); no other engine, session or the daemon process is disturbed.
 //!
+//! ## Reaching the running generation
+//!
+//! An engine the [`Supervisor`] (re)starts on SIGHUP runs with a fresh set of internal
+//! channels. Whatever outside the engine must reach it goes through an endpoint the
+//! generation [publishes](publish) when it starts and that is withdrawn again when the
+//! supervisor stops it, so consumers always reach the generation running *now*:
+//!
+//! - `show <proto>` goes through a [query broker](crate::query::broker) that forwards
+//!   each request to the running generation and answers "not enabled" while the
+//!   protocol is stopped.
+//!
 //! ## Limits of a restarted engine (deferred)
 //!
-//! An engine the [`Supervisor`] (re)starts on SIGHUP runs with a fresh set of
-//! internal channels, so two things a startup-spawned engine has are *not* rewired:
-//! its `show <proto>` control-socket route (queries reach only the generation that
-//! was spawned at startup) and its `redistribute` registration (a hot-started engine
-//! advertises no redistributed routes until the next full restart). BFD for a
-//! hot-started protocol likewise assumes BFD was enabled at startup. These are
-//! documented deferrals, not silent failures — each is logged when it applies.
+//! One thing a startup-spawned engine has is still *not* rewired: its `redistribute`
+//! registration (a hot-started engine advertises no redistributed routes until the
+//! next full restart). BFD for a hot-started protocol likewise assumes BFD was enabled
+//! at startup. These are documented deferrals, not silent failures — each is logged
+//! when it applies.
 
 use std::any::Any;
 
@@ -176,11 +185,50 @@ where
     d
 }
 
-/// A sender end of a restarted engine's channel, parked so the channel stays open for
-/// the engine's lifetime (a closed control/redist channel would otherwise leave a
-/// `select!` arm permanently disabled). Boxed as `Any` because engines differ in their
-/// channel value types; the box is only ever held, never downcast.
+/// Something an engine generation holds for exactly its lifetime and releases when the
+/// supervisor stops it: a sender end of one of its channels, parked so the channel
+/// stays open (a closed redist channel would otherwise leave a `select!` arm
+/// permanently disabled), or the guard of an endpoint it [published](publish). Boxed as
+/// `Any` because engines differ in their channel value types; the box is only ever
+/// held, never downcast.
 pub type Parked = Box<dyn Any + Send>;
+
+/// Withdraws a generation's published endpoint when the generation is stopped: the
+/// [`Parked`] guard [`publish`] returns runs its retire action on drop.
+struct Retire(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        if let Some(retire) = self.0.take() {
+            retire();
+        }
+    }
+}
+
+/// Publish an endpoint of a starting generation — the sender other tasks use to reach
+/// it — on `route`, which consumers outside the supervisor read (or watch) to find the
+/// generation that is running *now*. Returns a guard to park with the generation: the
+/// supervisor drops a generation's parked guards when it stops that generation, which
+/// sets `route` back to `None`. The supervisor always stops a generation before it
+/// starts the next one, so a retiring guard never clears its successor's endpoint.
+#[cfg_attr(
+    not(any(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "babel",
+        feature = "isis",
+        feature = "vrrp"
+    )),
+    allow(dead_code)
+)]
+pub fn publish<T: Send + Sync + 'static>(route: &watch::Sender<Option<T>>, value: T) -> Parked {
+    route.send_replace(Some(value));
+    let route = route.clone();
+    Box::new(Retire(Some(Box::new(move || {
+        route.send_replace(None);
+    }))))
+}
 
 /// What a respawn closure returns after spawning a fresh engine generation: its task
 /// handle and the parked sender ends that keep its fresh channels open.
@@ -308,7 +356,8 @@ impl Supervisor {
     /// receiver `main` must hand that engine in place of a direct `shutdown` subscribe.
     /// The returned receiver flips when either the daemon shuts down (relayed here) or a
     /// SIGHUP stops/restarts this engine. The startup generation's `JoinHandle` stays in
-    /// `main`'s `proto_handles` for the graceful-shutdown window.
+    /// `main`'s `proto_handles` for the graceful-shutdown window; `parked` holds its
+    /// channel ends and [published](publish) endpoints, released when it is stopped.
     #[cfg_attr(
         not(any(
             feature = "ospf",
@@ -320,7 +369,12 @@ impl Supervisor {
         )),
         allow(dead_code)
     )]
-    pub fn mark_started(&mut self, name: &'static str, sig: Sig) -> watch::Receiver<bool> {
+    pub fn mark_started(
+        &mut self,
+        name: &'static str,
+        sig: Sig,
+        parked: Vec<Parked>,
+    ) -> watch::Receiver<bool> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let relay = spawn_shutdown_relay(&self.global, stop_tx.clone());
         if let Some(slot) = self.slot_mut(name) {
@@ -328,6 +382,7 @@ impl Supervisor {
             slot.running = Some(sig);
             slot.stop = Some(stop_tx);
             slot.relay = Some(relay);
+            slot.parked = parked;
         } else {
             // Registered later; park the state in a placeholder slot.
             self.slots.push(Slot {
@@ -336,7 +391,7 @@ impl Supervisor {
                 stop: Some(stop_tx),
                 relay: Some(relay),
                 join: None,
-                parked: Vec::new(),
+                parked,
                 sig_of: Box::new(|_| Sig::new(false, Vec::<String>::new())),
                 respawn: Box::new(|_, _| None),
             });
@@ -530,7 +585,7 @@ mod tests {
     async fn exited_startup_engine_and_failed_spawn_do_not_keep_subscriptions() {
         let (global, _) = watch::channel(false);
         let mut supervisor = Supervisor::new(global.clone());
-        let startup = supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]));
+        let startup = supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]), Vec::new());
         assert_eq!(global.receiver_count(), 1);
         drop(startup);
         subscriptions(&global, 0).await;
@@ -547,7 +602,7 @@ mod tests {
     async fn dropping_supervisor_cancels_relays_and_stops_active_engine() {
         let (global, _) = watch::channel(false);
         let mut supervisor = Supervisor::new(global.clone());
-        let engine = supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]));
+        let engine = supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]), Vec::new());
         drop(supervisor);
         assert!(*engine.borrow());
         subscriptions(&global, 0).await;
@@ -557,7 +612,8 @@ mod tests {
     async fn shutdown_already_set_before_relay_starts_is_delivered() {
         let (global, _) = watch::channel(true);
         let mut supervisor = Supervisor::new(global.clone());
-        let mut engine = supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]));
+        let mut engine =
+            supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]), Vec::new());
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             engine.wait_for(|stop| *stop),
@@ -566,6 +622,90 @@ mod tests {
         .unwrap()
         .unwrap();
         subscriptions(&global, 0).await;
+    }
+
+    /// The reload signature of the test engine: enabled while a router-id is set, and
+    /// restarted whenever it changes.
+    fn router_id_sig(cfg: &wren_config::Config) -> Sig {
+        Sig::new(cfg.router_id.is_some(), cfg.router_id.iter().cloned())
+    }
+
+    fn router_id(id: Option<&str>) -> wren_config::Config {
+        wren_config::Config {
+            router_id: id.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    /// Ask a broker one query and return the answer.
+    async fn ask(queries: &tokio::sync::mpsc::Sender<crate::query::QueryRequest<()>>) -> String {
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        queries
+            .send(crate::query::QueryRequest { query: (), respond })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), answer)
+            .await
+            .expect("query answered")
+            .unwrap()
+    }
+
+    /// Issue #33: a control query reaches the generation running *now*: the startup
+    /// one, a restarted one, one started by a reload after being stopped — and a
+    /// stopped protocol answers that it is not enabled instead of hanging.
+    #[tokio::test]
+    async fn control_queries_reach_the_running_generation() {
+        let (global, _) = watch::channel(false);
+        let mut supervisor = Supervisor::new(global);
+        let (queries, route) =
+            crate::query::broker::<()>(4, crate::query::Unrouted::protocol("test"));
+        // Each generation answers with the router-id it was started from.
+        fn serve(
+            id: String,
+            mut stop: watch::Receiver<bool>,
+            mut requests: tokio::sync::mpsc::Receiver<crate::query::QueryRequest<()>>,
+        ) -> JoinHandle<()> {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        request = requests.recv() => match request {
+                            Some(request) => { let _ = request.respond.send(id.clone()); }
+                            None => break,
+                        },
+                        _ = stop.wait_for(|stopped| *stopped) => break,
+                    }
+                }
+            })
+        }
+        assert_eq!(ask(&queries).await, "test is not enabled\n");
+        // The startup generation, wired the way `main` wires it.
+        let (requests, endpoint) = crate::query::open(&route, 4);
+        let startup_sig = router_id_sig(&router_id(Some("startup")));
+        let stop = supervisor.mark_started("test-engine", startup_sig, vec![endpoint]);
+        let _startup = serve("startup".into(), stop.clone(), requests);
+        assert_eq!(ask(&queries).await, "startup");
+        let respawn_route = route.clone();
+        supervisor.register(
+            "test-engine",
+            Box::new(router_id_sig),
+            Box::new(move |cfg, stop| {
+                let id = cfg.router_id.clone()?;
+                let (requests, endpoint) = crate::query::open(&respawn_route, 4);
+                Some(SpawnOut {
+                    join: serve(id, stop, requests),
+                    parked: vec![endpoint],
+                })
+            }),
+        );
+        supervisor.apply(&router_id(Some("192.0.2.1")));
+        assert!(*stop.borrow(), "the startup generation was stopped");
+        assert_eq!(ask(&queries).await, "192.0.2.1");
+        supervisor.apply(&router_id(Some("192.0.2.2")));
+        assert_eq!(ask(&queries).await, "192.0.2.2");
+        supervisor.apply(&router_id(None));
+        assert_eq!(ask(&queries).await, "test is not enabled\n");
+        supervisor.apply(&router_id(Some("192.0.2.3")));
+        assert_eq!(ask(&queries).await, "192.0.2.3");
     }
 
     // --- protocol enable/disable/restart planning -------------------------------

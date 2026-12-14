@@ -547,54 +547,33 @@ async fn main() -> Result<()> {
     // so a slow/absent station never back-pressures routing.
     let (bmp_tx, bmp_rx) = mpsc::channel::<bmp::BmpEvent>(BMP_QUEUE);
     let mut bmp_rx = Some(bmp_rx);
+    // `show <proto>` for the protocols the reload supervisor manages goes through a
+    // broker: a stable sender for the control socket that forwards each query to the
+    // generation running at that moment (its `*_query_route`, swapped as the
+    // supervisor starts, stops and replaces the engine), and answers "not enabled"
+    // while the protocol is stopped.
     #[cfg(feature = "ospf")]
-    let (ospf_queries_tx, ospf_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "ospf")]
-    let mut ospf_queries_rx = Some(ospf_queries_rx);
-    #[cfg(feature = "ospf")]
-    let ospf_enabled = cfg.ospf.as_ref().is_some_and(|o| o.enabled);
+    let (ospf_queries, ospf_query_route) =
+        query::broker::<ospf::OspfQuery>(QUERY_QUEUE, query::Unrouted::protocol("ospf"));
     #[cfg(feature = "ospf3")]
-    let (ospf3_queries_tx, ospf3_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "ospf3")]
-    let mut ospf3_queries_rx = Some(ospf3_queries_rx);
-    #[cfg(feature = "ospf3")]
-    let ospf3_enabled = cfg.ospf3.as_ref().is_some_and(|o| o.enabled);
+    let (ospf3_queries, ospf3_query_route) =
+        query::broker::<ospf3::Ospf3Query>(QUERY_QUEUE, query::Unrouted::protocol("ospf3"));
     #[cfg(feature = "isis")]
-    let (isis_queries_tx, isis_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "isis")]
-    let mut isis_queries_rx = Some(isis_queries_rx);
-    #[cfg(feature = "isis")]
-    let isis_enabled = cfg.isis.as_ref().is_some_and(|i| i.enabled);
+    let (isis_queries, isis_query_route) =
+        query::broker::<isis::IsisQuery>(QUERY_QUEUE, query::Unrouted::protocol("isis"));
     #[cfg(feature = "babel")]
-    let (babel_queries_tx, babel_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "babel")]
-    let mut babel_queries_rx = Some(babel_queries_rx);
-    #[cfg(feature = "babel")]
-    let babel_enabled = cfg.babel.as_ref().is_some_and(|b| b.enabled);
+    let (babel_queries, babel_query_route) =
+        query::broker::<babel::BabelQuery>(QUERY_QUEUE, query::Unrouted::protocol("babel"));
     #[cfg(feature = "rip")]
-    let (rip_queries_tx, rip_queries_rx) = mpsc::channel(QUERY_QUEUE);
+    let (rip_queries, rip_query_route) =
+        query::broker::<rip::RipQuery>(QUERY_QUEUE, query::Unrouted::protocol("rip"));
     #[cfg(feature = "rip")]
-    let mut rip_queries_rx = Some(rip_queries_rx);
-    #[cfg(feature = "rip")]
-    let rip_enabled = cfg.rip.as_ref().is_some_and(|r| r.enabled);
-    #[cfg(feature = "rip")]
-    let (ripng_queries_tx, ripng_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "rip")]
-    let mut ripng_queries_rx = Some(ripng_queries_rx);
-    #[cfg(feature = "rip")]
-    let ripng_enabled = cfg.ripng.as_ref().is_some_and(|r| r.enabled);
+    let (ripng_queries, ripng_query_route) =
+        query::broker::<rip::RipQuery>(QUERY_QUEUE, query::Unrouted::protocol("ripng"));
     #[cfg(feature = "vrrp")]
-    let (vrrp_queries_tx, vrrp_routes) = vrrp::query_broker(QUERY_QUEUE);
-    #[cfg(feature = "vrrp")]
-    let (vrrp_actor_tx, vrrp_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "vrrp")]
-    let mut vrrp_queries_rx = Some(vrrp_queries_rx);
+    let (vrrp_queries, vrrp_query_route) = vrrp::query_broker(QUERY_QUEUE);
     #[cfg(feature = "vrrp")]
     let vrrp_enabled = !cfg.vrrp.is_empty();
-    #[cfg(feature = "vrrp")]
-    {
-        vrrp_routes.send_replace(vrrp_enabled.then_some(vrrp_actor_tx));
-    }
     // PIM-SM (`show pim …`) query channel, and the IGMP→PIM membership feed. Both
     // exist only when PIM is enabled in `[multicast.pim]`.
     #[cfg(feature = "pim")]
@@ -626,19 +605,19 @@ async fn main() -> Result<()> {
             bgp: bgp_enabled.then(|| bgp_queries_tx.clone()),
             bfd: bfd_enabled.then(|| bfd_queries_tx.clone()),
             #[cfg(feature = "ospf")]
-            ospf: ospf_enabled.then(|| ospf_queries_tx.clone()),
+            ospf: Some(ospf_queries.clone()),
             #[cfg(feature = "ospf3")]
-            ospf3: ospf3_enabled.then(|| ospf3_queries_tx.clone()),
+            ospf3: Some(ospf3_queries.clone()),
             #[cfg(feature = "isis")]
-            isis: isis_enabled.then(|| isis_queries_tx.clone()),
+            isis: Some(isis_queries.clone()),
             #[cfg(feature = "babel")]
-            babel: babel_enabled.then(|| babel_queries_tx.clone()),
+            babel: Some(babel_queries.clone()),
             #[cfg(feature = "rip")]
-            rip: rip_enabled.then(|| rip_queries_tx.clone()),
+            rip: Some(rip_queries.clone()),
             #[cfg(feature = "rip")]
-            ripng: ripng_enabled.then(|| ripng_queries_tx.clone()),
+            ripng: Some(ripng_queries.clone()),
             #[cfg(feature = "vrrp")]
-            vrrp: Some(vrrp_queries_tx.clone()),
+            vrrp: Some(vrrp_queries.clone()),
             #[cfg(feature = "pim")]
             pim: pim_enabled.then(|| pim_queries_tx.clone()),
         };
@@ -654,8 +633,8 @@ async fn main() -> Result<()> {
     if vrrp_enabled {
         match build_vrrp_instances(&cfg) {
             Ok(instances) => {
-                let qrx = vrrp_queries_rx.take().expect("vrrp queries rx taken once");
-                let shutdown = supervisor.mark_started("vrrp", vrrp_sig(&cfg));
+                let (qrx, qroute) = query::open(&vrrp_query_route, QUERY_QUEUE);
+                let shutdown = supervisor.mark_started("vrrp", vrrp_sig(&cfg), vec![qroute]);
                 let ha = cfg.ha.clone();
                 proto_handles.push(tokio::spawn(async move {
                     let result = if let Some(ha) = ha {
@@ -708,14 +687,14 @@ async fn main() -> Result<()> {
             None => wren_core::RT_TABLE_MAIN,
         };
         let tx = updates_tx.clone();
-        let qrx = rip_queries_rx.take().expect("rip queries rx taken once");
+        let (qrx, qroute) = query::open(&rip_query_route, QUERY_QUEUE);
         // BFD (RFC 5880) plumbing: the engine registration channel, RIP's own notify
         // sender (included in each registration), and the down channel the engine
         // reports failures on. Inert unless `[rip] bfd` is set.
         let breg = bfd_register_tx.clone();
         let bnotify = rip_bfd_tx.clone();
         let bdrx = rip_bfd_rx.take().expect("rip bfd rx taken once");
-        let sd = supervisor.mark_started("rip", rip_sig(&cfg));
+        let sd = supervisor.mark_started("rip", rip_sig(&cfg), vec![qroute]);
         proto_handles.push(tokio::spawn(async move {
             if let Err(e) = rip::run(
                 interfaces,
@@ -768,10 +747,8 @@ async fn main() -> Result<()> {
         let redistribute_metric = ripngcfg.redistribute_metric.unwrap_or(1);
         let interfaces = ripngcfg.interfaces.clone();
         let tx = updates_tx.clone();
-        let qrx = ripng_queries_rx
-            .take()
-            .expect("ripng queries rx taken once");
-        let sd = supervisor.mark_started("ripng", ripng_sig(&cfg));
+        let (qrx, qroute) = query::open(&ripng_query_route, QUERY_QUEUE);
+        let sd = supervisor.mark_started("ripng", ripng_sig(&cfg), vec![qroute]);
         proto_handles.push(tokio::spawn(async move {
             if let Err(e) =
                 ripng::run(interfaces, tx, redist_rx, redistribute_metric, qrx, sd).await
@@ -809,14 +786,14 @@ async fn main() -> Result<()> {
                     Err(e) => error!(error = %e, "OSPF redistribution not configured"),
                 }
                 let tx = updates_tx.clone();
-                let qrx = ospf_queries_rx.take().expect("ospf queries rx taken once");
+                let (qrx, qroute) = query::open(&ospf_query_route, QUERY_QUEUE);
                 // BFD (RFC 5880) plumbing: the engine registration channel, OSPF's own
                 // notify sender (included in each registration), and the down channel
                 // the engine reports failures on. Inert unless `[ospf] bfd` is set.
                 let breg = bfd_register_tx.clone();
                 let bnotify = ospf_bfd_tx.clone();
                 let bdrx = ospf_bfd_rx.take().expect("ospf bfd rx taken once");
-                let sd = supervisor.mark_started("ospf", ospf_sig(&cfg));
+                let sd = supervisor.mark_started("ospf", ospf_sig(&cfg), vec![qroute]);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         ospf::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -851,16 +828,14 @@ async fn main() -> Result<()> {
                     info!("OSPFv3 redistribution of static routes active");
                 }
                 let tx = updates_tx.clone();
-                let qrx = ospf3_queries_rx
-                    .take()
-                    .expect("ospf3 queries rx taken once");
+                let (qrx, qroute) = query::open(&ospf3_query_route, QUERY_QUEUE);
                 // BFD (RFC 5880) plumbing: the engine registration channel, OSPFv3's
                 // own notify channel, and the down channel the engine reports failures
                 // on. Inert unless `[ospf3] bfd` is set.
                 let breg = bfd_register_tx.clone();
                 let bnotify = ospf3_bfd_tx.clone();
                 let bdrx = ospf3_bfd_rx.take().expect("ospf3 bfd rx taken once");
-                let sd = supervisor.mark_started("ospf3", ospf3_sig(&cfg));
+                let sd = supervisor.mark_started("ospf3", ospf3_sig(&cfg), vec![qroute]);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         ospf3::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -1060,16 +1035,14 @@ async fn main() -> Result<()> {
                     Err(e) => error!(error = %e, "Babel redistribution not configured"),
                 }
                 let tx = updates_tx.clone();
-                let qrx = babel_queries_rx
-                    .take()
-                    .expect("babel queries rx taken once");
+                let (qrx, qroute) = query::open(&babel_query_route, QUERY_QUEUE);
                 // BFD (RFC 5880) plumbing: the engine registration channel, Babel's own
                 // notify sender (included in each registration), and the down channel
                 // the engine reports failures on. Inert unless `[babel] bfd` is set.
                 let breg = bfd_register_tx.clone();
                 let bnotify = babel_bfd_tx.clone();
                 let bdrx = babel_bfd_rx.take().expect("babel bfd rx taken once");
-                let sd = supervisor.mark_started("babel", babel_sig(&cfg));
+                let sd = supervisor.mark_started("babel", babel_sig(&cfg), vec![qroute]);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         babel::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -1175,14 +1148,14 @@ async fn main() -> Result<()> {
                     Err(e) => error!(error = %e, "IS-IS redistribution not configured"),
                 }
                 let tx = updates_tx.clone();
-                let qrx = isis_queries_rx.take().expect("isis queries rx taken once");
+                let (qrx, qroute) = query::open(&isis_query_route, QUERY_QUEUE);
                 // BFD (RFC 5880) plumbing: the engine registration channel, IS-IS's
                 // own notify channel, and the down channel the engine reports failures
                 // on. Inert unless `[isis] bfd` is set.
                 let breg = bfd_register_tx.clone();
                 let bnotify = isis_bfd_tx.clone();
                 let bdrx = isis_bfd_rx.take().expect("isis bfd rx taken once");
-                let sd = supervisor.mark_started("isis", isis_sig(&cfg));
+                let sd = supervisor.mark_started("isis", isis_sig(&cfg), vec![qroute]);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         isis::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -1203,11 +1176,12 @@ async fn main() -> Result<()> {
     // read its reload signature and how to (re)spawn its engine task from a freshly-read
     // config. A protocol that is *off* at startup is registered too, so a later SIGHUP
     // can start it. A supervisor-spawned generation runs with fresh internal channels;
-    // it therefore has no `show <proto>` control-socket route and does not re-register
-    // `redistribute` (documented deferrals — see `reload.rs`).
+    // it routes `show <proto>` to itself through its protocol's query broker, but does
+    // not re-register `redistribute` (a documented deferral — see `reload.rs`).
     #[cfg(feature = "ospf")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = ospf_query_route.clone();
         let breg = bfd_register_tx.clone();
         let bnotify = ospf_bfd_tx.clone();
         supervisor.register(
@@ -1223,7 +1197,7 @@ async fn main() -> Result<()> {
                     }
                 };
                 let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
@@ -1237,7 +1211,7 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
+                    parked: vec![Box::new(rtx), qroute, Box::new(bdtx)],
                 })
             }),
         );
@@ -1245,6 +1219,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "ospf3")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = ospf3_query_route.clone();
         let breg = bfd_register_tx.clone();
         let bnotify = ospf3_bfd_tx.clone();
         supervisor.register(
@@ -1260,7 +1235,7 @@ async fn main() -> Result<()> {
                     }
                 };
                 let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
@@ -1274,7 +1249,7 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
+                    parked: vec![Box::new(rtx), qroute, Box::new(bdtx)],
                 })
             }),
         );
@@ -1282,6 +1257,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "rip")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = rip_query_route.clone();
         let breg = bfd_register_tx.clone();
         let bnotify = rip_bfd_tx.clone();
         supervisor.register(
@@ -1303,7 +1279,7 @@ async fn main() -> Result<()> {
                 let ripcfg_bfd = ripcfg.bfd;
                 let metric = ripcfg.redistribute_metric.unwrap_or(1);
                 let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
@@ -1320,7 +1296,7 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
+                    parked: vec![Box::new(rtx), qroute, Box::new(bdtx)],
                 })
             }),
         );
@@ -1328,6 +1304,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "rip")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = ripng_query_route.clone();
         supervisor.register(
             "ripng",
             Box::new(ripng_sig),
@@ -1336,7 +1313,7 @@ async fn main() -> Result<()> {
                 let interfaces = ripngcfg.interfaces.clone();
                 let metric = ripngcfg.redistribute_metric.unwrap_or(1);
                 let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let tx = updates_tx.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) = ripng::run(interfaces, tx, redist_rx, metric, qrx, stop).await {
@@ -1345,7 +1322,7 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(rtx), Box::new(qtx)],
+                    parked: vec![Box::new(rtx), qroute],
                 })
             }),
         );
@@ -1353,6 +1330,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "babel")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = babel_query_route.clone();
         let breg = bfd_register_tx.clone();
         let bnotify = babel_bfd_tx.clone();
         supervisor.register(
@@ -1368,7 +1346,7 @@ async fn main() -> Result<()> {
                     }
                 };
                 let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
@@ -1382,7 +1360,7 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
+                    parked: vec![Box::new(rtx), qroute, Box::new(bdtx)],
                 })
             }),
         );
@@ -1390,6 +1368,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "isis")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = isis_query_route.clone();
         let breg = bfd_register_tx.clone();
         let bnotify = isis_bfd_tx.clone();
         supervisor.register(
@@ -1405,7 +1384,7 @@ async fn main() -> Result<()> {
                     }
                 };
                 let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
@@ -1419,19 +1398,18 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
+                    parked: vec![Box::new(rtx), qroute, Box::new(bdtx)],
                 })
             }),
         );
     }
     #[cfg(feature = "vrrp")]
     {
-        let routes = vrrp_routes.clone();
+        let query_route = vrrp_query_route.clone();
         supervisor.register(
             "vrrp",
             Box::new(vrrp_sig),
             Box::new(move |cfg, stop| {
-                routes.send_replace(None);
                 if cfg.vrrp.is_empty() {
                     return None;
                 }
@@ -1442,8 +1420,7 @@ async fn main() -> Result<()> {
                         return None;
                     }
                 };
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
-                routes.send_replace(Some(qtx.clone()));
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let ha = cfg.ha.clone();
                 let join = tokio::spawn(async move {
                     let result = if let Some(ha) = ha {
@@ -1457,7 +1434,7 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(qtx)],
+                    parked: vec![qroute],
                 })
             }),
         );

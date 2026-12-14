@@ -555,23 +555,19 @@ pub type VrrpQueryRequest = crate::query::QueryRequest<VrrpQuery>;
 
 /// The control socket keeps one sender while the supervisor replaces actors.
 pub type QuerySender = mpsc::Sender<VrrpQueryRequest>;
-pub type QueryRoute = tokio::sync::watch::Sender<Option<QuerySender>>;
+/// The running actor's query sender, swapped by the reload supervisor.
+pub type QueryRoute = crate::query::QueryRoute<VrrpQuery>;
+
+/// The VRRP [query broker](crate::query::broker), with VRRP's own replies for a
+/// stopped or replaced actor.
 pub fn query_broker(capacity: usize) -> (QuerySender, QueryRoute) {
-    let (sender, mut input) = mpsc::channel::<VrrpQueryRequest>(capacity);
-    let (route, current) = tokio::sync::watch::channel::<Option<QuerySender>>(None);
-    tokio::spawn(async move {
-        while let Some(query) = input.recv().await {
-            let target = current.borrow().clone();
-            if let Some(target) = target {
-                if let Err(error) = target.send(query).await {
-                    let _ = error.0.respond.send("VRRP is reloading\n".into());
-                }
-            } else {
-                let _ = query.respond.send("VRRP is not configured\n".into());
-            }
-        }
-    });
-    (sender, route)
+    crate::query::broker(
+        capacity,
+        crate::query::Unrouted {
+            stopped: "VRRP is not configured\n".into(),
+            unavailable: "VRRP is reloading\n".into(),
+        },
+    )
 }
 
 /// A reload signals the old actor asynchronously. Wait for its exclusive lock
