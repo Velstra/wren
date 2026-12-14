@@ -21,11 +21,11 @@
 //! the listener on port 179 needs `CAP_NET_BIND_SERVICE` (the `unshare -Urn` netns
 //! used to smoke-test the other runners grants it); active-connect works without.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -91,6 +91,10 @@ const CEASE_ADMIN: u8 = 2;
 /// whose neighbour statement was removed by a live configuration reload (SIGHUP), so
 /// it tears the session down at once instead of waiting out the hold timer.
 const CEASE_DECONFIGURED: u8 = 3;
+/// Cease NOTIFICATION subcode 8, "Out of Resources" (RFC 4486 §4) — sent by a session
+/// the central task evicted because its command queue overflowed: the Adj-RIB-Out we
+/// advertised is no longer in sync, so the session is reset to resynchronise.
+const CEASE_OUT_OF_RESOURCES: u8 = 8;
 /// OPEN Message Error subcode 8, "Role Mismatch" (RFC 9234 §4.2) — sent when the peer's
 /// advertised BGP Role is not the complement of our configured role.
 const OPEN_ROLE_MISMATCH: u8 = 8;
@@ -1942,12 +1946,13 @@ pub async fn run(
     let mut sessions: HashMap<IpAddr, mpsc::Sender<SessionCmd>> = HashMap::new();
     // Route fan-out to a peer must never block the central task. If a peer's command
     // queue is full it is `CMD_QUEUE` messages behind — genuinely stuck, not briefly
-    // slow — so the fan-out (`fanout`) drops the peer's address here instead of
-    // awaiting it. The select loop removes that peer from `sessions`, which closes its
-    // command channel; the session then tears itself down and reconnects, resyncing
-    // cleanly. Without this a single slow peer stalls route distribution to *every*
-    // other peer (a self-inflicted denial of service).
-    let (teardown_tx, mut teardown_rx) = mpsc::channel::<IpAddr>(CMD_QUEUE);
+    // slow — so the fan-out (`fanout`) records the peer here instead of awaiting it.
+    // The top of the select loop removes every recorded peer from `sessions`, which
+    // closes its command channel; the session then tears itself down and reconnects,
+    // resyncing cleanly. Without this a single slow peer stalls route distribution to
+    // *every* other peer (a self-inflicted denial of service). A set, not a queue, so
+    // it can neither overflow nor hold one peer twice.
+    let teardown = PendingTeardown::default();
     // Whether each established session's connection was inbound, for §6.8 collision
     // detection (which of two racing connections to keep).
     let mut est_inbound: HashMap<IpAddr, bool> = HashMap::new();
@@ -2147,6 +2152,17 @@ pub async fn run(
 
     let mut rib = BgpRib::with_max_paths(cfg.max_paths);
     loop {
+        // Evict every peer a fan-out found stuck since the last pass. Dropping its
+        // Sender closes the session's command channel, so the session tears itself
+        // down and reconnects to resync; the ensuing PeerMsg::Down does the remaining
+        // cleanup. Leave `current_conn` intact so that Down is not mistaken for a
+        // superseded one. Done before anything else is handled, so a teardown never
+        // lands on a newer session for the same peer.
+        for addr in teardown.take() {
+            if sessions.remove(&addr).is_some() {
+                warn!(peer = %addr, "BGP peer command queue full; tearing the session down to resync");
+            }
+        }
         // The nearest Restart Timer deadline across all restarting peers (RFC 4724);
         // the timer future fires when it elapses, or never if none are pending.
         let next_stale = stale.values().map(|s| s.deadline).min();
@@ -2183,19 +2199,8 @@ pub async fn run(
                 for p in expired {
                     if let Some(s) = stale.remove(&p) {
                         warn!(peer = %p, count = s.prefixes.len(), "BGP graceful restart timer expired; flushing stale routes");
-                        flush_stale(p, s.prefixes, &mut rib, vrf_table, &updates, &sessions, &teardown_tx).await;
+                        flush_stale(p, s.prefixes, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
                     }
-                }
-                continue;
-            }
-            // A route fan-out found this peer's command queue full and asked (via
-            // `fanout`) for its teardown. Dropping its Sender closes the session's
-            // command channel, so the session tears itself down and reconnects to
-            // resync; the ensuing PeerMsg::Down does the remaining cleanup. Leave
-            // `current_conn` intact so that Down is not mistaken for a superseded one.
-            Some(addr) = teardown_rx.recv() => {
-                if sessions.remove(&addr).is_some() {
-                    warn!(peer = %addr, "BGP peer command queue full; tearing the session down to resync");
                 }
                 continue;
             }
@@ -2298,7 +2303,7 @@ pub async fn run(
                     &aggregates,
                     &mut advertised,
                     &sessions,
-                    &teardown_tx,
+                    &teardown,
                 )
                     .await;
                 continue;
@@ -2324,7 +2329,7 @@ pub async fn run(
                     for (peer, pfx) in now_invalid {
                         debug!(%pfx, "RPKI: route became invalid after RTR update; withdrawing");
                         if let Some(ev) = rib.withdraw(peer, pfx) {
-                            apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
+                            apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                         }
                     }
                 }
@@ -2393,7 +2398,7 @@ pub async fn run(
                     // Withdraw everything this peer taught us across every RIB (no
                     // graceful-restart retention for a de-configured peer).
                     for ev in rib.withdraw_peer(addr) {
-                        apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
+                        apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                     for ev in evpn_rib.withdraw_peer(addr) {
                         handle_evpn_event(
@@ -2406,7 +2411,7 @@ pub async fn run(
                             &mut evpn_subscribers,
                             &local,
                             &sessions,
-                            &teardown_tx,
+                            &teardown,
                         )
                         .await;
                     }
@@ -2724,7 +2729,7 @@ pub async fn run(
                             &mut addpath,
                             &addpath_send,
                             &sessions,
-                            &teardown_tx,
+                            &teardown,
                         )
                         .await;
                     }
@@ -2797,7 +2802,7 @@ pub async fn run(
                 };
                 if !retained {
                     for ev in rib.withdraw_peer(p) {
-                        apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
+                        apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
                 // EVPN (RFC 7432): drop everything this peer taught us and re-propagate
@@ -2814,7 +2819,7 @@ pub async fn run(
                         &mut evpn_subscribers,
                         &local,
                         &sessions,
-                        &teardown_tx,
+                        &teardown,
                     )
                     .await;
                 }
@@ -2839,7 +2844,7 @@ pub async fn run(
                         &mut addpath,
                         &addpath_send,
                         &sessions,
-                        &teardown_tx,
+                        &teardown,
                     )
                     .await;
                 }
@@ -2890,13 +2895,7 @@ pub async fn run(
                         info!(peer = %p, count = s.prefixes.len(), "BGP graceful restart complete; flushing un-refreshed routes");
                     }
                     flush_stale(
-                        p,
-                        s.prefixes,
-                        &mut rib,
-                        vrf_table,
-                        &updates,
-                        &sessions,
-                        &teardown_tx,
+                        p, s.prefixes, &mut rib, vrf_table, &updates, &sessions, &teardown,
                     )
                     .await;
                 }
@@ -2956,12 +2955,12 @@ pub async fn run(
                 for (i, w) in update.withdrawn.iter().enumerate() {
                     let path_id = update.withdrawn_path_ids.get(i).copied().unwrap_or(0);
                     if let Some(ev) = rib.withdraw_with_id(peer, path_id, *w) {
-                        apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
+                        apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
                 for w in mp_unreach_unicast(&update) {
                     if let Some(ev) = rib.withdraw(peer, *w) {
-                        apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
+                        apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
                 // AS_PATH loop avoidance (RFC 4271 §9.1.2): drop reachability whose
@@ -3002,7 +3001,7 @@ pub async fn run(
                     if prospective.len() as u32 > limit {
                         warn!(peer = %peer, count = prospective.len(), limit, "BGP peer exceeded max-prefix; tearing down");
                         for ev in rib.withdraw_peer(peer) {
-                            apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
+                            apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                         }
                         if let Some(cmd_tx) = sessions.remove(&peer) {
                             let _ = cmd_tx.send(SessionCmd::CeaseOverLimit).await;
@@ -3078,7 +3077,7 @@ pub async fn run(
                                     vrf_table,
                                     &updates,
                                     &sessions,
-                                    &teardown_tx,
+                                    &teardown,
                                 )
                                 .await;
                             }
@@ -3111,7 +3110,7 @@ pub async fn run(
                             vrf_table,
                             &updates,
                             &sessions,
-                            &teardown_tx,
+                            &teardown,
                         )
                         .await;
                     }
@@ -3143,7 +3142,7 @@ pub async fn run(
                             vrf_table,
                             &updates,
                             &sessions,
-                            &teardown_tx,
+                            &teardown,
                         )
                         .await;
                     }
@@ -3161,7 +3160,7 @@ pub async fn run(
                             &mut evpn_subscribers,
                             &local,
                             &sessions,
-                            &teardown_tx,
+                            &teardown,
                         )
                         .await;
                     }
@@ -3187,7 +3186,7 @@ pub async fn run(
                                         &mut evpn_subscribers,
                                         &local,
                                         &sessions,
-                                        &teardown_tx,
+                                        &teardown,
                                     )
                                     .await;
                                 }
@@ -3287,7 +3286,7 @@ pub async fn run(
                             &mut addpath,
                             &addpath_send,
                             &sessions,
-                            &teardown_tx,
+                            &teardown,
                         )
                         .await;
                     }
@@ -3298,16 +3297,39 @@ pub async fn run(
     Ok(())
 }
 
-/// Fold a redistribution change from the central router into the origination set,
-/// recompute the effective advertised set (origination transformed by the configured
-/// aggregates), and push the delta to every established session. BGP carries both
-/// IPv4 and IPv6 unicast (the IPv6 prefixes ride MP_REACH_NLRI, RFC 4760); a prefix
-/// originated by `[bgp] network` (configured) is never overridden or withdrawn by
-/// redistribution.
+/// The peers whose command queue a fan-out found full (or closed), awaiting eviction
+/// by the central select loop. A set rather than a bounded channel: a burst that
+/// overflows one peer many times records it once, and no later peer's request can be
+/// lost because the queue in front of it filled up — a lost request would leave that
+/// peer Established with a stale Adj-RIB-Out. Bounded by the number of peers.
+///
+/// Only the central task touches it; the lock is there because the fan-out helpers
+/// borrow it across `.await` points, and it is never held across one.
+#[derive(Default)]
+struct PendingTeardown {
+    peers: Mutex<BTreeSet<IpAddr>>,
+}
+
+impl PendingTeardown {
+    /// Record that `addr` missed a command and must be torn down to resync.
+    fn request(&self, addr: IpAddr) {
+        self.peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(addr);
+    }
+
+    /// Take every recorded peer, each once, leaving the set empty.
+    fn take(&self) -> Vec<IpAddr> {
+        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *peers).into_iter().collect()
+    }
+}
+
 /// Fan one origination command out to a single established session without ever
 /// blocking the central BGP task. `try_send` never awaits: if the peer's command
 /// queue is full it is [`CMD_QUEUE`] messages behind — genuinely stuck, not briefly
-/// slow — so the peer is dropped onto `teardown` for the select loop to evict rather
+/// slow — so the peer is recorded in `teardown` for the select loop to evict rather
 /// than stalling every other peer's route distribution behind it. A closed channel
 /// (the session already went away) lands here too and is equally harmless. Use this
 /// only for route fan-out; control commands (Cease/Shutdown/Refresh) must still
@@ -3316,20 +3338,26 @@ fn fanout(
     tx: &mpsc::Sender<SessionCmd>,
     addr: IpAddr,
     cmd: SessionCmd,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     if tx.try_send(cmd).is_err() {
-        let _ = teardown.try_send(addr);
+        teardown.request(addr);
     }
 }
 
+/// Fold a redistribution change from the central router into the origination set,
+/// recompute the effective advertised set (origination transformed by the configured
+/// aggregates), and push the delta to every established session. BGP carries both
+/// IPv4 and IPv6 unicast (the IPv6 prefixes ride MP_REACH_NLRI, RFC 4760); a prefix
+/// originated by `[bgp] network` (configured) is never overridden or withdrawn by
+/// redistribution.
 async fn apply_redistribution(
     r: Redistribution,
     originated: &mut BTreeMap<Prefix, OriginEntry>,
     aggregates: &[Aggregate],
     advertised: &mut BTreeMap<Prefix, OriginRoute>,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     // Fold the change into the raw origination set; bail if nothing changed so an
     // idempotent re-announce produces no churn.
@@ -3413,7 +3441,7 @@ async fn apply_event(
     vrf_table: u32,
     updates: &mpsc::Sender<RouteUpdate>,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     propagate(&ev, sessions, teardown).await;
     emit(ev, vrf_table, updates).await;
@@ -3488,7 +3516,7 @@ async fn import_and_install(
     vrf_table: u32,
     updates: &mpsc::Sender<RouteUpdate>,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     // RPKI origin validation (RFC 6811): when configured to reject Invalid routes, a
     // route whose (prefix, origin AS) validates as Invalid is dropped — withdrawing any
@@ -3522,7 +3550,7 @@ async fn import_and_install(
 async fn propagate(
     ev: &RibEvent,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     match ev {
         RibEvent::Best { prefix, path, .. } => {
@@ -3597,7 +3625,7 @@ async fn propagate_addpath(
     state: &mut AddPathState,
     addpath_send: &HashSet<IpAddr>,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     if !prefix.is_ipv4() {
         return;
@@ -3720,7 +3748,7 @@ async fn flush_stale(
     vrf_table: u32,
     updates: &mpsc::Sender<RouteUpdate>,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     for prefix in prefixes {
         if let Some(ev) = rib.withdraw(peer, prefix) {
@@ -4343,7 +4371,7 @@ async fn handle_evpn_event(
     evpn_subscribers: &mut Vec<mpsc::Sender<EvpnEvent>>,
     local: &Local,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
-    teardown: &mpsc::Sender<IpAddr>,
+    teardown: &PendingTeardown,
 ) {
     // Fold the change into each per-EVI MAC-VRF view (RFC 7432 §9), and stream the
     // resulting forwarding delta to every `monitor evpn` subscriber (the EVPN↔
@@ -5356,7 +5384,8 @@ async fn drive_session(
     let local_hold = peer.hold_time.unwrap_or(local.hold_time);
 
     // The central task pushes origination commands (advertise/withdraw) down this
-    // channel once we report Established; we hand it the sender then.
+    // channel once we report Established; we hand it the sender then — the only one,
+    // so the central task dropping it (an eviction) closes the channel.
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCmd>(CMD_QUEUE);
 
     let mut fsm = BgpFsm::new();
@@ -5367,7 +5396,7 @@ async fn drive_session(
         export: local.exports.get(&peer.addr).cloned(),
         role: peer.role,
         tx,
-        cmd_tx,
+        cmd_tx: Some(cmd_tx),
         peer_type: peer.peer_type,
         // "true eBGP": a confederation-internal (confed-eBGP) peer is treated as
         // interior for next-hop-self and LOCAL_PREF (RFC 5065 §5.3).
@@ -5567,8 +5596,11 @@ async fn drive_session(
             () = &mut hold => Step::Event(Event::HoldTimerExpires),
             () = &mut ka => Step::Event(Event::KeepaliveTimerExpires),
             cmd = cmd_rx.recv() => match cmd {
+                // The central task dropped its Sender (evicted us, or handed us a final
+                // Cease) while commands were still queued.
+                Some(c) if cmd_rx.is_closed() => closed_queue_step(c, &mut cmd_rx),
                 Some(c) => Step::Cmd(c),
-                None => Step::ReadFailed, // central task gone — tear the session down
+                None => Step::Evicted,
             },
         };
 
@@ -5803,6 +5835,31 @@ async fn drive_session(
                     .await;
                 return Ok(());
             }
+            Step::Evicted => {
+                // The central task evicted this session — its command queue overflowed,
+                // so the routes we advertised are no longer in sync with the Loc-RIB.
+                // Reset it: a Cease "Out of Resources" (RFC 4486 §4), then report Down
+                // so the central task withdraws the peer's routes and the connector
+                // re-establishes a clean, fully resynchronised session.
+                warn!(peer = %sess.peer.addr, "BGP session evicted by the central task; resetting");
+                let _ = sess
+                    .send(&Message::Notification(Notification {
+                        code: CODE_CEASE,
+                        subcode: CEASE_OUT_OF_RESOURCES,
+                        data: vec![],
+                    }))
+                    .await;
+                if sess.established {
+                    let _ = sess
+                        .tx
+                        .send(PeerMsg::Down {
+                            peer: sess.peer.addr,
+                            conn_id: sess.conn_id,
+                        })
+                        .await;
+                }
+                return Ok(());
+            }
             Step::ReadFailed => {
                 let acts = fsm.handle(Event::TcpConnectionFails);
                 let _ = sess.apply(&acts).await;
@@ -5811,6 +5868,29 @@ async fn drive_session(
         }
     }
     Ok(())
+}
+
+/// The step for a session whose command channel the central task has closed while
+/// commands were still queued. The route commands among them are moot — the central
+/// task no longer tracks this session — so only a terminal command (a Cease, a
+/// collision Shutdown or a BFD Down, queued just before the Sender was dropped) is
+/// honoured; without one the session was evicted for falling behind.
+fn closed_queue_step(first: SessionCmd, cmd_rx: &mut mpsc::Receiver<SessionCmd>) -> Step {
+    let mut next = Some(first);
+    while let Some(cmd) = next {
+        if matches!(
+            cmd,
+            SessionCmd::Shutdown
+                | SessionCmd::CeaseAdmin
+                | SessionCmd::CeaseDeconfigured
+                | SessionCmd::CeaseOverLimit
+                | SessionCmd::BfdDown
+        ) {
+            return Step::Cmd(cmd);
+        }
+        next = cmd_rx.try_recv().ok();
+    }
+    Step::Evicted
 }
 
 /// What woke a session's select loop: an FSM event, an origination command from
@@ -5823,6 +5903,9 @@ enum Step {
     /// The peer's OPEN carried a BGP Role that is not the complement of ours
     /// (RFC 9234 §4.2): close with an OPEN Message Error "Role Mismatch".
     RoleMismatch,
+    /// The central task evicted this session by dropping its command Sender (its
+    /// queue overflowed): reset the session so it resynchronises.
+    Evicted,
     ReadFailed,
 }
 
@@ -5839,8 +5922,10 @@ struct Session<'a> {
     role: Option<BgpRole>,
     tx: &'a mpsc::Sender<PeerMsg>,
     /// Handed to the central task on Established so it can push origination
-    /// commands (advertise/withdraw) back to this session.
-    cmd_tx: mpsc::Sender<SessionCmd>,
+    /// commands (advertise/withdraw) back to this session. Moved out, not cloned: the
+    /// session must hold no Sender of its own, or the central task dropping its one
+    /// (to evict this session) would never close the channel.
+    cmd_tx: Option<mpsc::Sender<SessionCmd>>,
     /// How this peer relates to us (RFC 5065): iBGP, confed-eBGP or true eBGP —
     /// drives the AS_PATH manipulation and the OPEN's My-AS.
     peer_type: PeerType,
@@ -6061,6 +6146,9 @@ impl Session<'_> {
                     self.established = true;
                     // Hand the central task our command channel; it replies with the
                     // current origination snapshot, which we advertise on receipt.
+                    let Some(cmd_tx) = self.cmd_tx.take() else {
+                        continue;
+                    };
                     let _ = self
                         .tx
                         .send(PeerMsg::Established {
@@ -6070,7 +6158,7 @@ impl Session<'_> {
                             conn_id: self.conn_id,
                             gr_restart_time: self.peer_gr,
                             add_path_send: self.add_path_send,
-                            cmd_tx: self.cmd_tx.clone(),
+                            cmd_tx,
                             local_addr: self.local_addr,
                             local_port: self.local_port,
                             remote_port: self.remote_port,
@@ -7625,7 +7713,8 @@ mod tests {
         ));
     }
 
-    /// The facts the connector tests need: AS 65001, router id 192.0.2.1.
+    /// The facts the connector and session tests need: AS 65001, router id 192.0.2.1,
+    /// hold time 3.
     fn test_local() -> Local {
         Local {
             local_as: 65001,
@@ -7990,7 +8079,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<SessionCmd>(16);
         let mut sessions = HashMap::new();
         sessions.insert(ip([10, 0, 0, 2]), tx);
-        let (teardown, _teardown_rx) = mpsc::channel::<IpAddr>(16);
+        let teardown = PendingTeardown::default();
         let p: Prefix = "10.5.0.0/16".parse().unwrap();
         let mut advertised: BTreeMap<Prefix, OriginRoute> = BTreeMap::new();
 
@@ -8038,8 +8127,8 @@ mod tests {
     async fn a_full_peer_queue_triggers_teardown_instead_of_blocking() {
         // Backpressure guard: a peer whose command queue is full is genuinely stuck
         // (`CMD_QUEUE` messages behind). Route fan-out must never await it — that would
-        // stall distribution to every other peer — so `fanout` drops it onto the
-        // teardown channel for the central loop to evict and resync.
+        // stall distribution to every other peer — so `fanout` records it in the
+        // pending-teardown set for the central loop to evict and resync.
         let mut originated: BTreeMap<Prefix, OriginEntry> = BTreeMap::new();
         // A capacity-1 channel we then fill, so the fan-out's `try_send` cannot enqueue.
         // `_rx` is bound (not `_`) so the receiver stays alive and the send fails with
@@ -8049,7 +8138,7 @@ mod tests {
         let stuck = ip([10, 0, 0, 9]);
         let mut sessions = HashMap::new();
         sessions.insert(stuck, tx);
-        let (teardown, mut teardown_rx) = mpsc::channel::<IpAddr>(16);
+        let teardown = PendingTeardown::default();
         let mut advertised: BTreeMap<Prefix, OriginRoute> = BTreeMap::new();
 
         // The new advertisement fans out to the stuck peer; the send fails and the peer
@@ -8063,7 +8152,165 @@ mod tests {
             &teardown,
         )
         .await;
-        assert_eq!(teardown_rx.try_recv().ok(), Some(stuck));
+        assert_eq!(teardown.take(), vec![stuck]);
+    }
+
+    #[tokio::test]
+    async fn a_saturated_teardown_path_still_evicts_every_overflowing_peer_once() {
+        // Issue #31: one stuck peer misses many route commands in a burst, then a
+        // second peer overflows too. Both must be torn down — each exactly once — and
+        // a healthy peer keeps receiving every update.
+        let (slow_tx, _slow_rx) = mpsc::channel::<SessionCmd>(1);
+        slow_tx.try_send(SessionCmd::Withdraw(vec![])).unwrap();
+        let (late_tx, _late_rx) = mpsc::channel::<SessionCmd>(1);
+        late_tx.try_send(SessionCmd::Withdraw(vec![])).unwrap();
+        let (ok_tx, mut ok_rx) = mpsc::channel::<SessionCmd>(4 * CMD_QUEUE);
+        let (slow, late, ok) = (ip([10, 0, 0, 7]), ip([10, 0, 0, 8]), ip([10, 0, 0, 2]));
+        let teardown = PendingTeardown::default();
+
+        for _ in 0..2 * CMD_QUEUE {
+            fanout(&slow_tx, slow, SessionCmd::Withdraw(vec![]), &teardown);
+            fanout(&ok_tx, ok, SessionCmd::Withdraw(vec![]), &teardown);
+        }
+        fanout(&late_tx, late, SessionCmd::Withdraw(vec![]), &teardown);
+
+        assert_eq!(teardown.take(), vec![slow, late]);
+        assert!(teardown.take().is_empty(), "each peer is evicted once");
+        let mut delivered = 0;
+        while ok_rx.try_recv().is_ok() {
+            delivered += 1;
+        }
+        assert_eq!(delivered, 2 * CMD_QUEUE);
+    }
+
+    #[test]
+    fn a_closed_queue_honours_a_final_cease_and_otherwise_evicts() {
+        // Route commands queued before the central task let go are moot; a terminal
+        // command among them is what it meant to say last.
+        let (tx, mut rx) = mpsc::channel::<SessionCmd>(8);
+        tx.try_send(SessionCmd::Withdraw(vec![])).unwrap();
+        tx.try_send(SessionCmd::CeaseDeconfigured).unwrap();
+        drop(tx);
+        let first = rx.try_recv().unwrap();
+        assert!(matches!(
+            closed_queue_step(first, &mut rx),
+            Step::Cmd(SessionCmd::CeaseDeconfigured)
+        ));
+
+        let (tx, mut rx) = mpsc::channel::<SessionCmd>(8);
+        tx.try_send(SessionCmd::Withdraw(vec![])).unwrap();
+        tx.try_send(SessionCmd::SendEndOfRib).unwrap();
+        drop(tx);
+        let first = rx.try_recv().unwrap();
+        assert!(matches!(closed_queue_step(first, &mut rx), Step::Evicted));
+    }
+
+    /// An iBGP neighbour on `addr` with no policy requirement.
+    fn test_peer(addr: IpAddr) -> PeerInfo {
+        PeerInfo {
+            addr,
+            scope_id: None,
+            remote_as: 65001,
+            rr_client: false,
+            peer_type: PeerType::Ibgp,
+            ttl_security: None,
+            require_policy: false,
+            add_path: false,
+            ext_nexthop: false,
+            evpn: false,
+            flowspec: false,
+            srpolicy: false,
+            link_state: false,
+            role: None,
+            local_as: None,
+            update_source: None,
+            ebgp_multihop: None,
+            hold_time: None,
+        }
+    }
+
+    /// Write one BGP message from the test peer's side of the connection.
+    async fn peer_send(wr: &mut OwnedWriteHalf, msg: &Message) {
+        wr.write_all(&msg.encode(true, AddPath::ipv4(false)))
+            .await
+            .unwrap();
+    }
+
+    /// Run `drive_session` against a loopback peer the test plays, through OPEN and
+    /// KEEPALIVE to Established. The peer then keeps sending a KEEPALIVE every second,
+    /// so the session's 3 s hold timer never expires on its own. Returns the peer's
+    /// read half, the session's event channel, its command Sender and connection id.
+    async fn established_session() -> (
+        OwnedReadHalf,
+        mpsc::Receiver<PeerMsg>,
+        mpsc::Sender<SessionCmd>,
+        u64,
+    ) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (theirs, _) = listener.accept().await.unwrap();
+        let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
+        tokio::spawn(async move {
+            let local = test_local();
+            let peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            let _ = drive_session(ours, peer, &local, &tx, false).await;
+        });
+        let (mut rd, mut wr) = theirs.into_split();
+        let open = read_message(&mut rd, true, AddPath::ipv4(false))
+            .await
+            .unwrap();
+        assert!(matches!(open, Message::Open(_)));
+        let id = Ipv4Addr::new(192, 0, 2, 2);
+        peer_send(&mut wr, &Message::Open(Open::new(VERSION, 65001, 3, id))).await;
+        peer_send(&mut wr, &Message::Keepalive).await;
+        let deadline = Duration::from_secs(5);
+        let Some(PeerMsg::Established {
+            cmd_tx, conn_id, ..
+        }) = timeout(deadline, rx.recv()).await.unwrap()
+        else {
+            panic!("expected Established");
+        };
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                let ka = Message::Keepalive.encode(true, AddPath::ipv4(false));
+                if wr.write_all(&ka).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (rd, rx, cmd_tx, conn_id)
+    }
+
+    #[tokio::test]
+    async fn an_evicted_session_resets_the_peer_and_reports_down() {
+        // Issue #31: evicting a session is the central task dropping its command
+        // Sender. The session must notice — it used to keep a Sender of its own, so
+        // the channel never closed and an "evicted" peer stayed Established with a
+        // stale Adj-RIB-Out — tell the peer with a Cease and report Down.
+        let (mut rd, mut rx, cmd_tx, conn_id) = established_session().await;
+        drop(cmd_tx);
+
+        // Well inside the 3 s hold time, which the peer's KEEPALIVEs keep refreshing.
+        let deadline = Duration::from_secs(2);
+        let down = timeout(deadline, rx.recv())
+            .await
+            .expect("the session reports Down");
+        assert!(matches!(down, Some(PeerMsg::Down { conn_id: c, .. }) if c == conn_id));
+        loop {
+            match read_message(&mut rd, true, AddPath::ipv4(false))
+                .await
+                .unwrap()
+            {
+                Message::Notification(n) => {
+                    assert_eq!((n.code, n.subcode), (CODE_CEASE, CEASE_OUT_OF_RESOURCES));
+                    break;
+                }
+                _ => continue, // KEEPALIVEs sent before the eviction
+            }
+        }
     }
 
     #[tokio::test]
@@ -8082,7 +8329,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<SessionCmd>(16);
         let mut sessions = HashMap::new();
         sessions.insert(ip([10, 0, 0, 2]), tx);
-        let (teardown, _teardown_rx) = mpsc::channel::<IpAddr>(16);
+        let teardown = PendingTeardown::default();
         let mut advertised: BTreeMap<Prefix, OriginRoute> = BTreeMap::new();
 
         apply_redistribution(
@@ -8106,7 +8353,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<SessionCmd>(16);
         let mut sessions = HashMap::new();
         sessions.insert(ip([10, 0, 0, 2]), tx);
-        let (teardown, _teardown_rx) = mpsc::channel::<IpAddr>(16);
+        let teardown = PendingTeardown::default();
         let p: Prefix = "2001:db8:99::/64".parse().unwrap();
         let mut advertised: BTreeMap<Prefix, OriginRoute> = BTreeMap::new();
 
