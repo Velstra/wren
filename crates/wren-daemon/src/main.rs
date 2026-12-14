@@ -36,6 +36,7 @@ mod ospf3;
 #[cfg(feature = "pim")]
 mod pim;
 mod query;
+mod redist;
 mod reload;
 #[cfg(feature = "rip")]
 mod rip;

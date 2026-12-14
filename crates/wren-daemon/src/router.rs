@@ -18,6 +18,7 @@ use wren_core::{FibChange, Prefix, Protocol, Rib, Route};
 use wren_filter::{Decision, Filter};
 
 use crate::fib::FibHandle;
+use crate::redist::Relay;
 
 /// How often the router re-tries prefixes whose last FIB write failed. A transient
 /// kernel error (ENOBUFS/EINTR — see the netlink backend's own bounded retry) can
@@ -387,8 +388,8 @@ pub async fn run(
     // The redistribution targets registered so far. Routes seeded into the RIB before
     // the loop runs (the static routes, installed directly in `main`) never pass
     // through the fan-out, so every target starts with the current best routes.
-    let mut targets = RedistTargets::new();
-    follow_redist_targets(&mut targets, redist.borrow_and_update().clone(), rib).await;
+    let mut targets = Redistributor::default();
+    targets.follow(redist.borrow_and_update().clone(), rib);
     loop {
         tokio::select! {
             update = updates.recv(), if status.borrow().generation == generation => match update {
@@ -428,7 +429,7 @@ pub async fn run(
                     let pass = reconcile_selected(&desired, fib,
                         &mut exported, &mut subscribers, &mut failed, &changed, &mut monitor_valid).await;
                     for change in coalesced.values() {
-                        redistribute(targets.values(), &redist_event(change)).await;
+                        targets.redistribute(&redist_event(change));
                     }
                     publish_completion(&status, generation, &failed, &pass);
                     managed.retain(|key| failed.contains(key) || exported.contains_key(key));
@@ -440,7 +441,7 @@ pub async fn run(
             }
             Ok(()) = redist.changed() => {
                 let next = redist.borrow_and_update().clone();
-                follow_redist_targets(&mut targets, next, rib).await;
+                targets.follow(next, rib);
             }
             Some(sub) = subscribes.recv() => {
                 if monitor_valid {
@@ -482,7 +483,7 @@ pub async fn run(
                 let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
                     &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid).await;
                 for change in changes.values() {
-                    redistribute(targets.values(), &redist_event(change)).await;
+                    targets.redistribute(&redist_event(change));
                 }
                 publish_completion(&status, generation, &failed, &pass);
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
@@ -974,49 +975,57 @@ fn fanout(subscribers: &mut Vec<mpsc::Sender<RouteEvent>>, event: RouteEvent) {
     subscribers.retain(|s| s.try_send(event.clone()).is_ok());
 }
 
-/// Adopt a new set of redistribution targets. A target that is new — or whose engine
-/// generation was replaced, so its channel differs — is seeded with the RIB's current
-/// best routes it redistributes, as a freshly started engine has originated nothing
-/// yet; targets that are gone simply drop out of the fan-out.
-async fn follow_redist_targets(current: &mut RedistTargets, next: RedistTargets, rib: &Rib) {
-    for (name, target) in &next {
-        let known = current
-            .get(name)
-            .is_some_and(|old| old.tx.same_channel(&target.tx));
-        if !known {
-            seed_redist_target(target, rib).await;
-        }
-    }
-    *current = next;
+/// The redistribution targets the router currently feeds, each behind a [`Relay`] so
+/// that handing a target a best-path change never waits on its engine (#68).
+#[derive(Default)]
+struct Redistributor {
+    active: BTreeMap<&'static str, (RedistTarget, Relay)>,
 }
 
-/// Announce every RIB best route `target` redistributes (its sources, through its
-/// filter) to that one target.
-async fn seed_redist_target(target: &RedistTarget, rib: &Rib) {
+impl Redistributor {
+    /// Adopt a new set of redistribution targets. A target that is new — or whose
+    /// engine generation was replaced, so its channel differs — gets a fresh relay
+    /// seeded with the RIB's current best routes it redistributes, as a freshly
+    /// started engine has originated nothing yet; targets that are gone drop out, and
+    /// their relays with them.
+    fn follow(&mut self, next: RedistTargets, rib: &Rib) {
+        let mut previous = std::mem::take(&mut self.active);
+        for (name, target) in next {
+            let kept = previous
+                .remove(name)
+                .filter(|(old, _)| old.tx.same_channel(&target.tx));
+            let relay = match kept {
+                Some((_, relay)) => relay,
+                None => seed_redist_target(&target, rib),
+            };
+            self.active.insert(name, (target, relay));
+        }
+    }
+
+    /// Fan a best-path change out to every redistribution target. For each target,
+    /// a route whose origin protocol is one of the target's `sources` (and not the
+    /// target's own protocol) is run through its filter and announced; any other
+    /// best-path change (a non-source protocol now winning, or the prefix gone) sends
+    /// a withdraw so a previously-redistributed prefix cannot linger. The consuming
+    /// engine treats a withdraw for a prefix it never originated as a no-op.
+    fn redistribute(&self, event: &RedistEvent) {
+        for (target, relay) in self.active.values() {
+            relay.push(redistribution_for(target, event));
+        }
+    }
+}
+
+/// Start a relay to `target` carrying every RIB best route it redistributes (its
+/// sources, through its filter).
+fn seed_redist_target(target: &RedistTarget, rib: &Rib) -> Relay {
+    let relay = Relay::spawn(target.tx.clone());
     for route in rib.iter_best() {
         let message = redistribution_for(target, &RedistEvent::Changed(route.clone()));
-        if !matches!(message, Redistribution::Announce(_)) {
-            continue;
-        }
-        if target.tx.send(message).await.is_err() {
-            return; // the engine is already gone
+        if matches!(message, Redistribution::Announce(_)) {
+            relay.push(message);
         }
     }
-}
-
-/// Fan a best-path change out to every redistribution target. For each target,
-/// a route whose origin protocol is one of the target's `sources` (and not the
-/// target's own protocol) is run through its filter and announced; any other
-/// best-path change (a non-source protocol now winning, or the prefix gone) sends
-/// a withdraw so a previously-redistributed prefix cannot linger. The consuming
-/// engine treats a withdraw for a prefix it never originated as a no-op.
-async fn redistribute<'a>(
-    targets: impl IntoIterator<Item = &'a RedistTarget>,
-    event: &RedistEvent,
-) {
-    for t in targets {
-        let _ = t.tx.send(redistribution_for(t, event)).await;
-    }
+    relay
 }
 
 /// What one target is told about a best-path change: an announce for a route it
@@ -2013,38 +2022,53 @@ mod tests {
         assert!(!empty.contains("wren_rib_routes{"));
     }
 
+    /// A redistributor feeding just `target`.
+    fn redistributor(target: RedistTarget) -> Redistributor {
+        let mut redistributor = Redistributor::default();
+        redistributor.follow(RedistTargets::from([("test", target)]), &Rib::new());
+        redistributor
+    }
+
+    /// The next redistribution message an engine receives.
+    async fn next_redistribution(rx: &mut mpsc::Receiver<Redistribution>) -> Redistribution {
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("a redistribution arrives")
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn redistribution_announces_sources_and_withdraws_others() {
         let (tx, mut rx) = mpsc::channel(16);
         let sources: HashSet<Protocol> = [Protocol::Static, Protocol::Connected]
             .into_iter()
             .collect();
-        let targets = vec![RedistTarget {
+        let targets = redistributor(RedistTarget {
             protocol: Protocol::Bgp,
             sources,
             filter: None,
             tx,
-        }];
+        });
 
         // A static route (a source) is announced verbatim.
-        redistribute(&targets, &RedistEvent::Changed(static_route("10.0.0.0/24"))).await;
-        match rx.try_recv().unwrap() {
+        targets.redistribute(&RedistEvent::Changed(static_route("10.0.0.0/24")));
+        match next_redistribution(&mut rx).await {
             Redistribution::Announce(r) => assert_eq!(r.prefix.to_string(), "10.0.0.0/24"),
             other => panic!("expected announce, got {other:?}"),
         }
 
         // A BGP route — the target's own protocol — is never re-announced; the
         // target is told to withdraw instead (loop prevention).
-        redistribute(&targets, &RedistEvent::Changed(bgp_route("10.1.0.0/24", 0))).await;
+        targets.redistribute(&RedistEvent::Changed(bgp_route("10.1.0.0/24", 0)));
         assert!(matches!(
-            rx.try_recv().unwrap(),
+            next_redistribution(&mut rx).await,
             Redistribution::Withdraw(_)
         ));
 
         // A prefix going away withdraws everywhere.
-        redistribute(&targets, &RedistEvent::Gone("10.0.0.0/24".parse().unwrap())).await;
+        targets.redistribute(&RedistEvent::Gone("10.0.0.0/24".parse().unwrap()));
         assert!(matches!(
-            rx.try_recv().unwrap(),
+            next_redistribution(&mut rx).await,
             Redistribution::Withdraw(_)
         ));
     }
@@ -2062,22 +2086,22 @@ mod tests {
             }],
             default: Action::Accept,
         };
-        let targets = vec![RedistTarget {
+        let targets = redistributor(RedistTarget {
             protocol: Protocol::Bgp,
             sources,
             filter: Some(filter),
             tx,
-        }];
+        });
 
-        redistribute(&targets, &RedistEvent::Changed(static_route("10.9.0.0/16"))).await;
+        targets.redistribute(&RedistEvent::Changed(static_route("10.9.0.0/16")));
         assert!(matches!(
-            rx.try_recv().unwrap(),
+            next_redistribution(&mut rx).await,
             Redistribution::Withdraw(_)
         ));
 
-        redistribute(&targets, &RedistEvent::Changed(static_route("8.8.8.0/24"))).await;
+        targets.redistribute(&RedistEvent::Changed(static_route("8.8.8.0/24")));
         assert!(matches!(
-            rx.try_recv().unwrap(),
+            next_redistribution(&mut rx).await,
             Redistribution::Announce(_)
         ));
     }
@@ -3266,5 +3290,165 @@ mod tests {
             10,
             "final best path installed"
         );
+    }
+
+    /// Fold redistribution messages into the per-prefix state an engine ends up with.
+    fn fold_redistribution(state: &mut BTreeMap<Prefix, bool>, message: Redistribution) {
+        match message {
+            Redistribution::Announce(route) => state.insert(route.prefix, true),
+            Redistribution::Withdraw(prefix) => state.insert(prefix, false),
+        };
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_stops_draining_redistribution_never_stalls_the_router() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        // Two engines redistribute static routes. "stuck" has a one-slot queue it
+        // does not read while it keeps sending updates to the router (#68); "live"
+        // drains normally.
+        let target = |tx| RedistTarget {
+            protocol: Protocol::Ospf,
+            sources: HashSet::from([Protocol::Static]),
+            filter: None,
+            tx,
+        };
+        let (stuck_tx, mut stuck_rx) = mpsc::channel(1);
+        let (live_tx, mut live_rx) = mpsc::channel(1);
+        let mut registry = RedistTargets::new();
+        registry.insert("stuck", target(stuck_tx));
+        registry.insert("live", target(live_tx));
+        let (_registry, redist) = watch::channel(registry);
+
+        let (utx, urx) = mpsc::channel(4);
+        let (qtx, qrx) = mpsc::channel::<QueryRequest>(4);
+        let (_stx, srx) = mpsc::channel::<RouteSubscribe>(4);
+        let (_rtx, rrx) = mpsc::channel::<RouterReload>(4);
+        let (status, _status_rx) = watch::channel(ReloadStatus::startup());
+        let router = async move {
+            let mut rib = Rib::new();
+            let fib = crate::fib::spawn(Box::new(MemoryFib::default()));
+            run(
+                &mut rib,
+                &fib,
+                urx,
+                &ImportFilters::new(),
+                None,
+                redist,
+                &[],
+                qrx,
+                srx,
+                &[],
+                ExportedRoutes::new(),
+                rrx,
+                status,
+                &HashMap::new(),
+            )
+            .await;
+        };
+
+        let driver = async move {
+            let flapped: Prefix = "10.99.0.0/24".parse().unwrap();
+            let mut expected: BTreeMap<Prefix, bool> = BTreeMap::new();
+            let mut sent = 0usize;
+            // The stuck engine floods the router: far more updates than either queue
+            // holds, including a prefix that flaps and ends withdrawn.
+            let mut live = BTreeMap::new();
+            let live_engine = async {
+                let seen = &mut live;
+                while *seen != expected_final() {
+                    let message = timeout(Duration::from_secs(5), live_rx.recv())
+                        .await
+                        .expect("the live engine keeps receiving redistribution")
+                        .unwrap();
+                    fold_redistribution(seen, message);
+                }
+            };
+            fn expected_final() -> BTreeMap<Prefix, bool> {
+                let mut state: BTreeMap<Prefix, bool> = (0..40)
+                    .map(|i| (format!("10.0.{i}.0/24").parse().unwrap(), true))
+                    .collect();
+                state.insert("10.99.0.0/24".parse().unwrap(), false);
+                state
+            }
+            let flood = async {
+                for i in 0..40 {
+                    let route = static_route(&format!("10.0.{i}.0/24"));
+                    expected.insert(route.prefix, true);
+                    timeout(
+                        Duration::from_secs(5),
+                        utx.send(RouteUpdate::Announce(route)),
+                    )
+                    .await
+                    .expect("the router keeps accepting updates")
+                    .unwrap();
+                    sent += 1;
+                }
+                for _ in 0..50 {
+                    for update in [
+                        RouteUpdate::Announce(static_route("10.99.0.0/24")),
+                        RouteUpdate::Withdraw {
+                            table: wren_core::RT_TABLE_MAIN,
+                            prefix: flapped,
+                            protocol: Protocol::Static,
+                            source: 0,
+                        },
+                    ] {
+                        timeout(Duration::from_secs(5), utx.send(update))
+                            .await
+                            .expect("the router keeps accepting updates")
+                            .unwrap();
+                        sent += 1;
+                    }
+                }
+                expected.insert(flapped, false);
+            };
+            tokio::join!(flood, live_engine);
+            assert_eq!(expected, expected_final());
+            // The live engine may have matched mid-flap; it ends on the final state.
+            while let Ok(Some(message)) = timeout(Duration::from_millis(300), live_rx.recv()).await
+            {
+                fold_redistribution(&mut live, message);
+            }
+            assert_eq!(live, expected);
+
+            // Route installation kept going for everybody.
+            let (respond, answer) = tokio::sync::oneshot::channel();
+            qtx.send(QueryRequest {
+                query: Query::Routes { protocol: None },
+                respond,
+            })
+            .await
+            .unwrap();
+            let routes = timeout(Duration::from_secs(5), answer)
+                .await
+                .expect("the router answers queries")
+                .unwrap();
+            assert!(routes.contains("10.0.39.0/24"), "{routes}");
+            assert!(!routes.contains("10.99.0.0/24"), "{routes}");
+
+            // When the stuck engine finally drains, it converges on the final state
+            // per prefix, coalesced rather than replaying every flap.
+            let mut seen = BTreeMap::new();
+            let mut received = 0usize;
+            while let Ok(Some(message)) = timeout(Duration::from_millis(300), stuck_rx.recv()).await
+            {
+                received += 1;
+                fold_redistribution(&mut seen, message);
+            }
+            assert_eq!(seen, expected, "the stuck engine converges on the RIB");
+            assert!(
+                received < sent / 2,
+                "redistribution was coalesced: {received} messages for {sent} updates"
+            );
+            drop(utx);
+        };
+
+        timeout(Duration::from_secs(30), async {
+            tokio::join!(router, driver)
+        })
+        .await
+        .expect("router and engines make progress");
     }
 }
