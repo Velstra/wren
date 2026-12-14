@@ -41,17 +41,6 @@ impl<Q: Send + 'static> OwnedQuery for QueryRequest<Q> {
 pub type QueryRoute<Q> = watch::Sender<Option<mpsc::Sender<QueryRequest<Q>>>>;
 
 /// What a [`broker`] answers when it cannot hand a query to a running generation.
-#[cfg_attr(
-    not(any(
-        feature = "ospf",
-        feature = "ospf3",
-        feature = "rip",
-        feature = "babel",
-        feature = "isis",
-        feature = "vrrp"
-    )),
-    allow(dead_code)
-)]
 pub struct Unrouted {
     /// The protocol is not running (disabled, or its configuration failed to resolve).
     pub stopped: String,
@@ -64,16 +53,6 @@ pub struct Unrouted {
 impl Unrouted {
     /// The replies for a protocol shown to the operator as `name`, worded as the
     /// control socket words them for a protocol it cannot reach.
-    #[cfg_attr(
-        not(any(
-            feature = "ospf",
-            feature = "ospf3",
-            feature = "rip",
-            feature = "babel",
-            feature = "isis"
-        )),
-        allow(dead_code)
-    )]
     pub fn protocol(name: &str) -> Self {
         Unrouted {
             stopped: format!("{name} is not enabled\n"),
@@ -87,17 +66,6 @@ impl Unrouted {
 /// generation the returned [`QueryRoute`] names at that moment, so `show <proto>`
 /// always reaches the running generation, and a stopped protocol answers
 /// [`Unrouted::stopped`] instead of hanging on a channel nobody reads.
-#[cfg_attr(
-    not(any(
-        feature = "ospf",
-        feature = "ospf3",
-        feature = "rip",
-        feature = "babel",
-        feature = "isis",
-        feature = "vrrp"
-    )),
-    allow(dead_code)
-)]
 pub fn broker<Q: Send + 'static>(
     capacity: usize,
     unrouted: Unrouted,
@@ -125,17 +93,6 @@ pub fn broker<Q: Send + 'static>(
 /// Open the query channel of a starting engine generation and route `route` to it.
 /// Park the returned guard with the generation: when the supervisor stops that
 /// generation, dropping the guard routes queries away from it again.
-#[cfg_attr(
-    not(any(
-        feature = "ospf",
-        feature = "ospf3",
-        feature = "rip",
-        feature = "babel",
-        feature = "isis",
-        feature = "vrrp"
-    )),
-    allow(dead_code)
-)]
 pub fn open<Q: Send + 'static>(
     route: &QueryRoute<Q>,
     capacity: usize,

@@ -421,37 +421,17 @@ async fn main() -> Result<()> {
     let mut bgp_queries_rx = Some(bgp_queries_rx);
     let bgp_enabled = cfg.bgp.as_ref().is_some_and(|b| b.enabled);
     // BFD (RFC 5880): one engine, registered with by every protocol that enables it.
-    // `bfd_register` carries Register/Deregister commands to the engine; each protocol
-    // has its own down channel the engine notifies (BGP's `bfd_down`, OSPF's
-    // `ospf_bfd`). `bfd_queries` answers `show bfd`. All `_tx` ends are held for the
-    // daemon's life so channels never close. The engine is spawned once when any
-    // protocol enables BFD.
+    // `bfd_register` carries Register/Deregister commands to the engine; every
+    // registration names the down channel the engine notifies — BGP's `bfd_down`, and
+    // for each supervised IGP the channel of the engine generation that registered (see
+    // `bfd_generation`). `show bfd` goes through a broker, routed once the engine runs.
+    // The engine is started once, by the first protocol that enables BFD — at startup or
+    // on a later reload.
     let (bfd_register_tx, bfd_register_rx) = mpsc::channel::<bfd::BfdCommand>(BFD_QUEUE);
-    let mut bfd_register_rx = Some(bfd_register_rx);
-    let (bfd_queries_tx, bfd_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    let mut bfd_queries_rx = Some(bfd_queries_rx);
+    let (bfd_queries, bfd_query_route) =
+        query::broker::<bfd::BfdQuery>(QUERY_QUEUE, query::Unrouted::protocol("bfd"));
     let (bfd_down_tx, bfd_down_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
     let mut bfd_down_rx = Some(bfd_down_rx);
-    #[cfg(feature = "ospf")]
-    let (ospf_bfd_tx, ospf_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "ospf")]
-    let mut ospf_bfd_rx = Some(ospf_bfd_rx);
-    #[cfg(feature = "ospf3")]
-    let (ospf3_bfd_tx, ospf3_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "ospf3")]
-    let mut ospf3_bfd_rx = Some(ospf3_bfd_rx);
-    #[cfg(feature = "isis")]
-    let (isis_bfd_tx, isis_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "isis")]
-    let mut isis_bfd_rx = Some(isis_bfd_rx);
-    #[cfg(feature = "rip")]
-    let (rip_bfd_tx, rip_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "rip")]
-    let mut rip_bfd_rx = Some(rip_bfd_rx);
-    #[cfg(feature = "babel")]
-    let (babel_bfd_tx, babel_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "babel")]
-    let mut babel_bfd_rx = Some(babel_bfd_rx);
     let bgp_bfd = cfg
         .bgp
         .as_ref()
@@ -500,42 +480,16 @@ async fn main() -> Result<()> {
     // it); their respawn closures are registered just before the reload task.
     let mut supervisor = reload::Supervisor::new(shutdown_tx.clone());
 
-    // Spawn the single BFD engine if any protocol enables it; protocols register
+    // Start the single BFD engine if any protocol enables it; protocols register
     // their peers over `bfd_register` once their sessions warrant it.
+    let bfd_launcher = std::sync::Arc::new(bfd::Launcher::new(
+        bfd_register_rx,
+        bfd_query_route,
+        QUERY_QUEUE,
+        shutdown_tx.clone(),
+    ));
     if bfd_enabled {
-        let session = bfd_session_config(cfg.bfd.as_ref());
-        let auth = match bfd_auth_config(cfg.bfd.as_ref()) {
-            Ok(a) => a,
-            Err(e) => {
-                error!(error = %e, "BFD authentication misconfigured; running without it");
-                None
-            }
-        };
-        let echo = bfd_echo_config(cfg.bfd.as_ref());
-        let rrx = bfd_register_rx.take().expect("bfd register rx taken once");
-        let bqrx = bfd_queries_rx.take().expect("bfd queries rx taken once");
-        info!(
-            auth = auth.is_some(),
-            echo = echo.is_some(),
-            "BFD engine starting"
-        );
-        let sd = shutdown_tx.subscribe();
-        proto_handles.push(tokio::spawn(async move {
-            if let Err(e) = bfd::run(
-                bfd::BfdConfig {
-                    session,
-                    auth,
-                    echo,
-                },
-                rrx,
-                bqrx,
-                sd,
-            )
-            .await
-            {
-                error!(error = %e, "BFD engine stopped");
-            }
-        }));
+        bfd_launcher.ensure_running(|| bfd_engine_config(cfg.bfd.as_ref()));
     }
     // The RTR (RFC 8210) ROA feed into the BGP engine. `rtr_tx` is held here for the
     // daemon's lifetime so the channel stays open even when no RTR cache is configured
@@ -606,7 +560,7 @@ async fn main() -> Result<()> {
             evpn_subscribe: bgp_enabled.then(|| evpn_subscribe_tx.clone()),
             flowspec_subscribe: bgp_enabled.then(|| flowspec_subscribe_tx.clone()),
             bgp: bgp_enabled.then(|| bgp_queries_tx.clone()),
-            bfd: bfd_enabled.then(|| bfd_queries_tx.clone()),
+            bfd: Some(bfd_queries.clone()),
             #[cfg(feature = "ospf")]
             ospf: Some(ospf_queries.clone()),
             #[cfg(feature = "ospf3")]
@@ -690,8 +644,7 @@ async fn main() -> Result<()> {
         // sender (included in each registration), and the down channel the engine
         // reports failures on. Inert unless `[rip] bfd` is set.
         let breg = bfd_register_tx.clone();
-        let bnotify = rip_bfd_tx.clone();
-        let bdrx = rip_bfd_rx.take().expect("rip bfd rx taken once");
+        let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ripcfg_bfd);
         let sd = supervisor.mark_started("rip", rip_sig(&cfg), parked);
         proto_handles.push(tokio::spawn(async move {
             if let Err(e) = rip::run(
@@ -776,8 +729,7 @@ async fn main() -> Result<()> {
                 // notify sender (included in each registration), and the down channel
                 // the engine reports failures on. Inert unless `[ospf] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = ospf_bfd_tx.clone();
-                let bdrx = ospf_bfd_rx.take().expect("ospf bfd rx taken once");
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ospfcfg.bfd);
                 let sd = supervisor.mark_started("ospf", ospf_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
@@ -812,8 +764,7 @@ async fn main() -> Result<()> {
                 // own notify channel, and the down channel the engine reports failures
                 // on. Inert unless `[ospf3] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = ospf3_bfd_tx.clone();
-                let bdrx = ospf3_bfd_rx.take().expect("ospf3 bfd rx taken once");
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ospf3cfg.bfd);
                 let sd = supervisor.mark_started("ospf3", ospf3_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
@@ -1013,8 +964,7 @@ async fn main() -> Result<()> {
                 // notify sender (included in each registration), and the down channel
                 // the engine reports failures on. Inert unless `[babel] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = babel_bfd_tx.clone();
-                let bdrx = babel_bfd_rx.take().expect("babel bfd rx taken once");
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, babelcfg.bfd);
                 let sd = supervisor.mark_started("babel", babel_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
@@ -1118,8 +1068,7 @@ async fn main() -> Result<()> {
                 // own notify channel, and the down channel the engine reports failures
                 // on. Inert unless `[isis] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = isis_bfd_tx.clone();
-                let bdrx = isis_bfd_rx.take().expect("isis bfd rx taken once");
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, isiscfg.bfd);
                 let sd = supervisor.mark_started("isis", isis_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
@@ -1137,15 +1086,16 @@ async fn main() -> Result<()> {
     // read its reload signature and how to (re)spawn its engine task from a freshly-read
     // config. A protocol that is *off* at startup is registered too, so a later SIGHUP
     // can start it. A supervisor-spawned generation runs with fresh internal channels;
-    // it routes `show <proto>` to itself through its protocol's query broker and
-    // registers its `redistribute` target with the router, both withdrawn when it stops.
+    // it routes `show <proto>` to itself through its protocol's query broker, registers
+    // its `redistribute` target with the router (both withdrawn when it stops) and
+    // registers its BFD peers with a down channel of its own (`bfd_generation`).
     #[cfg(feature = "ospf")]
     {
         let updates_tx = updates_tx.clone();
         let query_route = ospf_query_route.clone();
         let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = ospf_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "ospf",
             Box::new(ospf_sig),
@@ -1165,10 +1115,9 @@ async fn main() -> Result<()> {
                 });
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 parked.push(qroute);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ospfcfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         ospf::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1176,7 +1125,6 @@ async fn main() -> Result<()> {
                         error!(error = %e, "OSPF engine stopped");
                     }
                 });
-                parked.push(Box::new(bdtx));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1187,7 +1135,7 @@ async fn main() -> Result<()> {
         let query_route = ospf3_query_route.clone();
         let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = ospf3_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "ospf3",
             Box::new(ospf3_sig),
@@ -1205,10 +1153,9 @@ async fn main() -> Result<()> {
                 });
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 parked.push(qroute);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ospf3cfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         ospf3::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1216,7 +1163,6 @@ async fn main() -> Result<()> {
                         error!(error = %e, "OSPFv3 engine stopped");
                     }
                 });
-                parked.push(Box::new(bdtx));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1227,7 +1173,7 @@ async fn main() -> Result<()> {
         let query_route = rip_query_route.clone();
         let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = rip_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "rip",
             Box::new(rip_sig),
@@ -1253,10 +1199,9 @@ async fn main() -> Result<()> {
                 });
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 parked.push(qroute);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ripcfg_bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) = rip::run(
                         interfaces, rip_table, tx, redist_rx, metric, qrx, ripcfg_bfd, breg,
@@ -1267,7 +1212,6 @@ async fn main() -> Result<()> {
                         error!(error = %e, "RIP engine stopped");
                     }
                 });
-                parked.push(Box::new(bdtx));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1307,7 +1251,7 @@ async fn main() -> Result<()> {
         let query_route = babel_query_route.clone();
         let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = babel_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "babel",
             Box::new(babel_sig),
@@ -1333,10 +1277,9 @@ async fn main() -> Result<()> {
                 });
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 parked.push(qroute);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, babelcfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         babel::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1344,7 +1287,6 @@ async fn main() -> Result<()> {
                         error!(error = %e, "Babel engine stopped");
                     }
                 });
-                parked.push(Box::new(bdtx));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1355,7 +1297,7 @@ async fn main() -> Result<()> {
         let query_route = isis_query_route.clone();
         let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = isis_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "isis",
             Box::new(isis_sig),
@@ -1375,10 +1317,9 @@ async fn main() -> Result<()> {
                 });
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 parked.push(qroute);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, isiscfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         isis::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1386,7 +1327,6 @@ async fn main() -> Result<()> {
                         error!(error = %e, "IS-IS engine stopped");
                     }
                 });
-                parked.push(Box::new(bdtx));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1567,6 +1507,9 @@ async fn main() -> Result<()> {
                 // same window — their goodbye rides the same shutdown signal via the
                 // per-engine stop relay.
                 supervisor.join_all(deadline).await;
+                if let Some(join) = bfd_launcher.take_join() {
+                    let _ = tokio::time::timeout_at(deadline, join).await;
+                }
                 break;
             }
         }
@@ -1904,6 +1847,53 @@ fn parse_bgp_role(s: &str) -> Result<wren_bgp::capability::BgpRole> {
             "unknown role {other:?} (expected provider, customer, peer, rs-server or rs-client)"
         ),
     })
+}
+
+/// Resolve the `[bfd]` section into the BFD engine's configuration (logged as the
+/// engine starts). A misconfigured key runs BFD without authentication.
+fn bfd_engine_config(bfd: Option<&wren_config::Bfd>) -> bfd::BfdConfig {
+    let session = bfd_session_config(bfd);
+    let auth = match bfd_auth_config(bfd) {
+        Ok(a) => a,
+        Err(e) => {
+            error!(error = %e, "BFD authentication misconfigured; running without it");
+            None
+        }
+    };
+    let echo = bfd_echo_config(bfd);
+    info!(
+        auth = auth.is_some(),
+        echo = echo.is_some(),
+        "BFD engine starting"
+    );
+    bfd::BfdConfig {
+        session,
+        auth,
+        echo,
+    }
+}
+
+/// The BFD wiring of a starting protocol engine generation: a down channel of its own,
+/// whose sender goes into every registration the generation makes, so BFD reports a
+/// peer's failure to *this* generation and retires the subscription when it ends. A
+/// generation that enables BFD also starts the BFD engine if no protocol needed it
+/// before (BFD enabled by a reload).
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+fn bfd_generation(
+    launcher: &bfd::Launcher,
+    cfg: &wren_config::Config,
+    enabled: bool,
+) -> (mpsc::Sender<IpAddr>, mpsc::Receiver<IpAddr>) {
+    if enabled {
+        launcher.ensure_running(|| bfd_engine_config(cfg.bfd.as_ref()));
+    }
+    mpsc::channel(QUERY_QUEUE)
 }
 
 /// Resolve the shared BFD (RFC 5880) session timing from the `[bfd]` block: the

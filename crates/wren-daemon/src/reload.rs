@@ -35,11 +35,10 @@
 //! - Its `redistribute` registration is [entered](publish_keyed) in the router's
 //!   redistribution targets, which seed a new target with the RIB's current eligible
 //!   best routes; stopping the generation removes it again.
-//!
-//! ## Limits of a restarted engine (deferred)
-//!
-//! BFD for a hot-started protocol still assumes BFD was enabled at startup. This is a
-//! documented deferral, not a silent failure — it is logged when it applies.
+//! - Its BFD registrations carry a down channel of the generation's own, so BFD reports
+//!   a peer's failure to the generation that registered it; once a generation has
+//!   ended, the BFD engine retires its subscriptions. A generation that enables BFD
+//!   starts the BFD engine if no protocol needed it before.
 
 use std::any::Any;
 
@@ -211,17 +210,6 @@ impl Drop for Retire {
 /// supervisor drops a generation's parked guards when it stops that generation, which
 /// sets `route` back to `None`. The supervisor always stops a generation before it
 /// starts the next one, so a retiring guard never clears its successor's endpoint.
-#[cfg_attr(
-    not(any(
-        feature = "ospf",
-        feature = "ospf3",
-        feature = "rip",
-        feature = "babel",
-        feature = "isis",
-        feature = "vrrp"
-    )),
-    allow(dead_code)
-)]
 pub fn publish<T: Send + Sync + 'static>(route: &watch::Sender<Option<T>>, value: T) -> Parked {
     route.send_replace(Some(value));
     let route = route.clone();

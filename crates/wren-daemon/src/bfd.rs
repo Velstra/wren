@@ -37,7 +37,7 @@ use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use wren_bfd::{AuthConfig, AuthState, ControlPacket, Diag, Session, SessionConfig, State};
 
@@ -358,7 +358,9 @@ pub async fn run(
             }
         }
 
-        // Service every session: fire detection timeouts, then due transmits.
+        // Forget the subscriptions of engine generations that have ended, then service
+        // every session: fire detection timeouts, then due transmits.
+        retire_gone_subscribers(&mut sessions);
         service(&mut sessions);
         // Then the Echo function: transmit due Echo packets and fail any session whose
         // looped-back Echo stopped returning.
@@ -682,6 +684,93 @@ async fn build_tx_socket(peer: IpAddr, scope_id: u32) -> Result<UdpSocket> {
     }
 }
 
+/// Drop the subscriptions of protocol engine generations that have ended — each
+/// generation registers its peers with a down channel of its own, which closes when the
+/// generation's task ends — and tear down every session nobody subscribes to any more.
+/// A configuration reload replaces an engine generation without deregistering its peers
+/// one by one; the replacement re-registers the peers it still has (replacing the old
+/// subscription), and this retires the rest, so a replaced generation's sessions neither
+/// run on forever nor swallow a Down the running generation needs.
+fn retire_gone_subscribers(sessions: &mut HashMap<PeerKey, PeerSession>) {
+    sessions.retain(|_, s| {
+        s.subscribers.retain(|_, notify| !notify.is_closed());
+        let subscribers = &s.subscribers;
+        s.pending_down
+            .retain(|consumer| subscribers.contains_key(consumer));
+        if s.subscribers.is_empty() {
+            info!(peer = %s.peer, "BFD session torn down (its subscribers ended)");
+        }
+        !s.subscribers.is_empty()
+    });
+}
+
+/// Starts the single BFD engine on first demand: at startup when a configured protocol
+/// enables BFD, or later when a reload starts an engine generation that does. Until then
+/// `show bfd` answers that BFD is not enabled; once started, the engine runs until the
+/// daemon shuts down.
+pub struct Launcher {
+    /// The daemon-wide shutdown signal the engine observes.
+    shutdown: tokio::sync::watch::Sender<bool>,
+    state: std::sync::Mutex<LauncherState>,
+}
+
+struct LauncherState {
+    /// The registration receiver and query route, until the engine is started.
+    pending: Option<(
+        mpsc::Receiver<BfdCommand>,
+        crate::query::QueryRoute<BfdQuery>,
+        usize,
+    )>,
+    /// The running engine's task.
+    join: Option<tokio::task::JoinHandle<()>>,
+    /// Keeps `show bfd` routed to the running engine.
+    _route: Option<crate::reload::Parked>,
+}
+
+impl Launcher {
+    /// A launcher for the engine reading `register`, answering `show bfd` through
+    /// `queries` (on a query channel of `query_capacity`), and stopping on `shutdown`.
+    pub fn new(
+        register: mpsc::Receiver<BfdCommand>,
+        queries: crate::query::QueryRoute<BfdQuery>,
+        query_capacity: usize,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    ) -> Self {
+        Launcher {
+            shutdown,
+            state: std::sync::Mutex::new(LauncherState {
+                pending: Some((register, queries, query_capacity)),
+                join: None,
+                _route: None,
+            }),
+        }
+    }
+
+    /// Start the engine with the configuration `config` builds, unless it is already
+    /// running (it then keeps the configuration it was started with).
+    pub fn ensure_running(&self, config: impl FnOnce() -> BfdConfig) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((register, route, capacity)) = state.pending.take() else {
+            return;
+        };
+        let (queries, endpoint) = crate::query::open(&route, capacity);
+        let config = config();
+        let shutdown = self.shutdown.subscribe();
+        state.join = Some(tokio::spawn(async move {
+            if let Err(e) = run(config, register, queries, shutdown).await {
+                error!(error = %e, "BFD engine stopped");
+            }
+        }));
+        state._route = Some(endpoint);
+    }
+
+    /// The running engine's task, for the graceful-shutdown wait.
+    pub fn take_join(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.join.take()
+    }
+}
+
 /// Notify every subscriber that `peer`'s session has gone down. The runner must never
 /// block on a consumer, so delivery is `try_send`; a subscriber whose queue is full is
 /// remembered in `pending_down` and retried by [`service`] until it takes the Down.
@@ -984,6 +1073,66 @@ mod tests {
     /// takes it Up → Down.
     fn expire(sessions: &mut HashMap<PeerKey, PeerSession>, key: PeerKey) {
         sessions.get_mut(&key).unwrap().detect_deadline = Some(Instant::now());
+    }
+
+    /// Issue #35: a reload replaces an IGP engine generation. Each generation registers
+    /// its peers with a down channel of its own (`bfd_generation` in `main`), so a Down
+    /// reaches the generation running now; the subscriptions of a generation that has
+    /// ended are retired, including peers its successor never re-registers, so repeated
+    /// reloads leave no stale subscriber or session behind.
+    #[tokio::test]
+    async fn a_down_reaches_the_generation_that_replaced_the_subscriber() {
+        let kept = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let dropped = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+        let session_cfg = SessionConfig {
+            desired_min_tx_us: 300_000,
+            required_min_rx_us: 300_000,
+            detect_mult: 3,
+        };
+        let mut sessions = HashMap::new();
+        let mut discr = 1;
+        // One engine generation: registers `peers` with its own down channel.
+        async fn generation(
+            sessions: &mut HashMap<PeerKey, PeerSession>,
+            next_discr: &mut u32,
+            session_cfg: SessionConfig,
+            peers: &[IpAddr],
+        ) -> mpsc::Receiver<IpAddr> {
+            let (notify, down) = mpsc::channel(4);
+            for &peer in peers {
+                let register = BfdCommand::Register {
+                    peer,
+                    scope_id: 0,
+                    consumer: BfdConsumer::Ospf,
+                    notify: notify.clone(),
+                    auth: None,
+                };
+                handle_command(sessions, next_discr, session_cfg, None, None, register).await;
+            }
+            down
+        }
+        let startup = generation(&mut sessions, &mut discr, session_cfg, &[kept, dropped]).await;
+        // Reloads: each replaces the running generation, which then ends.
+        let mut running = startup;
+        for _ in 0..3 {
+            let next = generation(&mut sessions, &mut discr, session_cfg, &[kept]).await;
+            drop(running);
+            running = next;
+            retire_gone_subscribers(&mut sessions);
+            let tracked: Vec<_> = sessions.keys().copied().collect();
+            assert_eq!(tracked, [(kept, 0)], "only the running generation's peer");
+            assert_eq!(sessions[&(kept, 0)].subscribers.len(), 1);
+        }
+        let key = (kept, 0);
+        bring_up(&mut sessions, key);
+        expire(&mut sessions, key);
+        service(&mut sessions);
+        let down = running.try_recv().ok();
+        assert_eq!(down, Some(kept), "the Down reaches the running generation");
+        // The protocol is disabled by a reload: its last generation ends.
+        drop(running);
+        retire_gone_subscribers(&mut sessions);
+        assert!(sessions.is_empty());
     }
 
     #[tokio::test]
