@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -77,6 +77,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_RETRY: Duration = Duration::from_secs(5);
 /// A far-future deadline used to mean "this timer is disabled".
 const FAR: Duration = Duration::from_secs(86_400);
+/// How long a session write may wait for a peer to drain its socket when the hold time
+/// is 0 (keepalives disabled, so there is no hold time to tie it to): the "large"
+/// four-minute hold time RFC 4271 §8.2.2 suggests while the OPEN is outstanding.
+const WRITE_DEADLINE_NO_HOLD: Duration = Duration::from_secs(240);
 /// Cease NOTIFICATION subcode 7, "Connection Collision Resolution" (RFC 4486 §4) —
 /// sent to the connection that loses §6.8 collision detection.
 const CEASE_COLLISION: u8 = 7;
@@ -2148,8 +2152,10 @@ pub async fn run(
             // tasks a brief moment to flush those NOTIFICATIONs, then exit.
             _ = shutdown.changed() => {
                 info!("BGP shutting down; sending Cease (Administrative Shutdown) to peers");
+                // Never wait on a stuck session: one whose queue is full sees its
+                // channel close when we return and resets itself.
                 for tx in sessions.values() {
-                    let _ = tx.send(SessionCmd::CeaseAdmin).await;
+                    let _ = tx.try_send(SessionCmd::CeaseAdmin);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 return Ok(());
@@ -2182,8 +2188,11 @@ pub async fn run(
                     }
                     BgpQuery::Refresh(addr) => match sessions.get(&addr) {
                         Some(cmd_tx) => {
-                            let _ = cmd_tx.send(SessionCmd::SendRefresh).await;
-                            format!("route refresh sent to {addr}\n")
+                            if fanout(cmd_tx, addr, SessionCmd::SendRefresh, &teardown) {
+                                format!("route refresh sent to {addr}\n")
+                            } else {
+                                format!("session to {addr} is stuck; resetting it\n")
+                            }
                         }
                         None => format!("no established session to {addr}\n"),
                     },
@@ -2227,9 +2236,8 @@ pub async fn run(
                                     evpn_nh.remove(&nlri);
                                     for (addr, cmd_tx) in &sessions {
                                         if local.peers.get(addr).map(|pp| pp.evpn) == Some(true) {
-                                            let _ = cmd_tx
-                                                .send(SessionCmd::WithdrawEvpn(vec![nlri.clone()]))
-                                                .await;
+                                            let cmd = SessionCmd::WithdrawEvpn(vec![nlri.clone()]);
+                                            fanout(cmd_tx, *addr, cmd, &teardown);
                                         }
                                     }
                                     format!("withdrawing evpn vni {vni} mac {mac_str}\n")
@@ -2249,9 +2257,8 @@ pub async fn run(
                                     evpn_nh.insert(nlri, nh);
                                     for (addr, cmd_tx) in &sessions {
                                         if local.peers.get(addr).map(|pp| pp.evpn) == Some(true) {
-                                            let _ = cmd_tx
-                                                .send(SessionCmd::AdvertiseEvpn(vec![route.clone()]))
-                                                .await;
+                                            let cmd = SessionCmd::AdvertiseEvpn(vec![route.clone()]);
+                                            fanout(cmd_tx, *addr, cmd, &teardown);
                                         }
                                     }
                                     format!("advertising evpn vni {vni} mac {mac_str}\n")
@@ -2305,11 +2312,13 @@ pub async fn run(
             // A BFD session (RFC 5880) to a peer went down: tear the BGP session to
             // it down at once instead of waiting for the Hold Timer. The connector
             // then reconnects as usual once the path (and BFD) recover. Harmless if
-            // the peer is not currently established (no session to shut).
+            // the peer is not currently established (no session to shut). A session
+            // too far behind to take the command is evicted instead, which resets it
+            // and reports Down just the same.
             Some(peer) = bfd_down.recv() => {
                 if let Some(cmd_tx) = sessions.get(&peer) {
                     info!(%peer, "BFD session down; tearing down BGP session");
-                    let _ = cmd_tx.send(SessionCmd::BfdDown).await;
+                    fanout(cmd_tx, peer, SessionCmd::BfdDown, &teardown);
                 } else {
                     debug!(%peer, "BFD down for a peer with no established BGP session");
                 }
@@ -2340,8 +2349,10 @@ pub async fn run(
                     }
                     // Cleanly Cease an Established session ("Peer De-configured", RFC 4486
                     // §4); the session does not report Down — we withdraw its routes here.
+                    // If its queue is full, dropping the Sender closes it and the session
+                    // resets itself (its Down is then ignored: `current_conn` is cleared).
                     if let Some(cmd_tx) = sessions.remove(&addr) {
-                        let _ = cmd_tx.send(SessionCmd::CeaseDeconfigured).await;
+                        let _ = cmd_tx.try_send(SessionCmd::CeaseDeconfigured);
                     }
                     info!(peer = %addr, "BGP neighbour de-configured; removing session");
                     // BMP Peer Down (RFC 7854 §4.9) for the removed peer, best-effort.
@@ -2503,7 +2514,7 @@ pub async fn run(
                 // any reconnection straight back down without advertising to it.
                 if damped.contains(&p) {
                     debug!(peer = %p, "BGP peer is max-prefix damped; closing reconnection");
-                    let _ = cmd_tx.send(SessionCmd::CeaseOverLimit).await;
+                    let _ = cmd_tx.try_send(SessionCmd::CeaseOverLimit);
                     continue;
                 }
                 // §6.8 connection-collision detection: if a session already exists
@@ -2517,12 +2528,16 @@ pub async fn run(
                     let new_wins = inbound == keep_inbound && existing_inbound != keep_inbound;
                     if new_wins {
                         debug!(peer = %p, "BGP collision: new connection wins, dropping the old");
+                        // A full queue cannot take the Shutdown; the old Sender is then
+                        // dropped when the new session replaces it below, which closes
+                        // the channel and resets the old session (its Down is ignored
+                        // as superseded).
                         if let Some(old) = sessions.get(&p) {
-                            let _ = old.send(SessionCmd::Shutdown).await;
+                            let _ = old.try_send(SessionCmd::Shutdown);
                         }
                     } else {
                         debug!(peer = %p, "BGP collision: keeping the existing connection");
-                        let _ = cmd_tx.send(SessionCmd::Shutdown).await;
+                        let _ = cmd_tx.try_send(SessionCmd::Shutdown);
                         continue;
                     }
                 }
@@ -2587,10 +2602,11 @@ pub async fn run(
                     }
                 }
                 // Push the current effective advertised set (origination transformed
-                // by the configured aggregates) to the new session.
+                // by the configured aggregates) to the new session. Like every command
+                // from here on this goes through `fanout`, so it never awaits the session.
                 let snapshot: Vec<OriginRoute> = advertised.values().cloned().collect();
                 if !snapshot.is_empty() {
-                    let _ = cmd_tx.send(SessionCmd::Advertise(snapshot)).await;
+                    fanout(&cmd_tx, p, SessionCmd::Advertise(snapshot), &teardown);
                 }
                 // Also push the current Loc-RIB best paths so the new peer learns
                 // the routes we already have (the session applies the propagation
@@ -2603,7 +2619,7 @@ pub async fn run(
                     })
                     .collect();
                 if !prop.is_empty() {
-                    let _ = cmd_tx.send(SessionCmd::Propagate(prop)).await;
+                    fanout(&cmd_tx, p, SessionCmd::Propagate(prop), &teardown);
                 }
                 // default-originate: advertise 0.0.0.0/0 to this peer unconditionally
                 // (next-hop-self), without installing it locally or sending it to any
@@ -2617,7 +2633,7 @@ pub async fn run(
                             ext_communities: vec![],
                             atomic_aggregate: false,
                         };
-                        let _ = cmd_tx.send(SessionCmd::Advertise(vec![route])).await;
+                        fanout(&cmd_tx, p, SessionCmd::Advertise(vec![route]), &teardown);
                     }
                 }
                 // EVPN (RFC 7432): to an EVPN-activated peer, advertise our
@@ -2626,9 +2642,8 @@ pub async fn run(
                 // propagation; the EVPN End-of-RIB rides in SendEndOfRib below.
                 if local.peers.get(&p).map(|pp| pp.evpn) == Some(true) {
                     if !evpn_originated.is_empty() {
-                        let _ = cmd_tx
-                            .send(SessionCmd::AdvertiseEvpn(evpn_originated.clone()))
-                            .await;
+                        let cmd = SessionCmd::AdvertiseEvpn(evpn_originated.clone());
+                        fanout(&cmd_tx, p, cmd, &teardown);
                     }
                     let prop_evpn: Vec<EvpnPropRoute> = evpn_rib
                         .iter_best()
@@ -2641,7 +2656,7 @@ pub async fn run(
                         })
                         .collect();
                     if !prop_evpn.is_empty() {
-                        let _ = cmd_tx.send(SessionCmd::PropagateEvpn(prop_evpn)).await;
+                        fanout(&cmd_tx, p, SessionCmd::PropagateEvpn(prop_evpn), &teardown);
                     }
                 }
                 // FlowSpec (RFC 8955): to a FlowSpec-activated peer, advertise our
@@ -2650,9 +2665,8 @@ pub async fn run(
                 if local.peers.get(&p).map(|pp| pp.flowspec) == Some(true)
                     && !flowspec_originated.is_empty()
                 {
-                    let _ = cmd_tx
-                        .send(SessionCmd::AdvertiseFlowSpec(flowspec_originated.clone()))
-                        .await;
+                    let cmd = SessionCmd::AdvertiseFlowSpec(flowspec_originated.clone());
+                    fanout(&cmd_tx, p, cmd, &teardown);
                 }
                 // SR Policy (RFC 9256, SAFI 73): to an SR-Policy-activated peer,
                 // advertise our configured policies. Received policies live in the SR
@@ -2661,9 +2675,8 @@ pub async fn run(
                 if local.peers.get(&p).map(|pp| pp.srpolicy) == Some(true)
                     && !srpolicy_originate.is_empty()
                 {
-                    let _ = cmd_tx
-                        .send(SessionCmd::AdvertiseSrPolicy(srpolicy_originate.clone()))
-                        .await;
+                    let cmd = SessionCmd::AdvertiseSrPolicy(srpolicy_originate.clone());
+                    fanout(&cmd_tx, p, cmd, &teardown);
                 }
                 // BGP-LS (RFC 7752, SAFI 71): to a BGP-LS-activated peer, advertise our
                 // static Link-State objects. Received objects live in the BGP-LS RIB and
@@ -2671,14 +2684,13 @@ pub async fn run(
                 if local.peers.get(&p).map(|pp| pp.link_state) == Some(true)
                     && !link_state_originate.is_empty()
                 {
-                    let _ = cmd_tx
-                        .send(SessionCmd::AdvertiseLinkState(link_state_originate.clone()))
-                        .await;
+                    let cmd = SessionCmd::AdvertiseLinkState(link_state_originate.clone());
+                    fanout(&cmd_tx, p, cmd, &teardown);
                 }
                 // Initial advertisement done: send the End-of-RIB marker so a helper
                 // on the peer's side knows our re-advertisement is complete (RFC 4724
                 // §2). Queued after Advertise/Propagate, so it arrives last.
-                let _ = cmd_tx.send(SessionCmd::SendEndOfRib).await;
+                fanout(&cmd_tx, p, SessionCmd::SendEndOfRib, &teardown);
                 sessions.insert(p, cmd_tx);
                 // ADD-PATH (RFC 7911): for an add-path-send peer, the single-best
                 // Propagate above is ignored by the session — instead advertise every
@@ -2828,7 +2840,7 @@ pub async fn run(
                     info!(peer = %p, "BGP ROUTE-REFRESH: re-advertising Adj-RIB-Out");
                     let snapshot: Vec<OriginRoute> = advertised.values().cloned().collect();
                     if !snapshot.is_empty() {
-                        let _ = cmd_tx.send(SessionCmd::Advertise(snapshot)).await;
+                        fanout(cmd_tx, p, SessionCmd::Advertise(snapshot), &teardown);
                     }
                     let prop: Vec<PropRoute> = rib
                         .iter_best()
@@ -2838,7 +2850,7 @@ pub async fn run(
                         })
                         .collect();
                     if !prop.is_empty() {
-                        let _ = cmd_tx.send(SessionCmd::Propagate(prop)).await;
+                        fanout(cmd_tx, p, SessionCmd::Propagate(prop), &teardown);
                     }
                 }
             }
@@ -2967,8 +2979,10 @@ pub async fn run(
                         for ev in rib.withdraw_peer(peer) {
                             apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                         }
+                        // Never awaited: a full queue is closed by dropping the Sender,
+                        // which resets the session just the same.
                         if let Some(cmd_tx) = sessions.remove(&peer) {
-                            let _ = cmd_tx.send(SessionCmd::CeaseOverLimit).await;
+                            let _ = cmd_tx.try_send(SessionCmd::CeaseOverLimit);
                         }
                         if let Some(n) = neighbors.get_mut(&peer) {
                             n.established = false;
@@ -3290,23 +3304,26 @@ impl PendingTeardown {
     }
 }
 
-/// Fan one origination command out to a single established session without ever
-/// blocking the central BGP task. `try_send` never awaits: if the peer's command
-/// queue is full it is [`CMD_QUEUE`] messages behind — genuinely stuck, not briefly
-/// slow — so the peer is recorded in `teardown` for the select loop to evict rather
-/// than stalling every other peer's route distribution behind it. A closed channel
-/// (the session already went away) lands here too and is equally harmless. Use this
-/// only for route fan-out; control commands (Cease/Shutdown/Refresh) must still
-/// `await` so they are guaranteed to reach the peer.
+/// Hand one command to a single established session without ever blocking the
+/// central BGP task, which serves every peer, the queries and the timers. `try_send`
+/// never awaits: if the peer's command queue is full it is [`CMD_QUEUE`] messages
+/// behind — genuinely stuck, not briefly slow — so the peer is recorded in `teardown`
+/// for the select loop to evict rather than stalling everything else behind it. The
+/// eviction resets the session (Cease and Down), which also covers what a refused
+/// control command (refresh, BFD Down) asked for. A closed channel (the session
+/// already went away) lands here too and is equally harmless. Returns whether the
+/// command was queued.
 fn fanout(
     tx: &mpsc::Sender<SessionCmd>,
     addr: IpAddr,
     cmd: SessionCmd,
     teardown: &PendingTeardown,
-) {
+) -> bool {
     if tx.try_send(cmd).is_err() {
         teardown.request(addr);
+        return false;
     }
+    true
 }
 
 /// Fold a redistribution change from the central router into the origination set,
@@ -5236,6 +5253,44 @@ fn apply_gtsm(stream: &TcpStream, hops: u8) {
     }
 }
 
+/// How long a session write may wait for the peer to drain its socket: the hold time
+/// (RFC 4271 §4.2), so a peer that has not read for as long as it may stay silent is
+/// treated as gone, or [`WRITE_DEADLINE_NO_HOLD`] when the hold time is 0.
+fn write_deadline(hold: u16) -> Duration {
+    match hold {
+        0 => WRITE_DEADLINE_NO_HOLD,
+        secs => Duration::from_secs(secs.into()),
+    }
+}
+
+/// Write `buf` in full, or fail once `deadline` passes without the peer draining
+/// enough of its socket to take it. A timed-out write leaves a partial message on the
+/// wire, so the caller must end the session.
+async fn write_with_deadline<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    buf: &[u8],
+    deadline: Duration,
+) -> Result<()> {
+    match timeout(deadline, wr.write_all(buf)).await {
+        Ok(r) => r.context("writing BGP message"),
+        Err(_) => anyhow::bail!("peer has not drained its socket for {deadline:?}"),
+    }
+}
+
+/// Have the kernel abort the connection when sent data stays unacknowledged — or
+/// stuck behind a zero receive window — for longer than [`write_deadline`]`(hold)`
+/// (`TCP_USER_TIMEOUT`, RFC 5482). It backs the session's own write deadline at the
+/// transport, including for data already handed to the kernel. A failure is logged
+/// but not fatal: the write deadline still applies.
+fn apply_user_timeout(stream: &TcpStream, hold: u16) {
+    use std::os::fd::AsRawFd;
+    let ms = i32::try_from(write_deadline(hold).as_millis()).unwrap_or(i32::MAX);
+    let fd = stream.as_raw_fd();
+    if let Err(e) = setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, ms) {
+        debug!(error = %e, "could not set TCP_USER_TIMEOUT {ms} ms");
+    }
+}
+
 /// Set the session send TTL for a multihop eBGP peer (`ebgp-multihop`): a
 /// non-directly-connected eBGP neighbour is several hops away, so the default TTL
 /// (which BGP normally leaves at the system default) would not reach it. Raises the
@@ -5293,11 +5348,12 @@ async fn drive_session(
         IpAddr::V4(a) => crate::connected::resolve_link(a),
         IpAddr::V6(a) => crate::connected::resolve_link6(a),
     };
-    let (mut rd, wr) = stream.into_split();
-
     // The Hold Time to propose in our OPEN: this neighbour's `hold-time` override if set,
     // else the global default.
     let local_hold = peer.hold_time.unwrap_or(local.hold_time);
+    // Bound stuck transmissions by it until the OPEN exchange settles the real one.
+    apply_user_timeout(&stream, local_hold);
+    let (mut rd, wr) = stream.into_split();
 
     // The central task pushes origination commands (advertise/withdraw) down this
     // channel once we report Established; we hand it the sender then — the only one,
@@ -5455,6 +5511,7 @@ async fn drive_session(
                                 .then(|| o.gr_restart_time().unwrap_or(0));
                             sess.neg_hold = sess.local_hold.min(o.hold_time);
                             sess.keepalive_int = (sess.neg_hold / 3).max(1);
+                            apply_user_timeout(sess.wr.as_ref(), sess.neg_hold);
                             Step::Event(Event::OpenReceived)
                         }
                     }
@@ -5729,13 +5786,7 @@ async fn drive_session(
                         data: vec![],
                     }))
                     .await;
-                let _ = sess
-                    .tx
-                    .send(PeerMsg::Down {
-                        peer: sess.peer.addr,
-                        conn_id: sess.conn_id,
-                    })
-                    .await;
+                sess.report_down().await;
                 return Ok(());
             }
             Step::Cmd(SessionCmd::CeaseOverLimit) => {
@@ -5765,15 +5816,7 @@ async fn drive_session(
                         data: vec![],
                     }))
                     .await;
-                if sess.established {
-                    let _ = sess
-                        .tx
-                        .send(PeerMsg::Down {
-                            peer: sess.peer.addr,
-                            conn_id: sess.conn_id,
-                        })
-                        .await;
-                }
+                sess.report_down().await;
                 return Ok(());
             }
             Step::ReadFailed => {
@@ -6084,18 +6127,7 @@ impl Session<'_> {
                         })
                         .await;
                 }
-                Action::SessionDown => {
-                    if self.established {
-                        let _ = self
-                            .tx
-                            .send(PeerMsg::Down {
-                                peer: self.peer.addr,
-                                conn_id: self.conn_id,
-                            })
-                            .await;
-                        self.established = false;
-                    }
-                }
+                Action::SessionDown => self.report_down().await,
                 Action::DropTcp => drop_tcp = true,
                 // The connector owns connection retries; nothing to do here.
                 Action::ConnectTcp
@@ -6910,12 +6942,35 @@ impl Session<'_> {
         attrs
     }
 
-    /// Frame and write one BGP message at the session's negotiated AS width.
+    /// Tell the central task an Established session is gone, once: it withdraws the
+    /// peer's routes and the connector re-dials. A no-op before Established or after
+    /// Down was already reported.
+    async fn report_down(&mut self) {
+        if self.established {
+            let _ = self
+                .tx
+                .send(PeerMsg::Down {
+                    peer: self.peer.addr,
+                    conn_id: self.conn_id,
+                })
+                .await;
+            self.established = false;
+        }
+    }
+
+    /// Frame and write one BGP message at the session's negotiated AS width, within the
+    /// hold-time [`write_deadline`]. A peer that stops reading must not wedge the
+    /// session (and with it its hold timer and command queue) in a write forever. A
+    /// write that times out or fails ends the session, so it reports Down first —
+    /// otherwise the session task would exit with the peer's routes still installed.
     async fn send(&mut self, msg: &Message) -> Result<()> {
-        self.wr
-            .write_all(&msg.encode(self.four_octet, AddPath::ipv4(self.add_path_send)))
-            .await
-            .context("writing BGP message")?;
+        let buf = msg.encode(self.four_octet, AddPath::ipv4(self.add_path_send));
+        let r = write_with_deadline(&mut self.wr, &buf, write_deadline(self.neg_hold)).await;
+        if let Err(e) = r {
+            warn!(peer = %self.peer.addr, error = %e, "BGP write failed; session down");
+            self.report_down().await;
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -8139,10 +8194,16 @@ mod tests {
         mpsc::Sender<SessionCmd>,
         u64,
     ) {
+        use std::os::fd::AsRawFd;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        // Small socket buffers (the accepted socket inherits the listener's), so a peer
+        // that stops reading backs our writes up after a few kilobytes, not megabytes.
+        let small = |fd, name| setsockopt_i32(fd, libc::SOL_SOCKET, name, 4096).unwrap();
+        small(listener.as_raw_fd(), libc::SO_RCVBUF);
         let ours = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
+        small(ours.as_raw_fd(), libc::SO_SNDBUF);
         let (theirs, _) = listener.accept().await.unwrap();
         let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
         tokio::spawn(async move {
@@ -8204,6 +8265,116 @@ mod tests {
                 _ => continue, // KEEPALIVEs sent before the eviction
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_drains_its_socket_is_reset_within_the_hold_time() {
+        // Issue #32: the peer completes setup, keeps sending KEEPALIVEs, but never
+        // reads again, while route commands keep coming. The session's writes back up;
+        // it must not block on them forever but reset the peer once it has not drained
+        // for the negotiated hold time (3 s) and report Down.
+        let (_rd, mut rx, cmd_tx, conn_id) = established_session().await;
+        let routes: Vec<OriginRoute> = (0..64 * 1024u32)
+            .map(|k| OriginRoute {
+                prefix: Prefix::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | k)), 32).unwrap(),
+                communities: vec![],
+                large_communities: vec![],
+                ext_communities: vec![],
+                atomic_aggregate: false,
+            })
+            .collect();
+        let start = Instant::now();
+        for chunk in routes.chunks(1024) {
+            let _ = cmd_tx.try_send(SessionCmd::Advertise(chunk.to_vec()));
+        }
+
+        let down = timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .expect("a session blocked on a peer that never reads reports Down");
+        assert!(matches!(down, Some(PeerMsg::Down { conn_id: c, .. }) if c == conn_id));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "reset within the hold time"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_commands_never_wait_on_a_stuck_peer() {
+        // Issue #32: the central task used to `await` a refresh or BFD Down into the
+        // peer's bounded queue, stalling every other peer, query and timer while that
+        // one session was stuck. Control commands now go through `fanout` like routes:
+        // a stuck peer is evicted (reset with Cease + Down) and the rest are served.
+        let (stuck_tx, _stuck_rx) = mpsc::channel::<SessionCmd>(1);
+        stuck_tx.try_send(SessionCmd::Withdraw(vec![])).unwrap();
+        let (ok_tx, mut ok_rx) = mpsc::channel::<SessionCmd>(8);
+        let (stuck, ok) = (ip([10, 0, 0, 7]), ip([10, 0, 0, 2]));
+        let teardown = PendingTeardown::default();
+
+        for cmd in [SessionCmd::SendRefresh, SessionCmd::BfdDown] {
+            assert!(!fanout(&stuck_tx, stuck, cmd, &teardown));
+        }
+        for cmd in [SessionCmd::SendRefresh, SessionCmd::BfdDown] {
+            assert!(fanout(&ok_tx, ok, cmd, &teardown));
+        }
+
+        assert_eq!(teardown.take(), vec![stuck]);
+        assert!(matches!(ok_rx.try_recv(), Ok(SessionCmd::SendRefresh)));
+        assert!(matches!(ok_rx.try_recv(), Ok(SessionCmd::BfdDown)));
+    }
+
+    #[test]
+    fn the_write_deadline_is_the_hold_time() {
+        assert_eq!(write_deadline(90), Duration::from_secs(90));
+        assert_eq!(write_deadline(3), Duration::from_secs(3));
+        // Hold time 0 disables keepalives, not the bound on a stuck write.
+        assert_eq!(write_deadline(0), WRITE_DEADLINE_NO_HOLD);
+    }
+
+    #[tokio::test]
+    async fn a_write_the_peer_never_drains_fails_at_the_deadline() {
+        // The far end of a 64-byte pipe never reads: a 4 KiB message cannot complete.
+        let (mut ours, _theirs) = tokio::io::duplex(64);
+        let deadline = Duration::from_millis(200);
+        let start = Instant::now();
+        let r = write_with_deadline(&mut ours, &[0u8; 4096], deadline).await;
+        assert!(r.is_err());
+        assert!(start.elapsed() >= deadline);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // A write the peer can take is unaffected.
+        let (mut ours, _theirs) = tokio::io::duplex(8192);
+        write_with_deadline(&mut ours, &[0u8; 4096], deadline)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bgp_sockets_get_a_tcp_user_timeout_of_the_hold_time() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let user_timeout = |stream: &TcpStream| {
+            let mut v: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+            // SAFETY: `v`/`len` are a valid i32 out-buffer and its length.
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    std::ptr::addr_of_mut!(v) as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            v
+        };
+        apply_user_timeout(&stream, 3);
+        assert_eq!(user_timeout(&stream), 3_000);
+        apply_user_timeout(&stream, 0);
+        assert_eq!(user_timeout(&stream), 240_000);
     }
 
     #[tokio::test]
