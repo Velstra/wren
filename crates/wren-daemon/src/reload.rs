@@ -38,32 +38,59 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-/// One managed engine's *reload signature*: the parts of its configuration a SIGHUP
-/// compares to decide whether the engine must be (re)started. Restricted to what the
-/// hot-reload actually acts on — whether the protocol is enabled, and its interface
-/// set — so an unrelated edit elsewhere in the file does not needlessly bounce an
-/// adjacency. `ifaces` is normalised (sorted, deduplicated) so it compares
-/// order-independently.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One managed engine's *reload signature*: the configuration a SIGHUP compares to
+/// decide whether the engine must be (re)started. It covers the engine's **effective
+/// settings** — its whole configuration section plus the shared top-level inputs its
+/// resolver reads (router-id, VRF table, export filter, …) — so changing any knob the
+/// running generation was built from restarts it, while an edit elsewhere in the file
+/// (another protocol, a BGP neighbour, an unrelated filter) leaves it untouched.
+/// Each entry is a tagged, canonically rendered setting; the list is normalised
+/// (sorted, deduplicated) so it compares order-independently.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Sig {
     /// Whether the protocol is enabled in this configuration.
     pub enabled: bool,
-    /// The engine's interface set (for VRRP, `"iface/vrid"` keys), normalised.
-    pub ifaces: Vec<String>,
+    /// The engine's effective settings, rendered and normalised.
+    pub settings: Vec<String>,
 }
 
 impl Sig {
-    /// Build a signature from an enabled flag and an interface-name iterator,
+    /// Build a signature from an enabled flag and the engine's rendered settings,
     /// normalising the set so it compares order-independently.
-    pub fn new<I, S>(enabled: bool, ifaces: I) -> Self
+    #[cfg_attr(
+        not(any(
+            feature = "ospf",
+            feature = "ospf3",
+            feature = "rip",
+            feature = "babel",
+            feature = "isis",
+            feature = "vrrp"
+        )),
+        allow(dead_code)
+    )]
+    pub fn new<I, S>(enabled: bool, settings: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut v: Vec<String> = ifaces.into_iter().map(Into::into).collect();
+        let mut v: Vec<String> = settings.into_iter().map(Into::into).collect();
         v.sort();
         v.dedup();
-        Sig { enabled, ifaces: v }
+        Sig {
+            enabled,
+            settings: v,
+        }
+    }
+}
+
+/// The rendered settings can carry authentication keys, so a signature never prints
+/// them — only how many there are.
+impl std::fmt::Debug for Sig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sig")
+            .field("enabled", &self.enabled)
+            .field("settings", &self.settings.len())
+            .finish()
     }
 }
 
@@ -77,7 +104,7 @@ pub enum Action {
     Start,
     /// The protocol became disabled — stop it.
     Stop,
-    /// The protocol stayed enabled but its interface set changed — restart it.
+    /// The protocol stayed enabled but its effective settings changed — restart it.
     Restart,
 }
 
@@ -227,6 +254,17 @@ impl Supervisor {
         }
     }
 
+    #[cfg_attr(
+        not(any(
+            feature = "ospf",
+            feature = "ospf3",
+            feature = "rip",
+            feature = "babel",
+            feature = "isis",
+            feature = "vrrp"
+        )),
+        allow(dead_code)
+    )]
     fn slot_mut(&mut self, name: &str) -> Option<&mut Slot> {
         self.slots.iter_mut().find(|s| s.name == name)
     }
@@ -237,6 +275,17 @@ impl Supervisor {
     /// engine was already spawned at startup, attach the closures to that live slot via
     /// [`mark_started`](Supervisor::mark_started) first; otherwise this creates a
     /// stopped slot.
+    #[cfg_attr(
+        not(any(
+            feature = "ospf",
+            feature = "ospf3",
+            feature = "rip",
+            feature = "babel",
+            feature = "isis",
+            feature = "vrrp"
+        )),
+        allow(dead_code)
+    )]
     pub fn register(&mut self, name: &'static str, sig_of: SigOf, respawn: Respawn) {
         if let Some(slot) = self.slot_mut(name) {
             slot.sig_of = sig_of;
@@ -260,6 +309,17 @@ impl Supervisor {
     /// The returned receiver flips when either the daemon shuts down (relayed here) or a
     /// SIGHUP stops/restarts this engine. The startup generation's `JoinHandle` stays in
     /// `main`'s `proto_handles` for the graceful-shutdown window.
+    #[cfg_attr(
+        not(any(
+            feature = "ospf",
+            feature = "ospf3",
+            feature = "rip",
+            feature = "babel",
+            feature = "isis",
+            feature = "vrrp"
+        )),
+        allow(dead_code)
+    )]
     pub fn mark_started(&mut self, name: &'static str, sig: Sig) -> watch::Receiver<bool> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let relay = spawn_shutdown_relay(&self.global, stop_tx.clone());
@@ -285,7 +345,7 @@ impl Supervisor {
     }
 
     /// Apply a freshly-read configuration to every managed engine: start newly-enabled
-    /// ones, stop newly-disabled ones, and restart ones whose interface set changed.
+    /// ones, stop newly-disabled ones, and restart ones whose effective settings changed.
     /// Non-blocking — it only signals and spawns; a restarted engine reconverges on its
     /// own. Unaffected engines are left completely untouched.
     pub fn apply(&mut self, cfg: &wren_config::Config) {

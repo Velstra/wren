@@ -490,8 +490,9 @@ async fn main() -> Result<()> {
 
     // Full-configuration hot-reload (SIGHUP): supervises the dynamic protocol engines
     // (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP) so a later SIGHUP can start a
-    // newly-enabled one, stop a newly-disabled one, or restart one whose interface set
-    // changed — each by (re)spawning just that engine's task, never the whole daemon.
+    // newly-enabled one, stop a newly-disabled one, or restart one whose effective
+    // settings changed — each by (re)spawning just that engine's task, never the whole
+    // daemon.
     // Startup-spawned engines call `mark_started` below (getting their stop signal from
     // it); their respawn closures are registered just before the reload task.
     let mut supervisor = reload::Supervisor::new(shutdown_tx.clone());
@@ -2012,69 +2013,166 @@ fn admit_static_routes(
 
 // --- Reload signatures (hot-reload) -----------------------------------------------
 //
-// Each dynamic protocol's [`reload::Sig`] captures the two things a SIGHUP acts on for
-// it: whether it is enabled, and its interface set. A restart is triggered only when
-// one of those changes, so an unrelated edit elsewhere in the file never bounces an
-// adjacency. Other per-protocol knobs still need a full daemon restart to take effect.
+// Each dynamic protocol's [`reload::Sig`] covers the engine's *effective* settings: its
+// whole configuration section (rendered through `Debug`, so a knob added to the section
+// later is covered without touching this code) plus the shared top-level inputs its
+// resolver reads — the router-id, the VRF table, the `[export]` filter definition, the
+// static routes it bakes in. Any change to those restarts the engine; an edit that none
+// of them sees (another protocol, a BGP neighbour, an unrelated filter) never bounces it.
+
+/// The top-level inputs one dynamic protocol engine is built from, besides its own
+/// configuration section.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+#[derive(Default)]
+struct SharedInputs<'a> {
+    /// The engine reads the top-level `router-id`.
+    router_id: bool,
+    /// The VRF the engine runs in, resolved to its kernel table.
+    vrf: Option<&'a str>,
+    /// The `[export]` filter guarding what the router redistributes into the engine.
+    export: Option<&'a str>,
+    /// The engine bakes the configured static prefixes into its own state.
+    statics: bool,
+}
+
+/// Build a protocol's reload signature from its section and the shared inputs it reads.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+fn engine_sig<T: std::fmt::Debug>(
+    cfg: &wren_config::Config,
+    enabled: bool,
+    section: &T,
+    shared: SharedInputs<'_>,
+) -> reload::Sig {
+    let mut settings = vec![format!("section={section:?}")];
+    if shared.router_id {
+        settings.push(format!("router-id={:?}", cfg.router_id));
+    }
+    if let Some(vrf) = shared.vrf {
+        settings.push(format!("vrf={vrf:?}:{:?}", cfg.vrf_table(vrf)));
+    }
+    if let Some(name) = shared.export {
+        let def = cfg.filters.iter().find(|f| f.name == name);
+        settings.push(format!("export={name:?}:{def:?}"));
+    }
+    if shared.statics {
+        let prefixes: Vec<&str> = cfg.statics.iter().map(|s| s.prefix.as_str()).collect();
+        settings.push(format!("statics={prefixes:?}"));
+    }
+    reload::Sig::new(enabled, settings)
+}
+
+/// The signature of a protocol absent from the configuration.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+fn absent_sig() -> reload::Sig {
+    reload::Sig::new(false, Vec::<String>::new())
+}
+
+/// The `[export]` filter name configured for one protocol, if any.
+#[cfg(any(feature = "ospf", feature = "rip", feature = "babel", feature = "isis"))]
+fn export_name(
+    cfg: &wren_config::Config,
+    pick: impl Fn(&wren_config::Export) -> Option<&String>,
+) -> Option<&str> {
+    cfg.export.as_ref().and_then(pick).map(String::as_str)
+}
 
 #[cfg(feature = "ospf")]
 fn ospf_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.ospf.as_ref() {
-        Some(o) => reload::Sig::new(
-            o.enabled,
-            o.interfaces
-                .iter()
-                .cloned()
-                .chain(o.interface.iter().map(|i| i.name.clone())),
-        ),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(o) = cfg.ospf.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        router_id: true,
+        vrf: o.vrf.as_deref(),
+        export: export_name(cfg, |e| e.ospf.as_ref()),
+        statics: o.redistribute_static,
+    };
+    engine_sig(cfg, o.enabled, o, shared)
 }
 
 #[cfg(feature = "ospf3")]
 fn ospf3_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.ospf3.as_ref() {
-        Some(o) => reload::Sig::new(
-            o.enabled,
-            o.interfaces
-                .iter()
-                .cloned()
-                .chain(o.interface.iter().map(|i| i.name.clone())),
-        ),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(o) = cfg.ospf3.as_ref() else {
+        return absent_sig();
+    };
+    // `redistribute-static` is not a baked-in input here: OSPFv3 follows the router's
+    // static routes live through its redistribution target, without a restart.
+    let shared = SharedInputs {
+        router_id: true,
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, o.enabled, o, shared)
 }
 
 #[cfg(feature = "rip")]
 fn rip_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.rip.as_ref() {
-        Some(r) => reload::Sig::new(r.enabled, r.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(r) = cfg.rip.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        vrf: r.vrf.as_deref(),
+        export: export_name(cfg, |e| e.rip.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, r.enabled, r, shared)
 }
 
 #[cfg(feature = "rip")]
 fn ripng_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.ripng.as_ref() {
-        Some(r) => reload::Sig::new(r.enabled, r.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(r) = cfg.ripng.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        export: export_name(cfg, |e| e.ripng.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, r.enabled, r, shared)
 }
 
 #[cfg(feature = "babel")]
 fn babel_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.babel.as_ref() {
-        Some(b) => reload::Sig::new(b.enabled, b.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(b) = cfg.babel.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        router_id: b.router_id.is_none(),
+        vrf: b.vrf.as_deref(),
+        export: export_name(cfg, |e| e.babel.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, b.enabled, b, shared)
 }
 
 #[cfg(feature = "isis")]
 fn isis_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.isis.as_ref() {
-        Some(i) => reload::Sig::new(i.enabled, i.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(i) = cfg.isis.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        router_id: i.system_id.is_none(),
+        vrf: i.vrf.as_deref(),
+        export: export_name(cfg, |e| e.isis.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, i.enabled, i, shared)
 }
 
 #[cfg(feature = "vrrp")]
@@ -2128,6 +2226,7 @@ fn reload_config(path: &std::path::Path) -> Result<ReloadedConfig> {
     let fib_export = resolve_fib_export(&cfg, &by_name).context("resolving export filters")?;
     let (vrf_imports, vrf_exports) =
         build_vrf_routemaps(&cfg, &by_name).context("resolving vrf route-maps")?;
+    validate_protocol_sections(&cfg, &by_name).context("resolving protocol sections")?;
     let statics = admit_static_routes(
         cfg.static_routes().context("resolving static routes")?,
         &imports,
@@ -2150,6 +2249,60 @@ fn reload_config(path: &std::path::Path) -> Result<ReloadedConfig> {
         vrf_imports,
         vrf_exports,
     })
+}
+
+/// Resolve every enabled supervised protocol exactly as its engine generation will be
+/// started from it, so a reload whose protocol settings cannot take effect is rejected
+/// at admission — before the supervisor stops the running generation — instead of
+/// leaving that protocol stopped.
+fn validate_protocol_sections(
+    cfg: &wren_config::Config,
+    by_name: &std::collections::HashMap<String, Filter>,
+) -> Result<()> {
+    // Resolve a `redistribute` list and its `[export]` filter as the engine will.
+    let redist = |protocol: Protocol, sources: &[String], export: Option<&String>| {
+        let (tx, _rx) = mpsc::channel(1);
+        build_redist_target(protocol, sources, export.map(String::as_str), by_name, tx).map(|_| ())
+    };
+    let export = cfg.export.clone().unwrap_or_default();
+    #[cfg(feature = "ospf")]
+    if let Some(o) = cfg.ospf.as_ref().filter(|o| o.enabled) {
+        build_ospf_config(cfg, o)?;
+        redist(Protocol::Ospf, &o.redistribute, export.ospf.as_ref())?;
+    }
+    #[cfg(feature = "ospf3")]
+    if let Some(o) = cfg.ospf3.as_ref().filter(|o| o.enabled) {
+        build_ospf3_config(cfg, o)?;
+    }
+    #[cfg(feature = "rip")]
+    if let Some(r) = cfg.rip.as_ref().filter(|r| r.enabled) {
+        if let Some(name) = &r.vrf {
+            cfg.vrf_table(name)
+                .with_context(|| format!("rip references unknown vrf {name:?}"))?;
+        }
+        redist(Protocol::Rip, &r.redistribute, export.rip.as_ref())?;
+    }
+    #[cfg(feature = "rip")]
+    if let Some(r) = cfg.ripng.as_ref().filter(|r| r.enabled) {
+        redist(Protocol::Rip, &r.redistribute, export.ripng.as_ref())?;
+    }
+    #[cfg(feature = "babel")]
+    if let Some(b) = cfg.babel.as_ref().filter(|b| b.enabled) {
+        build_babel_config(cfg, b)?;
+        redist(Protocol::Babel, &b.redistribute, export.babel.as_ref())?;
+    }
+    #[cfg(feature = "isis")]
+    if let Some(i) = cfg.isis.as_ref().filter(|i| i.enabled) {
+        build_isis_config(cfg, i)?;
+        redist(Protocol::Isis, &i.redistribute, export.isis.as_ref())?;
+    }
+    #[cfg(feature = "vrrp")]
+    if !cfg.vrrp.is_empty() {
+        build_vrrp_instances(cfg)?;
+    }
+    // A build without any of the IGPs above uses neither helper.
+    let _ = (&redist, &export);
+    Ok(())
 }
 
 /// Inputs whose already-admitted dynamic candidates cannot safely be replayed.
@@ -2310,7 +2463,7 @@ fn apply_protocol_reload(
         }
     }
     // Dynamic protocol engines (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP): start,
-    // stop, or restart just the ones whose enable flag or interface set changed.
+    // stop, or restart just the ones whose enable flag or effective settings changed.
     supervisor.apply(&reloaded.cfg);
 }
 
@@ -4003,6 +4156,145 @@ mod tests {
             ),
             vec![route]
         );
+    }
+
+    /// A supervisor managing one engine through its real reload signature, with a
+    /// respawn that only counts the generations it starts.
+    #[cfg(all(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "babel",
+        feature = "isis"
+    ))]
+    fn counting_engine(
+        name: &'static str,
+        sig_of: reload::SigOf,
+    ) -> (
+        reload::Supervisor,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (global, _) = tokio::sync::watch::channel(false);
+        let mut supervisor = reload::Supervisor::new(global);
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = spawned.clone();
+        supervisor.register(
+            name,
+            sig_of,
+            Box::new(move |_, mut stop| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(reload::SpawnOut {
+                    join: tokio::spawn(async move {
+                        let _ = stop.wait_for(|stopped| *stopped).await;
+                    }),
+                    parked: Vec::new(),
+                })
+            }),
+        );
+        (supervisor, spawned)
+    }
+
+    /// Issue #36: a reload whose only change is a protocol setting (priority, cost,
+    /// metric, an export filter's rules) restarts that engine so the new setting takes
+    /// effect, while an edit the engine does not read leaves it running untouched.
+    #[cfg(all(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "babel",
+        feature = "isis"
+    ))]
+    #[tokio::test]
+    async fn settings_only_change_restarts_the_engine_but_unrelated_edits_do_not() {
+        use std::sync::atomic::Ordering;
+        let unrelated = r#"
+[[static]]
+prefix = "10.9.0.0/24"
+via = "192.0.2.9"
+
+[[filter]]
+name = "unused"
+default = "reject"
+"#;
+        let rip_export = |default: &str| {
+            format!(
+                "[export]\nrip = \"rip-out\"\n\n[[filter]]\nname = \"rip-out\"\ndefault = \"{default}\"\n\n[rip]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute = [\"static\"]\n"
+            )
+        };
+        let cases: Vec<(&'static str, reload::SigOf, String, String)> = vec![
+            (
+                "ospf",
+                Box::new(ospf_sig),
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nrouter-priority = 1\n".into(),
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nrouter-priority = 7\n".into(),
+            ),
+            (
+                "ospf3",
+                Box::new(ospf3_sig),
+                "router-id = \"192.0.2.1\"\n[ospf3]\nenabled = true\ninterfaces = [\"veth0\"]\ncost = 10\n".into(),
+                "router-id = \"192.0.2.1\"\n[ospf3]\nenabled = true\ninterfaces = [\"veth0\"]\ncost = 40\n".into(),
+            ),
+            (
+                "rip",
+                Box::new(rip_sig),
+                "[rip]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 1\n".into(),
+                "[rip]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 5\n".into(),
+            ),
+            ("rip", Box::new(rip_sig), rip_export("accept"), rip_export("reject")),
+            (
+                "ripng",
+                Box::new(ripng_sig),
+                "[ripng]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 1\n".into(),
+                "[ripng]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 3\n".into(),
+            ),
+            (
+                "babel",
+                Box::new(babel_sig),
+                "router-id = \"192.0.2.1\"\n[babel]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 256\n".into(),
+                "router-id = \"192.0.2.1\"\n[babel]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 512\n".into(),
+            ),
+            (
+                "isis",
+                Box::new(isis_sig),
+                "router-id = \"192.0.2.1\"\n[isis]\nenabled = true\ninterfaces = [\"veth0\"]\nmetric = 10\n".into(),
+                "router-id = \"192.0.2.1\"\n[isis]\nenabled = true\ninterfaces = [\"veth0\"]\nmetric = 20\n".into(),
+            ),
+        ];
+        for (name, sig_of, before, after) in cases {
+            let parse = |toml: &str| wren_config::Config::from_toml(toml).expect("valid toml");
+            let (mut supervisor, spawned) = counting_engine(name, sig_of);
+            supervisor.apply(&parse(&before));
+            assert_eq!(spawned.load(Ordering::SeqCst), 1, "{name}: started");
+            supervisor.apply(&parse(&after));
+            assert_eq!(
+                spawned.load(Ordering::SeqCst),
+                2,
+                "{name}: a settings-only change must restart the engine"
+            );
+            supervisor.apply(&parse(&format!("{after}{unrelated}")));
+            assert_eq!(
+                spawned.load(Ordering::SeqCst),
+                2,
+                "{name}: an edit the engine does not read must not bounce it"
+            );
+        }
+    }
+
+    /// Issue #36: a protocol setting that cannot take effect rejects the reload at
+    /// admission, before the running generation is stopped.
+    #[cfg(feature = "ospf")]
+    #[test]
+    fn an_unresolvable_protocol_setting_is_rejected_before_anything_stops() {
+        let check = |network_type: &str| {
+            let cfg = wren_config::Config::from_toml(&format!(
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nnetwork-type = \"{network_type}\"\n"
+            ))
+            .expect("valid toml");
+            validate_protocol_sections(&cfg, &std::collections::HashMap::new())
+        };
+        assert!(check("point-to-point").is_ok());
+        assert!(check("token-ring").is_err());
     }
 
     /// Resolve a `[bgp]` block from TOML through [`build_bgp_config`] with no named
