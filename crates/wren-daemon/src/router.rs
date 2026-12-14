@@ -205,6 +205,7 @@ pub enum Redistribution {
 /// for routes whose origin protocol is in `sources` (never the target's own
 /// protocol — that would loop), runs them through `filter` and sends the result
 /// down `tx`.
+#[derive(Clone)]
 pub struct RedistTarget {
     /// The consuming protocol — excluded from its own `sources` to avoid a loop.
     pub protocol: Protocol,
@@ -216,6 +217,14 @@ pub struct RedistTarget {
     /// The channel to the consuming protocol's task.
     pub tx: mpsc::Sender<Redistribution>,
 }
+
+/// The redistribution targets the router fans best-path changes out to, keyed by the
+/// consuming engine (`"ospf"`, `"ripng"`, `"bgp"`, …). It lives in a `watch` channel:
+/// an engine generation registers its target when it starts and removes it when it is
+/// stopped (see `reload::publish_keyed`), and the router follows every change — a
+/// target that appears (or is replaced by a new generation's channel) is seeded with
+/// the RIB's current eligible best routes; a removed one is no longer sent anything.
+pub type RedistTargets = BTreeMap<&'static str, RedistTarget>;
 
 /// A best-path change the router fans out to its redistribution targets, derived
 /// from the [`FibChange`] the RIB produced (independently of the kernel export
@@ -338,7 +347,7 @@ pub async fn run(
     mut updates: mpsc::Receiver<RouteUpdate>,
     imports: &ImportFilters,
     fib_export: Option<&Filter>,
-    redist: &[RedistTarget],
+    mut redist: watch::Receiver<RedistTargets>,
     vrfs: &[VrfInfo],
     mut queries: mpsc::Receiver<QueryRequest>,
     mut subscribes: mpsc::Receiver<RouteSubscribe>,
@@ -375,6 +384,11 @@ pub async fn run(
     let mut reconcile = tokio::time::interval(FIB_RECONCILE_INTERVAL);
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconcile.tick().await;
+    // The redistribution targets registered so far. Routes seeded into the RIB before
+    // the loop runs (the static routes, installed directly in `main`) never pass
+    // through the fan-out, so every target starts with the current best routes.
+    let mut targets = RedistTargets::new();
+    follow_redist_targets(&mut targets, redist.borrow_and_update().clone(), rib).await;
     loop {
         tokio::select! {
             update = updates.recv(), if status.borrow().generation == generation => match update {
@@ -414,7 +428,7 @@ pub async fn run(
                     let pass = reconcile_selected(&desired, fib,
                         &mut exported, &mut subscribers, &mut failed, &changed, &mut monitor_valid).await;
                     for change in coalesced.values() {
-                        redistribute(redist, &redist_event(change)).await;
+                        redistribute(targets.values(), &redist_event(change)).await;
                     }
                     publish_completion(&status, generation, &failed, &pass);
                     managed.retain(|key| failed.contains(key) || exported.contains_key(key));
@@ -423,6 +437,10 @@ pub async fn run(
             },
             Some(req) = queries.recv() => {
                 let _ = req.respond.send(answer_query(rib, vrfs, &req.query));
+            }
+            Ok(()) = redist.changed() => {
+                let next = redist.borrow_and_update().clone();
+                follow_redist_targets(&mut targets, next, rib).await;
             }
             Some(sub) = subscribes.recv() => {
                 if monitor_valid {
@@ -464,7 +482,7 @@ pub async fn run(
                 let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
                     &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid).await;
                 for change in changes.values() {
-                    redistribute(redist, &redist_event(change)).await;
+                    redistribute(targets.values(), &redist_event(change)).await;
                 }
                 publish_completion(&status, generation, &failed, &pass);
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
@@ -956,17 +974,33 @@ fn fanout(subscribers: &mut Vec<mpsc::Sender<RouteEvent>>, event: RouteEvent) {
     subscribers.retain(|s| s.try_send(event.clone()).is_ok());
 }
 
-/// Push the RIB's current best routes to the redistribution targets once at
-/// startup. Routes seeded into the RIB before the loop runs (the static routes,
-/// installed directly in `main`) never pass through [`apply`], so without this
-/// they would not be redistributed until they next change. Subsequent changes
-/// flow through [`run`] as usual.
-pub async fn redistribute_seed(redist: &[RedistTarget], rib: &Rib) {
-    if redist.is_empty() {
-        return;
+/// Adopt a new set of redistribution targets. A target that is new — or whose engine
+/// generation was replaced, so its channel differs — is seeded with the RIB's current
+/// best routes it redistributes, as a freshly started engine has originated nothing
+/// yet; targets that are gone simply drop out of the fan-out.
+async fn follow_redist_targets(current: &mut RedistTargets, next: RedistTargets, rib: &Rib) {
+    for (name, target) in &next {
+        let known = current
+            .get(name)
+            .is_some_and(|old| old.tx.same_channel(&target.tx));
+        if !known {
+            seed_redist_target(target, rib).await;
+        }
     }
+    *current = next;
+}
+
+/// Announce every RIB best route `target` redistributes (its sources, through its
+/// filter) to that one target.
+async fn seed_redist_target(target: &RedistTarget, rib: &Rib) {
     for route in rib.iter_best() {
-        redistribute(redist, &RedistEvent::Changed(route.clone())).await;
+        let message = redistribution_for(target, &RedistEvent::Changed(route.clone()));
+        if !matches!(message, Redistribution::Announce(_)) {
+            continue;
+        }
+        if target.tx.send(message).await.is_err() {
+            return; // the engine is already gone
+        }
     }
 }
 
@@ -976,27 +1010,35 @@ pub async fn redistribute_seed(redist: &[RedistTarget], rib: &Rib) {
 /// best-path change (a non-source protocol now winning, or the prefix gone) sends
 /// a withdraw so a previously-redistributed prefix cannot linger. The consuming
 /// engine treats a withdraw for a prefix it never originated as a no-op.
-async fn redistribute(targets: &[RedistTarget], event: &RedistEvent) {
+async fn redistribute<'a>(
+    targets: impl IntoIterator<Item = &'a RedistTarget>,
+    event: &RedistEvent,
+) {
     for t in targets {
-        let msg = match event {
-            RedistEvent::Changed(route) => {
-                if route.protocol != t.protocol && t.sources.contains(&route.protocol) {
-                    match &t.filter {
-                        Some(f) => match f.apply(route) {
-                            Decision::Accept(r) => Redistribution::Announce(r),
-                            Decision::Reject => Redistribution::Withdraw(route.prefix),
-                        },
-                        None => Redistribution::Announce(route.clone()),
-                    }
-                } else {
-                    // Best path now held by a protocol this target does not
-                    // redistribute (or its own): retract any prior origination.
-                    Redistribution::Withdraw(route.prefix)
+        let _ = t.tx.send(redistribution_for(t, event)).await;
+    }
+}
+
+/// What one target is told about a best-path change: an announce for a route it
+/// redistributes and its filter accepts, a withdraw otherwise.
+fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Redistribution {
+    match event {
+        RedistEvent::Changed(route) => {
+            if route.protocol != t.protocol && t.sources.contains(&route.protocol) {
+                match &t.filter {
+                    Some(f) => match f.apply(route) {
+                        Decision::Accept(r) => Redistribution::Announce(r),
+                        Decision::Reject => Redistribution::Withdraw(route.prefix),
+                    },
+                    None => Redistribution::Announce(route.clone()),
                 }
+            } else {
+                // Best path now held by a protocol this target does not
+                // redistribute (or its own): retract any prior origination.
+                Redistribution::Withdraw(route.prefix)
             }
-            RedistEvent::Gone(prefix) => Redistribution::Withdraw(*prefix),
-        };
-        let _ = t.tx.send(msg).await;
+        }
+        RedistEvent::Gone(prefix) => Redistribution::Withdraw(*prefix),
     }
 }
 
@@ -1796,7 +1838,7 @@ mod tests {
             urx,
             &imports,
             Some(&filter),
-            &[],
+            watch::channel(RedistTargets::new()).1,
             &[],
             qrx,
             srx,
@@ -2093,7 +2135,7 @@ mod tests {
                 urx,
                 &imports,
                 None,
-                &[],
+                watch::channel(RedistTargets::new()).1,
                 &[],
                 qrx,
                 srx,
@@ -2870,7 +2912,7 @@ mod tests {
                 updates_rx,
                 &imports,
                 None,
-                &[],
+                watch::channel(RedistTargets::new()).1,
                 &[],
                 queries_rx,
                 subscribe_rx,
@@ -3032,7 +3074,7 @@ mod tests {
             updates_rx,
             &imports,
             None,
-            &[],
+            watch::channel(RedistTargets::new()).1,
             &[],
             queries_rx,
             subscribe_rx,

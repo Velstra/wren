@@ -32,14 +32,14 @@
 //! - `show <proto>` goes through a [query broker](crate::query::broker) that forwards
 //!   each request to the running generation and answers "not enabled" while the
 //!   protocol is stopped.
+//! - Its `redistribute` registration is [entered](publish_keyed) in the router's
+//!   redistribution targets, which seed a new target with the RIB's current eligible
+//!   best routes; stopping the generation removes it again.
 //!
 //! ## Limits of a restarted engine (deferred)
 //!
-//! One thing a startup-spawned engine has is still *not* rewired: its `redistribute`
-//! registration (a hot-started engine advertises no redistributed routes until the
-//! next full restart). BFD for a hot-started protocol likewise assumes BFD was enabled
-//! at startup. These are documented deferrals, not silent failures — each is logged
-//! when it applies.
+//! BFD for a hot-started protocol still assumes BFD was enabled at startup. This is a
+//! documented deferral, not a silent failure — it is logged when it applies.
 
 use std::any::Any;
 
@@ -227,6 +227,39 @@ pub fn publish<T: Send + Sync + 'static>(route: &watch::Sender<Option<T>>, value
     let route = route.clone();
     Box::new(Retire(Some(Box::new(move || {
         route.send_replace(None);
+    }))))
+}
+
+/// Like [`publish`], for an endpoint consumers find in a shared keyed registry (the
+/// router's redistribution targets): enter `value` under `key`, and remove the entry
+/// again when the returned guard is dropped with the stopped generation.
+#[cfg_attr(
+    not(any(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "babel",
+        feature = "isis"
+    )),
+    allow(dead_code)
+)]
+pub fn publish_keyed<K, V>(
+    registry: &watch::Sender<std::collections::BTreeMap<K, V>>,
+    key: K,
+    value: V,
+) -> Parked
+where
+    K: Ord + Clone + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    registry.send_modify(|entries| {
+        entries.insert(key.clone(), value);
+    });
+    let registry = registry.clone();
+    Box::new(Retire(Some(Box::new(move || {
+        registry.send_modify(|entries| {
+            entries.remove(&key);
+        });
     }))))
 }
 

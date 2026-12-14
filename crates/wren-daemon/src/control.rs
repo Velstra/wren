@@ -1505,7 +1505,7 @@ mod tests {
                 updates_rx,
                 &Default::default(),
                 None,
-                &[],
+                tokio::sync::watch::channel(crate::router::RedistTargets::new()).1,
                 &[],
                 queries_rx,
                 subscribe_rx,
