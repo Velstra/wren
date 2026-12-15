@@ -191,6 +191,21 @@ impl Open {
         })
     }
 
+    /// Whether the peer's Graceful Restart capability lists the `(AFI, SAFI)` family
+    /// (RFC 4724 §3) and, if so, with which Forwarding State (F) flag: `None` when
+    /// the family is not listed (or there is no GR capability), `Some(f)` otherwise.
+    /// A listed family is one a helper retains across the peer's restart (§4.2);
+    /// the F flag of the OPEN that follows the restart says whether to keep it.
+    pub fn gr_family(&self, afi: u16, safi: u8) -> Option<bool> {
+        self.capabilities.iter().find_map(|c| match c {
+            Capability::GracefulRestart { families, .. } => families
+                .iter()
+                .find(|(a, s, _)| *a == afi && *s == safi)
+                .map(|(_, _, f)| *f),
+            _ => None,
+        })
+    }
+
     /// The BGP Role the peer advertised (RFC 9234 §4.1), if any — its own role in
     /// the relationship, which must be the complement of ours.
     pub fn role(&self) -> Option<crate::capability::BgpRole> {
@@ -1209,6 +1224,8 @@ mod tests {
         assert!(open.gr_forwarding_preserved(AFI_IPV6, SAFI_UNICAST));
         // … but not for an unadvertised family.
         assert!(!open.gr_forwarding_preserved(AFI_IPV6, 2));
+        assert_eq!(open.gr_family(AFI_IPV4, SAFI_UNICAST), Some(true));
+        assert_eq!(open.gr_family(AFI_IPV6, 2), None);
         roundtrip(Message::Open(open));
     }
 

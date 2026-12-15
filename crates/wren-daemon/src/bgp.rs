@@ -956,10 +956,10 @@ enum PeerMsg {
         peer_id: Ipv4Addr,
         inbound: bool,
         conn_id: u64,
-        /// The peer's Graceful Restart Restart Time (RFC 4724), if it advertised GR
-        /// with the forwarding state preserved for IPv4 unicast — `Some(secs)` makes
-        /// the central task retain this peer's routes for that long when it drops.
-        gr_restart_time: Option<u16>,
+        /// What the peer's Graceful Restart capability (RFC 4724) offers, if it
+        /// advertised one: the central task retains the listed families' routes for
+        /// the Restart Time when the session drops.
+        gr: Option<PeerGr>,
         /// Whether ADD-PATH send (RFC 7911) was negotiated for IPv4 unicast — the
         /// central task then advertises every candidate path to this peer (not just
         /// the single best) and drives it with [`SessionCmd::AdvertiseAddPath`].
@@ -2118,10 +2118,10 @@ pub async fn run(
     // The id of the current connection per peer, so a stale loser connection's Down
     // (e.g. after it was Ceased) can't evict the surviving session.
     let mut current_conn: HashMap<IpAddr, u64> = HashMap::new();
-    // Graceful Restart (RFC 4724): peers that negotiated GR with the forwarding
-    // state preserved for IPv4 unicast, mapped to their Restart Time — when such a
-    // peer drops we retain its routes for that long instead of withdrawing.
-    let mut gr_helper: HashMap<IpAddr, u16> = HashMap::new();
+    // Graceful Restart (RFC 4724): peers that advertised GR for a unicast family,
+    // mapped to what they advertised — when such a peer drops we retain the listed
+    // families' routes for its Restart Time instead of withdrawing them.
+    let mut gr_helper: HashMap<IpAddr, PeerGr> = HashMap::new();
     // The routes currently retained as stale per restarting peer, with the deadline
     // by which the peer must return (its Restart Timer).
     let mut stale: HashMap<IpAddr, StalePeer> = HashMap::new();
@@ -2688,7 +2688,7 @@ pub async fn run(
                 peer_id,
                 inbound,
                 conn_id,
-                gr_restart_time,
+                gr,
                 add_path_send: ap_send,
                 cmd_tx,
                 local_addr,
@@ -2777,13 +2777,24 @@ pub async fn run(
                 est_inbound.insert(p, inbound);
                 current_conn.insert(p, conn_id);
                 local.established.insert(p);
-                // Remember whether this peer can be helped through a restart, and
-                // with what Restart Time (RFC 4724). A stale entry from a previous
-                // drop is kept: the re-advertisement below refreshes it, and the
-                // peer's End-of-RIB (or the Restart Timer) finalises it.
-                match gr_restart_time {
-                    Some(t) if t > 0 => {
-                        gr_helper.insert(p, t);
+                // The peer is back from a restart we helped it through (RFC 4724
+                // §4.2): the stale routes of a family its new OPEN does not list with
+                // the forwarding state preserved are not in its forwarding plane any
+                // more, so they go now. The rest is kept: the re-advertisement
+                // refreshes it, and the peer's End-of-RIB (or the Restart Timer)
+                // finalises it.
+                if let Some(s) = stale.get_mut(&p) {
+                    let gone = gr_unpreserved(gr.as_ref(), &mut s.prefixes);
+                    if !gone.is_empty() {
+                        info!(peer = %p, count = gone.len(), "BGP graceful restart: forwarding state not preserved; flushing stale routes");
+                        flush_stale(p, gone, &mut rib, vrf_table, &updates, &sessions, &teardown)
+                            .await;
+                    }
+                }
+                // Remember whether this peer can be helped through its next restart.
+                match gr {
+                    Some(g) if g.restart_time > 0 && g.lists_any() => {
+                        gr_helper.insert(p, g);
                     }
                     _ => {
                         gr_helper.remove(&p);
@@ -2930,44 +2941,38 @@ pub async fn run(
                 sessions.remove(&p);
                 est_inbound.remove(&p);
                 current_conn.remove(&p);
-                // Graceful Restart helper (RFC 4724 §4.1): if the peer advertised GR
-                // with the forwarding state preserved, do NOT withdraw its routes —
-                // keep them in service (and in the kernel FIB) as stale and start its
-                // Restart Timer. Otherwise fall back to an ordinary withdrawal.
-                let retained = match gr_helper.get(&p).copied() {
-                    Some(time) => {
-                        let prefixes: HashSet<Prefix> = rib.prefixes_from(p).into_iter().collect();
-                        if prefixes.is_empty() {
-                            false
-                        } else {
-                            let secs = time.max(1) as u64;
-                            info!(peer = %p, count = prefixes.len(), seconds = secs, "BGP graceful restart: retaining peer routes (helper)");
-                            stale.insert(
-                                p,
-                                StalePeer {
-                                    prefixes,
-                                    deadline: Instant::now() + Duration::from_secs(secs),
-                                },
-                            );
-                            true
-                        }
-                    }
-                    None => false,
-                };
+                // Graceful Restart helper (RFC 4724 §4.2): the routes of every family
+                // the peer listed in its GR capability are NOT withdrawn — they stay
+                // in service (and in the kernel FIB) as stale and its Restart Timer
+                // starts. The F flag is judged on the OPEN after the restart, not
+                // here. Routes of any other family are withdrawn as usual.
+                let (keep, drop) = gr_retention(gr_helper.get(&p), rib.prefixes_from(p));
+                let retained = !keep.is_empty();
+                if retained {
+                    let secs = gr_helper.get(&p).map_or(1, |g| g.restart_time.max(1)) as u64;
+                    info!(peer = %p, count = keep.len(), seconds = secs, "BGP graceful restart: retaining peer routes (helper)");
+                    stale.insert(
+                        p,
+                        StalePeer {
+                            prefixes: keep,
+                            deadline: Instant::now() + Duration::from_secs(secs),
+                        },
+                    );
+                }
                 // ADD-PATH (RFC 7911): stop tracking what we advertised to this peer
-                // (if it was an add-path-send peer), and remember its prefixes so we
-                // can withdraw its paths from the OTHER add-path-send peers below.
+                // (if it was an add-path-send peer), and remember its withdrawn
+                // prefixes so we can withdraw its paths from the OTHER add-path-send
+                // peers below.
                 addpath_send.remove(&p);
                 addpath.drop_peer(p);
-                let addpath_affected: Vec<Prefix> = if retained || addpath_send.is_empty() {
+                let addpath_affected: Vec<Prefix> = if addpath_send.is_empty() {
                     Vec::new()
                 } else {
-                    rib.prefixes_from(p)
-                        .into_iter()
-                        .filter(|x| x.is_ipv4())
-                        .collect()
+                    drop.iter().copied().filter(|x| x.is_ipv4()).collect()
                 };
-                if !retained {
+                if retained {
+                    flush_stale(p, drop, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                } else {
                     for ev in rib.withdraw_peer(p) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
@@ -3939,6 +3944,68 @@ async fn emit(ev: RibEvent, vrf_table: u32, updates: &mpsc::Sender<RouteUpdate>)
         },
     };
     let _ = updates.send(upd).await;
+}
+
+/// What a peer's Graceful Restart capability (RFC 4724 §3) says about the unicast
+/// families, as far as a helper is concerned: the Restart Time, and per family
+/// whether it is listed and with which Forwarding State (F) flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PeerGr {
+    restart_time: u16,
+    /// IPv4 unicast: `None` when not listed, else `Some(F flag)`.
+    ipv4: Option<bool>,
+    /// IPv6 unicast: `None` when not listed, else `Some(F flag)`.
+    ipv6: Option<bool>,
+}
+
+impl PeerGr {
+    /// The GR facts of a peer's OPEN, or `None` if it advertised no GR capability.
+    fn from_open(o: &Open) -> Option<PeerGr> {
+        Some(PeerGr {
+            restart_time: o.gr_restart_time()?,
+            ipv4: o.gr_family(AFI_IPV4, SAFI_UNICAST),
+            ipv6: o.gr_family(AFI_IPV6, SAFI_UNICAST),
+        })
+    }
+
+    fn family(&self, prefix: &Prefix) -> Option<bool> {
+        if prefix.is_ipv4() {
+            self.ipv4
+        } else {
+            self.ipv6
+        }
+    }
+
+    /// Whether any unicast family is listed, i.e. there is something to help with.
+    fn lists_any(&self) -> bool {
+        self.ipv4.is_some() || self.ipv6.is_some()
+    }
+}
+
+/// Split a dropped peer's prefixes into those a helper retains as stale — every
+/// family listed in the peer's GR capability, whatever its F flag (RFC 4724 §4.2)
+/// — and those withdrawn at once.
+fn gr_retention(gr: Option<&PeerGr>, prefixes: Vec<Prefix>) -> (HashSet<Prefix>, Vec<Prefix>) {
+    let (keep, drop): (Vec<Prefix>, Vec<Prefix>) = prefixes
+        .into_iter()
+        .partition(|x| gr.is_some_and(|g| g.family(x).is_some()));
+    (keep.into_iter().collect(), drop)
+}
+
+/// On the OPEN after a restart, take out of `stale` and return the prefixes whose
+/// family the peer no longer lists with the forwarding state preserved (RFC 4724
+/// §4.2: no GR capability, the family absent, or its F flag clear) — they must be
+/// deleted immediately rather than wait for End-of-RIB.
+fn gr_unpreserved(gr: Option<&PeerGr>, stale: &mut HashSet<Prefix>) -> Vec<Prefix> {
+    let gone: Vec<Prefix> = stale
+        .iter()
+        .filter(|x| gr.and_then(|g| g.family(x)) != Some(true))
+        .copied()
+        .collect();
+    for x in &gone {
+        stale.remove(x);
+    }
+    gone
 }
 
 /// A graceful-restart helper's retained state for one peer (RFC 4724 §4.1): the
@@ -5936,12 +6003,10 @@ async fn drive_session(
                                 && o.supports_extended_next_hop(AFI_IPV4, SAFI_UNICAST, AFI_IPV6);
                             // Send a ROUTE-REFRESH only if the peer can honour it (RFC 2918).
                             sess.peer_route_refresh = o.supports_route_refresh();
-                            // Graceful Restart (RFC 4724): help this peer through a
-                            // restart only if it preserves IPv4-unicast forwarding;
-                            // remember the Restart Time to bound the retention.
-                            sess.peer_gr = o
-                                .gr_forwarding_preserved(AFI_IPV4, SAFI_UNICAST)
-                                .then(|| o.gr_restart_time().unwrap_or(0));
+                            // Graceful Restart (RFC 4724): the families the peer can be
+                            // helped through a restart with, their F flags, and the
+                            // Restart Time that bounds the retention.
+                            sess.peer_gr = PeerGr::from_open(o);
                             sess.neg_hold = sess.local_hold.min(o.hold_time);
                             sess.keepalive_int = (sess.neg_hold / 3).max(1);
                             apply_user_timeout(sess.wr.as_ref(), sess.neg_hold);
@@ -6447,7 +6512,7 @@ struct Session<'a> {
     /// The peer's Graceful Restart Restart Time (RFC 4724), if it advertised GR with
     /// the forwarding state preserved for IPv4 unicast — handed to the central task
     /// on Established so it retains this peer's routes through a restart.
-    peer_gr: Option<u16>,
+    peer_gr: Option<PeerGr>,
     established: bool,
     hold_deadline: Instant,
     ka_deadline: Instant,
@@ -6591,7 +6656,7 @@ impl Session<'_> {
                             peer_id: self.peer_id,
                             inbound: self.inbound,
                             conn_id: self.conn_id,
-                            gr_restart_time: self.peer_gr,
+                            gr: self.peer_gr,
                             add_path_send: self.add_path_send,
                             cmd_tx,
                             local_addr: self.local_addr,
@@ -8244,6 +8309,74 @@ mod tests {
             id([10, 0, 0, 1]),
             id([10, 0, 0, 1])
         ));
+    }
+
+    #[test]
+    fn a_graceful_restart_helper_retains_every_listed_family() {
+        // Found against FRR and BIRD (scripts/interop). wren helped a peer only if its
+        // OPEN marked IPv4 unicast forwarding as preserved: an IPv6-only session was
+        // never helped, and BIRD — which clears F except in the OPEN after a restart,
+        // as RFC 4724 allows — was never helped at all. §4.2 retains every family
+        // listed in the capability; the F flag is judged on the next OPEN.
+        let v4: Prefix = "10.22.0.1/32".parse().unwrap();
+        let v6: Prefix = "2001:db8:22::1/128".parse().unwrap();
+        let bird = PeerGr {
+            restart_time: 120,
+            ipv4: Some(false),
+            ipv6: None,
+        };
+        let (keep, drop) = gr_retention(Some(&bird), vec![v4, v6]);
+        assert_eq!(keep, HashSet::from([v4]));
+        assert_eq!(drop, vec![v6]);
+        let v6_only = PeerGr {
+            restart_time: 120,
+            ipv4: None,
+            ipv6: Some(true),
+        };
+        let (keep, _) = gr_retention(Some(&v6_only), vec![v6]);
+        assert_eq!(keep, HashSet::from([v6]));
+        // No GR capability: nothing retained.
+        let (keep, drop) = gr_retention(None, vec![v4, v6]);
+        assert!(keep.is_empty());
+        assert_eq!(drop.len(), 2);
+    }
+
+    #[test]
+    fn stale_routes_go_when_the_restarted_peer_did_not_preserve_forwarding() {
+        let v4: Prefix = "10.22.0.1/32".parse().unwrap();
+        let v6: Prefix = "2001:db8:22::1/128".parse().unwrap();
+        // The restarted OPEN: IPv4 preserved, IPv6 listed with F clear.
+        let back = PeerGr {
+            restart_time: 120,
+            ipv4: Some(true),
+            ipv6: Some(false),
+        };
+        let mut stale = HashSet::from([v4, v6]);
+        assert_eq!(gr_unpreserved(Some(&back), &mut stale), vec![v6]);
+        assert_eq!(stale, HashSet::from([v4]));
+        // Back without a GR capability at all: everything stale goes now.
+        let mut stale = HashSet::from([v4, v6]);
+        assert_eq!(gr_unpreserved(None, &mut stale).len(), 2);
+        assert!(stale.is_empty());
+    }
+
+    #[test]
+    fn peer_gr_reads_the_families_and_their_forwarding_flags() {
+        let mut open = Open::new(VERSION, 65002, 90, Ipv4Addr::new(10, 0, 0, 2));
+        open.capabilities
+            .retain(|c| !matches!(c, Capability::GracefulRestart { .. }));
+        assert_eq!(PeerGr::from_open(&open), None);
+        open.capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            restart_time: 120,
+            families: vec![(AFI_IPV4, SAFI_UNICAST, false)],
+        });
+        let gr = PeerGr::from_open(&open).unwrap();
+        assert_eq!(
+            (gr.restart_time, gr.ipv4, gr.ipv6),
+            (120, Some(false), None)
+        );
+        assert!(gr.lists_any());
     }
 
     #[test]
