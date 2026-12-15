@@ -278,6 +278,10 @@ impl Update {
             [PathAttribute::MpUnreachFlowSpec { afi, withdrawn }] if withdrawn.is_empty() => {
                 Some((*afi, crate::SAFI_FLOWSPEC))
             }
+            // And an empty VPN-IPv4 MP_UNREACH marks AFI 1 / SAFI 128.
+            [PathAttribute::MpUnreachVpn { withdrawn }] if withdrawn.is_empty() => {
+                Some((crate::AFI_IPV4, crate::SAFI_MPLS_VPN))
+            }
             _ => None,
         }
     }
@@ -1205,6 +1209,14 @@ mod tests {
         let v6 = Update::end_of_rib_marker(AFI_IPV6, SAFI_UNICAST);
         assert_eq!(v6.end_of_rib(), Some((AFI_IPV6, SAFI_UNICAST)));
         roundtrip(Message::Update(v6));
+        // VPN-IPv4 marker (RFC 4364 + RFC 4724 §2): built generically, it decodes
+        // into the VPN-specific variant and is still recognised.
+        let vpn = Update::end_of_rib_marker(AFI_IPV4, crate::SAFI_MPLS_VPN);
+        let wire = Message::Update(vpn).encode(true, AddPath::NONE);
+        let Ok(Message::Update(decoded)) = Message::decode(&wire, true, AddPath::NONE) else {
+            panic!("the VPN-IPv4 End-of-RIB marker did not decode");
+        };
+        assert_eq!(decoded.end_of_rib(), Some((AFI_IPV4, crate::SAFI_MPLS_VPN)));
         // A real withdrawal is not an End-of-RIB marker.
         let real = Update {
             withdrawn: vec![p("10.0.0.0/8")],

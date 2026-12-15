@@ -105,6 +105,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "vpn_nlri"
+path = "fuzz_targets/vpn_nlri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "flowspec_nlri"
 path = "fuzz_targets/flowspec_nlri.rs"
 test = false

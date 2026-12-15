@@ -15,6 +15,7 @@ mod babel;
 mod bfd;
 mod bfd_echo;
 mod bgp;
+mod bgp_vpn;
 mod bmp;
 mod bmp_feed;
 mod connected;
@@ -420,6 +421,8 @@ async fn main() -> Result<()> {
     let mut evpn_subscribe_rx = Some(evpn_subscribe_rx);
     let (flowspec_subscribe_tx, flowspec_subscribe_rx) = mpsc::channel(QUERY_QUEUE);
     let mut flowspec_subscribe_rx = Some(flowspec_subscribe_rx);
+    let (vpn_subscribe_tx, vpn_subscribe_rx) = mpsc::channel(QUERY_QUEUE);
+    let mut vpn_subscribe_rx = Some(vpn_subscribe_rx);
     let (bgp_queries_tx, bgp_queries_rx) = mpsc::channel(QUERY_QUEUE);
     let mut bgp_queries_rx = Some(bgp_queries_rx);
     let bgp_enabled = cfg.bgp.as_ref().is_some_and(|b| b.enabled);
@@ -561,6 +564,7 @@ async fn main() -> Result<()> {
             subscribe: subscribe_tx.clone(),
             evpn_subscribe: bgp_enabled.then(|| evpn_subscribe_tx.clone()),
             flowspec_subscribe: bgp_enabled.then(|| flowspec_subscribe_tx.clone()),
+            vpn_subscribe: bgp_enabled.then(|| vpn_subscribe_tx.clone()),
             bgp: bgp_enabled.then(|| bgp_queries_tx.clone()),
             bfd: Some(bfd_queries.clone()),
             #[cfg(feature = "ospf")]
@@ -799,7 +803,11 @@ async fn main() -> Result<()> {
                     &by_name,
                     redist_tx,
                 ) {
-                    Ok(Some(target)) => {
+                    Ok(Some(mut target)) => {
+                        // BGP originates from its own VRF only: a route in another
+                        // VRF's table must not leak into this instance's unicast
+                        // advertisements (VRF routes reach BGP through VPNv4 export).
+                        target.table = Some(run_cfg.vrf_table);
                         info!(sources = target.sources.len(), "BGP redistribution active");
                         redist_registry.send_modify(|targets| {
                             targets.insert("bgp", target);
@@ -808,6 +816,17 @@ async fn main() -> Result<()> {
                     Ok(None) => {}
                     Err(e) => error!(error = %e, "BGP redistribution not configured"),
                 }
+                // VPNv4 export (RFC 4364): one table-scoped redistribution target per
+                // exporting VRF, merged into one table-tagged stream for the engine.
+                let (vpn_redist_tx, vpn_redist_rx) = mpsc::channel(REDIST_QUEUE);
+                register_vpn_export_targets(
+                    &cfg,
+                    &run_cfg.vpn,
+                    &by_name,
+                    &redist_registry,
+                    &vpn_redist_tx,
+                );
+                drop(vpn_redist_tx);
                 // Spawn the RTR client if a validating cache is configured; it feeds
                 // ROAs into the BGP engine over `rtr_tx`.
                 if let Some(rtrcfg) = bgpcfg.rtr.as_ref() {
@@ -875,6 +894,12 @@ async fn main() -> Result<()> {
                 let fsrx = flowspec_subscribe_rx
                     .take()
                     .expect("flowspec subscribe rx taken once");
+                let vpn_io = bgp_vpn::VpnChannels {
+                    redist: vpn_redist_rx,
+                    subscribes: vpn_subscribe_rx
+                        .take()
+                        .expect("vpn subscribe rx taken once"),
+                };
                 let sd = shutdown_tx.subscribe();
                 let rcrx = bgp_reload_rx.take().expect("bgp reload rx taken once");
                 proto_handles.push(tokio::spawn(async move {
@@ -890,6 +915,7 @@ async fn main() -> Result<()> {
                         fsrx,
                         sd,
                         rcrx,
+                        vpn_io,
                     )
                     .await
                     {
@@ -2633,6 +2659,7 @@ fn build_bgp_config(
             flowspec: n.flowspec,
             srpolicy: n.srpolicy,
             link_state: n.link_state,
+            vpnv4: n.vpnv4,
             import,
             export,
             // RFC 8212 default-deny, settled here into one answer per peer: the
@@ -2781,6 +2808,11 @@ fn build_bgp_config(
     if !link_state_originate.is_empty() && !bgp.neighbor.iter().any(|n| n.link_state) {
         warn!("bgp `[[bgp.link-state]]` is configured but no neighbor has `link-state = true`; no peer will carry BGP-LS");
     }
+    // BGP/MPLS L3VPN (RFC 4364): the VRFs' RD / Route Targets / labels.
+    let vpn = build_vpn(cfg)?;
+    if !vpn.vrfs.is_empty() && !bgp.neighbor.iter().any(|n| n.vpnv4) {
+        warn!("vrfs are configured for VPNv4 but no bgp neighbor has `vpnv4 = true`; no peer will carry VPN routes");
+    }
     Ok(bgp::BgpConfig {
         local_as: bgp.local_as,
         router_id,
@@ -2804,7 +2836,75 @@ fn build_bgp_config(
         flowspec,
         srpolicy_originate,
         link_state_originate,
+        vpn,
     })
+}
+
+/// Resolve the VRFs' VPNv4 settings ([`bgp_vpn::build_vpn_config`]) and check each
+/// `vpn-export` source protocol here too, so `wren check` refuses a bad one rather
+/// than the running engine merely logging it.
+fn build_vpn(cfg: &wren_config::Config) -> Result<bgp_vpn::VpnConfig> {
+    for v in &cfg.vrfs {
+        for name in &v.vpn_export {
+            match protocol_from_name(name) {
+                None => anyhow::bail!(
+                    "vrf {:?}: vpn-export {name:?} is not a known protocol",
+                    v.name
+                ),
+                Some(Protocol::Bgp) => anyhow::bail!(
+                    "vrf {:?}: vpn-export cannot name bgp (BGP routes in a VRF are not re-exported to VPNv4)",
+                    v.name
+                ),
+                Some(_) => {}
+            }
+        }
+    }
+    bgp_vpn::build_vpn_config(&cfg.vrfs)
+}
+
+/// Register one redistribution target per VRF that exports to VPNv4, each scoped to
+/// the VRF's table, and forward what the router sends each of them into `merged`,
+/// tagged with that table. A target the router cannot build (it should not: the
+/// sources were validated with the BGP config) is logged and skipped.
+fn register_vpn_export_targets(
+    cfg: &wren_config::Config,
+    vpn: &bgp_vpn::VpnConfig,
+    by_name: &std::collections::HashMap<String, Filter>,
+    registry: &tokio::sync::watch::Sender<router::RedistTargets>,
+    merged: &mpsc::Sender<(u32, router::Redistribution)>,
+) {
+    for vrf in vpn.vrfs.iter().filter(|v| v.exports()) {
+        let Some(def) = cfg.vrfs.iter().find(|d| d.name == vrf.name) else {
+            continue;
+        };
+        let (tx, mut rx) = mpsc::channel(REDIST_QUEUE);
+        let target = match build_redist_target(Protocol::Bgp, &def.vpn_export, None, by_name, tx) {
+            Ok(Some(mut target)) => {
+                target.table = Some(vrf.table);
+                target
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                error!(vrf = %vrf.name, error = %e, "VPNv4 export not configured");
+                continue;
+            }
+        };
+        // Registered once, for the life of the process (BGP is not restarted on
+        // SIGHUP), so the key may be leaked.
+        let key: &'static str = Box::leak(format!("bgp-vpn:{}", vrf.name).into_boxed_str());
+        info!(vrf = %vrf.name, label = ?vrf.label, sources = target.sources.len(), "VPNv4 export active");
+        registry.send_modify(|targets| {
+            targets.insert(key, target);
+        });
+        let (table, merged) = (vrf.table, merged.clone());
+        tokio::spawn(async move {
+            while let Some(r) = rx.recv().await {
+                if merged.send((table, r)).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Resolve one `[[bgp.srpolicy]]` into an SR Policy NLRI plus its Tunnel
@@ -3383,6 +3483,7 @@ fn build_redist_target(
         protocol,
         sources,
         filter,
+        table: None,
         tx,
     }))
 }
@@ -3433,6 +3534,7 @@ fn ospf3_redist_target(
         protocol: Protocol::Ospf,
         sources: HashSet::from([Protocol::Static]),
         filter: None,
+        table: None,
         tx,
     })
 }
@@ -3991,6 +4093,7 @@ mod tests {
             interfaces: vec!["eth1".into()],
             import: None,
             export: None,
+            ..Default::default()
         });
         assert!(!baseline.admits(&candidate));
     }
@@ -4360,6 +4463,7 @@ default = "reject"
                         protocol: Protocol::Ospf,
                         sources: HashSet::from([Protocol::Static]),
                         filter: None,
+                        table: None,
                         tx,
                     }))
                 });

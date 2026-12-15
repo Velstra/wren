@@ -29,6 +29,10 @@ use crate::sr_policy::{
     TunnelTlv, SAFI_SR_POLICY,
 };
 use crate::srv6::{decode_prefix_sid, encode_srv6_service_tlv, Srv6ServiceTlv};
+use crate::vpn::{
+    decode_vpn_nlris, encode_vpn_nlri, encode_vpn_withdraw, valid_vpn_next_hop_len, VpnNlri,
+    SAFI_MPLS_VPN,
+};
 use crate::{
     as_trans_fit, decode_prefix, decode_prefix_v6, encode_prefix_any, AFI_IPV4, AFI_IPV6,
     SAFI_UNICAST,
@@ -249,6 +253,22 @@ pub enum PathAttribute {
         /// The flow rules being withdrawn.
         withdrawn: Vec<FlowSpec>,
     },
+    /// MP_REACH_NLRI carrying VPN-IPv4 routes (AFI 1 / SAFI 128, RFC 4364 §4.3.4) —
+    /// a separate variant because each NLRI carries a label and a Route
+    /// Distinguisher in front of the IPv4 prefix (RFC 8277 §2).
+    MpReachVpn {
+        /// The next hop, raw: 12 octets (zero RD + IPv4, RFC 4364 §4.3.2), or 24 /
+        /// 48 for an IPv6 next hop.
+        next_hop: Vec<u8>,
+        /// The VPN-IPv4 routes being advertised.
+        nlri: Vec<VpnNlri>,
+    },
+    /// MP_UNREACH_NLRI carrying VPN-IPv4 withdrawals (AFI 1 / SAFI 128). Encoded
+    /// with the RFC 8277 §2.4 compatibility label; the received label is ignored.
+    MpUnreachVpn {
+        /// The VPN-IPv4 routes being withdrawn.
+        withdrawn: Vec<VpnNlri>,
+    },
     /// ORIGINATOR_ID (type 9, optional non-transitive) — the BGP identifier of the
     /// router that first introduced the route into the local AS (RFC 4456), set by
     /// a route reflector for loop avoidance.
@@ -426,12 +446,14 @@ impl PathAttribute {
             | PathAttribute::MpReachEvpn { .. }
             | PathAttribute::MpReachFlowSpec { .. }
             | PathAttribute::MpReachSrPolicy { .. }
-            | PathAttribute::MpReachLinkState { .. } => Self::MP_REACH_NLRI,
+            | PathAttribute::MpReachLinkState { .. }
+            | PathAttribute::MpReachVpn { .. } => Self::MP_REACH_NLRI,
             PathAttribute::MpUnreachNlri { .. }
             | PathAttribute::MpUnreachEvpn { .. }
             | PathAttribute::MpUnreachFlowSpec { .. }
             | PathAttribute::MpUnreachSrPolicy { .. }
-            | PathAttribute::MpUnreachLinkState { .. } => Self::MP_UNREACH_NLRI,
+            | PathAttribute::MpUnreachLinkState { .. }
+            | PathAttribute::MpUnreachVpn { .. } => Self::MP_UNREACH_NLRI,
             PathAttribute::OriginatorId(_) => Self::ORIGINATOR_ID,
             PathAttribute::ClusterList(_) => Self::CLUSTER_LIST,
             PathAttribute::LargeCommunities(_) => Self::LARGE_COMMUNITIES,
@@ -460,6 +482,8 @@ impl PathAttribute {
             | PathAttribute::MpUnreachSrPolicy { .. }
             | PathAttribute::MpReachLinkState { .. }
             | PathAttribute::MpUnreachLinkState { .. }
+            | PathAttribute::MpReachVpn { .. }
+            | PathAttribute::MpUnreachVpn { .. }
             | PathAttribute::BgpLs(_)
             | PathAttribute::OriginatorId(_)
             | PathAttribute::ClusterList(_) => FLAG_OPTIONAL,
@@ -609,6 +633,23 @@ impl PathAttribute {
                 out.push(SAFI_LINK_STATE);
                 for n in withdrawn {
                     n.encode(out);
+                }
+            }
+            PathAttribute::MpReachVpn { next_hop, nlri } => {
+                out.extend_from_slice(&AFI_IPV4.to_be_bytes());
+                out.push(SAFI_MPLS_VPN);
+                out.push(next_hop.len() as u8);
+                out.extend_from_slice(next_hop);
+                out.push(0); // Reserved (SNPA count, unused)
+                for n in nlri {
+                    encode_vpn_nlri(out, n);
+                }
+            }
+            PathAttribute::MpUnreachVpn { withdrawn } => {
+                out.extend_from_slice(&AFI_IPV4.to_be_bytes());
+                out.push(SAFI_MPLS_VPN);
+                for n in withdrawn {
+                    encode_vpn_withdraw(out, n);
                 }
             }
             PathAttribute::BgpLs(attr) => attr.encode(out),
@@ -798,6 +839,15 @@ impl PathAttribute {
                 } else if afi == AFI_LINK_STATE && safi == SAFI_LINK_STATE {
                     let nlri = decode_ls_nlris(&value[nh_end + 1..])?;
                     PathAttribute::MpReachLinkState { next_hop, nlri }
+                } else if afi == AFI_IPV4 && safi == SAFI_MPLS_VPN {
+                    // The next hop is a VPN address (RD + IP, RFC 4364 §4.3.2); a
+                    // bare 4-octet IPv4 or an empty field is malformed, exactly as
+                    // an unusable unicast next hop is below.
+                    if !valid_vpn_next_hop_len(nh_len) {
+                        return None;
+                    }
+                    let nlri = decode_vpn_nlris(&value[nh_end + 1..])?;
+                    PathAttribute::MpReachVpn { next_hop, nlri }
                 } else {
                     // Only the families this speaker actually understands reach
                     // the prefix decoder. `decode_mp_prefixes` treats every AFI
@@ -856,6 +906,9 @@ impl PathAttribute {
                 } else if afi == AFI_LINK_STATE && safi == SAFI_LINK_STATE {
                     let withdrawn = decode_ls_nlris(&value[3..])?;
                     PathAttribute::MpUnreachLinkState { withdrawn }
+                } else if afi == AFI_IPV4 && safi == SAFI_MPLS_VPN {
+                    let withdrawn = decode_vpn_nlris(&value[3..])?;
+                    PathAttribute::MpUnreachVpn { withdrawn }
                 } else {
                     // The same gate on the withdraw side. A withdraw for a
                     // family we never advertised support for cannot name a route
@@ -1482,6 +1535,87 @@ mod tests {
         });
         // The empty form is the EVPN End-of-RIB body.
         roundtrip(PathAttribute::MpUnreachEvpn { withdrawn: vec![] });
+    }
+
+    fn vpn_nlri(rd: &str, prefix: &str, label: u32) -> crate::vpn::VpnNlri {
+        crate::vpn::VpnNlri {
+            rd: wren_core::RouteDistinguisher::parse(rd).unwrap().into(),
+            prefix: prefix.parse().unwrap(),
+            label,
+        }
+    }
+
+    #[test]
+    fn mp_reach_vpn_is_byte_exact_and_roundtrips() {
+        // RFC 4364 §4.3.2 / §4.3.4 + RFC 8277 §2: AFI 1, SAFI 128, a 12-octet
+        // next hop (zero RD + 10.9.0.1), the reserved octet, then one labeled NLRI.
+        let attr = PathAttribute::MpReachVpn {
+            next_hop: crate::vpn::encode_vpn_next_hop(std::net::Ipv4Addr::new(10, 9, 0, 1)),
+            nlri: vec![vpn_nlri("65000:100", "10.1.1.0/24", 16)],
+        };
+        let mut buf = Vec::new();
+        attr.encode(&mut buf, true);
+        #[rustfmt::skip]
+        let want = [
+            FLAG_OPTIONAL, 14, 32,         // flags, MP_REACH_NLRI, length
+            0x00, 0x01, 128,               // AFI 1, SAFI 128
+            12, 0, 0, 0, 0, 0, 0, 0, 0, 10, 9, 0, 1, // next hop: RD 0 + 10.9.0.1
+            0,                             // reserved
+            0x70, 0x00, 0x01, 0x01,        // 112 bits, label 16 + S
+            0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x64, // RD 65000:100
+            0x0a, 0x01, 0x01,              // 10.1.1.0/24
+        ];
+        assert_eq!(buf, want);
+        roundtrip(attr);
+    }
+
+    #[test]
+    fn mp_unreach_vpn_uses_the_compatibility_label() {
+        let attr = PathAttribute::MpUnreachVpn {
+            withdrawn: vec![vpn_nlri("192.0.2.1:7", "10.1.1.0/24", 16)],
+        };
+        let mut buf = Vec::new();
+        attr.encode(&mut buf, true);
+        #[rustfmt::skip]
+        let want = [
+            FLAG_OPTIONAL, 15, 18,         // flags, MP_UNREACH_NLRI, length
+            0x00, 0x01, 128,               // AFI 1, SAFI 128
+            0x70, 0x80, 0x00, 0x00,        // 112 bits, RFC 8277 §2.4 label 0x800000
+            0x00, 0x01, 192, 0, 2, 1, 0x00, 0x07, // RD 192.0.2.1:7
+            0x0a, 0x01, 0x01,              // 10.1.1.0/24
+        ];
+        assert_eq!(buf, want);
+        // Decodes back to the same route key; the received label is the
+        // compatibility value, which a receiver ignores.
+        let (got, _) = decode_kept(&buf, true).unwrap();
+        let PathAttribute::MpUnreachVpn { withdrawn } = got else {
+            panic!("expected MpUnreachVpn, got {got:?}");
+        };
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(
+            withdrawn[0].key(),
+            vpn_nlri("192.0.2.1:7", "10.1.1.0/24", 16).key()
+        );
+        // The empty form is the VPNv4 End-of-RIB body.
+        roundtrip(PathAttribute::MpUnreachVpn { withdrawn: vec![] });
+    }
+
+    #[test]
+    fn mp_reach_vpn_refuses_a_bare_ipv4_next_hop() {
+        // A VPN next hop is RD + address (RFC 4364 §4.3.2): a 4-octet IPv4 next
+        // hop, or none, is malformed rather than silently routable.
+        for nh_len in [0usize, 4, 16] {
+            let mut v = AFI_IPV4.to_be_bytes().to_vec();
+            v.push(crate::vpn::SAFI_MPLS_VPN);
+            v.push(nh_len as u8);
+            v.extend(vec![0u8; nh_len]);
+            v.push(0);
+            crate::vpn::encode_vpn_nlri(&mut v, &vpn_nlri("65000:1", "10.0.0.0/8", 16));
+            assert!(
+                decode_mp_reach(&v).is_none(),
+                "a VPN next hop of {nh_len} octets was accepted"
+            );
+        }
     }
 
     /// Build a raw MP_REACH value: AFI(2) · SAFI · NHLen · NextHop · Reserved ·

@@ -346,6 +346,13 @@ pub struct Route {
     /// a Route Target). Like [`Route::communities`] — set by filters, read by BGP
     /// origination, ignored by other protocols.
     pub ext_communities: Vec<[u8; 8]>,
+    /// Keep this route in the RIB — selected, shown and redistributed like any
+    /// other — but never program it into the forwarding plane (nor export it to
+    /// a `monitor routes` subscriber, which mirrors that plane). For routes the
+    /// kernel cannot forward as written: a VPN-IPv4 route imported into a VRF
+    /// needs an MPLS label pushed, and wren has no MPLS dataplane. `false` (the
+    /// default) is an ordinary installable route.
+    pub rib_only: bool,
 }
 
 impl Route {
@@ -363,12 +370,19 @@ impl Route {
             communities: Vec::new(),
             large_communities: Vec::new(),
             ext_communities: Vec::new(),
+            rib_only: false,
         }
     }
 
     /// Place this route in the VRF whose kernel routing table is `table` (builder).
     pub fn with_table(mut self, table: u32) -> Self {
         self.table = table;
+        self
+    }
+
+    /// Mark this route RIB-only (builder): see [`Route::rib_only`].
+    pub fn with_rib_only(mut self, rib_only: bool) -> Self {
+        self.rib_only = rib_only;
         self
     }
 

@@ -87,6 +87,43 @@ pub fn parse_ext_community(s: &str) -> Option<ExtCommunity> {
     Some(out)
 }
 
+/// Parse a Route Target (RFC 4360 §4, RFC 5668) as a VRF's `rt-import` /
+/// `rt-export` list writes it: `asn:value`, `ip:value` or `4-octet-asn:value`,
+/// optionally prefixed `rt:`. The administrator field selects the encoding
+/// exactly as [`parse_ext_community`] does — an AS ≤ 65535 is the two-octet-AS
+/// form (4-octet value), a larger AS the four-octet-AS form (2-octet value), a
+/// dotted quad the IPv4 form (2-octet value). Anything that is not a Route Target
+/// (a Route Origin, a raw hex value, a malformed or overflowing field) is `None`.
+pub fn parse_route_target(s: &str) -> Option<ExtCommunity> {
+    let s = s.trim();
+    let body = match s.split_once(':') {
+        Some((kind, rest)) if kind.eq_ignore_ascii_case("rt") => rest,
+        _ => s,
+    };
+    if body.starts_with("0x") || body.starts_with("0X") {
+        return None;
+    }
+    let c = parse_ext_community(&format!("rt:{body}"))?;
+    is_route_target(c).then_some(c)
+}
+
+/// Whether `c` is a transitive Route Target in one of the three structured forms
+/// (type `0x00` / `0x01` / `0x02`, sub-type `0x02`).
+pub fn is_route_target(c: ExtCommunity) -> bool {
+    matches!(c[0], TYPE_TWO_OCTET_AS | TYPE_IPV4 | TYPE_FOUR_OCTET_AS)
+        && c[1] == SUBTYPE_ROUTE_TARGET
+}
+
+/// Format a Route Target without the `rt:` prefix (`65000:100`), the way VPN
+/// output lists them; any other community falls back to [`format_ext_community`].
+pub fn format_route_target(c: ExtCommunity) -> String {
+    let text = format_ext_community(c);
+    match text.strip_prefix("rt:") {
+        Some(rest) if is_route_target(c) => rest.to_string(),
+        _ => text,
+    }
+}
+
 /// Format an extended community as text: a `rt:`/`ro:` form for the recognised
 /// Route Target / Route Origin encodings, else a plain `0x<16 hex>`.
 pub fn format_ext_community(c: ExtCommunity) -> String {
@@ -167,6 +204,40 @@ mod tests {
         // User input must be rejected rather than panic in route-map compilation.
         assert_eq!(parse_ext_community("0x1é0000000000000"), None);
         assert_eq!(parse_ext_community("0x0000000000000é1"), None);
+    }
+
+    #[test]
+    fn route_targets_parse_with_or_without_the_prefix() {
+        // Two-octet AS, IPv4 and four-octet AS forms (RFC 4360 §3.1-3.2, RFC 5668).
+        let two = [0x00, 0x02, 0xFD, 0xE8, 0x00, 0x00, 0x00, 0x64];
+        assert_eq!(parse_route_target("65000:100"), Some(two));
+        assert_eq!(parse_route_target("rt:65000:100"), Some(two));
+        assert_eq!(parse_route_target("RT:65000:100"), Some(two));
+        assert_eq!(
+            parse_route_target("192.0.2.1:7"),
+            Some([0x01, 0x02, 192, 0, 2, 1, 0x00, 0x07])
+        );
+        assert_eq!(
+            parse_route_target("4200000000:7"),
+            Some([0x02, 0x02, 0xfa, 0x56, 0xea, 0x00, 0x00, 0x07])
+        );
+        assert_eq!(format_route_target(two), "65000:100");
+        assert_eq!(
+            format_route_target([0x01, 0x02, 192, 0, 2, 1, 0, 7]),
+            "192.0.2.1:7"
+        );
+    }
+
+    #[test]
+    fn route_target_parse_rejects_what_is_not_one() {
+        assert_eq!(parse_route_target("ro:65000:100"), None); // a Route Origin
+        assert_eq!(parse_route_target("0x0002fde800000064"), None); // raw hex
+        assert_eq!(parse_route_target("rt:0x0002fde800000064"), None);
+        assert_eq!(parse_route_target("65000"), None);
+        assert_eq!(parse_route_target("65536:70000"), None); // 4-octet AS, value > u16
+        assert_eq!(parse_route_target("192.0.2.1:70000"), None);
+        assert_eq!(parse_route_target("nope:1"), None);
+        assert!(!is_route_target(parse_ext_community("ro:65000:1").unwrap()));
     }
 
     #[test]

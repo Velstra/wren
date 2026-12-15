@@ -178,10 +178,12 @@ pub async fn seed_startup_routes(
     Ok(exported)
 }
 
-/// Connected routes belong to the kernel. Each export boundary transforms an
-/// accepted route exactly once; rejection is not an empty successful install.
+/// Connected routes belong to the kernel, and a RIB-only route (an imported
+/// VPN-IPv4 route with no MPLS dataplane to carry it) is never programmed. Each
+/// export boundary transforms an accepted route exactly once; rejection is not an
+/// empty successful install.
 fn export_route(route: &Route, filter: Option<&Filter>) -> Option<Route> {
-    if route.protocol == Protocol::Connected {
+    if route.protocol == Protocol::Connected || route.rib_only {
         return None;
     }
     match filter.map(|filter| filter.apply(route)) {
@@ -216,6 +218,12 @@ pub struct RedistTarget {
     /// An optional export filter applied to each redistributed route (reusing the
     /// same `wren-filter` engine as import/kernel-export).
     pub filter: Option<Filter>,
+    /// Restrict the target to one VRF: only best-path changes in this kernel
+    /// table reach it, and changes in every other table are not even withdrawals.
+    /// `None` follows every table, keyed by prefix alone (see [`crate::redist`]).
+    /// A scoped target is what lets one prefix exist in two VRFs at once and be
+    /// redistributed from each without the two overwriting one another.
+    pub table: Option<u32>,
     /// The channel to the consuming protocol's task.
     pub tx: mpsc::Sender<Redistribution>,
 }
@@ -234,8 +242,23 @@ pub type RedistTargets = BTreeMap<&'static str, RedistTarget>;
 enum RedistEvent {
     /// `prefix`'s best path appeared or changed to this route.
     Changed(Route),
-    /// `prefix`'s best path disappeared.
-    Gone(Prefix),
+    /// `prefix`'s best path in `table` disappeared.
+    Gone {
+        /// The VRF (kernel table) the prefix was in.
+        table: u32,
+        /// The destination whose best path is gone.
+        prefix: Prefix,
+    },
+}
+
+impl RedistEvent {
+    /// The kernel table the change happened in.
+    fn table(&self) -> u32 {
+        match self {
+            RedistEvent::Changed(route) => route.table,
+            RedistEvent::Gone { table, .. } => *table,
+        }
+    }
 }
 
 /// A route change announced by a protocol engine for the router to reconcile.
@@ -990,7 +1013,9 @@ impl Redistributor {
     /// engine treats a withdraw for a prefix it never originated as a no-op.
     fn redistribute(&self, event: &RedistEvent) {
         for (target, relay) in self.active.values() {
-            relay.push(redistribution_for(target, event));
+            if let Some(message) = redistribution_for(target, event) {
+                relay.push(message);
+            }
         }
     }
 }
@@ -1001,7 +1026,7 @@ fn seed_redist_target(target: &RedistTarget, rib: &Rib) -> Relay {
     let relay = Relay::spawn(target.tx.clone());
     for route in rib.iter_best() {
         let message = redistribution_for(target, &RedistEvent::Changed(route.clone()));
-        if matches!(message, Redistribution::Announce(_)) {
+        if let Some(message @ Redistribution::Announce(_)) = message {
             relay.push(message);
         }
     }
@@ -1009,9 +1034,13 @@ fn seed_redist_target(target: &RedistTarget, rib: &Rib) -> Relay {
 }
 
 /// What one target is told about a best-path change: an announce for a route it
-/// redistributes and its filter accepts, a withdraw otherwise.
-fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Redistribution {
-    match event {
+/// redistributes and its filter accepts, a withdraw otherwise — or nothing at all
+/// when the target is scoped to another VRF's table.
+fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Option<Redistribution> {
+    if t.table.is_some_and(|table| table != event.table()) {
+        return None;
+    }
+    Some(match event {
         RedistEvent::Changed(route) => {
             if route.protocol != t.protocol && t.sources.contains(&route.protocol) {
                 match &t.filter {
@@ -1027,8 +1056,8 @@ fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Redistribution {
                 Redistribution::Withdraw(route.prefix)
             }
         }
-        RedistEvent::Gone(prefix) => Redistribution::Withdraw(*prefix),
-    }
+        RedistEvent::Gone { prefix, .. } => Redistribution::Withdraw(*prefix),
+    })
 }
 
 /// Render the answer to a [`Query`] as the text the control client prints.
@@ -1124,12 +1153,17 @@ pub fn render_routes(rib: &Rib, protocol: Option<Protocol>) -> String {
         if route.table != wren_core::RT_TABLE_MAIN {
             let _ = write!(out, " table {}", route.table);
         }
-        let _ = writeln!(
+        let _ = write!(
             out,
             " proto {} metric {}",
             route.protocol.name(),
             route.metric
         );
+        // Selected but deliberately kept out of the forwarding plane.
+        if route.rib_only {
+            out.push_str(" rib-only");
+        }
+        out.push('\n');
     }
     if out.is_empty() {
         match protocol {
@@ -1188,7 +1222,10 @@ fn fib_key(change: &FibChange) -> (u32, Prefix) {
 fn redist_event(change: &FibChange) -> RedistEvent {
     match change {
         FibChange::Install(route) => RedistEvent::Changed(route.clone()),
-        FibChange::Remove { prefix, .. } => RedistEvent::Gone(*prefix),
+        FibChange::Remove { table, prefix } => RedistEvent::Gone {
+            table: *table,
+            prefix: *prefix,
+        },
     }
 }
 
@@ -2037,6 +2074,7 @@ mod tests {
             protocol: Protocol::Bgp,
             sources,
             filter: None,
+            table: None,
             tx,
         });
 
@@ -2056,7 +2094,10 @@ mod tests {
         ));
 
         // A prefix going away withdraws everywhere.
-        targets.redistribute(&RedistEvent::Gone("10.0.0.0/24".parse().unwrap()));
+        targets.redistribute(&RedistEvent::Gone {
+            table: wren_core::RT_TABLE_MAIN,
+            prefix: "10.0.0.0/24".parse().unwrap(),
+        });
         assert!(matches!(
             next_redistribution(&mut rx).await,
             Redistribution::Withdraw(_)
@@ -2080,6 +2121,7 @@ mod tests {
             protocol: Protocol::Bgp,
             sources,
             filter: Some(filter),
+            table: None,
             tx,
         });
 
@@ -2094,6 +2136,60 @@ mod tests {
             next_redistribution(&mut rx).await,
             Redistribution::Announce(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_table_scoped_target_hears_only_its_own_vrf() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let targets = redistributor(RedistTarget {
+            protocol: Protocol::Bgp,
+            sources: HashSet::from([Protocol::Static]),
+            filter: None,
+            table: Some(100),
+            tx,
+        });
+        // The same prefix changes in the main table and in table 100: only the VRF's
+        // change reaches the target — not even as a withdrawal — so two VRFs can
+        // carry one prefix without overwriting each other downstream.
+        targets.redistribute(&RedistEvent::Changed(static_route("10.0.0.0/24")));
+        targets.redistribute(&RedistEvent::Gone {
+            table: wren_core::RT_TABLE_MAIN,
+            prefix: "10.0.0.0/24".parse().unwrap(),
+        });
+        targets.redistribute(&RedistEvent::Changed(
+            static_route("10.0.0.0/24").with_table(100),
+        ));
+        match next_redistribution(&mut rx).await {
+            Redistribution::Announce(r) => assert_eq!(r.table, 100),
+            other => panic!("expected the VRF announce, got {other:?}"),
+        }
+        targets.redistribute(&RedistEvent::Gone {
+            table: 100,
+            prefix: "10.0.0.0/24".parse().unwrap(),
+        });
+        assert!(matches!(
+            next_redistribution(&mut rx).await,
+            Redistribution::Withdraw(_)
+        ));
+        assert!(rx.try_recv().is_err(), "nothing from the main table leaked");
+    }
+
+    #[tokio::test]
+    async fn a_rib_only_route_is_selected_but_never_programmed() {
+        let mut h = Harness::new();
+        // An installable route is programmed...
+        h.announce(bgp_route("10.9.0.0/24", 1)).await;
+        assert!(h.installed("10.9.0.0/24").await.is_some());
+        // ...and when the best path turns RIB-only (an imported VPN route), it stays
+        // the selected route but leaves the forwarding plane.
+        h.announce(bgp_route("10.9.0.0/24", 1).with_rib_only(true))
+            .await;
+        let best = h.rib.best(&"10.9.0.0/24".parse().unwrap()).unwrap();
+        assert!(best.rib_only);
+        assert!(h.installed("10.9.0.0/24").await.is_none());
+        // `show routes` marks it.
+        assert!(render_routes(&h.rib, None)
+            .contains("10.9.0.0/24 via 192.0.2.1 proto bgp metric 1 rib-only"));
     }
 
     #[tokio::test]
@@ -3302,6 +3398,7 @@ mod tests {
             protocol: Protocol::Ospf,
             sources: HashSet::from([Protocol::Static]),
             filter: None,
+            table: None,
             tx,
         };
         let (stuck_tx, mut stuck_rx) = mpsc::channel(1);
@@ -3467,6 +3564,7 @@ mod tests {
                 protocol: Protocol::Ospf,
                 sources: HashSet::from([Protocol::Static]),
                 filter: None,
+                table: None,
                 tx: engine_tx,
             },
         )]);
