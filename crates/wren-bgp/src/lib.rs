@@ -65,6 +65,8 @@ pub mod rtr;
 pub mod sr_policy;
 pub mod sr_policy_rib;
 pub mod srv6;
+pub mod vpn;
+pub mod vpn_rib;
 
 pub use nexthop::{decode_v6_next_hop, encode_v6_next_hop};
 
@@ -118,6 +120,9 @@ pub use link_state::{AFI_LINK_STATE, SAFI_LINK_STATE};
 /// Subsequent Address Family Identifier: SR Policy (SAFI 73) — re-exported from
 /// [`sr_policy`]. Rides under AFI 1 (IPv4) and AFI 2 (IPv6) endpoints.
 pub use sr_policy::SAFI_SR_POLICY;
+/// Subsequent Address Family Identifier: MPLS-labeled VPN (SAFI 128, RFC 4364) —
+/// re-exported from [`vpn`]. Under AFI 1 it carries VPN-IPv4 ("VPNv4").
+pub use vpn::SAFI_MPLS_VPN;
 
 /// The reserved 2-octet AS number that stands in for a 4-octet AS in any field a
 /// legacy (2-octet) speaker reads — the OPEN `my_as` and a 2-octet AS_PATH /
