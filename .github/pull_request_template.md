@@ -12,3 +12,4 @@
 - [ ] `wren-core` still has **no** third-party dependencies (if touched)
 - [ ] I agree my contribution is licensed inbound = outbound (Apache-2.0 for
       `wren-core`, GPL-2.0-or-later for the rest) — see CONTRIBUTING.md
+- [ ] Commits are signed off (`git commit -s`, DCO)

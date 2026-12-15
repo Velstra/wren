@@ -78,4 +78,5 @@ versions, release evidence and limits are in
 
 `wren-core`: [Apache-2.0](LICENSE-APACHE).
 Daemon and other crates: [GPL-2.0-or-later](LICENSE).
-Contributions use the same licenses; no CLA is required.
+Contributions use the same licenses with a [DCO](DCO) sign-off; no CLA is
+required.
