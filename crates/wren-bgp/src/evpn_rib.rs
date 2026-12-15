@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use wren_core::Prefix;
 
 use crate::decision::{is_better, Path};
-use crate::evpn::EvpnNlri;
+use crate::evpn::{Esi, EvpnNlri};
 
 /// Build the auto-derived Route Target of an EVI (RFC 7432 §7.10.1, adapted to
 /// the common AS:VNI convention): a two-octet-AS Route Target extended
@@ -184,6 +184,11 @@ pub struct RemoteMac {
     /// this is the inner MAC DA. Asymmetric IRB bridges to the destination host's
     /// own MAC and the community is absent — hence `Option`, not a default.
     pub router_mac: Option<[u8; 6]>,
+    /// The Ethernet Segment the MAC sits behind, from the route's ESI field (RFC
+    /// 7432 §7.2). [`Esi::ZERO`] for a single-homed MAC; anything else means the
+    /// MAC is also reachable through the other PEs attached to that segment
+    /// (aliasing, §8.4).
+    pub esi: Esi,
 }
 
 /// A change to one EVI's imported forwarding state, returned by
@@ -353,6 +358,7 @@ impl EviTable {
                 }
                 match nlri {
                     EvpnNlri::MacIp {
+                        esi,
                         eth_tag,
                         mac,
                         ip,
@@ -400,6 +406,7 @@ impl EviTable {
                             ip: *ip,
                             srv6_sid: path.srv6_sid.map(|s| s.sid),
                             router_mac: router_mac(path),
+                            esi: *esi,
                         };
                         let changed = self.macs.get(&key) != Some(&entry);
                         self.macs.insert(key, entry.clone());
@@ -642,7 +649,7 @@ fn specified_gw(gw: IpAddr) -> Option<IpAddr> {
 mod tests {
     use super::*;
     use crate::attr::{AsPathSegment, Origin};
-    use crate::evpn::{Esi, Rd};
+    use crate::evpn::Rd;
     use std::net::Ipv4Addr;
 
     fn ip(o: [u8; 4]) -> IpAddr {
@@ -979,7 +986,8 @@ mod tests {
                 vni: 10100,
                 ip: None,
                 srv6_sid: None,
-                router_mac: None
+                router_mac: None,
+                esi: Esi::ZERO,
             })
         );
 
@@ -1092,7 +1100,8 @@ mod tests {
                     vni: 10100,
                     ip: None,
                     srv6_sid: None,
-                    router_mac: None
+                    router_mac: None,
+                    esi: Esi::ZERO,
                 },
             })
         );
@@ -1121,6 +1130,31 @@ mod tests {
             Some(EviChange::VtepRemoved {
                 vtep: ip([192, 0, 2, 1])
             })
+        );
+    }
+
+    /// A MAC/IP route from a multihomed PE keeps its ESI in the imported entry, so
+    /// the multihoming view can resolve it to the whole segment.
+    #[test]
+    fn imported_mac_keeps_its_esi() {
+        let rt = auto_route_target(65001, 10100);
+        let mut evi = EviTable::new(vec![rt]);
+        let esi = Esi([0x03, 2, 0, 0x5e, 0, 0, 1, 0, 0, 1]);
+        let mut nlri = mac_route(1, 0x01, 10100);
+        if let EvpnNlri::MacIp { esi: e, .. } = &mut nlri {
+            *e = esi;
+        }
+        let ev = EvpnRibEvent::Best {
+            nlri,
+            path: path(100, [10, 0, 0, 1], vec![rt]),
+        };
+        let Some(EviChange::MacLearned { entry, .. }) = evi.apply(&ev) else {
+            panic!("the MAC is imported");
+        };
+        assert_eq!(entry.esi, esi);
+        assert_eq!(
+            evi.lookup_mac(0, [0x02, 0, 0, 0, 0, 0x01]).unwrap().esi,
+            esi
         );
     }
 }
