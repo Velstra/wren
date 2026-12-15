@@ -68,6 +68,7 @@ use wren_bgp::{
 use wren_core::{Prefix, Protocol, Route};
 use wren_filter::Filter;
 
+use crate::monitor::{fanout as fanout_monitor, Feed, Subscriber};
 use crate::router::{Redistribution, RouteUpdate};
 
 /// How long to wait for an outgoing TCP connection before retrying.
@@ -1434,9 +1435,9 @@ pub fn render_evpn_vnis(
 // EVPN monitor stream (`wren monitor evpn`) — the EVPN↔fabric bridge feed
 // ---------------------------------------------------------------------------
 
-/// Capacity of each EVPN monitor subscriber channel — mirrors the router's
-/// route-export bound so a slow `monitor evpn` client cannot make the BGP task
-/// hold events without limit.
+/// How many live events may wait for one EVPN monitor subscriber — mirrors the
+/// router's route-export bound so a slow `monitor evpn` client cannot make the BGP
+/// task hold events without limit.
 pub(crate) const EVPN_SUBSCRIBER_CAP: usize = 1024;
 
 /// A change to the EVPN forwarding state, streamed to a monitor subscriber over
@@ -1525,13 +1526,15 @@ pub enum EvpnEvent {
 
 /// A request to subscribe to the EVPN monitor stream, carrying the channel the
 /// BGP task pushes [`EvpnEvent`]s down. The task replays the current MAC-VRF
-/// views as updates followed by [`EvpnEvent::EndOfDump`], then retains the sender
-/// for live changes until the subscriber disconnects.
+/// views as updates followed by [`EvpnEvent::EndOfDump`], then delivers live
+/// changes until the subscriber disconnects or falls behind (see
+/// [`crate::monitor`]).
 #[derive(Debug)]
 pub struct EvpnSubscribe {
-    /// Where to deliver the snapshot and live events. Bounded: a subscriber whose
-    /// buffer fills is dropped (it can reconnect and re-snapshot).
-    pub events: mpsc::Sender<EvpnEvent>,
+    /// Where to deliver the snapshot and live events. A subscriber that falls
+    /// [`EVPN_SUBSCRIBER_CAP`] live events behind is sent [`Feed::FellBehind`] and
+    /// dropped (it can reconnect and re-snapshot).
+    pub events: mpsc::Sender<Feed<EvpnEvent>>,
 }
 
 /// Translate one per-EVI [`EviChange`] into the monitor [`EvpnEvent`] for `vni`
@@ -1573,48 +1576,35 @@ fn ip_vrf_event_for(l3_vni: u32, change: &IpVrfChange) -> EvpnEvent {
     }
 }
 
-/// Fan an EVPN monitor event out to every open subscriber. Live events use
-/// non-blocking `try_send` so the BGP task never stalls; a subscriber that is
-/// closed OR whose bounded buffer has filled (a slow/stuck client) is dropped —
-/// it can reconnect and re-snapshot.
-fn fanout_evpn(subscribers: &mut Vec<mpsc::Sender<EvpnEvent>>, event: EvpnEvent) {
-    subscribers.retain(|s| s.try_send(event.clone()).is_ok());
-}
-
-/// Register a new EVPN monitor subscriber: replay every EVI's current remote-MAC
-/// table and flood set as [`EvpnEvent`]s — a consistent snapshot, since the
-/// single-threaded BGP task processes no route change while this runs — then a
-/// terminating [`EvpnEvent::EndOfDump`], and finally retain the sender for live
-/// events. The snapshot is delivered with backpressure so a large MAC-VRF is
-/// never truncated. A subscriber that has already disconnected is dropped.
-async fn subscribe_evpn(
+/// Register a new EVPN monitor subscriber: take every EVI's current remote-MAC
+/// table and flood set, and every IP-VRF's remote prefixes, as [`EvpnEvent`]s — a
+/// consistent snapshot, since the single-threaded BGP task processes no route
+/// change while this runs — then a terminating [`EvpnEvent::EndOfDump`], and hand
+/// it to the subscriber's own task, which delivers it before any live event. The
+/// BGP task never waits for the client.
+fn subscribe_evpn(
     evis: &[(EvpnInstanceCfg, EviTable)],
     ip_vrfs: &[(IpVrfCfg, IpVrfTable)],
-    subscribers: &mut Vec<mpsc::Sender<EvpnEvent>>,
+    subscribers: &mut Vec<Subscriber<EvpnEvent>>,
     sub: EvpnSubscribe,
 ) {
+    let mut snapshot = Vec::new();
     for (inst, table) in evis {
         for ((_eth_tag, mac), rm) in table.iter_macs() {
-            let ev = EvpnEvent::MacUpdate {
+            snapshot.push(EvpnEvent::MacUpdate {
                 vni: inst.vni,
                 mac: *mac,
                 ip: rm.ip,
                 vtep: rm.vtep,
                 srv6_sid: rm.srv6_sid,
-            };
-            if sub.events.send(ev).await.is_err() {
-                return;
-            }
+            });
         }
         for (vtep, srv6_sid) in table.iter_vteps() {
-            let ev = EvpnEvent::FloodUpdate {
+            snapshot.push(EvpnEvent::FloodUpdate {
                 vni: inst.vni,
                 vtep: *vtep,
                 srv6_sid: *srv6_sid,
-            };
-            if sub.events.send(ev).await.is_err() {
-                return;
-            }
+            });
         }
     }
     // The L3 half of the snapshot. Without it a controller that (re)connects after
@@ -1622,23 +1612,18 @@ async fn subscribe_evpn(
     // nothing further until a remote prefix happened to change.
     for (vrf, table) in ip_vrfs {
         for (prefix, rp) in table.iter_prefixes() {
-            let ev = EvpnEvent::PrefixUpdate {
+            snapshot.push(EvpnEvent::PrefixUpdate {
                 l3_vni: vrf.l3_vni,
                 prefix: *prefix,
                 vtep: rp.vtep,
                 router_mac: rp.router_mac,
                 gw: rp.gw,
                 srv6_sid: rp.srv6_sid,
-            };
-            if sub.events.send(ev).await.is_err() {
-                return;
-            }
+            });
         }
     }
-    if sub.events.send(EvpnEvent::EndOfDump).await.is_err() {
-        return;
-    }
-    subscribers.push(sub.events);
+    snapshot.push(EvpnEvent::EndOfDump);
+    subscribers.push(Subscriber::spawn(snapshot, sub.events, EVPN_SUBSCRIBER_CAP));
 }
 
 /// Render every candidate path in the Adj-RIB-In (à la `show ip bgp` with all paths):
@@ -2087,7 +2072,7 @@ pub async fn run(
     // Open EVPN monitor subscriptions (`wren monitor evpn`); each receives the
     // MAC-VRF snapshot then live changes. Closed ones are pruned on the next
     // fan-out. This is the feed the fabric controller consumes (EVPN↔fabric bridge).
-    let mut evpn_subscribers: Vec<mpsc::Sender<EvpnEvent>> = Vec::new();
+    let mut evpn_subscribers: Vec<Subscriber<EvpnEvent>> = Vec::new();
     if let Some(evpn) = &cfg.evpn {
         for inst in &evpn.instances {
             evis.push((inst.clone(), EviTable::new(inst.rt_import.clone())));
@@ -2107,7 +2092,7 @@ pub async fn run(
     let mut flowspec_rib = FlowSpecRib::new();
     // Live `monitor flowspec` clients — the datapaths that enforce what this
     // table selects.
-    let mut flowspec_subscribers: Vec<mpsc::Sender<FlowSpecEvent>> = Vec::new();
+    let mut flowspec_subscribers: Vec<Subscriber<FlowSpecEvent>> = Vec::new();
     let flowspec_originated: Vec<FlowSpecRuleCfg> = cfg
         .flowspec
         .as_ref()
@@ -2338,13 +2323,13 @@ pub async fn run(
             // A new `wren monitor evpn` client: replay the MAC-VRF snapshot, then
             // retain it for live changes (the EVPN↔fabric bridge feed).
             Some(sub) = evpn_subscribes.recv() => {
-                subscribe_evpn(&evis, &ip_vrfs, &mut evpn_subscribers, sub).await;
+                subscribe_evpn(&evis, &ip_vrfs, &mut evpn_subscribers, sub);
                 continue;
             }
             // A new `wren monitor flowspec` client: replay the installed rules,
             // then retain it for live changes (the mitigation feed).
             Some(sub) = flowspec_subscribes.recv() => {
-                subscribe_flowspec(&flowspec_rib, &mut flowspec_subscribers, sub).await;
+                subscribe_flowspec(&flowspec_rib, &mut flowspec_subscribers, sub);
                 continue;
             }
             // A live configuration reload (SIGHUP) added and/or removed neighbours. Bring
@@ -2403,7 +2388,7 @@ pub async fn run(
                     }
                     for ev in flowspec_rib.withdraw_peer(addr) {
                         log_flowspec_event(&ev);
-                        fanout_flowspec(&mut flowspec_subscribers, flowspec_event_for(&ev));
+                        fanout_monitor(&mut flowspec_subscribers, flowspec_event_for(&ev));
                     }
                     for ev in srpolicy_rib.withdraw_peer(addr) {
                         log_srpolicy_event(&ev);
@@ -2804,7 +2789,7 @@ pub async fn run(
                 // FlowSpec (RFC 8955): drop every rule this peer taught us.
                 for ev in flowspec_rib.withdraw_peer(p) {
                     log_flowspec_event(&ev);
-                    fanout_flowspec(&mut flowspec_subscribers, flowspec_event_for(&ev));
+                    fanout_monitor(&mut flowspec_subscribers, flowspec_event_for(&ev));
                 }
                 // SR Policy (RFC 9256): drop every candidate this peer taught us.
                 for ev in srpolicy_rib.withdraw_peer(p) {
@@ -3176,7 +3161,7 @@ pub async fn run(
                 for nlri in mp_unreach_flowspec(&update) {
                     if let Some(ev) = flowspec_rib.withdraw(peer, nlri) {
                         log_flowspec_event(&ev);
-                        fanout_flowspec(&mut flowspec_subscribers, flowspec_event_for(&ev));
+                        fanout_monitor(&mut flowspec_subscribers, flowspec_event_for(&ev));
                     }
                 }
                 // FlowSpec reachability (MP_REACH_NLRI, SAFI 133): install each flow
@@ -3189,7 +3174,7 @@ pub async fn run(
                         let nlri = FlowSpecNlri { afi, spec };
                         if let Some(ev) = flowspec_rib.update(peer, nlri, path.clone()) {
                             log_flowspec_event(&ev);
-                            fanout_flowspec(&mut flowspec_subscribers, flowspec_event_for(&ev));
+                            fanout_monitor(&mut flowspec_subscribers, flowspec_event_for(&ev));
                         }
                     }
                 }
@@ -4208,8 +4193,8 @@ fn log_linkstate_event(ev: &LinkStateRibEvent) {
     }
 }
 
-/// How many events a `monitor flowspec` subscriber may fall behind before it is
-/// dropped. Mirrors [`EVPN_SUBSCRIBER_CAP`]: bounded so one stalled client cannot
+/// How many live events a `monitor flowspec` subscriber may fall behind before it
+/// is dropped. Mirrors [`EVPN_SUBSCRIBER_CAP`]: bounded so one stalled client cannot
 /// grow the BGP task's memory without limit.
 pub(crate) const FLOWSPEC_SUBSCRIBER_CAP: usize = 1024;
 
@@ -4244,33 +4229,34 @@ pub enum FlowSpecEvent {
 
 /// A request to subscribe to the FlowSpec monitor feed.
 pub struct FlowSpecSubscribe {
-    /// Where to deliver the snapshot and live events. Bounded: a subscriber whose
-    /// buffer fills is dropped (it can reconnect and re-snapshot).
-    pub events: mpsc::Sender<FlowSpecEvent>,
+    /// Where to deliver the snapshot and live events. A subscriber that falls
+    /// [`FLOWSPEC_SUBSCRIBER_CAP`] live events behind is sent [`Feed::FellBehind`]
+    /// and dropped (it can reconnect and re-snapshot).
+    pub events: mpsc::Sender<Feed<FlowSpecEvent>>,
 }
 
-/// Replay the installed FlowSpec rules to a new subscriber, then a terminating
-/// [`FlowSpecEvent::EndOfDump`], and finally retain the sender for live events.
-/// Delivered with backpressure so a large table is never truncated; a subscriber
-/// that has already disconnected is dropped.
-async fn subscribe_flowspec(
+/// Register a new FlowSpec monitor subscriber: take the installed rules, then a
+/// terminating [`FlowSpecEvent::EndOfDump`], and hand them to the subscriber's own
+/// task, which delivers them before any live event. The BGP task never waits for
+/// the client.
+fn subscribe_flowspec(
     rib: &FlowSpecRib,
-    subscribers: &mut Vec<mpsc::Sender<FlowSpecEvent>>,
+    subscribers: &mut Vec<Subscriber<FlowSpecEvent>>,
     sub: FlowSpecSubscribe,
 ) {
-    for (nlri, path) in rib.iter_best() {
-        let ev = FlowSpecEvent::RuleUpdate {
+    let snapshot = rib
+        .iter_best()
+        .map(|(nlri, path)| FlowSpecEvent::RuleUpdate {
             nlri: nlri.clone(),
             actions: actions_of(path),
-        };
-        if sub.events.send(ev).await.is_err() {
-            return;
-        }
-    }
-    if sub.events.send(FlowSpecEvent::EndOfDump).await.is_err() {
-        return;
-    }
-    subscribers.push(sub.events);
+        })
+        .chain([FlowSpecEvent::EndOfDump])
+        .collect();
+    subscribers.push(Subscriber::spawn(
+        snapshot,
+        sub.events,
+        FLOWSPEC_SUBSCRIBER_CAP,
+    ));
 }
 
 /// Translate a Loc-RIB change into its monitor event.
@@ -4282,14 +4268,6 @@ fn flowspec_event_for(ev: &FlowSpecRibEvent) -> FlowSpecEvent {
         },
         FlowSpecRibEvent::Withdrawn(nlri) => FlowSpecEvent::RuleWithdraw { nlri: nlri.clone() },
     }
-}
-
-/// Fan a FlowSpec change out to every live monitor subscriber, dropping the ones
-/// that have disconnected or fallen too far behind. `try_send` (never `send`) so
-/// a stalled subscriber can never block the single-threaded BGP task — the same
-/// rule the EVPN fan-out follows.
-fn fanout_flowspec(subscribers: &mut Vec<mpsc::Sender<FlowSpecEvent>>, ev: FlowSpecEvent) {
-    subscribers.retain(|tx| tx.try_send(ev.clone()).is_ok());
 }
 
 /// Log a FlowSpec Loc-RIB change (RFC 8955). Enforcement lives in the forwarding
@@ -4343,7 +4321,7 @@ async fn handle_evpn_event(
     evis: &mut [(EvpnInstanceCfg, EviTable)],
     ip_vrfs: &mut [(IpVrfCfg, IpVrfTable)],
     evpn_nh: &mut BTreeMap<EvpnNlri, Vec<u8>>,
-    evpn_subscribers: &mut Vec<mpsc::Sender<EvpnEvent>>,
+    evpn_subscribers: &mut Vec<Subscriber<EvpnEvent>>,
     local: &Local,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
     teardown: &PendingTeardown,
@@ -4355,7 +4333,7 @@ async fn handle_evpn_event(
     for (inst, table) in evis.iter_mut() {
         if let Some(change) = table.apply(&ev) {
             info!(evi = inst.evi, vni = inst.vni, "EVPN MAC-VRF view updated");
-            fanout_evpn(evpn_subscribers, evpn_event_for(inst.vni, &change));
+            fanout_monitor(evpn_subscribers, evpn_event_for(inst.vni, &change));
         }
     }
     // The same fold for the tenant IP-VRFs: type-5 routes the MAC-VRFs skipped land
@@ -4363,7 +4341,7 @@ async fn handle_evpn_event(
     for (vrf, table) in ip_vrfs.iter_mut() {
         if let Some(change) = table.apply(&ev) {
             info!(ip_vrf = %vrf.name, l3_vni = vrf.l3_vni, "EVPN IP-VRF view updated");
-            fanout_evpn(evpn_subscribers, ip_vrf_event_for(vrf.l3_vni, &change));
+            fanout_monitor(evpn_subscribers, ip_vrf_event_for(vrf.l3_vni, &change));
         }
     }
     // Track the next hop and re-propagate to the other EVPN peers.
@@ -8618,6 +8596,184 @@ mod tests {
         // The gateway was unspecified on the wire and must not be rendered as a
         // usable next hop.
         assert!(!out.contains("gw 0.0.0.0"), "{out}");
+    }
+
+    /// A tenant IP-VRF that has imported `count` remote type-5 prefixes.
+    fn ip_vrf_with_prefixes(count: u8) -> (IpVrfCfg, IpVrfTable) {
+        let vrf = test_ip_vrf(&[], None);
+        let mut table = IpVrfTable::new(vrf.rt_import.clone());
+        let mut rib = EvpnRib::new();
+        for i in 0..count {
+            let mut path = learned_path(true, [10, 0, 0, 9]);
+            path.ext_communities = vec![
+                wren_bgp::evpn_rib::auto_route_target(65001, 50100),
+                build_router_mac([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]),
+            ];
+            let nlri = EvpnNlri::IpPrefix {
+                rd: vrf.rd,
+                esi: Esi::ZERO,
+                eth_tag: 0,
+                prefix: format!("10.30.{i}.0/24").parse().unwrap(),
+                gw: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                label: 50100,
+            };
+            let ev = rib
+                .update(ip([10, 0, 0, 9]), nlri, path)
+                .expect("a new best path");
+            table.apply(&ev).expect("the route imports");
+        }
+        (vrf, table)
+    }
+
+    /// A FlowSpec Loc-RIB holding `count` rules learned from one peer.
+    fn flowspec_rib_with_rules(count: u8) -> FlowSpecRib {
+        let mut rib = FlowSpecRib::new();
+        for i in 0..count {
+            let nlri = FlowSpecNlri::v4(FlowSpec {
+                components: vec![wren_bgp::flowspec::Component::DestPrefix(
+                    format!("10.40.{i}.0/24").parse().unwrap(),
+                )],
+            });
+            rib.update(ip([10, 0, 0, 9]), nlri, learned_path(true, [10, 0, 0, 9]))
+                .expect("a new best rule");
+        }
+        rib
+    }
+
+    /// Every item a monitor client receives until its stream ends.
+    async fn drain<E>(stream: &mut mpsc::Receiver<Feed<E>>) -> Vec<Feed<E>> {
+        let mut items = Vec::new();
+        while let Some(item) = timeout(Duration::from_secs(1), stream.recv())
+            .await
+            .expect("the stream ends")
+        {
+            items.push(item);
+        }
+        items
+    }
+
+    /// The next item a monitor client receives.
+    async fn next_item<E>(stream: &mut mpsc::Receiver<Feed<E>>) -> Feed<E> {
+        timeout(Duration::from_secs(1), stream.recv())
+            .await
+            .expect("an item arrives")
+            .expect("the stream is open")
+    }
+
+    #[tokio::test]
+    async fn an_evpn_monitor_that_never_reads_never_stalls_the_coordinator() {
+        let ip_vrfs = vec![ip_vrf_with_prefixes(3)];
+        let mut subscribers = Vec::new();
+        // A `wren monitor evpn` client that connects and never reads: its queue
+        // holds less than the snapshot.
+        let (stuck, _never_read) = mpsc::channel(1);
+        subscribe_evpn(
+            &[],
+            &ip_vrfs,
+            &mut subscribers,
+            EvpnSubscribe { events: stuck },
+        );
+        // The coordinator goes on: the next client gets the whole snapshot, then a
+        // live change.
+        let (healthy, mut stream) = mpsc::channel(1);
+        subscribe_evpn(
+            &[],
+            &ip_vrfs,
+            &mut subscribers,
+            EvpnSubscribe { events: healthy },
+        );
+        let withdraw = EvpnEvent::PrefixWithdraw {
+            l3_vni: 50100,
+            prefix: "10.30.0.0/24".parse().unwrap(),
+        };
+        fanout_monitor(&mut subscribers, withdraw);
+        for _ in 0..3 {
+            assert!(matches!(
+                next_item(&mut stream).await,
+                Feed::Event(EvpnEvent::PrefixUpdate { l3_vni: 50100, .. })
+            ));
+        }
+        assert!(matches!(
+            next_item(&mut stream).await,
+            Feed::Event(EvpnEvent::EndOfDump)
+        ));
+        assert!(matches!(
+            next_item(&mut stream).await,
+            Feed::Event(EvpnEvent::PrefixWithdraw { l3_vni: 50100, .. })
+        ));
+        assert_eq!(subscribers.len(), 2, "neither client has fallen behind yet");
+    }
+
+    #[tokio::test]
+    async fn a_flowspec_monitor_that_never_reads_never_stalls_the_coordinator() {
+        let rib = flowspec_rib_with_rules(3);
+        let mut subscribers = Vec::new();
+        let (stuck, _never_read) = mpsc::channel(1);
+        subscribe_flowspec(&rib, &mut subscribers, FlowSpecSubscribe { events: stuck });
+        let (healthy, mut stream) = mpsc::channel(1);
+        subscribe_flowspec(
+            &rib,
+            &mut subscribers,
+            FlowSpecSubscribe { events: healthy },
+        );
+        let (nlri, _) = rib.iter_best().next().unwrap();
+        let withdraw = FlowSpecEvent::RuleWithdraw { nlri: nlri.clone() };
+        fanout_monitor(&mut subscribers, withdraw.clone());
+        for (nlri, _) in rib.iter_best() {
+            assert!(matches!(
+                next_item(&mut stream).await,
+                Feed::Event(FlowSpecEvent::RuleUpdate { nlri: got, .. }) if got == *nlri
+            ));
+        }
+        assert_eq!(
+            next_item(&mut stream).await,
+            Feed::Event(FlowSpecEvent::EndOfDump)
+        );
+        assert_eq!(next_item(&mut stream).await, Feed::Event(withdraw));
+        assert_eq!(subscribers.len(), 2, "neither client has fallen behind yet");
+    }
+
+    #[tokio::test]
+    async fn a_flowspec_monitor_that_falls_behind_is_disconnected_with_the_reason() {
+        let rib = flowspec_rib_with_rules(1);
+        let mut subscribers = Vec::new();
+        let (slow, mut stream) = mpsc::channel(1);
+        subscribe_flowspec(&rib, &mut subscribers, FlowSpecSubscribe { events: slow });
+        let (nlri, _) = rib.iter_best().next().unwrap();
+        let withdraw = FlowSpecEvent::RuleWithdraw { nlri: nlri.clone() };
+        // More live changes than may wait for the client.
+        for _ in 0..=FLOWSPEC_SUBSCRIBER_CAP {
+            fanout_monitor(&mut subscribers, withdraw.clone());
+        }
+        assert!(subscribers.is_empty(), "the slow client was dropped");
+        let items = drain(&mut stream).await;
+        assert_eq!(items.last(), Some(&Feed::FellBehind));
+        assert!(matches!(
+            items[0],
+            Feed::Event(FlowSpecEvent::RuleUpdate { .. })
+        ));
+        assert_eq!(items[1], Feed::Event(FlowSpecEvent::EndOfDump));
+        assert!(items[2..items.len() - 1]
+            .iter()
+            .all(|item| *item == Feed::Event(withdraw.clone())));
+    }
+
+    #[tokio::test]
+    async fn an_evpn_monitor_that_falls_behind_is_disconnected_with_the_reason() {
+        let mut subscribers = Vec::new();
+        let (slow, mut stream) = mpsc::channel(1);
+        subscribe_evpn(&[], &[], &mut subscribers, EvpnSubscribe { events: slow });
+        for _ in 0..=EVPN_SUBSCRIBER_CAP {
+            let withdraw = EvpnEvent::PrefixWithdraw {
+                l3_vni: 50100,
+                prefix: "10.30.0.0/24".parse().unwrap(),
+            };
+            fanout_monitor(&mut subscribers, withdraw);
+        }
+        assert!(subscribers.is_empty(), "the slow client was dropped");
+        let items = drain(&mut stream).await;
+        assert!(matches!(items.last(), Some(Feed::FellBehind)));
+        assert!(matches!(items[0], Feed::Event(EvpnEvent::EndOfDump)));
     }
 }
 
