@@ -27,7 +27,7 @@
 //! Scope: single-hop asynchronous mode, **IPv4 and IPv6**, no authentication, no
 //! Echo — the configuration that drives routing-protocol failover.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -50,6 +50,11 @@ const CONTROL_PORT: u16 = 3784;
 /// The IP TTL / IPv6 hop limit single-hop BFD transmits with, so the receiver can
 /// apply the GTSM check that the neighbour is exactly one hop away (RFC 5881 §5).
 const SINGLE_HOP_TTL: u32 = 255;
+
+/// How soon the runner retries a Down notification that a subscriber's full queue
+/// refused. Short against every consumer's own failure timers (BFD exists to beat
+/// them), long enough that a subscriber which stays behind does not spin the runner.
+const DOWN_RETRY: Duration = Duration::from_millis(10);
 
 /// How a session is keyed and demultiplexed: the peer's address plus a scope. The
 /// scope is the interface index for an IPv6 **link-local** peer (two links can reuse
@@ -173,6 +178,12 @@ struct PeerSession {
     detect_deadline: Option<Instant>,
     /// The protocols to notify when this session goes down, by consumer.
     subscribers: HashMap<BfdConsumer, mpsc::Sender<IpAddr>>,
+    /// The subscribers still owed a Down: their queue was full when the session fell.
+    /// The runner retries them every [`DOWN_RETRY`] until the notification lands, so a
+    /// transition is never lost to a momentarily busy consumer. A set, so a session
+    /// that flaps while a Down is still owed owes it once — bounded by the number of
+    /// sessions times consumers, however long a subscriber stays behind.
+    pending_down: HashSet<BfdConsumer>,
     /// The Echo function state (RFC 5880 §6.4), `None` unless Echo is enabled and the
     /// peer is IPv4 with a resolvable egress interface.
     echo: Option<EchoState>,
@@ -578,6 +589,7 @@ async fn handle_command(
                     next_tx: Instant::now(), // begin the handshake immediately
                     detect_deadline: None,
                     subscribers,
+                    pending_down: HashSet::new(),
                     echo,
                 },
             );
@@ -590,6 +602,7 @@ async fn handle_command(
             let key = (peer, scope_id);
             if let Some(s) = sessions.get_mut(&key) {
                 s.subscribers.remove(&consumer);
+                s.pending_down.remove(&consumer);
                 if s.subscribers.is_empty() {
                     sessions.remove(&key);
                     info!(%peer, "BFD session torn down (no subscribers)");
@@ -669,11 +682,32 @@ async fn build_tx_socket(peer: IpAddr, scope_id: u32) -> Result<UdpSocket> {
     }
 }
 
-/// Notify every subscriber that `peer`'s session has gone down.
-fn notify_down(s: &PeerSession) {
-    for tx in s.subscribers.values() {
-        let _ = tx.try_send(s.peer);
-    }
+/// Notify every subscriber that `peer`'s session has gone down. The runner must never
+/// block on a consumer, so delivery is `try_send`; a subscriber whose queue is full is
+/// remembered in `pending_down` and retried by [`service`] until it takes the Down.
+fn notify_down(s: &mut PeerSession) {
+    s.pending_down.extend(s.subscribers.keys().copied());
+    deliver_pending_down(s);
+}
+
+/// Hand every owed Down to its subscriber. One that is still full stays owed; one that
+/// is gone (closed channel, or deregistered meanwhile) no longer needs telling.
+fn deliver_pending_down(s: &mut PeerSession) {
+    let peer = s.peer;
+    let subscribers = &s.subscribers;
+    s.pending_down.retain(|consumer| {
+        let Some(tx) = subscribers.get(consumer) else {
+            return false;
+        };
+        match tx.try_send(peer) {
+            Ok(()) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!(%peer, ?consumer, "BFD Down deferred: subscriber queue full");
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    });
 }
 
 /// Handle a received datagram: decode it, demultiplex by `(source, scope)` to the
@@ -717,10 +751,14 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
 }
 
 /// Fire any elapsed detection timeout, then send any due Control packet, for every
-/// session. A detection timeout on a session that had been up notifies subscribers.
+/// session. A detection timeout on a session that had been up notifies subscribers;
+/// a Down a subscriber could not take earlier is retried first.
 fn service(sessions: &mut HashMap<PeerKey, PeerSession>) {
     let now = Instant::now();
     for s in sessions.values_mut() {
+        if !s.pending_down.is_empty() {
+            deliver_pending_down(s);
+        }
         if let Some(d) = s.detect_deadline {
             if now >= d {
                 if let Some(t) = s.sess.on_detect_timeout() {
@@ -757,6 +795,11 @@ fn next_wakeup(sessions: &HashMap<PeerKey, PeerSession>) -> Option<Instant> {
     let mut wake: Option<Instant> = None;
     for s in sessions.values() {
         wake = Some(wake.map_or(s.next_tx, |w: Instant| w.min(s.next_tx)));
+        // An owed Down is retried soon, not at the next (possibly slow) transmit.
+        if !s.pending_down.is_empty() {
+            let r = Instant::now() + DOWN_RETRY;
+            wake = Some(wake.map_or(r, |w: Instant| w.min(r)));
+        }
         if let Some(d) = s.detect_deadline {
             wake = Some(wake.map_or(d, |w: Instant| w.min(d)));
         }
@@ -890,5 +933,141 @@ mod tests {
             7,
         ));
         assert_eq!(key_of(g), (IpAddr::V6("2001:db8::1".parse().unwrap()), 0));
+    }
+
+    /// A fresh session for `peer` with a single BGP subscriber reporting to `notify`.
+    async fn session_for(peer: IpAddr, discr: u32, notify: mpsc::Sender<IpAddr>) -> PeerSession {
+        let cfg = SessionConfig {
+            desired_min_tx_us: 300_000,
+            required_min_rx_us: 300_000,
+            detect_mult: 3,
+        };
+        let mut subscribers = HashMap::new();
+        subscribers.insert(BfdConsumer::Bgp, notify);
+        PeerSession {
+            peer,
+            sess: Session::new(discr, cfg),
+            auth: None,
+            tx: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+            next_tx: Instant::now() + Duration::from_secs(3600),
+            detect_deadline: None,
+            subscribers,
+            pending_down: HashSet::new(),
+            echo: None,
+        }
+    }
+
+    /// Bring the session keyed `key` Up: the neighbour reports Init, which takes a
+    /// Down session straight to Up (RFC 5880 §6.8.6).
+    fn bring_up(sessions: &mut HashMap<PeerKey, PeerSession>, key: PeerKey) {
+        let local = sessions[&key].sess.local_discr();
+        let pkt = ControlPacket {
+            diag: Diag::None,
+            state: State::Init,
+            poll: false,
+            final_: false,
+            cpi: false,
+            demand: false,
+            detect_mult: 3,
+            my_discr: 0x1000 + local,
+            your_discr: local,
+            desired_min_tx: 300_000,
+            required_min_rx: 300_000,
+            required_min_echo_rx: 0,
+            auth_present: false,
+        };
+        on_receive(sessions, &pkt.encode(), key);
+        assert_eq!(sessions[&key].sess.state(), State::Up);
+    }
+
+    /// Let the session keyed `key` miss its detection time, so the next service pass
+    /// takes it Up → Down.
+    fn expire(sessions: &mut HashMap<PeerKey, PeerSession>, key: PeerKey) {
+        sessions.get_mut(&key).unwrap().detect_deadline = Some(Instant::now());
+    }
+
+    #[tokio::test]
+    async fn a_full_subscriber_queue_still_receives_down() {
+        // Issue #30: the subscriber's queue is full at the moment the session fails.
+        // The Down must not be dropped — once the subscriber drains, it observes it
+        // without needing another transition.
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let filler = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
+        let (notify, mut rx) = mpsc::channel(1);
+        notify.try_send(filler).unwrap(); // the subscriber is behind: its queue is full
+        let key = (peer, 0);
+        let mut sessions = HashMap::new();
+        sessions.insert(key, session_for(peer, 1, notify).await);
+        bring_up(&mut sessions, key);
+
+        expire(&mut sessions, key);
+        service(&mut sessions);
+        assert_eq!(sessions[&key].sess.state(), State::Down);
+
+        // The subscriber catches up; the runner's next pass hands it the Down.
+        assert_eq!(rx.try_recv().ok(), Some(filler));
+        service(&mut sessions);
+        assert_eq!(rx.try_recv().ok(), Some(peer));
+    }
+
+    #[tokio::test]
+    async fn an_owed_down_is_delivered_once_and_other_sessions_keep_running() {
+        // A blocked subscriber on one session must not hold up another session's
+        // Down, and a session that flaps while its Down is still owed owes it once.
+        let stuck = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let free = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let filler = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
+        let (stuck_tx, mut stuck_rx) = mpsc::channel(1);
+        stuck_tx.try_send(filler).unwrap();
+        let (free_tx, mut free_rx) = mpsc::channel(1);
+        let mut sessions = HashMap::new();
+        sessions.insert((stuck, 0), session_for(stuck, 1, stuck_tx).await);
+        sessions.insert((free, 0), session_for(free, 2, free_tx).await);
+        bring_up(&mut sessions, (stuck, 0));
+        bring_up(&mut sessions, (free, 0));
+
+        expire(&mut sessions, (stuck, 0));
+        expire(&mut sessions, (free, 0));
+        service(&mut sessions);
+        assert_eq!(free_rx.try_recv().ok(), Some(free));
+
+        // The stuck peer comes back and fails again before its subscriber drained.
+        bring_up(&mut sessions, (stuck, 0));
+        expire(&mut sessions, (stuck, 0));
+        service(&mut sessions);
+        assert_eq!(sessions[&(stuck, 0)].sess.state(), State::Down);
+
+        assert_eq!(stuck_rx.try_recv().ok(), Some(filler));
+        service(&mut sessions);
+        assert_eq!(stuck_rx.try_recv().ok(), Some(stuck));
+        service(&mut sessions);
+        assert!(
+            stuck_rx.try_recv().is_err(),
+            "one owed Down, delivered once"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owed_down_wakes_the_runner_soon_and_is_dropped_on_deregister() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let (notify, _rx) = mpsc::channel(1);
+        notify.try_send(peer).unwrap();
+        let key = (peer, 0);
+        let mut sessions = HashMap::new();
+        sessions.insert(key, session_for(peer, 1, notify).await);
+        bring_up(&mut sessions, key);
+        expire(&mut sessions, key);
+        service(&mut sessions);
+        assert!(sessions[&key].pending_down.contains(&BfdConsumer::Bgp));
+
+        // The retry, not the (slow, pre-Up) transmit interval, sets the next wake-up.
+        let wake = next_wakeup(&sessions).unwrap();
+        assert!(wake <= Instant::now() + DOWN_RETRY);
+
+        // A consumer that deregisters is no longer owed anything.
+        let s = sessions.get_mut(&key).unwrap();
+        s.subscribers.remove(&BfdConsumer::Bgp);
+        deliver_pending_down(s);
+        assert!(s.pending_down.is_empty());
     }
 }
