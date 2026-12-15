@@ -37,6 +37,20 @@ smoke_ns() {
   fi
 }
 
+# smoke_now_ms — milliseconds on the monotonic clock (system uptime).
+#
+# For measuring a delay inside a smoke. `date +%s%3N` reads the wall clock,
+# which an NTP step can move backwards between two readings; that is how a
+# smoke once measured a BFD session going Down 115 ms *before* the blackhole
+# that caused it. 10 ms resolution. Exported, so the `bash -c` blocks run
+# through smoke_ns can call it too.
+smoke_now_ms() {
+  local up
+  read -r up _ </proc/uptime
+  echo $((10#${up/./}0))
+}
+export -f smoke_now_ms
+
 # smoke_kill_leftovers TOKEN
 #
 # The runner's guard against smokes that leak processes. The runner starts each

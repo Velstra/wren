@@ -99,14 +99,19 @@ smoke_ns --timeout 120 bash -c '
   if [[ $up -ne 1 ]]; then echo "PHASE1_FAIL" >"$WORK/result.txt"; echo "--- A ---"; tail -20 "$WORK/a.log"; echo "--- B ---"; tail -20 "$WORK/b.log"; kill $BPID 2>/dev/null || true; exit 0; fi
 
   # Phase 2 — silently blackhole the path: down B`s interface. No RIP poison reaches A.
-  t0=$(date +%s%3N)
+  # The clock starts before the blackhole, on the monotonic clock (smoke_now_ms):
+  # whatever is observed from here on happened at or after it, and the delay
+  # cannot come out negative the way a stepped wall clock once made it (#75).
+  t0=$(smoke_now_ms)
   nsenter -t $BPID -n ip link set veth1 down
 
   # A`s BFD session should leave Up within ~Detection Time.
-  bfd_down_ms=-1
-  for _ in $(seq 1 60); do  # up to ~12s
+  # Polled against a deadline on that clock, not an iteration count, which a
+  # slow `show` under load would stretch.
+  bfd_left_up=0 bfd_down_ms=-1 deadline=$(( t0 + 12000 ))
+  while (( $(smoke_now_ms) < deadline )); do
     if ! bfd_a | grep -qE "10\.0\.0\.2 +Up"; then
-      bfd_down_ms=$(( $(date +%s%3N) - t0 )); break
+      bfd_left_up=1; bfd_down_ms=$(( $(smoke_now_ms) - t0 )); break
     fi
     sleep 0.1
   done
@@ -120,7 +125,7 @@ smoke_ns --timeout 120 bash -c '
 
   echo "=== A: show bfd (after blackhole) ==="; bfd_a
   echo "=== A: show rip (after blackhole) ==="; rip_a
-  printf "bfd_down_ms=%s route_gone=%s\n" "$bfd_down_ms" "$route_gone" >"$WORK/result.txt"
+  printf "bfd_left_up=%s bfd_down_ms=%s route_gone=%s\n" "$bfd_left_up" "$bfd_down_ms" "$route_gone" >"$WORK/result.txt"
 
   kill $BPID 2>/dev/null || true
 '
@@ -133,10 +138,10 @@ if grep -q "PHASE1_FAIL" "$WORK/result.txt"; then
 fi
 
 # shellcheck disable=SC1090
-eval "$(cat "$WORK/result.txt")"  # sets bfd_down_ms, route_gone
+eval "$(cat "$WORK/result.txt")"  # sets bfd_left_up, bfd_down_ms, route_gone
 ok=1
-if [[ "${bfd_down_ms:--1}" -lt 0 ]]; then
-  echo "FAIL: A BFD session never left Up after the blackhole"; ok=0
+if [[ "${bfd_left_up:-0}" -ne 1 ]]; then
+  echo "FAIL: A BFD session never left Up within 12 s of the blackhole"; ok=0
 elif [[ "$bfd_down_ms" -gt 4000 ]]; then
   echo "FAIL: BFD took ${bfd_down_ms}ms to detect the failure (expected well under a second)"; ok=0
 else

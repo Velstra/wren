@@ -113,13 +113,20 @@ smoke_ns --timeout 90 bash -c '
   # diagnostic "Echo Function Failed", not the Control detection timeout. That the Echo
   # failure fires at all proves the loop was working (its detection only arms once a
   # looped Echo has returned).
-  t0=$(date +%s%3N)
+  # The clock starts before the link goes down, on the monotonic clock (smoke_now_ms):
+  # whatever is observed from here on happened at or after it, and the delay
+  # cannot come out negative the way a stepped wall clock once made it (#75).
+  # Only an Echo failure logged after this point counts.
+  t0=$(smoke_now_ms)
+  failures_before=$(grep -c "BFD Echo failed" "$WORK/a.log" || true)
   ip link set veth0 down
 
-  echo_failed=0
-  for _ in $(seq 1 40); do  # up to ~4s, far under the 6s Control detection
-    if grep -q "BFD Echo failed" "$WORK/a.log"; then
-      echo_failed=$(( $(date +%s%3N) - t0 )); break
+  # Polled against a deadline on that clock: up to 4 s, far under the 6 s
+  # Control detection.
+  echo_failed=-1 deadline=$(( t0 + 4000 ))
+  while (( $(smoke_now_ms) < deadline )); do
+    if (( $(grep -c "BFD Echo failed" "$WORK/a.log" || true) > failures_before )); then
+      echo_failed=$(( $(smoke_now_ms) - t0 )); break
     fi
     sleep 0.1
   done
@@ -140,7 +147,7 @@ check "phase 1 converged (BGP Established + BFD Up)"   "[[ '$res' != PHASE1_FAIL
 check "show bfd reports Echo running for the session"  "grep -Eq '10\.0\.0\.2 +Up .*yes' '$WORK/bfd1.out'"
 check "A failed the session via Echo (diag echo-failed)" "grep -q 'BFD Echo failed' '$WORK/a.log'"
 check "Echo detected it, not Control (no detect-timeout)" "[[ '$ctrl' == 0 ]]"
-check "Echo failure was fast (well under 6s Control)"  "[[ '$ms' =~ ^[0-9]+$ && '$ms' -gt 0 && '$ms' -lt 4000 ]]"
+check "Echo failure was fast (well under 6s Control)"  "[[ '$ms' =~ ^[0-9]+$ && '$ms' -lt 4000 ]]"
 
 echo "result: $res ; ctrl_expired=$ctrl"
 [[ $ok -eq 1 ]] && echo "BFD Echo smoke test: OK"
