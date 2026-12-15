@@ -5,16 +5,31 @@ Bug reports, fixes, protocol refinements and documentation are all welcome.
 
 ## Licensing of contributions
 
-Wren uses an **open-core split** (see [the License section](README.md#license)):
+Wren uses two licenses (see [the License section](README.md#license)):
 
 - `wren-core` is **Apache-2.0**;
 - the daemon and every other crate are **GPL-2.0-or-later**.
 
-Contributions are accepted **inbound = outbound**: by submitting a pull request
-you agree that your contribution is licensed under the same license as the crate
-it touches (Apache-2.0 for `wren-core`, GPL-2.0-or-later for the rest). **No CLA
-is required.** A `Signed-off-by` line (`git commit -s`, the
-[DCO](https://developercertificate.org/)) is appreciated but not mandatory.
+Contributions are accepted **inbound = outbound**: your contribution is licensed
+under the same license as the crate it touches (Apache-2.0 for `wren-core`,
+GPL-2.0-or-later for the rest), the same terms you received the code under. You
+keep the copyright in your contribution. **No CLA is required.**
+
+## Developer Certificate of Origin
+
+Contributions use the [Developer Certificate of Origin](DCO) (DCO 1.1). By
+signing off a commit you certify that you wrote it, or otherwise have the right
+to submit it under the project's license. There is nothing else to sign.
+
+Sign off every commit with `git commit -s`. Git adds a trailer with the name and
+email of the commit author:
+
+    Signed-off-by: Your Name <you@example.org>
+
+The `DCO` check on your pull request fails if a commit lacks it. To fix the last
+commit, run `git commit --amend -s --no-edit`; to fix every commit on your
+branch, run `git rebase --signoff origin/main`. Then push with
+`git push --force-with-lease`.
 
 ## Before you open a pull request
 

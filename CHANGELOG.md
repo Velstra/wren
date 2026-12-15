@@ -48,6 +48,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Contributions now use the Developer Certificate of Origin (DCO) instead of
+  an optional sign-off: sign off each commit with `git commit -s`. A `DCO`
+  check verifies sign-offs on pull requests.
 - **BGP redistribution follows only the BGP instance's own table.** A route in
   another VRF's table used to be redistributed into the instance's unicast
   advertisements as if it were its own, leaking it out of the VRF. VRF routes
