@@ -512,6 +512,39 @@ struct Local {
     /// The VRF (L3 master) device name to bind session sockets to (`SO_BINDTODEVICE`),
     /// or `None` for the default VRF. Connectors and the accept loop read it.
     vrf_device: Option<String>,
+    /// The peers with an Established session right now, whichever side opened it.
+    /// Shared (not copied) across the `Local` rebuilds of a live reload, so every
+    /// connector sees the central task's current view.
+    established: Arc<EstablishedPeers>,
+}
+
+/// The set of peers with an Established session, written by the central task and
+/// read by the connectors. A connector must not dial a peer that is already
+/// Established over the connection the peer opened (RFC 4271 §8.2.2: in
+/// Established the ConnectRetryTimer is stopped and no connection is initiated).
+/// A redial anyway is not harmless: FRR, for one, takes a new connection from an
+/// Established peer as that peer having restarted and drops the working session —
+/// so a session the peer opened was torn down at every connect-retry tick.
+#[derive(Default)]
+struct EstablishedPeers(std::sync::Mutex<HashSet<IpAddr>>);
+
+impl EstablishedPeers {
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<IpAddr>> {
+        // Nothing can panic while the lock is held, but a poisoned set is usable anyway.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn insert(&self, peer: IpAddr) {
+        self.set().insert(peer);
+    }
+
+    fn remove(&self, peer: IpAddr) {
+        self.set().remove(&peer);
+    }
+
+    fn contains(&self, peer: IpAddr) -> bool {
+        self.set().contains(&peer)
+    }
 }
 
 impl Local {
@@ -2158,6 +2191,7 @@ pub async fn run(
             .filter_map(|p| p.export.clone().map(|f| (p.addr, f)))
             .collect(),
         vrf_device: cfg.vrf_device.clone(),
+        established: Arc::default(),
     });
 
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
@@ -2498,6 +2532,7 @@ pub async fn run(
                         feed.peer_down(addr);
                     }
                     // Forget every scrap of this peer's state.
+                    local.established.remove(addr);
                     neighbors.remove(&addr);
                     est_inbound.remove(&addr);
                     current_conn.remove(&addr);
@@ -2729,6 +2764,7 @@ pub async fn run(
                 }
                 est_inbound.insert(p, inbound);
                 current_conn.insert(p, conn_id);
+                local.established.insert(p);
                 // Remember whether this peer can be helped through a restart, and
                 // with what Restart Time (RFC 4724). A stale entry from a previous
                 // drop is kept: the re-advertisement below refreshes it, and the
@@ -2869,6 +2905,7 @@ pub async fn run(
                     continue;
                 }
                 info!(peer = %p, "BGP session down");
+                local.established.remove(p);
                 if let Some(n) = neighbors.get_mut(&p) {
                     n.established = false;
                     n.negotiated_hold = None;
@@ -4852,6 +4889,15 @@ async fn connector(
         if *cancel.borrow() {
             return;
         }
+        // The peer already has an Established session — the one it opened to us. Do
+        // not dial a second connection next to it; look again after the retry delay.
+        if !may_dial(&local, peer.addr) {
+            tokio::select! {
+                _ = cancel.changed() => return,
+                _ = sleep(CONNECT_RETRY) => {}
+            }
+            continue;
+        }
         // An authenticated peer needs its key installed on the socket before the
         // handshake, so it gets a hand-built connect; an ordinary peer uses tokio's.
         // Bind every dial to the VRF (L3 master) device, if any, so the connection
@@ -4899,6 +4945,12 @@ async fn connector(
             _ = sleep(CONNECT_RETRY) => {}
         }
     }
+}
+
+/// Whether the connector may open a connection to `peer`: not while the peer has an
+/// Established session, whichever side opened it (see [`EstablishedPeers`]).
+fn may_dial(local: &Local, peer: IpAddr) -> bool {
+    !local.established.contains(peer)
 }
 
 /// Spawn an active connector for `peer` and return the [`watch::Sender`](tokio::sync::watch)
@@ -4959,6 +5011,7 @@ fn local_with_peers(
         peers,
         exports,
         vrf_device: base.vrf_device.clone(),
+        established: base.established.clone(),
     }
 }
 
@@ -8149,6 +8202,25 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_does_not_dial_a_peer_that_is_already_established() {
+        // Found against FRR (scripts/interop): FRR dialled first, its connection became
+        // the session, and our connector went on dialling every CONNECT_RETRY. FRR takes
+        // a new connection from an Established peer as that peer having restarted, so it
+        // dropped the working session every five seconds.
+        let local = test_local();
+        let p = ip([10, 0, 0, 2]);
+        assert!(may_dial(&local, p));
+        local.established.insert(p);
+        assert!(!may_dial(&local, p));
+        // A live reload rebuilds `Local`; connectors holding either one see the same set.
+        let reloaded = local_with_peers(&local, HashMap::new(), HashMap::new());
+        assert!(!may_dial(&reloaded, p));
+        assert!(may_dial(&reloaded, ip([10, 0, 0, 3])));
+        reloaded.established.remove(p);
+        assert!(may_dial(&local, p));
+    }
+
+    #[test]
     fn prepend_as_grows_or_starts_a_sequence() {
         // Grows an existing leading sequence.
         let mut p = vec![AsPathSegment::Sequence(vec![65001, 65002])];
@@ -8616,6 +8688,7 @@ mod tests {
             peers: HashMap::new(),
             exports: HashMap::new(),
             vrf_device: None,
+            established: Arc::default(),
         }
     }
 
