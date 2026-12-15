@@ -379,7 +379,8 @@ pub struct VrfDef {
     /// The kernel routing table id this VRF programs its routes into.
     pub table: u32,
     /// The VRF's Route Distinguisher (RFC 4364, e.g. `"65000:1"`) — its identity.
-    /// Optional; shown by `show vrf`.
+    /// Shown by `show vrf`; required when the VRF exports routes to VPNv4 peers,
+    /// whose NLRI carry it.
     pub rd: Option<String>,
     /// Interfaces bound to this VRF: their connected routes go into the VRF's table.
     #[serde(default)]
@@ -389,6 +390,31 @@ pub struct VrfDef {
     /// A named route filter (route-map) applied to routes leaving this VRF towards
     /// the kernel forwarding plane.
     pub export: Option<String>,
+    /// BGP/MPLS L3VPN (RFC 4364): the Route Targets that import a received VPN-IPv4
+    /// route into this VRF — any one of them on the route admits it. Each is
+    /// `asn:nn`, `a.b.c.d:nn` or `4-octet-asn:nn`, optionally prefixed `rt:`.
+    #[serde(default, rename = "rt-import")]
+    pub rt_import: Vec<String>,
+    /// The Route Targets attached to every route this VRF exports to VPNv4 peers
+    /// (same syntax as `rt-import`).
+    #[serde(default, rename = "rt-export")]
+    pub rt_export: Vec<String>,
+    /// The source protocols (`static`, `connected`, `ospf`, …) whose best routes in
+    /// this VRF's table are exported to VPNv4 peers, with the VRF's `rd`, its
+    /// `rt-export` and its label. Empty ⇒ the VRF exports nothing.
+    #[serde(default, rename = "vpn-export")]
+    pub vpn_export: Vec<String>,
+    /// The MPLS label advertised with this VRF's VPNv4 routes (one label per VRF,
+    /// 16..=1048575). Unset ⇒ allocated from 16 upwards. Control-plane only: wren
+    /// carries and reports the label but has no MPLS dataplane to act on it.
+    #[serde(rename = "vpn-label")]
+    pub vpn_label: Option<u32>,
+    /// Program VPNv4 routes imported into this VRF into its kernel table as plain
+    /// IP routes via the advertised next hop (no label is pushed). Defaults to false:
+    /// imported routes then stay in the RIB — selected, shown, monitored — but are
+    /// never installed, because forwarding them correctly needs an MPLS dataplane.
+    #[serde(default, rename = "vpn-install")]
+    pub vpn_install: bool,
 }
 
 /// RIP protocol configuration.
@@ -1175,6 +1201,12 @@ pub struct BgpNeighbor {
     /// the Link-State objects it advertises into the BGP-LS RIB. Defaults to false.
     #[serde(default, rename = "link-state")]
     pub link_state: bool,
+    /// Negotiate the VPN-IPv4 address family (AFI 1 · SAFI 128, RFC 4364) with this
+    /// neighbour: export the routes of every `[[vrf]]` with `vpn-export` to it, and
+    /// import the VPNv4 routes it advertises into the VRFs whose `rt-import` they
+    /// match. Defaults to false.
+    #[serde(default)]
+    pub vpnv4: bool,
     /// Inbound route policy: the name of a `[[filter]]` applied to every route received
     /// from this neighbour before it enters the RIB (an import route-map). Reject drops
     /// the route; accept admits it, with any set-metric (→MED), set-preference
@@ -2516,6 +2548,47 @@ distance = 254
             .find(|r| r.prefix.to_string() == "10.8.0.0/24")
             .unwrap();
         assert_eq!(in_main.table, wren_core::RT_TABLE_MAIN);
+    }
+
+    #[test]
+    fn parses_vrf_vpnv4_keys_and_neighbour_knob() {
+        let cfg = Config::from_toml(
+            r#"
+            router-id = "10.0.0.1"
+            [[vrf]]
+            name = "blue"
+            table = 100
+            rd = "65000:1"
+            rt-import = ["65000:100", "rt:192.0.2.1:7"]
+            rt-export = ["65000:100"]
+            vpn-export = ["static", "connected"]
+            vpn-label = 1000
+            vpn-install = true
+            [[vrf]]
+            name = "red"
+            table = 200
+            [bgp]
+            enabled = true
+            local-as = 65000
+            [[bgp.neighbor]]
+            address = "10.0.0.2"
+            remote-as = 65001
+            vpnv4 = true
+            "#,
+        )
+        .expect("valid config");
+        let blue = &cfg.vrfs[0];
+        assert_eq!(blue.rt_import, ["65000:100", "rt:192.0.2.1:7"]);
+        assert_eq!(blue.rt_export, ["65000:100"]);
+        assert_eq!(blue.vpn_export, ["static", "connected"]);
+        assert_eq!(blue.vpn_label, Some(1000));
+        assert!(blue.vpn_install);
+        // All optional: a VRF without them takes no part in VPNv4.
+        let red = &cfg.vrfs[1];
+        assert!(red.rt_import.is_empty() && red.vpn_export.is_empty());
+        assert_eq!(red.vpn_label, None);
+        assert!(!red.vpn_install);
+        assert!(cfg.bgp.unwrap().neighbor[0].vpnv4);
     }
 
     #[test]

@@ -61,6 +61,9 @@ pub struct Channels {
     /// To the BGP task to open a FlowSpec monitor stream (`monitor flowspec`),
     /// if BGP is running — the mitigation feed a forwarding datapath consumes.
     pub flowspec_subscribe: Option<mpsc::Sender<FlowSpecSubscribe>>,
+    /// To the BGP task to open a VPNv4 monitor stream (`monitor vpnv4`), if BGP is
+    /// running — the label bindings and VRF imports an MPLS dataplane consumes.
+    pub vpn_subscribe: Option<mpsc::Sender<crate::bgp_vpn::VpnSubscribe>>,
     /// To the BGP task (`show bgp`), if BGP is running.
     pub bgp: Option<mpsc::Sender<BgpQueryRequest>>,
     /// To the BFD task (`show bfd`), if any BFD session is configured.
@@ -178,6 +181,9 @@ async fn handle_conn(stream: UnixStream, channels: Channels) -> Result<()> {
     if is_flowspec_subscribe_command(line) {
         return stream_flowspec(reader, &channels.flowspec_subscribe).await;
     }
+    if is_vpnv4_subscribe_command(line) {
+        return stream_vpnv4(reader, &channels.vpn_subscribe).await;
+    }
     if is_subscribe_command(line) {
         return stream_routes(reader, &channels.subscribe).await;
     }
@@ -259,12 +265,12 @@ async fn handle_conn(stream: UnixStream, channels: Channels) -> Result<()> {
     let response = response.unwrap_or_else(|| {
         format!(
             "error: unknown command {line:?}\n\
-             usage: show routes [protocol] | show bgp [routes|paths|neighbors|roa|evpn|flowspec|sr-policy|link-state] | \
+             usage: show routes [protocol] | show bgp [routes|paths|neighbors|roa|evpn|flowspec|sr-policy|link-state|vpnv4 [vrf]] | \
              show evpn | bgp refresh <peer> | evpn advertise|withdraw <vni> <mac> [ip] | \
              show ospf [neighbors|interfaces|database] | show ospf3 [neighbors|interfaces] | \
              show isis [neighbors|interfaces|database] | show babel [neighbors|routes] | \
              show bfd | show rip | show ripng | show vrrp | show pim [neighbors|mroute] | show vrf | \
-             show metrics | monitor routes | monitor evpn | monitor flowspec\n"
+             show metrics | monitor routes | monitor evpn | monitor flowspec | monitor vpnv4\n"
         )
     });
 
@@ -322,6 +328,18 @@ pub fn is_subscribe_command(line: &str) -> bool {
     match tokens.next() {
         Some("monitor") | Some("subscribe") => {
             matches!(tokens.next(), Some("routes") | Some("route")) && tokens.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `line` opens a VPNv4 monitor subscription (`monitor vpnv4`): the VRF
+/// label bindings and imported VPN routes an MPLS dataplane would program.
+pub fn is_vpnv4_subscribe_command(line: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    match tokens.next() {
+        Some("monitor") | Some("subscribe") => {
+            tokens.next() == Some("vpnv4") && tokens.next().is_none()
         }
         _ => false,
     }
@@ -539,6 +557,12 @@ pub fn parse_bgp_query(line: &str) -> Option<BgpQuery> {
                     Some("flowspec") => BgpQuery::FlowSpec,
                     Some("sr-policy") | Some("srpolicy") => BgpQuery::SrPolicy,
                     Some("link-state") | Some("linkstate") | Some("ls") => BgpQuery::LinkState,
+                    // `show bgp vpnv4 [vrf]`: the VPN-IPv4 table, or the per-VRF view.
+                    Some("vpnv4") => match tokens.next() {
+                        None => BgpQuery::Vpnv4,
+                        Some("vrf") | Some("vrfs") => BgpQuery::Vpnv4Vrfs,
+                        Some(_) => return None,
+                    },
                     Some(_) => return None,
                 };
                 // A trailing extra token is a malformed command.
@@ -975,6 +999,37 @@ async fn stream_flowspec(
     }
     let stream = reader.get_mut();
     stream_monitor(stream, &mut rx, format_flowspec_event).await
+}
+
+/// Serve a VPNv4 monitor subscription (`wren monitor vpnv4`): register with the
+/// BGP task, then stream each event as a line ([`crate::bgp_vpn::format_vpn_event`]).
+async fn stream_vpnv4(
+    mut reader: BufReader<UnixStream>,
+    subscribe: &Option<mpsc::Sender<crate::bgp_vpn::VpnSubscribe>>,
+) -> Result<()> {
+    let Some(subscribe) = subscribe else {
+        reader
+            .get_mut()
+            .write_all(b"bgp is not enabled\n")
+            .await
+            .ok();
+        return Ok(());
+    };
+    let (tx, mut rx) = mpsc::channel(crate::bgp_vpn::VPN_SUBSCRIBER_CAP);
+    if subscribe
+        .send(crate::bgp_vpn::VpnSubscribe { events: tx })
+        .await
+        .is_err()
+    {
+        reader
+            .get_mut()
+            .write_all(b"error: bgp unavailable\n")
+            .await
+            .ok();
+        return Ok(());
+    }
+    let stream = reader.get_mut();
+    stream_monitor(stream, &mut rx, crate::bgp_vpn::format_vpn_event).await
 }
 
 /// Serve an EVPN monitor subscription (`wren monitor evpn`): register with the BGP
@@ -1684,6 +1739,13 @@ mod tests {
             Some(BgpQuery::LinkState)
         );
         assert_eq!(parse_bgp_query("show evpn"), Some(BgpQuery::EvpnVnis));
+        assert_eq!(parse_bgp_query("show bgp vpnv4"), Some(BgpQuery::Vpnv4));
+        assert_eq!(
+            parse_bgp_query("show bgp vpnv4 vrf"),
+            Some(BgpQuery::Vpnv4Vrfs)
+        );
+        assert!(parse_bgp_query("show bgp vpnv4 nonsense").is_none());
+        assert!(parse_bgp_query("show bgp vpnv4 vrf extra").is_none());
     }
 
     #[test]
@@ -1992,6 +2054,10 @@ mod tests {
         assert!(!is_flowspec_subscribe_command("monitor evpn"));
         assert!(!is_flowspec_subscribe_command("monitor flowspec extra"));
         assert!(!is_flowspec_subscribe_command("show bgp flowspec"));
+        assert!(is_vpnv4_subscribe_command("monitor vpnv4"));
+        assert!(is_vpnv4_subscribe_command("subscribe vpnv4"));
+        assert!(!is_vpnv4_subscribe_command("monitor vpnv4 extra"));
+        assert!(!is_vpnv4_subscribe_command("show bgp vpnv4"));
 
         assert!(is_evpn_subscribe_command("monitor evpn"));
         assert!(is_evpn_subscribe_command("subscribe evpn"));

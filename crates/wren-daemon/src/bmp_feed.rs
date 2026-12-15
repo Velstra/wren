@@ -36,6 +36,7 @@ use wren_bgp::flowspec_rib::FlowSpecNlri;
 use wren_bgp::link_state::LinkStateNlri;
 use wren_bgp::message::{AddPath, Message, Update};
 use wren_bgp::sr_policy::SrPolicyNlri;
+use wren_bgp::vpn::VpnKey;
 use wren_core::Prefix;
 
 use crate::bmp::{BmpEvent, PeerUp};
@@ -142,6 +143,8 @@ enum NlriKey {
         nlri: SrPolicyNlri,
     },
     LinkState(LinkStateNlri),
+    /// A VPN-IPv4 route, keyed by `(RD, prefix)` — a withdrawal carries no label.
+    Vpn(VpnKey),
 }
 
 /// The NLRI an UPDATE withdraws, and those it announces.
@@ -196,6 +199,12 @@ fn nlri_of(update: &Update) -> (Vec<NlriKey>, Vec<NlriKey>) {
             PathAttribute::MpUnreachLinkState { withdrawn: w } => {
                 withdrawn.extend(w.iter().cloned().map(NlriKey::LinkState))
             }
+            PathAttribute::MpReachVpn { nlri, .. } => {
+                announced.extend(nlri.iter().map(|n| NlriKey::Vpn(n.key())))
+            }
+            PathAttribute::MpUnreachVpn { withdrawn: w } => {
+                withdrawn.extend(w.iter().map(|n| NlriKey::Vpn(n.key())))
+            }
             _ => {}
         }
     }
@@ -228,7 +237,8 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
             | PathAttribute::MpUnreachEvpn { .. }
             | PathAttribute::MpUnreachFlowSpec { .. }
             | PathAttribute::MpUnreachSrPolicy { .. }
-            | PathAttribute::MpUnreachLinkState { .. } => continue,
+            | PathAttribute::MpUnreachLinkState { .. }
+            | PathAttribute::MpUnreachVpn { .. } => continue,
             PathAttribute::MpReachNlri {
                 afi,
                 safi,
@@ -280,6 +290,10 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
             PathAttribute::MpReachLinkState { next_hop, mut nlri } => {
                 nlri.retain(|n| take(NlriKey::LinkState(n.clone())));
                 (!nlri.is_empty()).then_some(PathAttribute::MpReachLinkState { next_hop, nlri })
+            }
+            PathAttribute::MpReachVpn { next_hop, mut nlri } => {
+                nlri.retain(|n| take(NlriKey::Vpn(n.key())));
+                (!nlri.is_empty()).then_some(PathAttribute::MpReachVpn { next_hop, nlri })
             }
             other => {
                 attributes.push(other);
@@ -627,5 +641,40 @@ mod tests {
             ..Update::default()
         });
         assert!(monitored.dump().is_empty());
+    }
+
+    #[test]
+    fn vpn_routes_are_mirrored_by_rd_and_prefix() {
+        use wren_bgp::vpn::VpnNlri;
+        let vpn = |rd: &str, prefix: &str, label| VpnNlri {
+            rd: wren_core::RouteDistinguisher::parse(rd).unwrap().into(),
+            prefix: prefix.parse().unwrap(),
+            label,
+        };
+        let mut monitored = peer();
+        monitored.apply(Update {
+            attributes: vec![PathAttribute::MpReachVpn {
+                next_hop: vec![0; 12],
+                nlri: vec![
+                    vpn("65001:1", "10.1.0.0/24", 16),
+                    vpn("65001:2", "10.1.0.0/24", 17),
+                ],
+            }],
+            ..Update::default()
+        });
+        // The withdrawal carries the compatibility label, not the advertised one,
+        // and still takes out exactly the (RD, prefix) it names.
+        monitored.apply(Update {
+            attributes: vec![PathAttribute::MpUnreachVpn {
+                withdrawn: vec![vpn("65001:1", "10.1.0.0/24", 0x80000)],
+            }],
+            ..Update::default()
+        });
+        let dump = monitored.dump();
+        assert_eq!(dump.len(), 1);
+        assert!(matches!(
+            &dump[0].attributes[..],
+            [PathAttribute::MpReachVpn { nlri, .. }] if nlri == &vec![vpn("65001:2", "10.1.0.0/24", 17)]
+        ));
     }
 }

@@ -60,6 +60,7 @@ use wren_bgp::rpki::{Roa, RoaTable, Validity};
 use wren_bgp::sr_policy::{SrPolicyEncoding, SrPolicyNlri, TunnelTlv, SAFI_SR_POLICY};
 use wren_bgp::sr_policy_rib::{SrPolicyEntry, SrPolicyRib, SrPolicyRibEvent};
 use wren_bgp::srv6::{behavior, build_service_sid, Srv6ServiceSid, Srv6ServiceTlv, Srv6Sid};
+use wren_bgp::vpn::{decode_vpn_next_hop, encode_vpn_next_hop, VpnNlri, SAFI_MPLS_VPN};
 use wren_bgp::{
     AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, HEADER_LEN, MARKER, MAX_MESSAGE_LEN, PORT, SAFI_EVPN,
     SAFI_FLOWSPEC, SAFI_UNICAST, VERSION,
@@ -68,6 +69,7 @@ use wren_bgp::{
 use wren_core::{Prefix, Protocol, Route};
 use wren_filter::Filter;
 
+use crate::bgp_vpn::{VpnAdvert, VpnChannels, VpnConfig, VpnOut, VpnState};
 use crate::monitor::{fanout as fanout_monitor, Feed, Subscriber};
 use crate::router::{Redistribution, RouteUpdate};
 
@@ -182,6 +184,9 @@ pub struct BgpConfig {
     /// `link-state = true`. Received objects are installed into the BGP-LS RIB
     /// regardless of whether any are originated.
     pub link_state_originate: Vec<(LinkStateNlri, BgpLsAttribute)>,
+    /// BGP/MPLS L3VPN (RFC 4364): the VRFs exporting to and importing from the
+    /// VPN-IPv4 family, carried to neighbours configured with `vpnv4 = true`.
+    pub vpn: VpnConfig,
 }
 
 /// Resolved FlowSpec (RFC 8955) configuration: the flow rules this speaker
@@ -402,6 +407,10 @@ pub struct BgpPeerCfg {
     /// peer — advertise the BGP-LS Multiprotocol capability, originate the static
     /// Link-State objects to it, and install the objects it advertises into the RIB.
     pub link_state: bool,
+    /// Negotiate the VPN-IPv4 address family (AFI 1 · SAFI 128, RFC 4364) with this
+    /// peer — export the VRFs' VPN routes to it, and import the VPN routes it
+    /// advertises into the VRFs whose import Route Targets they carry.
+    pub vpnv4: bool,
     /// Override this speaker's AS for this session only (`local-as`): a full replacement
     /// used as the OPEN My-AS, in the eBGP/iBGP classification, and as the eBGP AS_PATH
     /// prepend toward this peer. `None` uses the global `local_as`.
@@ -528,6 +537,8 @@ struct PeerProps {
     srpolicy: bool,
     /// Whether the BGP-LS family (RFC 7752, SAFI 71) is configured for this peer.
     link_state: bool,
+    /// Whether the VPN-IPv4 family (RFC 4364, SAFI 128) is configured for this peer.
+    vpnv4: bool,
     /// This local speaker's BGP Role toward this peer (RFC 9234 §4), if configured —
     /// drives the Only-To-Customer route-leak procedures on received routes.
     role: Option<BgpRole>,
@@ -631,6 +642,11 @@ enum SessionCmd {
     /// Advertise these static BGP-LS objects (RFC 7752, SAFI 71) to a BGP-LS-activated
     /// peer: each an NLRI plus its BGP-LS attribute.
     AdvertiseLinkState(Vec<(LinkStateNlri, BgpLsAttribute)>),
+    /// Advertise these VPN-IPv4 routes (RFC 4364) exported from local VRFs to a
+    /// VPNv4-activated peer, next-hop-self.
+    AdvertiseVpn(Vec<VpnAdvert>),
+    /// Withdraw these VPN-IPv4 routes (MP_UNREACH_NLRI, AFI 1 / SAFI 128).
+    WithdrawVpn(Vec<VpnNlri>),
 }
 
 /// One locally-originated EVPN route the central task asks a session to advertise:
@@ -855,6 +871,8 @@ struct PeerInfo {
     srpolicy: bool,
     /// Whether the BGP-LS family (RFC 7752, SAFI 71) is configured for this peer.
     link_state: bool,
+    /// Whether the VPN-IPv4 family (RFC 4364, SAFI 128) is configured for this peer.
+    vpnv4: bool,
     /// This local speaker's BGP Role toward this peer (RFC 9234 §4), if configured.
     role: Option<BgpRole>,
     /// Per-session AS override (`local-as`): the OPEN My-AS, the eBGP/iBGP classification
@@ -964,6 +982,11 @@ pub enum BgpQuery {
     SrPolicy,
     /// The BGP-LS Loc-RIB objects (RFC 7752, SAFI 71) — `show bgp link-state`.
     LinkState,
+    /// The VPN-IPv4 table (RFC 4364): exported routes and the best received path per
+    /// `(RD, prefix)` — `show bgp vpnv4`.
+    Vpnv4,
+    /// Each VPNv4 VRF's settings and the routes it imports — `show bgp vpnv4 vrf`.
+    Vpnv4Vrfs,
     /// Dynamically originate (or withdraw) a type-2 EVPN MAC/IP route at runtime —
     /// `evpn advertise|withdraw <vni> <mac> [ip]`. The write-side counterpart to the
     /// `monitor evpn` read feed: the fabric datapath calls this when it learns (or
@@ -1844,6 +1867,7 @@ pub async fn run(
     mut flowspec_subscribes: mpsc::Receiver<FlowSpecSubscribe>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut reconfig: mpsc::Receiver<BgpReconfig>,
+    mut vpn_io: VpnChannels,
 ) -> Result<()> {
     // The neighbour table: every configured peer, its AS and whether the session
     // is currently Established. Sorted for stable `show bgp neighbors` output.
@@ -1989,6 +2013,7 @@ pub async fn run(
                         flowspec: p.flowspec,
                         srpolicy: p.srpolicy,
                         link_state: p.link_state,
+                        vpnv4: p.vpnv4,
                         role: p.role,
                         local_as: p.local_as,
                         ebgp_multihop: p.ebgp_multihop,
@@ -2109,6 +2134,10 @@ pub async fn run(
     // exporting the local IGP topology into BGP-LS is a separate, larger step.
     let mut link_state_rib = LinkStateRib::new();
     let link_state_originate = cfg.link_state_originate.clone();
+    // BGP/MPLS L3VPN (RFC 4364): the VPN-IPv4 table, the VRFs' import views and the
+    // routes the VRFs export. Imports reach the router as RIB-only VRF routes unless
+    // a VRF installs them; the label is control-plane only (see `bgp_vpn`).
+    let mut vpn = VpnState::new(cfg.vpn.clone());
 
     let mut rib = BgpRib::with_max_paths(cfg.max_paths);
     loop {
@@ -2197,6 +2226,8 @@ pub async fn run(
                     BgpQuery::FlowSpec => render_bgp_flowspec(&flowspec_rib),
                     BgpQuery::SrPolicy => render_bgp_srpolicy(&srpolicy_rib),
                     BgpQuery::LinkState => render_bgp_linkstate(&link_state_rib),
+                    BgpQuery::Vpnv4 => vpn.render(),
+                    BgpQuery::Vpnv4Vrfs => vpn.render_vrfs(),
                     // Dynamic type-2 origination/withdrawal (`evpn advertise|withdraw`).
                     // Update the persistent origination set (so peers that connect later
                     // still get it) then push to every established EVPN-activated session.
@@ -2276,6 +2307,28 @@ pub async fn run(
                     &teardown,
                 )
                     .await;
+                continue;
+            }
+            // A VRF's best route changed in a table it exports to VPNv4 (RFC 4364):
+            // advertise or withdraw the VPN route on every VPNv4-activated session.
+            Some((table, r)) = vpn_io.redist.recv() => {
+                if let Some(out) = vpn.local(table, r) {
+                    for (addr, cmd_tx) in &sessions {
+                        if local.peers.get(addr).is_some_and(|pp| pp.vpnv4) {
+                            let cmd = match &out {
+                                VpnOut::Advertise(a) => SessionCmd::AdvertiseVpn(vec![a.clone()]),
+                                VpnOut::Withdraw(n) => SessionCmd::WithdrawVpn(vec![*n]),
+                            };
+                            fanout(cmd_tx, *addr, cmd, &teardown);
+                        }
+                    }
+                }
+                continue;
+            }
+            // A new `wren monitor vpnv4` client: replay the label bindings and the
+            // imported routes, then retain it for live changes.
+            Some(sub) = vpn_io.subscribes.recv() => {
+                vpn.subscribe(sub);
                 continue;
             }
             // An RTR cache (RFC 8210) pushed a fresh ROA set: rebuild the table as the
@@ -2396,6 +2449,9 @@ pub async fn run(
                     for ev in link_state_rib.withdraw_peer(addr) {
                         log_linkstate_event(&ev);
                     }
+                    for u in vpn.peer_down(addr) {
+                        let _ = updates.send(u).await;
+                    }
                     // Drop the peer from the shared `Local` so later per-peer lookups in
                     // the central task no longer see it.
                     let mut peers = local.peers.clone();
@@ -2455,6 +2511,7 @@ pub async fn run(
                             flowspec: peer.flowspec,
                             srpolicy: peer.srpolicy,
                             link_state: peer.link_state,
+                            vpnv4: peer.vpnv4,
                             role: peer.role,
                             local_as: peer.local_as,
                             ebgp_multihop: peer.ebgp_multihop,
@@ -2680,6 +2737,14 @@ pub async fn run(
                     let cmd = SessionCmd::AdvertiseLinkState(link_state_originate.clone());
                     fanout(&cmd_tx, p, cmd, &teardown);
                 }
+                // VPN-IPv4 (RFC 4364): to a VPNv4-activated peer, advertise every route
+                // the VRFs export. Received VPN routes are not reflected onward.
+                if local.peers.get(&p).is_some_and(|pp| pp.vpnv4) {
+                    let exported = vpn.exported();
+                    if !exported.is_empty() {
+                        fanout(&cmd_tx, p, SessionCmd::AdvertiseVpn(exported), &teardown);
+                    }
+                }
                 // Initial advertisement done: send the End-of-RIB marker so a helper
                 // on the peer's side knows our re-advertisement is complete (RFC 4724
                 // §2). Queued after Advertise/Propagate, so it arrives last.
@@ -2798,6 +2863,12 @@ pub async fn run(
                 // BGP-LS (RFC 7752): drop every Link-State object this peer taught us.
                 for ev in link_state_rib.withdraw_peer(p) {
                     log_linkstate_event(&ev);
+                }
+                // VPN-IPv4 (RFC 4364): drop every VPN route this peer taught us, from
+                // the VPN table and from every VRF that imported it (no graceful-restart
+                // retention for VPNv4).
+                for u in vpn.peer_down(p) {
+                    let _ = updates.send(u).await;
                 }
                 for pfx in addpath_affected {
                     propagate_addpath(
@@ -2921,6 +2992,18 @@ pub async fn run(
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
+                // VPN-IPv4 withdrawals (MP_UNREACH_NLRI, AFI 1 / SAFI 128): keyed by
+                // (RD, prefix); the RFC 8277 compatibility label is ignored. Taken out
+                // of every VRF that imported the route. Only from a peer this side
+                // activated VPNv4 for — the family is otherwise not ours to act on.
+                let vpn_peer = local.peers.get(&peer).is_some_and(|pp| pp.vpnv4);
+                if vpn_peer {
+                    for n in mp_unreach_vpn(&update) {
+                        for u in vpn.withdrawn(peer, n.key()) {
+                            let _ = updates.send(u).await;
+                        }
+                    }
+                }
                 // AS_PATH loop avoidance (RFC 4271 §9.1.2): drop reachability whose
                 // AS_PATH already names us. Withdrawals above are still honoured —
                 // a peer taking back a route we should never have had is a message
@@ -2960,6 +3043,9 @@ pub async fn run(
                         warn!(peer = %peer, count = prospective.len(), limit, "BGP peer exceeded max-prefix; tearing down");
                         for ev in rib.withdraw_peer(peer) {
                             apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
+                        }
+                        for u in vpn.peer_down(peer) {
+                            let _ = updates.send(u).await;
                         }
                         // Never awaited: a full queue is closed by dropping the Sender,
                         // which resets the session just the same.
@@ -3221,6 +3307,29 @@ pub async fn run(
                         };
                         if let Some(ev) = link_state_rib.update(peer, nlri, entry) {
                             log_linkstate_event(&ev);
+                        }
+                    }
+                }
+                // VPN-IPv4 reachability (MP_REACH_NLRI, AFI 1 / SAFI 128, RFC 4364):
+                // each route enters the VPN table under its (RD, prefix) and is imported
+                // into the VRFs whose import Route Targets it carries. The same RFC 8212
+                // / OTC gate as unicast applies; per-neighbour import filters do not
+                // (VRF membership is decided by Route Targets).
+                if let Some((nh_octets, nlris)) =
+                    mp_reach_vpn(&update).filter(|_| vpn_peer && !reject_reach)
+                {
+                    match decode_vpn_next_hop(nh_octets) {
+                        Some(nh @ IpAddr::V4(_)) => {
+                            let mut path = build_path(&update, nh, None, facts);
+                            path.otc = path.otc.or(otc_add);
+                            for n in nlris {
+                                for u in vpn.received(peer, *n, path.clone()) {
+                                    let _ = updates.send(u).await;
+                                }
+                            }
+                        }
+                        _ => {
+                            warn!(peer = %peer, len = nh_octets.len(), "VPNv4 route with an IPv6 next hop is not supported; ignored")
                         }
                     }
                 }
@@ -4121,6 +4230,65 @@ fn mp_unreach_srpolicy(update: &Update) -> Vec<SrPolicyNlri> {
 
 /// The SR Policy contents carried in an UPDATE's Tunnel Encapsulation attribute
 /// (type 23, RFC 9012) — the candidate's preference, binding SID and segment lists.
+/// Split VPN-IPv4 NLRI into UPDATEs that each fit the 4096-octet message limit
+/// (RFC 4271 §4). `build` makes the message around one chunk; its fixed size is
+/// measured with an empty chunk, and each NLRI costs its length octet, one label,
+/// the RD and the minimal prefix octets (RFC 4364 §4.3.4 / RFC 8277 §2).
+fn split_vpn_updates(
+    nlris: &[VpnNlri],
+    four_octet: bool,
+    build: impl Fn(Vec<VpnNlri>) -> Update,
+) -> Vec<Message> {
+    if nlris.is_empty() {
+        return Vec::new();
+    }
+    let overhead = Message::Update(build(Vec::new()))
+        .encode(four_octet, AddPath::NONE)
+        .len();
+    // The MP attribute's length field gains an octet once its value passes 255.
+    const MARGIN: usize = 8;
+    let budget = MAX_MESSAGE_LEN.saturating_sub(overhead + MARGIN);
+    let cost = |n: &VpnNlri| 1 + 3 + 8 + n.prefix.len().div_ceil(8) as usize;
+    let mut out = Vec::new();
+    let mut chunk = Vec::new();
+    let mut used = 0usize;
+    for n in nlris {
+        let c = cost(n);
+        if !chunk.is_empty() && used + c > budget {
+            out.push(Message::Update(build(std::mem::take(&mut chunk))));
+            used = 0;
+        }
+        chunk.push(*n);
+        used += c;
+    }
+    out.push(Message::Update(build(chunk)));
+    out
+}
+
+/// The VPN-IPv4 reachability in an UPDATE: the raw next hop and the routes
+/// (MP_REACH_NLRI, AFI 1 / SAFI 128).
+fn mp_reach_vpn(update: &Update) -> Option<(&[u8], &[VpnNlri])> {
+    update.attributes.iter().find_map(|a| match a {
+        PathAttribute::MpReachVpn { next_hop, nlri } => {
+            Some((next_hop.as_slice(), nlri.as_slice()))
+        }
+        _ => None,
+    })
+}
+
+/// The VPN-IPv4 routes an UPDATE withdraws (MP_UNREACH_NLRI, AFI 1 / SAFI 128).
+fn mp_unreach_vpn(update: &Update) -> Vec<VpnNlri> {
+    update
+        .attributes
+        .iter()
+        .filter_map(|a| match a {
+            PathAttribute::MpUnreachVpn { withdrawn } => Some(withdrawn.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 fn srpolicy_from_update(update: &Update) -> Option<SrPolicyEncoding> {
     update.attributes.iter().find_map(|a| match a {
         PathAttribute::TunnelEncap(tlvs) => wren_bgp::sr_policy::sr_policy_of(tlvs).cloned(),
@@ -4546,6 +4714,7 @@ fn spawn_bgp_connector(
         flowspec: peer.flowspec,
         srpolicy: peer.srpolicy,
         link_state: peer.link_state,
+        vpnv4: peer.vpnv4,
         role: peer.role,
         local_as: peer.local_as,
         update_source: peer.update_source,
@@ -4627,6 +4796,7 @@ async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<
                     flowspec: props.flowspec,
                     srpolicy: props.srpolicy,
                     link_state: props.link_state,
+                    vpnv4: props.vpnv4,
                     role: props.role,
                     local_as: props.local_as,
                     // The accepted connection is not one we dial, so `update-source` (a
@@ -5376,6 +5546,8 @@ async fn drive_session(
         mp_srpolicy: false,
         link_state_cfg: peer.link_state,
         mp_link_state: false,
+        vpnv4_cfg: peer.vpnv4,
+        mp_vpnv4: false,
         add_path_cfg: peer.add_path,
         add_path_send: false,
         add_path_recv: false,
@@ -5461,6 +5633,10 @@ async fn drive_session(
                             // SAFI 71 AND it is configured here (RFC 7752).
                             sess.mp_link_state = sess.link_state_cfg
                                 && o.supports_multiprotocol(AFI_LINK_STATE, SAFI_LINK_STATE);
+                            // Send VPN-IPv4 NLRI only if the peer negotiated AFI 1 /
+                            // SAFI 128 AND it is configured here (RFC 4364 §4.3.4).
+                            sess.mp_vpnv4 = sess.vpnv4_cfg
+                                && o.supports_multiprotocol(AFI_IPV4, SAFI_MPLS_VPN);
                             // ADD-PATH (RFC 7911 §4): the directions in effect are the
                             // intersection of what we offered (Send+Receive when
                             // configured) and what the peer advertised. We may SEND when
@@ -5627,6 +5803,17 @@ async fn drive_session(
                     sess.advertise_link_state(&objects).await?;
                 }
             }
+            // VPN-IPv4 (RFC 4364): only act once Established and the family negotiated.
+            Step::Cmd(SessionCmd::AdvertiseVpn(routes)) => {
+                if sess.established && sess.mp_vpnv4 {
+                    sess.advertise_vpn(&routes).await?;
+                }
+            }
+            Step::Cmd(SessionCmd::WithdrawVpn(nlris)) => {
+                if sess.established && sess.mp_vpnv4 {
+                    sess.withdraw_vpn(&nlris).await?;
+                }
+            }
             Step::Handled => {}
             Step::RoleMismatch => {
                 // RFC 9234 §4.2: refuse the session with an OPEN Message Error
@@ -5701,6 +5888,16 @@ async fn drive_session(
                                     afi: AFI_IPV4,
                                     withdrawn: vec![],
                                 }],
+                                ..Default::default()
+                            }))
+                            .await;
+                    }
+                    // VPN-IPv4 End-of-RIB (RFC 4364 / RFC 4724 §2): an empty
+                    // MP_UNREACH_NLRI for AFI 1 · SAFI 128.
+                    if sess.mp_vpnv4 {
+                        let _ = sess
+                            .send(&Message::Update(Update {
+                                attributes: vec![PathAttribute::MpUnreachVpn { withdrawn: vec![] }],
                                 ..Default::default()
                             }))
                             .await;
@@ -5933,6 +6130,12 @@ struct Session<'a> {
     /// Whether the peer advertised the BGP-LS Multiprotocol capability (AFI 16388 ·
     /// SAFI 71) — only then do we send it Link-State NLRI.
     mp_link_state: bool,
+    /// Whether this peer is VPNv4-activated in our config (RFC 4364) — we then
+    /// advertise the VPN-IPv4 Multiprotocol capability (AFI 1 · SAFI 128).
+    vpnv4_cfg: bool,
+    /// Whether the peer advertised the VPN-IPv4 Multiprotocol capability — only then
+    /// do we send it VPN-IPv4 NLRI.
+    mp_vpnv4: bool,
     /// Whether ADD-PATH (RFC 7911) is configured for this peer — we then advertise
     /// the ADD-PATH capability (Send+Receive, IPv4 unicast) in our OPEN.
     add_path_cfg: bool,
@@ -6051,6 +6254,14 @@ impl Session<'_> {
                         open.capabilities.push(Capability::Multiprotocol {
                             afi: AFI_LINK_STATE,
                             safi: SAFI_LINK_STATE,
+                        });
+                    }
+                    // VPN-IPv4 (RFC 4364 §4.3.4 + RFC 4760): advertise the VPN-IPv4
+                    // Multiprotocol capability when this peer is VPNv4-activated.
+                    if self.vpnv4_cfg {
+                        open.capabilities.push(Capability::Multiprotocol {
+                            afi: AFI_IPV4,
+                            safi: SAFI_MPLS_VPN,
                         });
                     }
                     // Keep the encoded OPEN for the BMP Peer Up (RFC 7854 §4.10).
@@ -6741,6 +6952,73 @@ impl Session<'_> {
                 ..Default::default()
             }))
             .await?;
+        }
+        Ok(())
+    }
+
+    /// Advertise VPN-IPv4 routes exported from local VRFs (RFC 4364 §4.3.4) to this
+    /// VPNv4-activated peer: grouped by their communities, each group in as many
+    /// MP_REACH_NLRI UPDATEs as the message size needs, with next-hop-self in the
+    /// VPN form (zero RD + our IPv4 address, §4.3.2). RFC 8212 default-deny toward a
+    /// policy-less eBGP peer applies, as for every other originated route.
+    async fn advertise_vpn(&mut self, routes: &[VpnAdvert]) -> Result<()> {
+        if self.export_deny_all() {
+            return Ok(());
+        }
+        type TagKey = (Vec<u32>, Vec<(u32, u32, u32)>, Vec<[u8; 8]>);
+        let mut groups: BTreeMap<TagKey, Vec<VpnNlri>> = BTreeMap::new();
+        for r in routes {
+            if !should_advertise(&r.communities, self.peer_type) {
+                continue;
+            }
+            groups
+                .entry((
+                    r.communities.clone(),
+                    r.large_communities.clone(),
+                    r.ext_communities.clone(),
+                ))
+                .or_default()
+                .push(r.nlri);
+        }
+        let next_hop = encode_vpn_next_hop(self.local_ip);
+        for ((communities, large_communities, ext_communities), nlri) in groups {
+            let mut base = self.base_path_attrs();
+            if !communities.is_empty() {
+                base.push(PathAttribute::Communities(communities));
+            }
+            if !large_communities.is_empty() {
+                base.push(PathAttribute::LargeCommunities(large_communities));
+            }
+            if !ext_communities.is_empty() {
+                base.push(PathAttribute::ExtendedCommunities(ext_communities));
+            }
+            let messages = split_vpn_updates(&nlri, self.four_octet, |chunk| {
+                let mut attributes = base.clone();
+                attributes.push(PathAttribute::MpReachVpn {
+                    next_hop: next_hop.clone(),
+                    nlri: chunk,
+                });
+                Update {
+                    attributes,
+                    ..Default::default()
+                }
+            });
+            for msg in messages {
+                self.send(&msg).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Withdraw VPN-IPv4 routes from this peer (MP_UNREACH_NLRI, AFI 1 / SAFI 128,
+    /// with the RFC 8277 §2.4 compatibility label), split to the message size.
+    async fn withdraw_vpn(&mut self, nlris: &[VpnNlri]) -> Result<()> {
+        let messages = split_vpn_updates(nlris, self.four_octet, |chunk| Update {
+            attributes: vec![PathAttribute::MpUnreachVpn { withdrawn: chunk }],
+            ..Default::default()
+        });
+        for msg in messages {
+            self.send(&msg).await?;
         }
         Ok(())
     }
@@ -8144,6 +8422,7 @@ mod tests {
             flowspec: false,
             srpolicy: false,
             link_state: false,
+            vpnv4: false,
             role: None,
             local_as: None,
             update_source: None,
@@ -8169,6 +8448,23 @@ mod tests {
         mpsc::Sender<SessionCmd>,
         u64,
     ) {
+        let (rd, rx, cmd_tx, conn_id, _) =
+            established_session_with(test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)), vec![]).await;
+        (rd, rx, cmd_tx, conn_id)
+    }
+
+    /// [`established_session`] for a chosen local view of the peer, with the test
+    /// peer's OPEN carrying `peer_caps`; also returns the OPEN our side sent.
+    async fn established_session_with(
+        peer: PeerInfo,
+        peer_caps: Vec<Capability>,
+    ) -> (
+        OwnedReadHalf,
+        mpsc::Receiver<PeerMsg>,
+        mpsc::Sender<SessionCmd>,
+        u64,
+        Open,
+    ) {
         use std::os::fd::AsRawFd;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         // Small socket buffers (the accepted socket inherits the listener's), so a peer
@@ -8183,16 +8479,19 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
         tokio::spawn(async move {
             let local = test_local();
-            let peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
             let _ = drive_session(ours, peer, &local, &tx, false).await;
         });
         let (mut rd, mut wr) = theirs.into_split();
-        let open = read_message(&mut rd, true, AddPath::ipv4(false))
+        let Message::Open(our_open) = read_message(&mut rd, true, AddPath::ipv4(false))
             .await
-            .unwrap();
-        assert!(matches!(open, Message::Open(_)));
+            .unwrap()
+        else {
+            panic!("expected our OPEN first");
+        };
         let id = Ipv4Addr::new(192, 0, 2, 2);
-        peer_send(&mut wr, &Message::Open(Open::new(VERSION, 65001, 3, id))).await;
+        let mut their_open = Open::new(VERSION, 65001, 3, id);
+        their_open.capabilities.extend(peer_caps);
+        peer_send(&mut wr, &Message::Open(their_open)).await;
         peer_send(&mut wr, &Message::Keepalive).await;
         let deadline = Duration::from_secs(5);
         let Some(PeerMsg::Established {
@@ -8210,7 +8509,169 @@ mod tests {
                 }
             }
         });
-        (rd, rx, cmd_tx, conn_id)
+        (rd, rx, cmd_tx, conn_id, our_open)
+    }
+
+    /// The next UPDATE the session sends (skipping KEEPALIVEs), or the first other
+    /// non-KEEPALIVE message as `Err`.
+    async fn next_update(rd: &mut OwnedReadHalf) -> std::result::Result<Update, Message> {
+        loop {
+            let msg = timeout(
+                Duration::from_secs(5),
+                read_message(rd, true, AddPath::ipv4(false)),
+            )
+            .await
+            .expect("a message arrives")
+            .unwrap();
+            match msg {
+                Message::Keepalive => continue,
+                Message::Update(u) => return Ok(u),
+                other => return Err(other),
+            }
+        }
+    }
+
+    fn vpn_advert() -> VpnAdvert {
+        VpnAdvert {
+            nlri: VpnNlri {
+                rd: wren_core::RouteDistinguisher::parse("65001:1")
+                    .unwrap()
+                    .into(),
+                prefix: "10.1.0.0/24".parse().unwrap(),
+                label: 16,
+            },
+            communities: vec![],
+            large_communities: vec![],
+            ext_communities: vec![wren_bgp::ext_community::parse_route_target("65000:100").unwrap()],
+        }
+    }
+
+    const VPNV4_CAP: Capability = Capability::Multiprotocol {
+        afi: AFI_IPV4,
+        safi: SAFI_MPLS_VPN,
+    };
+
+    #[tokio::test]
+    async fn vpnv4_is_negotiated_and_exports_carry_rd_route_target_and_label() {
+        let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        peer.vpnv4 = true;
+        let (mut rd, _rx, cmd_tx, _, our_open) =
+            established_session_with(peer, vec![VPNV4_CAP]).await;
+        // A VPNv4-activated neighbour is offered AFI 1 / SAFI 128 (RFC 4760).
+        assert!(our_open.supports_multiprotocol(AFI_IPV4, SAFI_MPLS_VPN));
+
+        let advert = vpn_advert();
+        cmd_tx
+            .send(SessionCmd::AdvertiseVpn(vec![advert.clone()]))
+            .await
+            .unwrap();
+        let update = next_update(&mut rd).await.expect("an UPDATE");
+        let reach = update
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                PathAttribute::MpReachVpn { next_hop, nlri } => {
+                    Some((next_hop.clone(), nlri.clone()))
+                }
+                _ => None,
+            })
+            .expect("an MP_REACH_NLRI for VPN-IPv4");
+        // Next-hop-self in the VPN form: a zero RD, then our IPv4 address.
+        assert_eq!(reach.0.len(), 12);
+        assert_eq!(&reach.0[..8], &[0u8; 8]);
+        assert_eq!(&reach.0[8..], &Ipv4Addr::LOCALHOST.octets());
+        // The RD and label ride in the NLRI, the export Route Target alongside.
+        assert_eq!(reach.1, vec![advert.nlri]);
+        assert!(update.attributes.iter().any(|a| matches!(
+            a,
+            PathAttribute::ExtendedCommunities(c) if c == &advert.ext_communities
+        )));
+
+        cmd_tx
+            .send(SessionCmd::WithdrawVpn(vec![advert.nlri]))
+            .await
+            .unwrap();
+        let update = next_update(&mut rd).await.expect("an UPDATE");
+        assert!(matches!(
+            &update.attributes[..],
+            [PathAttribute::MpUnreachVpn { withdrawn }] if withdrawn[0].key() == advert.nlri.key()
+        ));
+
+        // End-of-RIB goes out for VPN-IPv4 too, after the unicast families.
+        cmd_tx.send(SessionCmd::SendEndOfRib).await.unwrap();
+        let mut markers = Vec::new();
+        while markers.last() != Some(&(AFI_IPV4, SAFI_MPLS_VPN)) {
+            let update = next_update(&mut rd).await.unwrap();
+            markers.push(update.end_of_rib().expect("only End-of-RIB markers"));
+        }
+        assert_eq!(markers[0], (AFI_IPV4, SAFI_UNICAST));
+    }
+
+    #[tokio::test]
+    async fn vpn_routes_are_not_sent_unless_both_sides_negotiated_the_family() {
+        // Configured here, but the peer's OPEN does not carry AFI 1 / SAFI 128.
+        let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        peer.vpnv4 = true;
+        let (mut rd, _rx, cmd_tx, _, _) = established_session_with(peer, vec![]).await;
+        cmd_tx
+            .send(SessionCmd::AdvertiseVpn(vec![vpn_advert()]))
+            .await
+            .unwrap();
+        cmd_tx.send(SessionCmd::SendEndOfRib).await.unwrap();
+        cmd_tx.send(SessionCmd::SendRefresh).await.unwrap();
+        // Everything up to the ROUTE-REFRESH: unicast End-of-RIB markers only —
+        // neither the route nor a VPN-IPv4 marker.
+        let mut markers = Vec::new();
+        loop {
+            match next_update(&mut rd).await {
+                Ok(update) => markers.push(update.end_of_rib().expect("only End-of-RIB markers")),
+                Err(Message::RouteRefresh { .. }) => break,
+                Err(other) => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(markers.contains(&(AFI_IPV4, SAFI_UNICAST)));
+        assert!(!markers.contains(&(AFI_IPV4, SAFI_MPLS_VPN)));
+
+        // Not configured here: the capability is not even offered.
+        let (_, _, _, _, our_open) =
+            established_session_with(test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)), vec![VPNV4_CAP])
+                .await;
+        assert!(!our_open.supports_multiprotocol(AFI_IPV4, SAFI_MPLS_VPN));
+    }
+
+    #[test]
+    fn vpn_updates_split_to_the_message_size() {
+        let nlris: Vec<VpnNlri> = (0..1000u32)
+            .map(|i| VpnNlri {
+                rd: wren_core::RouteDistinguisher::parse("65001:1")
+                    .unwrap()
+                    .into(),
+                prefix: Prefix::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + (i << 8))), 24)
+                    .unwrap(),
+                label: 16,
+            })
+            .collect();
+        let msgs = split_vpn_updates(&nlris, true, |chunk| Update {
+            attributes: vec![PathAttribute::MpReachVpn {
+                next_hop: encode_vpn_next_hop(Ipv4Addr::LOCALHOST),
+                nlri: chunk,
+            }],
+            ..Default::default()
+        });
+        assert!(msgs.len() > 1);
+        let mut seen = 0;
+        for m in &msgs {
+            let wire = m.encode(true, AddPath::NONE);
+            assert!(wire.len() <= MAX_MESSAGE_LEN, "{} octets", wire.len());
+            let Message::Update(u) = Message::decode(&wire, true, AddPath::NONE).unwrap() else {
+                panic!("not an UPDATE");
+            };
+            let PathAttribute::MpReachVpn { nlri, .. } = &u.attributes[0] else {
+                panic!("not VPN");
+            };
+            seen += nlri.len();
+        }
+        assert_eq!(seen, nlris.len());
     }
 
     #[tokio::test]
