@@ -110,6 +110,15 @@ impl VpnRib {
             .collect()
     }
 
+    /// Every route `peer` currently offers a path for.
+    pub fn keys_from(&self, peer: IpAddr) -> Vec<VpnKey> {
+        self.entries
+            .iter()
+            .filter(|(_, peers)| peers.contains_key(&peer))
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
     /// The current best entry for `key`, if any.
     pub fn best(&self, key: &VpnKey) -> Option<&VpnEntry> {
         self.best.get(key)

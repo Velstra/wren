@@ -925,6 +925,17 @@ fn parse_owned_route_with(
             _ => return Err(invalid("unsupported owned route attribute")),
         }
     }
+    // The kernel binds every IPv6 blackhole route to a device of its own choosing
+    // (the loopback) and reports it back as RTA_OIF; we never program one, so it is
+    // not part of the route's identity. Without this every IPv6 blackhole static
+    // failed the owned-route read-back, and with it wren's startup.
+    if message[23] == RTN_BLACKHOLE
+        && family as i32 == libc::AF_INET6
+        && gateway.is_none()
+        && multipath.is_none()
+    {
+        interface = None;
+    }
     let has_single = gateway.is_some() || interface.is_some();
     if (message[17] != 0 && destination.is_none())
         || (multipath.is_some() && has_single)
@@ -2299,6 +2310,22 @@ mod tests {
         let route = Route::new(p("198.19.244.0/24"), Protocol::Static, vec![], 60);
         let msg = build_route_msg(RTM_NEWROUTE, 0, 1, &route.prefix, route.table, Some(&route));
         assert_eq!(parse_owned_route(&msg).unwrap(), Some(route));
+
+        // An IPv6 blackhole comes back from the kernel bound to the loopback
+        // (`blackhole 2001:db8::/64 dev lo`): still the route we installed.
+        let route = Route::new(p("2001:db8:11:5::/64"), Protocol::Static, vec![], 60);
+        let mut msg = build_route_msg(RTM_NEWROUTE, 0, 1, &route.prefix, route.table, Some(&route));
+        push_attr(&mut msg, RTA_OIF, &1u32.to_ne_bytes());
+        let lo = |_| Some("lo".to_string());
+        assert_eq!(
+            parse_owned_route_with(&msg, &mut { lo }).unwrap(),
+            Some(route)
+        );
+        // An IPv4 blackhole carries no device; one that does is not ours to read.
+        let route = Route::new(p("198.19.244.0/24"), Protocol::Static, vec![], 60);
+        let mut msg = build_route_msg(RTM_NEWROUTE, 0, 1, &route.prefix, route.table, Some(&route));
+        push_attr(&mut msg, RTA_OIF, &1u32.to_ne_bytes());
+        assert!(parse_owned_route_with(&msg, &mut { lo }).is_err());
     }
 
     #[test]

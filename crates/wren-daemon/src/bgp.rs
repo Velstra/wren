@@ -43,7 +43,9 @@ use wren_bgp::attr::{
 use wren_bgp::capability::{BgpRole, Capability, ADD_PATH_BOTH, ADD_PATH_RECEIVE, ADD_PATH_SEND};
 use wren_bgp::community::format_community;
 use wren_bgp::decision::{Path, DEFAULT_LOCAL_PREF};
-use wren_bgp::evpn::{encap_ext_community, Esi, EvpnNlri, Rd, TUNNEL_TYPE_VXLAN};
+use wren_bgp::evpn::{
+    encap_ext_community, pmsi_ingress_replication, Esi, EvpnNlri, Rd, TUNNEL_TYPE_VXLAN,
+};
 use wren_bgp::evpn_mh::MhTable;
 use wren_bgp::evpn_rib::{
     build_router_mac, EviChange, EviTable, EvpnRib, EvpnRibEvent, IpVrfChange, IpVrfTable,
@@ -61,7 +63,7 @@ use wren_bgp::rpki::{Roa, RoaTable, Validity};
 use wren_bgp::sr_policy::{SrPolicyEncoding, SrPolicyNlri, TunnelTlv, SAFI_SR_POLICY};
 use wren_bgp::sr_policy_rib::{SrPolicyEntry, SrPolicyRib, SrPolicyRibEvent};
 use wren_bgp::srv6::{behavior, build_service_sid, Srv6ServiceSid, Srv6ServiceTlv, Srv6Sid};
-use wren_bgp::vpn::{decode_vpn_next_hop, encode_vpn_next_hop, VpnNlri, SAFI_MPLS_VPN};
+use wren_bgp::vpn::{decode_vpn_next_hop, encode_vpn_next_hop, VpnKey, VpnNlri, SAFI_MPLS_VPN};
 use wren_bgp::{
     AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, HEADER_LEN, MARKER, MAX_MESSAGE_LEN, PORT, SAFI_EVPN,
     SAFI_FLOWSPEC, SAFI_UNICAST, VERSION,
@@ -512,6 +514,39 @@ struct Local {
     /// The VRF (L3 master) device name to bind session sockets to (`SO_BINDTODEVICE`),
     /// or `None` for the default VRF. Connectors and the accept loop read it.
     vrf_device: Option<String>,
+    /// The peers with an Established session right now, whichever side opened it.
+    /// Shared (not copied) across the `Local` rebuilds of a live reload, so every
+    /// connector sees the central task's current view.
+    established: Arc<EstablishedPeers>,
+}
+
+/// The set of peers with an Established session, written by the central task and
+/// read by the connectors. A connector must not dial a peer that is already
+/// Established over the connection the peer opened (RFC 4271 §8.2.2: in
+/// Established the ConnectRetryTimer is stopped and no connection is initiated).
+/// A redial anyway is not harmless: FRR, for one, takes a new connection from an
+/// Established peer as that peer having restarted and drops the working session —
+/// so a session the peer opened was torn down at every connect-retry tick.
+#[derive(Default)]
+struct EstablishedPeers(std::sync::Mutex<HashSet<IpAddr>>);
+
+impl EstablishedPeers {
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<IpAddr>> {
+        // Nothing can panic while the lock is held, but a poisoned set is usable anyway.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn insert(&self, peer: IpAddr) {
+        self.set().insert(peer);
+    }
+
+    fn remove(&self, peer: IpAddr) {
+        self.set().remove(&peer);
+    }
+
+    fn contains(&self, peer: IpAddr) -> bool {
+        self.set().contains(&peer)
+    }
 }
 
 impl Local {
@@ -671,6 +706,10 @@ struct EvpnOriginRoute {
     /// The SRv6 service SID to attach as a Prefix-SID (RFC 9252), if the instance
     /// uses SRv6; `None` for a plain-VXLAN instance.
     srv6: Option<Vec<Srv6ServiceTlv>>,
+    /// For a VXLAN IMET route, the VNI its PMSI Tunnel attribute (RFC 7432 §11.2,
+    /// RFC 8365 §5.1.3) announces, the tunnel endpoint being the route's
+    /// originating router IP. `None` for every other route.
+    pmsi_vni: Option<u32>,
 }
 
 /// Build the SRv6 L2 Service TLV for an EVPN route when the instance's owner has
@@ -755,6 +794,9 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
         let mut ext = inst.rt_export.clone();
         ext.push(encap_ext_community(TUNNEL_TYPE_VXLAN));
         // Type-3 IMET: "I participate in this EVI"; BUM floods toward our VTEP.
+        // A VXLAN VTEP says so with an Ingress Replication PMSI Tunnel attribute;
+        // the SRv6 flavour names its End.DT2M SID in the Prefix-SID instead.
+        let srv6 = evpn_srv6_tlvs(evpn, inst.vni, true);
         out.push(EvpnOriginRoute {
             nlri: EvpnNlri::Imet {
                 rd: inst.rd,
@@ -763,7 +805,8 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
             },
             ext_communities: ext.clone(),
             next_hop: nh.clone(),
-            srv6: evpn_srv6_tlvs(evpn, inst.vni, true),
+            pmsi_vni: srv6.is_none().then_some(inst.vni),
+            srv6,
         });
         // Type-2 MAC/IP for each static MAC.
         for (mac, ip) in &inst.macs {
@@ -780,6 +823,7 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
                 ext_communities: ext.clone(),
                 next_hop: nh.clone(),
                 srv6: evpn_srv6_tlvs(evpn, inst.vni, false),
+                pmsi_vni: None,
             });
         }
     }
@@ -812,6 +856,7 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
                 ext_communities: ext.clone(),
                 next_hop: nh.clone(),
                 srv6: ip_vrf_srv6_tlvs(evpn, vrf.l3_vni, prefix),
+                pmsi_vni: None,
             });
         }
     }
@@ -911,10 +956,10 @@ enum PeerMsg {
         peer_id: Ipv4Addr,
         inbound: bool,
         conn_id: u64,
-        /// The peer's Graceful Restart Restart Time (RFC 4724), if it advertised GR
-        /// with the forwarding state preserved for IPv4 unicast — `Some(secs)` makes
-        /// the central task retain this peer's routes for that long when it drops.
-        gr_restart_time: Option<u16>,
+        /// What the peer's Graceful Restart capability (RFC 4724) offers, if it
+        /// advertised one: the central task retains the listed families' routes for
+        /// the Restart Time when the session drops.
+        gr: Option<PeerGr>,
         /// Whether ADD-PATH send (RFC 7911) was negotiated for IPv4 unicast — the
         /// central task then advertises every candidate path to this peer (not just
         /// the single best) and drives it with [`SessionCmd::AdvertiseAddPath`].
@@ -946,7 +991,13 @@ enum PeerMsg {
     /// re-advertising after a graceful restart, so any of its routes we retained as
     /// stale but it did not re-advertise can now be flushed. `conn_id` guards
     /// against a stale connection.
-    EndOfRib { peer: IpAddr, conn_id: u64 },
+    EndOfRib {
+        peer: IpAddr,
+        conn_id: u64,
+        /// The family the marker closes (RFC 4724 §2).
+        afi: u16,
+        safi: u8,
+    },
     /// The peer sent an UPDATE.
     Update {
         peer: IpAddr,
@@ -2073,10 +2124,10 @@ pub async fn run(
     // The id of the current connection per peer, so a stale loser connection's Down
     // (e.g. after it was Ceased) can't evict the surviving session.
     let mut current_conn: HashMap<IpAddr, u64> = HashMap::new();
-    // Graceful Restart (RFC 4724): peers that negotiated GR with the forwarding
-    // state preserved for IPv4 unicast, mapped to their Restart Time — when such a
-    // peer drops we retain its routes for that long instead of withdrawing.
-    let mut gr_helper: HashMap<IpAddr, u16> = HashMap::new();
+    // Graceful Restart (RFC 4724): peers that advertised GR for a unicast family,
+    // mapped to what they advertised — when such a peer drops we retain the listed
+    // families' routes for its Restart Time instead of withdrawing them.
+    let mut gr_helper: HashMap<IpAddr, PeerGr> = HashMap::new();
     // The routes currently retained as stale per restarting peer, with the deadline
     // by which the peer must return (its Restart Timer).
     let mut stale: HashMap<IpAddr, StalePeer> = HashMap::new();
@@ -2158,6 +2209,7 @@ pub async fn run(
             .filter_map(|p| p.export.clone().map(|f| (p.addr, f)))
             .collect(),
         vrf_device: cfg.vrf_device.clone(),
+        established: Arc::default(),
     });
 
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
@@ -2321,8 +2373,9 @@ pub async fn run(
                     stale.iter().filter(|(_, s)| s.deadline <= now).map(|(p, _)| *p).collect();
                 for p in expired {
                     if let Some(s) = stale.remove(&p) {
-                        warn!(peer = %p, count = s.prefixes.len(), "BGP graceful restart timer expired; flushing stale routes");
+                        warn!(peer = %p, count = s.len(), "BGP graceful restart timer expired; flushing stale routes");
                         flush_stale(p, s.prefixes, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                        flush_stale_vpn(p, s.vpn, &mut vpn, &updates).await;
                     }
                 }
                 continue;
@@ -2498,6 +2551,7 @@ pub async fn run(
                         feed.peer_down(addr);
                     }
                     // Forget every scrap of this peer's state.
+                    local.established.remove(addr);
                     neighbors.remove(&addr);
                     est_inbound.remove(&addr);
                     current_conn.remove(&addr);
@@ -2641,7 +2695,7 @@ pub async fn run(
                 peer_id,
                 inbound,
                 conn_id,
-                gr_restart_time,
+                gr,
                 add_path_send: ap_send,
                 cmd_tx,
                 local_addr,
@@ -2729,13 +2783,31 @@ pub async fn run(
                 }
                 est_inbound.insert(p, inbound);
                 current_conn.insert(p, conn_id);
-                // Remember whether this peer can be helped through a restart, and
-                // with what Restart Time (RFC 4724). A stale entry from a previous
-                // drop is kept: the re-advertisement below refreshes it, and the
-                // peer's End-of-RIB (or the Restart Timer) finalises it.
-                match gr_restart_time {
-                    Some(t) if t > 0 => {
-                        gr_helper.insert(p, t);
+                local.established.insert(p);
+                // The peer is back from a restart we helped it through (RFC 4724
+                // §4.2): the stale routes of a family its new OPEN does not list with
+                // the forwarding state preserved are not in its forwarding plane any
+                // more, so they go now. The rest is kept: the re-advertisement
+                // refreshes it, and the peer's End-of-RIB (or the Restart Timer)
+                // finalises it.
+                if let Some(s) = stale.get_mut(&p) {
+                    let gone = gr_unpreserved(gr.as_ref(), &mut s.prefixes);
+                    let gone_vpn = if gr.and_then(|g| g.vpnv4) == Some(true) {
+                        BTreeSet::new()
+                    } else {
+                        std::mem::take(&mut s.vpn)
+                    };
+                    if !gone.is_empty() || !gone_vpn.is_empty() {
+                        info!(peer = %p, count = gone.len() + gone_vpn.len(), "BGP graceful restart: forwarding state not preserved; flushing stale routes");
+                        flush_stale(p, gone, &mut rib, vrf_table, &updates, &sessions, &teardown)
+                            .await;
+                        flush_stale_vpn(p, gone_vpn, &mut vpn, &updates).await;
+                    }
+                }
+                // Remember whether this peer can be helped through its next restart.
+                match gr {
+                    Some(g) if g.restart_time > 0 && g.lists_any() => {
+                        gr_helper.insert(p, g);
                     }
                     _ => {
                         gr_helper.remove(&p);
@@ -2869,6 +2941,7 @@ pub async fn run(
                     continue;
                 }
                 info!(peer = %p, "BGP session down");
+                local.established.remove(p);
                 if let Some(n) = neighbors.get_mut(&p) {
                     n.established = false;
                     n.negotiated_hold = None;
@@ -2881,44 +2954,47 @@ pub async fn run(
                 sessions.remove(&p);
                 est_inbound.remove(&p);
                 current_conn.remove(&p);
-                // Graceful Restart helper (RFC 4724 §4.1): if the peer advertised GR
-                // with the forwarding state preserved, do NOT withdraw its routes —
-                // keep them in service (and in the kernel FIB) as stale and start its
-                // Restart Timer. Otherwise fall back to an ordinary withdrawal.
-                let retained = match gr_helper.get(&p).copied() {
-                    Some(time) => {
-                        let prefixes: HashSet<Prefix> = rib.prefixes_from(p).into_iter().collect();
-                        if prefixes.is_empty() {
-                            false
-                        } else {
-                            let secs = time.max(1) as u64;
-                            info!(peer = %p, count = prefixes.len(), seconds = secs, "BGP graceful restart: retaining peer routes (helper)");
-                            stale.insert(
-                                p,
-                                StalePeer {
-                                    prefixes,
-                                    deadline: Instant::now() + Duration::from_secs(secs),
-                                },
-                            );
-                            true
-                        }
-                    }
-                    None => false,
-                };
+                // Graceful Restart helper (RFC 4724 §4.2): the routes of every family
+                // the peer listed in its GR capability are NOT withdrawn — they stay
+                // in service (and in the kernel FIB) as stale and its Restart Timer
+                // starts. The F flag is judged on the OPEN after the restart, not
+                // here. Routes of any other family are withdrawn as usual.
+                let (keep, drop) = gr_retention(gr_helper.get(&p), rib.prefixes_from(p));
+                let keep_vpn: BTreeSet<VpnKey> =
+                    if gr_helper.get(&p).is_some_and(|g| g.vpnv4.is_some()) {
+                        vpn.keys_from(p).into_iter().collect()
+                    } else {
+                        BTreeSet::new()
+                    };
+                // What is retained per family decides how the rest goes below: the
+                // unicast prefixes not kept one by one (or all at once), the VPN
+                // routes all together unless kept.
+                let retained_unicast = !keep.is_empty();
+                let retained_vpn = !keep_vpn.is_empty();
+                if retained_unicast || retained_vpn {
+                    let secs = gr_helper.get(&p).map_or(1, |g| g.restart_time.max(1)) as u64;
+                    let s = StalePeer {
+                        prefixes: keep,
+                        vpn: keep_vpn,
+                        deadline: Instant::now() + Duration::from_secs(secs),
+                    };
+                    info!(peer = %p, count = s.len(), seconds = secs, "BGP graceful restart: retaining peer routes (helper)");
+                    stale.insert(p, s);
+                }
                 // ADD-PATH (RFC 7911): stop tracking what we advertised to this peer
-                // (if it was an add-path-send peer), and remember its prefixes so we
-                // can withdraw its paths from the OTHER add-path-send peers below.
+                // (if it was an add-path-send peer), and remember its withdrawn
+                // prefixes so we can withdraw its paths from the OTHER add-path-send
+                // peers below.
                 addpath_send.remove(&p);
                 addpath.drop_peer(p);
-                let addpath_affected: Vec<Prefix> = if retained || addpath_send.is_empty() {
+                let addpath_affected: Vec<Prefix> = if addpath_send.is_empty() {
                     Vec::new()
                 } else {
-                    rib.prefixes_from(p)
-                        .into_iter()
-                        .filter(|x| x.is_ipv4())
-                        .collect()
+                    drop.iter().copied().filter(|x| x.is_ipv4()).collect()
                 };
-                if !retained {
+                if retained_unicast {
+                    flush_stale(p, drop, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                } else {
                     for ev in rib.withdraw_peer(p) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
@@ -2955,11 +3031,13 @@ pub async fn run(
                 for ev in link_state_rib.withdraw_peer(p) {
                     log_linkstate_event(&ev);
                 }
-                // VPN-IPv4 (RFC 4364): drop every VPN route this peer taught us, from
-                // the VPN table and from every VRF that imported it (no graceful-restart
-                // retention for VPNv4).
-                for u in vpn.peer_down(p) {
-                    let _ = updates.send(u).await;
+                // VPN-IPv4 (RFC 4364): unless retained above as a graceful-restart
+                // helper, drop every VPN route this peer taught us, from the VPN table
+                // and from every VRF that imported it.
+                if !retained_vpn {
+                    for u in vpn.peer_down(p) {
+                        let _ = updates.send(u).await;
+                    }
                 }
                 for pfx in addpath_affected {
                     propagate_addpath(
@@ -3003,26 +3081,32 @@ pub async fn run(
                     }
                 }
             }
-            PeerMsg::EndOfRib { peer: p, conn_id } => {
-                // The peer finished re-advertising after a graceful restart (RFC 4724
-                // §4.2). A restarting peer sends all its routes before any End-of-RIB
-                // marker, so by now every route it still has has refreshed its stale
-                // entry; whatever remains in the stale set is genuinely gone and is
-                // flushed. (Finalised on the first marker — covers both families,
-                // which arrive after all re-advertisements on the same ordered stream.)
+            PeerMsg::EndOfRib {
+                peer: p,
+                conn_id,
+                afi,
+                safi,
+            } => {
+                // The peer finished re-advertising one family after a graceful
+                // restart (RFC 4724 §4.2): every route of that family it still has
+                // has refreshed its stale entry by now, so whatever remains stale in
+                // the family is genuinely gone and is flushed. The restart is complete
+                // once every retained family is finalised.
                 if current_conn.get(&p) != Some(&conn_id) {
                     continue;
                 }
-                if let Some(s) = stale.remove(&p) {
-                    if s.prefixes.is_empty() {
-                        info!(peer = %p, "BGP graceful restart complete; all routes refreshed");
-                    } else {
-                        info!(peer = %p, count = s.prefixes.len(), "BGP graceful restart complete; flushing un-refreshed routes");
+                if let Some(s) = stale.get_mut(&p) {
+                    let (gone, gone_vpn) = s.take_family(afi, safi);
+                    if !gone.is_empty() || !gone_vpn.is_empty() {
+                        info!(peer = %p, afi, safi, count = gone.len() + gone_vpn.len(), "BGP graceful restart: End-of-RIB; flushing un-refreshed routes");
                     }
-                    flush_stale(
-                        p, s.prefixes, &mut rib, vrf_table, &updates, &sessions, &teardown,
-                    )
-                    .await;
+                    flush_stale(p, gone, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                    flush_stale_vpn(p, gone_vpn, &mut vpn, &updates).await;
+                    // Nothing of any family left to wait for.
+                    if s.is_empty() {
+                        stale.remove(&p);
+                        info!(peer = %p, "BGP graceful restart complete");
+                    }
                 }
             }
             PeerMsg::Update {
@@ -3416,6 +3500,11 @@ pub async fn run(
                             let mut path = build_path(&update, nh, None, facts);
                             path.otc = path.otc.or(otc_add);
                             for n in nlris {
+                                // A re-advertised VPN route is no longer stale (RFC
+                                // 4724 §4.2).
+                                if let Some(s) = stale.get_mut(&peer) {
+                                    s.vpn.remove(&n.key());
+                                }
                                 for u in vpn.received(peer, *n, path.clone()) {
                                     let _ = updates.send(u).await;
                                 }
@@ -3892,15 +3981,120 @@ async fn emit(ev: RibEvent, vrf_table: u32, updates: &mpsc::Sender<RouteUpdate>)
     let _ = updates.send(upd).await;
 }
 
+/// What a peer's Graceful Restart capability (RFC 4724 §3) says about the families
+/// wren carries, as far as a helper is concerned: the Restart Time, and per family
+/// whether it is listed and with which Forwarding State (F) flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PeerGr {
+    restart_time: u16,
+    /// IPv4 unicast: `None` when not listed, else `Some(F flag)`.
+    ipv4: Option<bool>,
+    /// IPv6 unicast: `None` when not listed, else `Some(F flag)`.
+    ipv6: Option<bool>,
+    /// VPN-IPv4 (AFI 1 / SAFI 128): `None` when not listed, else `Some(F flag)`.
+    vpnv4: Option<bool>,
+}
+
+impl PeerGr {
+    /// The GR facts of a peer's OPEN, or `None` if it advertised no GR capability.
+    fn from_open(o: &Open) -> Option<PeerGr> {
+        Some(PeerGr {
+            restart_time: o.gr_restart_time()?,
+            ipv4: o.gr_family(AFI_IPV4, SAFI_UNICAST),
+            ipv6: o.gr_family(AFI_IPV6, SAFI_UNICAST),
+            vpnv4: o.gr_family(AFI_IPV4, SAFI_MPLS_VPN),
+        })
+    }
+
+    fn family(&self, prefix: &Prefix) -> Option<bool> {
+        if prefix.is_ipv4() {
+            self.ipv4
+        } else {
+            self.ipv6
+        }
+    }
+
+    /// Whether any family wren carries is listed, i.e. there is something to help
+    /// with.
+    fn lists_any(&self) -> bool {
+        self.ipv4.is_some() || self.ipv6.is_some() || self.vpnv4.is_some()
+    }
+}
+
+/// Split a dropped peer's prefixes into those a helper retains as stale — every
+/// family listed in the peer's GR capability, whatever its F flag (RFC 4724 §4.2)
+/// — and those withdrawn at once.
+fn gr_retention(gr: Option<&PeerGr>, prefixes: Vec<Prefix>) -> (HashSet<Prefix>, Vec<Prefix>) {
+    let (keep, drop): (Vec<Prefix>, Vec<Prefix>) = prefixes
+        .into_iter()
+        .partition(|x| gr.is_some_and(|g| g.family(x).is_some()));
+    (keep.into_iter().collect(), drop)
+}
+
+/// On the OPEN after a restart, take out of `stale` and return the prefixes whose
+/// family the peer no longer lists with the forwarding state preserved (RFC 4724
+/// §4.2: no GR capability, the family absent, or its F flag clear) — they must be
+/// deleted immediately rather than wait for End-of-RIB.
+fn gr_unpreserved(gr: Option<&PeerGr>, stale: &mut HashSet<Prefix>) -> Vec<Prefix> {
+    let gone: Vec<Prefix> = stale
+        .iter()
+        .filter(|x| gr.and_then(|g| g.family(x)) != Some(true))
+        .copied()
+        .collect();
+    for x in &gone {
+        stale.remove(x);
+    }
+    gone
+}
+
 /// A graceful-restart helper's retained state for one peer (RFC 4724 §4.1): the
 /// routes we kept in service (and in the kernel FIB) while the peer is away, and
 /// the deadline by which it must return before we flush them.
 struct StalePeer {
-    /// The peer's prefixes still awaiting re-advertisement — refreshed (removed)
-    /// as the peer re-sends them, and the remainder flushed at End-of-RIB.
+    /// The peer's unicast prefixes still awaiting re-advertisement — refreshed
+    /// (removed) as the peer re-sends them, and the remainder of a family flushed
+    /// at that family's End-of-RIB.
     prefixes: HashSet<Prefix>,
+    /// The peer's VPN-IPv4 routes still awaiting re-advertisement, likewise.
+    vpn: BTreeSet<VpnKey>,
     /// When the Restart Timer expires and any still-stale routes are flushed.
     deadline: Instant,
+}
+
+impl StalePeer {
+    fn len(&self) -> usize {
+        self.prefixes.len() + self.vpn.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() && self.vpn.is_empty()
+    }
+
+    /// Take out the still-stale routes of the family an End-of-RIB marker closes:
+    /// IPv4 or IPv6 unicast prefixes, or VPN-IPv4 routes. Any other family holds
+    /// nothing here.
+    fn take_family(&mut self, afi: u16, safi: u8) -> (Vec<Prefix>, Vec<VpnKey>) {
+        match (afi, safi) {
+            (AFI_IPV4 | AFI_IPV6, SAFI_UNICAST) => {
+                let v4 = afi == AFI_IPV4;
+                let gone: Vec<Prefix> = self
+                    .prefixes
+                    .iter()
+                    .filter(|x| x.is_ipv4() == v4)
+                    .copied()
+                    .collect();
+                for x in &gone {
+                    self.prefixes.remove(x);
+                }
+                (gone, Vec::new())
+            }
+            (AFI_IPV4, SAFI_MPLS_VPN) => (
+                Vec::new(),
+                std::mem::take(&mut self.vpn).into_iter().collect(),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
 }
 
 /// Flush a peer's still-stale routes from the RIB (a graceful restart did not
@@ -3918,6 +4112,21 @@ async fn flush_stale(
     for prefix in prefixes {
         if let Some(ev) = rib.withdraw(peer, prefix) {
             apply_event(ev, vrf_table, updates, sessions, teardown).await;
+        }
+    }
+}
+
+/// Flush a peer's still-stale VPN-IPv4 routes: withdraw each from the VPN table
+/// and from every VRF that imported it.
+async fn flush_stale_vpn(
+    peer: IpAddr,
+    keys: impl IntoIterator<Item = VpnKey>,
+    vpn: &mut VpnState,
+    updates: &mpsc::Sender<RouteUpdate>,
+) {
+    for key in keys {
+        for u in vpn.withdrawn(peer, key) {
+            let _ = updates.send(u).await;
         }
     }
 }
@@ -4656,6 +4865,7 @@ fn runtime_evpn_mac(
         ext_communities: ext,
         next_hop: nh.clone(),
         srv6: evpn_srv6_tlvs(evpn, vni, false),
+        pmsi_vni: None,
     };
     // Replace an existing origination with the same NLRI or append a fresh one.
     match evpn_originated.iter_mut().find(|r| r.nlri == nlri) {
@@ -4852,6 +5062,15 @@ async fn connector(
         if *cancel.borrow() {
             return;
         }
+        // The peer already has an Established session — the one it opened to us. Do
+        // not dial a second connection next to it; look again after the retry delay.
+        if !may_dial(&local, peer.addr) {
+            tokio::select! {
+                _ = cancel.changed() => return,
+                _ = sleep(CONNECT_RETRY) => {}
+            }
+            continue;
+        }
         // An authenticated peer needs its key installed on the socket before the
         // handshake, so it gets a hand-built connect; an ordinary peer uses tokio's.
         // Bind every dial to the VRF (L3 master) device, if any, so the connection
@@ -4899,6 +5118,12 @@ async fn connector(
             _ = sleep(CONNECT_RETRY) => {}
         }
     }
+}
+
+/// Whether the connector may open a connection to `peer`: not while the peer has an
+/// Established session, whichever side opened it (see [`EstablishedPeers`]).
+fn may_dial(local: &Local, peer: IpAddr) -> bool {
+    !local.established.contains(peer)
 }
 
 /// Spawn an active connector for `peer` and return the [`watch::Sender`](tokio::sync::watch)
@@ -4959,6 +5184,7 @@ fn local_with_peers(
         peers,
         exports,
         vrf_device: base.vrf_device.clone(),
+        established: base.established.clone(),
     }
 }
 
@@ -5750,6 +5976,7 @@ async fn drive_session(
         // A placeholder until the peer's OPEN supplies its real BGP Identifier.
         peer_id: Ipv4Addr::UNSPECIFIED,
         four_octet: false,
+        mp_ipv4: false,
         mp_ipv6: false,
         evpn_cfg: peer.evpn,
         mp_evpn: false,
@@ -5826,7 +6053,9 @@ async fn drive_session(
                             // 4-octet AS_PATH only when both speakers advertised the
                             // capability (RFC 6793 §4); we always do.
                             sess.four_octet = o.supports_four_octet_as();
-                            // Send IPv6 NLRI only if the peer can receive it (RFC 4760).
+                            // Send IPv4 / IPv6 NLRI only if the peer can receive them
+                            // (RFC 4760 §8).
+                            sess.mp_ipv4 = o.supports_ipv4_unicast();
                             sess.mp_ipv6 = o.supports_multiprotocol(AFI_IPV6, SAFI_UNICAST);
                             // Send EVPN NLRI only if the peer negotiated the family AND
                             // it is configured here (RFC 7432 §4).
@@ -5867,12 +6096,10 @@ async fn drive_session(
                                 && o.supports_extended_next_hop(AFI_IPV4, SAFI_UNICAST, AFI_IPV6);
                             // Send a ROUTE-REFRESH only if the peer can honour it (RFC 2918).
                             sess.peer_route_refresh = o.supports_route_refresh();
-                            // Graceful Restart (RFC 4724): help this peer through a
-                            // restart only if it preserves IPv4-unicast forwarding;
-                            // remember the Restart Time to bound the retention.
-                            sess.peer_gr = o
-                                .gr_forwarding_preserved(AFI_IPV4, SAFI_UNICAST)
-                                .then(|| o.gr_restart_time().unwrap_or(0));
+                            // Graceful Restart (RFC 4724): the families the peer can be
+                            // helped through a restart with, their F flags, and the
+                            // Restart Time that bounds the retention.
+                            sess.peer_gr = PeerGr::from_open(o);
                             sess.neg_hold = sess.local_hold.min(o.hold_time);
                             sess.keepalive_int = (sess.neg_hold / 3).max(1);
                             apply_user_timeout(sess.wr.as_ref(), sess.neg_hold);
@@ -5882,14 +6109,17 @@ async fn drive_session(
                     Message::Keepalive => Step::Event(Event::KeepAliveReceived),
                     Message::Update(u) => {
                         if fsm.is_established() {
-                            if u.end_of_rib().is_some() {
+                            if let Some((afi, safi)) = u.end_of_rib() {
                                 // An End-of-RIB marker (RFC 4724 §2): the peer has
-                                // finished re-advertising. Signal the central task so
-                                // it can finalise a graceful restart, rather than
-                                // feeding an empty UPDATE into the RIB.
+                                // finished re-advertising one family. Signal the
+                                // central task so it can finalise that family of a
+                                // graceful restart, rather than feeding an empty
+                                // UPDATE into the RIB.
                                 let _ = sess.tx.send(PeerMsg::EndOfRib {
                                     peer: sess.peer.addr,
                                     conn_id: sess.conn_id,
+                                    afi,
+                                    safi,
                                 }).await;
                             } else {
                                 let _ = sess.tx.send(PeerMsg::Update {
@@ -6041,16 +6271,18 @@ async fn drive_session(
                 break;
             }
             // The central task asks us to send a ROUTE-REFRESH to the peer (the
-            // operator ran `bgp refresh <peer>`). Send it for IPv4 unicast, and for
-            // IPv6 unicast too when that family is negotiated (RFC 2918 §3).
+            // operator ran `bgp refresh <peer>`). Send it for each unicast family
+            // that is negotiated (RFC 2918 §3).
             Step::Cmd(SessionCmd::SendRefresh) => {
                 if sess.established && sess.peer_route_refresh {
-                    let _ = sess
-                        .send(&Message::RouteRefresh {
-                            afi: AFI_IPV4,
-                            safi: SAFI_UNICAST,
-                        })
-                        .await;
+                    if sess.mp_ipv4 {
+                        let _ = sess
+                            .send(&Message::RouteRefresh {
+                                afi: AFI_IPV4,
+                                safi: SAFI_UNICAST,
+                            })
+                            .await;
+                    }
                     if sess.mp_ipv6 {
                         let _ = sess
                             .send(&Message::RouteRefresh {
@@ -6062,16 +6294,18 @@ async fn drive_session(
                 }
             }
             // Send the End-of-RIB marker(s) (RFC 4724 §2) now the initial
-            // advertisement to this peer is complete: IPv4 unicast always, and IPv6
-            // unicast too when that family is negotiated.
+            // advertisement to this peer is complete, for each unicast family that
+            // is negotiated.
             Step::Cmd(SessionCmd::SendEndOfRib) => {
                 if sess.established {
-                    let _ = sess
-                        .send(&Message::Update(Update::end_of_rib_marker(
-                            AFI_IPV4,
-                            SAFI_UNICAST,
-                        )))
-                        .await;
+                    if sess.mp_ipv4 {
+                        let _ = sess
+                            .send(&Message::Update(Update::end_of_rib_marker(
+                                AFI_IPV4,
+                                SAFI_UNICAST,
+                            )))
+                            .await;
+                    }
                     if sess.mp_ipv6 {
                         let _ = sess
                             .send(&Message::Update(Update::end_of_rib_marker(
@@ -6314,6 +6548,10 @@ struct Session<'a> {
     /// Whether the peer advertised the 4-octet AS capability (RFC 6793) — sets the
     /// AS_PATH wire width for UPDATEs we send and receive.
     four_octet: bool,
+    /// Whether IPv4 unicast is negotiated with the peer (RFC 4760 §8): it named the
+    /// family in a Multiprotocol capability, or advertised none at all. Every IPv4
+    /// advertisement, withdrawal and End-of-RIB is gated on it.
+    mp_ipv4: bool,
     /// Whether the peer advertised the IPv6-unicast Multiprotocol capability
     /// (RFC 4760) — only then do we send it IPv6 NLRI in MP_REACH_NLRI.
     mp_ipv6: bool,
@@ -6370,7 +6608,7 @@ struct Session<'a> {
     /// The peer's Graceful Restart Restart Time (RFC 4724), if it advertised GR with
     /// the forwarding state preserved for IPv4 unicast — handed to the central task
     /// on Established so it retains this peer's routes through a restart.
-    peer_gr: Option<u16>,
+    peer_gr: Option<PeerGr>,
     established: bool,
     hold_deadline: Instant,
     ka_deadline: Instant,
@@ -6514,7 +6752,7 @@ impl Session<'_> {
                             peer_id: self.peer_id,
                             inbound: self.inbound,
                             conn_id: self.conn_id,
-                            gr_restart_time: self.peer_gr,
+                            gr: self.peer_gr,
                             add_path_send: self.add_path_send,
                             cmd_tx,
                             local_addr: self.local_addr,
@@ -6772,11 +7010,14 @@ impl Session<'_> {
         v4: Vec<Prefix>,
         v6: Vec<Prefix>,
     ) -> Result<()> {
-        // IPv4 unicast. Normally base NLRI with the IPv4 NEXT_HOP (next-hop-self).
-        // With Extended Next Hop (RFC 5549) negotiated and a next-hop6 configured,
-        // advertise the IPv4 prefixes in MP_REACH_NLRI (AFI IPv4) with our IPv6
-        // next-hop-self instead, so the peer installs them via that IPv6 gateway.
-        if !v4.is_empty() {
+        // IPv4 unicast, if the peer negotiated it. Normally base NLRI with the IPv4
+        // NEXT_HOP (next-hop-self). With Extended Next Hop (RFC 5549) negotiated and a
+        // next-hop6 configured, advertise the IPv4 prefixes in MP_REACH_NLRI (AFI
+        // IPv4) with our IPv6 next-hop-self instead, so the peer installs them via
+        // that IPv6 gateway.
+        if !v4.is_empty() && !self.mp_ipv4 {
+            debug!(peer = %self.peer.addr, "IPv4 unicast not negotiated; not advertising IPv4 NLRI");
+        } else if !v4.is_empty() {
             match (self.ext_nexthop_send, self.local.next_hop6) {
                 (true, Some(nh6)) => {
                     // MP_REACH (AFI IPv4): the prefixes live inside the attribute,
@@ -6932,7 +7173,7 @@ impl Session<'_> {
         }
         let (v4, v6): (Vec<Prefix>, Vec<Prefix>) =
             prefixes.iter().copied().partition(|p| p.is_ipv4());
-        if !v4.is_empty() {
+        if !v4.is_empty() && self.mp_ipv4 {
             self.send(&Message::Update(Update {
                 withdrawn: v4,
                 attributes: vec![],
@@ -6992,8 +7233,11 @@ impl Session<'_> {
                 attributes.push(PathAttribute::OnlyToCustomer(otc));
             }
             if r.prefix.is_ipv4() {
-                // IPv4: base NLRI with the IPv4 NEXT_HOP — preserved for iBGP, set
-                // to ourselves for eBGP.
+                // IPv4, if the peer negotiated it: base NLRI with the IPv4 NEXT_HOP —
+                // preserved for iBGP, set to ourselves for eBGP.
+                if !self.mp_ipv4 {
+                    continue;
+                }
                 let nh = if self.from_ebgp {
                     self.local_ip
                 } else if let IpAddr::V4(v4) = path.next_hop {
@@ -7100,19 +7344,31 @@ impl Session<'_> {
     /// to this EVPN-activated peer. Routes are grouped by their ext-community set and
     /// next hop — one MP_REACH_NLRI UPDATE per group, next hop = our VTEP.
     async fn advertise_evpn(&mut self, routes: &[EvpnOriginRoute]) -> Result<()> {
-        type Key = (Vec<[u8; 8]>, Vec<u8>, Option<Vec<Srv6ServiceTlv>>);
+        // The PMSI Tunnel attribute is per IMET route (its VNI and endpoint), so an
+        // IMET never shares an UPDATE with a route of another VNI or another type.
+        type Key = (
+            Vec<[u8; 8]>,
+            Vec<u8>,
+            Option<Vec<Srv6ServiceTlv>>,
+            Option<(u32, IpAddr)>,
+        );
         let mut groups: BTreeMap<Key, Vec<EvpnNlri>> = BTreeMap::new();
         for r in routes {
+            let pmsi = match (&r.nlri, r.pmsi_vni) {
+                (EvpnNlri::Imet { orig_ip, .. }, Some(vni)) => Some((vni, *orig_ip)),
+                _ => None,
+            };
             groups
                 .entry((
                     r.ext_communities.clone(),
                     r.next_hop.clone(),
                     r.srv6.clone(),
+                    pmsi,
                 ))
                 .or_default()
                 .push(r.nlri.clone());
         }
-        for ((ext_communities, next_hop, srv6), nlri) in groups {
+        for ((ext_communities, next_hop, srv6, pmsi), nlri) in groups {
             let mut attributes = self.base_path_attrs();
             if !ext_communities.is_empty() {
                 attributes.push(PathAttribute::ExtendedCommunities(ext_communities));
@@ -7122,6 +7378,9 @@ impl Session<'_> {
                     srv6: tlvs,
                     other: vec![],
                 });
+            }
+            if let Some((vni, endpoint)) = pmsi {
+                attributes.push(pmsi_ingress_replication(vni, endpoint));
             }
             attributes.push(PathAttribute::MpReachEvpn { next_hop, nlri });
             self.send(&Message::Update(Update {
@@ -8149,6 +8408,151 @@ mod tests {
     }
 
     #[test]
+    fn a_graceful_restart_helper_retains_every_listed_family() {
+        // Found against FRR and BIRD (scripts/interop). wren helped a peer only if its
+        // OPEN marked IPv4 unicast forwarding as preserved: an IPv6-only session was
+        // never helped, and BIRD — which clears F except in the OPEN after a restart,
+        // as RFC 4724 allows — was never helped at all. §4.2 retains every family
+        // listed in the capability; the F flag is judged on the next OPEN.
+        let v4: Prefix = "10.22.0.1/32".parse().unwrap();
+        let v6: Prefix = "2001:db8:22::1/128".parse().unwrap();
+        let bird = PeerGr {
+            restart_time: 120,
+            ipv4: Some(false),
+            ipv6: None,
+            vpnv4: None,
+        };
+        let (keep, drop) = gr_retention(Some(&bird), vec![v4, v6]);
+        assert_eq!(keep, HashSet::from([v4]));
+        assert_eq!(drop, vec![v6]);
+        let v6_only = PeerGr {
+            restart_time: 120,
+            ipv4: None,
+            ipv6: Some(true),
+            vpnv4: None,
+        };
+        let (keep, _) = gr_retention(Some(&v6_only), vec![v6]);
+        assert_eq!(keep, HashSet::from([v6]));
+        // No GR capability: nothing retained.
+        let (keep, drop) = gr_retention(None, vec![v4, v6]);
+        assert!(keep.is_empty());
+        assert_eq!(drop.len(), 2);
+    }
+
+    #[test]
+    fn stale_routes_go_when_the_restarted_peer_did_not_preserve_forwarding() {
+        let v4: Prefix = "10.22.0.1/32".parse().unwrap();
+        let v6: Prefix = "2001:db8:22::1/128".parse().unwrap();
+        // The restarted OPEN: IPv4 preserved, IPv6 listed with F clear.
+        let back = PeerGr {
+            restart_time: 120,
+            ipv4: Some(true),
+            ipv6: Some(false),
+            vpnv4: None,
+        };
+        let mut stale = HashSet::from([v4, v6]);
+        assert_eq!(gr_unpreserved(Some(&back), &mut stale), vec![v6]);
+        assert_eq!(stale, HashSet::from([v4]));
+        // Back without a GR capability at all: everything stale goes now.
+        let mut stale = HashSet::from([v4, v6]);
+        assert_eq!(gr_unpreserved(None, &mut stale).len(), 2);
+        assert!(stale.is_empty());
+    }
+
+    #[test]
+    fn peer_gr_reads_the_families_and_their_forwarding_flags() {
+        let mut open = Open::new(VERSION, 65002, 90, Ipv4Addr::new(10, 0, 0, 2));
+        open.capabilities
+            .retain(|c| !matches!(c, Capability::GracefulRestart { .. }));
+        assert_eq!(PeerGr::from_open(&open), None);
+        open.capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            restart_time: 120,
+            families: vec![(AFI_IPV4, SAFI_UNICAST, false)],
+        });
+        let gr = PeerGr::from_open(&open).unwrap();
+        assert_eq!(
+            (gr.restart_time, gr.ipv4, gr.ipv6),
+            (120, Some(false), None)
+        );
+        assert!(gr.lists_any());
+    }
+
+    #[test]
+    fn vpnv4_listed_in_graceful_restart_is_helped_and_finalised_by_its_own_marker() {
+        // A PE lists VPN-IPv4 in its GR capability: its VPN routes are retained like
+        // unicast ones, and each family is finalised by its own End-of-RIB — a
+        // unicast marker does not flush VPN routes the peer has yet to re-send.
+        let mut open = Open::new(VERSION, 65002, 90, Ipv4Addr::new(10, 0, 0, 2));
+        open.capabilities
+            .retain(|c| !matches!(c, Capability::GracefulRestart { .. }));
+        open.capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            restart_time: 120,
+            families: vec![(AFI_IPV4, SAFI_MPLS_VPN, true)],
+        });
+        let gr = PeerGr::from_open(&open).unwrap();
+        assert_eq!((gr.ipv4, gr.ipv6, gr.vpnv4), (None, None, Some(true)));
+        assert!(gr.lists_any());
+
+        let v4: Prefix = "10.22.0.1/32".parse().unwrap();
+        let v6: Prefix = "2001:db8:22::1/128".parse().unwrap();
+        let key = VpnKey {
+            rd: Rd::from_ip(Ipv4Addr::new(10, 0, 0, 2), 1),
+            prefix: "10.99.0.0/24".parse().unwrap(),
+        };
+        let mut s = StalePeer {
+            prefixes: HashSet::from([v4, v6]),
+            vpn: BTreeSet::from([key]),
+            deadline: Instant::now(),
+        };
+        assert_eq!(s.take_family(AFI_IPV4, SAFI_UNICAST), (vec![v4], vec![]));
+        assert_eq!(s.vpn.len(), 1, "VPN routes wait for their own marker");
+        assert_eq!(s.take_family(AFI_IPV4, SAFI_MPLS_VPN), (vec![], vec![key]));
+        assert!(!s.is_empty());
+        assert_eq!(s.take_family(AFI_IPV6, SAFI_UNICAST), (vec![v6], vec![]));
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn evpn_listed_in_graceful_restart_is_not_retained() {
+        // wren helps only the unicast and VPN-IPv4 families. EVPN routes of every type
+        // (MAC/IP, IMET, IP prefix and the multihoming A-D and ES routes) are withdrawn
+        // when the session drops, whatever the peer lists, so a remote leaf runs mass
+        // withdrawal at once instead of keeping a gone PE in its alias sets.
+        let mut open = Open::new(VERSION, 65002, 90, Ipv4Addr::new(10, 0, 0, 2));
+        open.capabilities
+            .retain(|c| !matches!(c, Capability::GracefulRestart { .. }));
+        open.capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            restart_time: 120,
+            families: vec![(AFI_L2VPN, SAFI_EVPN, true)],
+        });
+        let gr = PeerGr::from_open(&open).unwrap();
+        assert_eq!((gr.ipv4, gr.ipv6, gr.vpnv4), (None, None, None));
+        assert!(!gr.lists_any(), "an EVPN-only GR capability helps nothing");
+    }
+
+    #[test]
+    fn a_connector_does_not_dial_a_peer_that_is_already_established() {
+        // Found against FRR (scripts/interop): FRR dialled first, its connection became
+        // the session, and our connector went on dialling every CONNECT_RETRY. FRR takes
+        // a new connection from an Established peer as that peer having restarted, so it
+        // dropped the working session every five seconds.
+        let local = test_local();
+        let p = ip([10, 0, 0, 2]);
+        assert!(may_dial(&local, p));
+        local.established.insert(p);
+        assert!(!may_dial(&local, p));
+        // A live reload rebuilds `Local`; connectors holding either one see the same set.
+        let reloaded = local_with_peers(&local, HashMap::new(), HashMap::new());
+        assert!(!may_dial(&reloaded, p));
+        assert!(may_dial(&reloaded, ip([10, 0, 0, 3])));
+        reloaded.established.remove(p);
+        assert!(may_dial(&local, p));
+    }
+
+    #[test]
     fn prepend_as_grows_or_starts_a_sequence() {
         // Grows an existing leading sequence.
         let mut p = vec![AsPathSegment::Sequence(vec![65001, 65002])];
@@ -8616,6 +9020,7 @@ mod tests {
             peers: HashMap::new(),
             exports: HashMap::new(),
             vrf_device: None,
+            established: Arc::default(),
         }
     }
 
@@ -8661,16 +9066,29 @@ mod tests {
         mpsc::Sender<SessionCmd>,
         u64,
     ) {
-        let (rd, rx, cmd_tx, conn_id, _) =
-            established_session_with(test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)), vec![]).await;
+        let (rd, rx, cmd_tx, conn_id, _) = established_session_with(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
         (rd, rx, cmd_tx, conn_id)
     }
 
-    /// [`established_session`] for a chosen local view of the peer, with the test
-    /// peer's OPEN carrying `peer_caps`; also returns the OPEN our side sent.
+    /// The test peer's OPEN (AS 65001, hold time 3, id 192.0.2.2) with `caps` added
+    /// to what [`Open::new`] advertises.
+    fn test_peer_open(caps: Vec<Capability>) -> Open {
+        let mut open = Open::new(VERSION, 65001, 3, Ipv4Addr::new(192, 0, 2, 2));
+        open.capabilities.extend(caps);
+        open
+    }
+
+    /// [`established_session`] for the speaker `local` and its view `peer` of the
+    /// test peer, which answers with `peer_open`; also returns the OPEN our side sent.
     async fn established_session_with(
+        local: Local,
         peer: PeerInfo,
-        peer_caps: Vec<Capability>,
+        peer_open: Open,
     ) -> (
         OwnedReadHalf,
         mpsc::Receiver<PeerMsg>,
@@ -8691,7 +9109,6 @@ mod tests {
         let (theirs, _) = listener.accept().await.unwrap();
         let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
         tokio::spawn(async move {
-            let local = test_local();
             let _ = drive_session(ours, peer, &local, &tx, false).await;
         });
         let (mut rd, mut wr) = theirs.into_split();
@@ -8701,10 +9118,7 @@ mod tests {
         else {
             panic!("expected our OPEN first");
         };
-        let id = Ipv4Addr::new(192, 0, 2, 2);
-        let mut their_open = Open::new(VERSION, 65001, 3, id);
-        their_open.capabilities.extend(peer_caps);
-        peer_send(&mut wr, &Message::Open(their_open)).await;
+        peer_send(&mut wr, &Message::Open(peer_open)).await;
         peer_send(&mut wr, &Message::Keepalive).await;
         let deadline = Duration::from_secs(5);
         let Some(PeerMsg::Established {
@@ -8769,7 +9183,7 @@ mod tests {
         let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
         peer.vpnv4 = true;
         let (mut rd, _rx, cmd_tx, _, our_open) =
-            established_session_with(peer, vec![VPNV4_CAP]).await;
+            established_session_with(test_local(), peer, test_peer_open(vec![VPNV4_CAP])).await;
         // A VPNv4-activated neighbour is offered AFI 1 / SAFI 128 (RFC 4760).
         assert!(our_open.supports_multiprotocol(AFI_IPV4, SAFI_MPLS_VPN));
 
@@ -8825,7 +9239,8 @@ mod tests {
         // Configured here, but the peer's OPEN does not carry AFI 1 / SAFI 128.
         let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
         peer.vpnv4 = true;
-        let (mut rd, _rx, cmd_tx, _, _) = established_session_with(peer, vec![]).await;
+        let (mut rd, _rx, cmd_tx, _, _) =
+            established_session_with(test_local(), peer, test_peer_open(vec![])).await;
         cmd_tx
             .send(SessionCmd::AdvertiseVpn(vec![vpn_advert()]))
             .await
@@ -8846,9 +9261,12 @@ mod tests {
         assert!(!markers.contains(&(AFI_IPV4, SAFI_MPLS_VPN)));
 
         // Not configured here: the capability is not even offered.
-        let (_, _, _, _, our_open) =
-            established_session_with(test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)), vec![VPNV4_CAP])
-                .await;
+        let (_, _, _, _, our_open) = established_session_with(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![VPNV4_CAP]),
+        )
+        .await;
         assert!(!our_open.supports_multiprotocol(AFI_IPV4, SAFI_MPLS_VPN));
     }
 
@@ -8885,6 +9303,113 @@ mod tests {
             seen += nlri.len();
         }
         assert_eq!(seen, nlris.len());
+    }
+
+    #[tokio::test]
+    async fn a_vpnv4_only_peer_gets_vpn_routes_and_markers_but_no_ipv4_unicast() {
+        // A VPNv4-only session (a PE that activated only AFI 1 / SAFI 128 for this
+        // neighbour) names VPN-IPv4 and not IPv4 unicast in its OPEN: VPN-IPv4 is
+        // gated by its own negotiation, IPv4 unicast by `mp_ipv4`, and neither one
+        // by the other.
+        let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        peer.vpnv4 = true;
+        let mut open = test_peer_open(vec![VPNV4_CAP]);
+        open.capabilities.retain(
+            |c| !matches!(c, Capability::Multiprotocol { safi, .. } if *safi == SAFI_UNICAST),
+        );
+        let (mut rd, _rx, cmd_tx, _, _) = established_session_with(test_local(), peer, open).await;
+        let unicast = OriginRoute {
+            prefix: "10.11.0.0/24".parse().unwrap(),
+            communities: vec![],
+            large_communities: vec![],
+            ext_communities: vec![],
+            atomic_aggregate: false,
+        };
+        cmd_tx
+            .try_send(SessionCmd::Advertise(vec![unicast]))
+            .unwrap();
+        cmd_tx
+            .try_send(SessionCmd::AdvertiseVpn(vec![vpn_advert()]))
+            .unwrap();
+        cmd_tx.try_send(SessionCmd::SendEndOfRib).unwrap();
+        let mut saw_vpn_route = false;
+        loop {
+            let u = next_update(&mut rd).await.expect("only UPDATEs");
+            assert!(u.nlri.is_empty(), "IPv4 unicast NLRI sent: {:?}", u.nlri);
+            let eor = u.end_of_rib();
+            assert_ne!(eor, Some((AFI_IPV4, SAFI_UNICAST)), "IPv4 End-of-RIB sent");
+            assert_ne!(eor, Some((AFI_IPV6, SAFI_UNICAST)), "IPv6 End-of-RIB sent");
+            if u.attributes
+                .iter()
+                .any(|a| matches!(a, PathAttribute::MpReachVpn { .. }))
+            {
+                saw_vpn_route = true;
+            }
+            if eor == Some((AFI_IPV4, SAFI_MPLS_VPN)) {
+                break;
+            }
+        }
+        assert!(saw_vpn_route, "the VPN-IPv4 route is still advertised");
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_only_peer_is_sent_no_ipv4_unicast() {
+        // Found against FRR (scripts/interop): on a session where the peer negotiated
+        // IPv6 unicast only, wren sent IPv4 NLRI (with its router id as NEXT_HOP) and
+        // an IPv4 End-of-RIB, which FRR logs as "UPDATE for non-enabled AFI/SAFI".
+        let mut open = Open::new(VERSION, 65001, 3, Ipv4Addr::new(192, 0, 2, 2));
+        open.capabilities.retain(|c| {
+            !matches!(c, Capability::Multiprotocol { afi, safi }
+                if *afi == AFI_IPV4 && *safi == SAFI_UNICAST)
+        });
+        // An IPv6 next-hop-self, so the IPv6 route has a next hop on this IPv4 session.
+        let local = Local {
+            next_hop6: Some("2001:db8::1".parse().unwrap()),
+            ..test_local()
+        };
+        let peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (mut rd, _rx, cmd_tx, _, _) = established_session_with(local, peer, open).await;
+        let route = |p: &str| OriginRoute {
+            prefix: p.parse().unwrap(),
+            communities: vec![],
+            large_communities: vec![],
+            ext_communities: vec![],
+            atomic_aggregate: false,
+        };
+        let routes = vec![route("10.11.0.0/24"), route("2001:db8:11::/48")];
+        cmd_tx.try_send(SessionCmd::Advertise(routes)).unwrap();
+        cmd_tx.try_send(SessionCmd::SendEndOfRib).unwrap();
+
+        // Everything up to the IPv6 End-of-RIB — the last thing queued — is IPv6.
+        let mut saw_v6_route = false;
+        loop {
+            let msg = timeout(
+                Duration::from_secs(5),
+                read_message(&mut rd, true, AddPath::ipv4(false)),
+            )
+            .await
+            .expect("the session sends the queued UPDATEs")
+            .unwrap();
+            let Message::Update(u) = msg else { continue };
+            assert!(u.nlri.is_empty(), "IPv4 NLRI sent: {:?}", u.nlri);
+            assert!(
+                u.end_of_rib() != Some((AFI_IPV4, SAFI_UNICAST)),
+                "IPv4 End-of-RIB sent"
+            );
+            assert!(
+                !u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::NextHop(_))),
+                "IPv4 NEXT_HOP sent"
+            );
+            if mp_reach_v6(&u).is_some() {
+                saw_v6_route = true;
+            }
+            if u.end_of_rib() == Some((AFI_IPV6, SAFI_UNICAST)) {
+                break;
+            }
+        }
+        assert!(saw_v6_route, "the IPv6 route is still advertised");
     }
 
     #[tokio::test]
@@ -9148,6 +9673,38 @@ mod tests {
             segments: vec![],
             es_rd: Rd::from_ip(id([10, 0, 0, 1]), 0),
         }
+    }
+
+    #[test]
+    fn a_vxlan_imet_announces_ingress_replication_to_its_vtep() {
+        // Found against FRR (scripts/interop): our IMET carried no PMSI Tunnel
+        // attribute (mandatory, RFC 7432 §11.2), so FRR listed our VTEP with
+        // "flood: -" and installed no flood entry toward it. The IMET of a VXLAN
+        // instance names its VNI; MAC/IP routes and the SRv6 IMET carry none.
+        let inst = EvpnInstanceCfg {
+            evi: 100,
+            vni: 10100,
+            rd: Rd::from_ip(id([10, 0, 0, 1]), 100),
+            rt_import: vec![],
+            rt_export: vec![wren_bgp::evpn_rib::auto_route_target(65001, 10100)],
+            macs: vec![([0x02, 0, 0x5e, 0, 1, 1], None)],
+        };
+        let mut cfg = evpn_cfg(vec![], None);
+        cfg.instances = vec![inst];
+        let routes = evpn_origination(&cfg);
+        let imet = routes
+            .iter()
+            .find(|r| matches!(r.nlri, EvpnNlri::Imet { .. }))
+            .unwrap();
+        assert_eq!(imet.pmsi_vni, Some(10100));
+        let mac = routes
+            .iter()
+            .find(|r| matches!(r.nlri, EvpnNlri::MacIp { .. }))
+            .unwrap();
+        assert_eq!(mac.pmsi_vni, None);
+
+        cfg.srv6_locator = Some(("2001:db8:ff::".parse().unwrap(), 48));
+        assert!(evpn_origination(&cfg).iter().all(|r| r.pmsi_vni.is_none()));
     }
 
     /// The type-5 route we put on the wire is the interface-less IP-VRF-to-IP-VRF

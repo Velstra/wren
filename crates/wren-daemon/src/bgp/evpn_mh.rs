@@ -179,6 +179,7 @@ pub(super) fn mh_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
             ],
             next_hop: nh.clone(),
             srv6: None,
+            pmsi_vni: None,
         });
         // Per-ES A-D: MAX-ET, label 0, the redundancy mode in the ESI Label
         // community (label 0: VXLAN filters by source VTEP, RFC 8365 §8.3.1), and
@@ -207,6 +208,7 @@ pub(super) fn mh_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
             ext_communities: ext,
             next_hop: nh.clone(),
             srv6: None,
+            pmsi_vni: None,
         });
         // Per-EVI A-D: Ethernet Tag 0 and the VNI as label (RFC 8365 §5.1.3), the
         // EVI's RD and Route Targets; under SRv6 the same End.DT2U SID as the
@@ -224,6 +226,7 @@ pub(super) fn mh_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
                 ext_communities: ext,
                 next_hop: nh.clone(),
                 srv6: evpn_srv6_tlvs(evpn, inst.vni, false),
+                pmsi_vni: None,
             });
         }
     }

@@ -30,3 +30,4 @@
 - [How Wren selects a route](architecture.md)
 - [Embed the routing core](core.md)
 - [Coverage and release status](roadmap.md)
+- [Interoperability with FRR and BIRD](interop.md)
