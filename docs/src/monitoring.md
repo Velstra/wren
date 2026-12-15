@@ -96,6 +96,51 @@ wren monitor vpnv4
 
 After the record kind, every field is a keyword/value pair, so a consumer can read fields by keyword and ignore ones it does not know. `rt` is a comma-separated list. [VPNv4 integration test](https://github.com/Velstra/wren/blob/main/scripts/bgp-vpnv4-smoke.sh).
 
+## Export EVPN state {#streaming-evpn--wren-monitor-evpn}
+
+```sh
+wren show evpn
+wren show bgp evpn es
+wren monitor evpn
+```
+
+`wren monitor evpn` is the feed for a VXLAN or SRv6 forwarding plane. The bridging and routing lines say where to send tenant traffic:
+
+```text
++ evpn vni 10100 mac 02:00:5e:00:01:01 ip 10.100.0.11 vtep 10.0.0.1
+- evpn vni 10100 mac 02:00:5e:00:01:01
++ evpn vni 10100 flood 10.0.0.2
+- evpn vni 10100 flood 10.0.0.2
++ evpn l3vni 50100 prefix 10.20.0.0/24 vtep 10.0.0.1 router-mac 02:00:5e:00:00:aa
+- evpn l3vni 50100 prefix 10.20.0.0/24
+```
+
+`ip` and, with SRv6, a trailing `srv6 <sid>` are optional on the `mac` and `flood` lines. The `l3vni` line may also carry `gw` and `srv6`.
+
+Multihoming ([Ethernet Segments](protocols/evpn.md#multihoming)) adds the following line kinds. Each one puts its own keyword right after `evpn`, so a consumer that knows only the `vni` and `l3vni` lines can skip them:
+
+```text
++ evpn es 03:02:00:5e:00:00:01:00:00:01 local name server-a mode all-active vnis 10100,10101 interfaces bond0
++ evpn es 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2
+- evpn es 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2
++ evpn df 03:02:00:5e:00:00:01:00:00:01 vni 10100 pe 10.0.0.1 role df
++ evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.0.0.2 mode all-active label 0
+- evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.0.0.2
++ evpn alias 03:02:00:5e:00:00:01:00:00:01 vni 10100 vteps 10.0.0.1,10.0.0.2 mode all-active
+- evpn alias 03:02:00:5e:00:00:01:00:00:01 vni 10100
++ evpn mac-es vni 10100 mac 02:00:5e:00:01:01 esi 03:02:00:5e:00:00:01:00:00:01
+- evpn mac-es vni 10100 mac 02:00:5e:00:01:01
+```
+
+- **`es … local`:** a segment this router is attached to, from the configuration. `interfaces` is left out when none are configured. It appears only in the snapshot.
+- **`es … peer`:** another PE on a local segment, from its Ethernet Segment route. These are the split-horizon peers: BUM traffic that arrives from one of their VTEPs must not be sent back onto the segment.
+- **`df`:** the designated forwarder for the segment in that VNI, and whether that is this router (`role df`) or another (`role non-df`). Only the DF floods BUM traffic onto the segment. The line is sent again whenever the result changes.
+- **`+ ad`:** a PE reaches the segment, from its per-ES A-D route. `mode` comes from the route's ESI Label community and `label` is the ESI label (0 under VXLAN). **`- ad`** is a mass withdrawal: the PE no longer reaches any MAC on the segment.
+- **`+ alias`:** the PEs that reach the segment in the VNI. In `all-active` mode, traffic for a MAC behind the segment may be balanced across them; in `single-active` mode they are backups. **`- alias`:** no PE reaches it.
+- **`mac-es`:** the `vni … mac` line with the same MAC sits behind the segment `esi`.
+
+The `vni … mac` lines keep their format for multihomed MACs too. Their `vtep` is where to send the traffic: the advertising PE while it reaches the segment, otherwise the lowest PE left in the alias set. When no PE reaches the segment, the MAC is withdrawn. A consumer that ignores the multihoming lines therefore still follows a mass withdrawal. The fields have the same meaning as in `wren show bgp evpn es`. Wren does not enforce the DF or the split-horizon rule. The forwarding plane does. [EVPN multihoming integration test](https://github.com/Velstra/wren/blob/main/scripts/bgp-evpn-multihoming-smoke.sh).
+
 ## Collect metrics {#prometheus-metrics}
 
 <a id="scraping-it"></a>

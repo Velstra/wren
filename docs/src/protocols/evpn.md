@@ -69,4 +69,42 @@ For routed VXLAN traffic the IP-VRF advertises a router MAC. With `srv6-locator`
 
 ## Advertise a local MAC on demand {#advertising-at-runtime}
 
-On a running VNI, `wren evpn advertise 10100 02:00:00:00:00:cc 192.0.2.20` originates a type-2 route. Use `wren evpn withdraw 10100 02:00:00:00:00:cc` to withdraw it. The documented lab covers single-homed leaf VTEPs and route types 2, 3, and 5.
+On a running VNI, `wren evpn advertise 10100 02:00:00:00:00:cc 192.0.2.20` originates a type-2 route. Use `wren evpn withdraw 10100 02:00:00:00:00:cc` to withdraw it. Append `interface bond0` when the MAC was learned on an interface of an Ethernet Segment: the route then carries the segment's ESI. A MAC that moves onto or off a segment replaces its earlier route, and `evpn withdraw` removes the route whatever its ESI.
+
+## Attach a host to two leaves {#multihoming}
+
+A host bonded to two leaves sits on an Ethernet Segment. Declare the segment with the same ESI on every leaf attached to it:
+
+```toml
+[[bgp.evpn.segment]]
+name       = "server-a"
+esi        = "03:02:00:5e:00:00:01:00:00:01"
+mode       = "all-active"      # or "single-active"
+vnis       = [10100, 10101]    # instances the segment carries
+interfaces = ["bond0"]         # where its MACs are learned
+```
+
+`esi` is ten colon-separated hex octets of ESI type 0 to 5; the all-zero and all-ones values are reserved. Each VNI must be a configured `[[bgp.evpn.instance]]`, and an interface belongs to at most one segment. `wren check` refuses anything else.
+
+For each segment a leaf originates:
+
+- an Ethernet Segment route (type 4) carrying the ES-Import Route Target derived from the ESI, so only leaves on the same segment import it;
+- a per-ES Ethernet A-D route (type 1, Ethernet tag MAX-ET) carrying the ESI Label community, with the Single-Active flag in single-active mode, and the Route Targets of every instance on the segment;
+- a per-EVI Ethernet A-D route (type 1, Ethernet tag 0, label = VNI) for each VNI, with that instance's RD and Route Targets.
+
+What the leaves make of them:
+
+- **Designated forwarder.** The leaves on a segment elect one DF per VNI with the modulus rule of RFC 7432 §8.5: order their addresses, then `DF = leaves[vni mod count]`. Every leaf arrives at the same answer. Until a peer's route arrives, a leaf is DF for everything. The election is immediate, without the 3-second DF wait timer.
+- **Aliasing.** A remote leaf sends traffic for a MAC learned behind a segment to the leaf that advertised it. It also knows every leaf with a per-EVI A-D route for that segment and VNI, so it can balance across them (all-active) or keep them as backups (single-active).
+- **Mass withdrawal.** When a leaf withdraws its per-ES route, every remote leaf drops it for all MACs on that segment at once. Each such MAC moves to another leaf on the segment without waiting for its type-2 withdrawal. When no leaf reaches the segment, the MAC is withdrawn.
+
+```sh
+bash scripts/bgp-evpn-multihoming-smoke.sh
+wren show bgp evpn es
+```
+
+`show bgp evpn es` lists each local segment with its peers, the DF per VNI, and, for every segment, the leaves that reach it and the alias set per VNI. `show evpn` marks a multihomed MAC with its ESI. `monitor evpn` streams the same state as [`es`, `df`, `ad`, `alias` and `mac-es` lines](../monitoring.md#streaming-evpn--wren-monitor-evpn).
+
+Wren is the control plane here. It elects the DF and publishes the split-horizon facts: which leaves share a segment and which MACs sit behind one. Blocking BUM traffic on a non-DF and filtering traffic that arrives from a segment peer are the forwarding plane's job. Under VXLAN the ESI label is 0, and the forwarding plane filters by source VTEP (local bias, RFC 8365 §8.3.1). Only the modulus election is implemented: a peer that asks for another algorithm (RFC 8584) is reported in `show bgp evpn es`, but the modulus is still used.
+
+[Lab source](https://github.com/Velstra/wren/blob/main/scripts/bgp-evpn-multihoming-smoke.sh).
