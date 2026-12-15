@@ -905,6 +905,51 @@ pub struct BgpEvpn {
     /// The tenant IP-VRFs (one per L3 VNI) for inter-subnet forwarding.
     #[serde(default, rename = "ip-vrf")]
     pub ip_vrf: Vec<BgpEvpnIpVrf>,
+    /// The multihomed Ethernet Segments this PE is attached to (RFC 7432 §8).
+    #[serde(default)]
+    pub segment: Vec<BgpEvpnSegment>,
+}
+
+/// One `[[bgp.evpn.segment]]`: a multihomed Ethernet Segment — a CE (a server,
+/// a Sentinel, a switch) attached to this PE and to others by links that share
+/// one ESI. For each segment the PE originates an Ethernet Segment route (type
+/// 4), a per-ES Ethernet A-D route and a per-EVI A-D route for every VNI listed,
+/// and takes part in the segment's DF election. Control plane only: forwarding
+/// (DF blocking, split-horizon) is the consumer's job.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BgpEvpnSegment {
+    /// A name for the segment, for `show` output and diagnostics.
+    pub name: String,
+    /// The 10-octet Ethernet Segment Identifier, as ten colon-separated hex
+    /// octets (`"00:11:22:33:44:55:66:77:88:99"`). The first octet is the ESI type
+    /// (0–5, RFC 7432 §5). Every PE on the segment must use the same value; 0 and
+    /// `ff:…:ff` are reserved.
+    pub esi: String,
+    /// `"all-active"` (the default: every PE forwards, remote PEs load-balance)
+    /// or `"single-active"` (one PE forwards per VNI, the others are backups).
+    #[serde(default)]
+    pub mode: EvpnRedundancyMode,
+    /// The L2 VNIs of the configured `[[bgp.evpn.instance]]`s this segment
+    /// carries. A DF is elected for each.
+    pub vnis: Vec<u32>,
+    /// The local interfaces attached to the segment. A MAC that
+    /// `evpn advertise … interface <name>` reports on one of them is advertised
+    /// with the segment's ESI.
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+}
+
+/// The redundancy mode of a multihomed Ethernet Segment (RFC 7432 §14.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvpnRedundancyMode {
+    /// Every PE on the segment forwards unicast traffic; remote PEs balance
+    /// across all of them (aliasing).
+    #[default]
+    AllActive,
+    /// One PE forwards per VNI (the DF); the others are backup paths.
+    SingleActive,
 }
 
 /// One `[[bgp.evpn.ip-vrf]]`: a tenant IP-VRF, the L3 context symmetric IRB routes
@@ -1567,6 +1612,49 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_evpn_segments_with_default_mode() {
+        let cfg = Config::from_toml(
+            r#"
+            router-id = "10.0.0.1"
+            [bgp]
+            enabled = true
+            local-as = 65010
+            [bgp.evpn]
+            vtep-ip = "10.0.0.1"
+            [[bgp.evpn.instance]]
+            evi = 100
+            vni = 10100
+            [[bgp.evpn.segment]]
+            name = "server-a"
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+            vnis = [10100]
+            interfaces = ["bond0"]
+            [[bgp.evpn.segment]]
+            name = "switch-b"
+            esi = "00:00:00:00:00:00:00:00:00:02"
+            mode = "single-active"
+            vnis = [10100]
+            "#,
+        )
+        .expect("valid config");
+        let evpn = cfg.bgp.unwrap().evpn.unwrap();
+        assert_eq!(evpn.segment.len(), 2);
+        assert_eq!(evpn.segment[0].mode, EvpnRedundancyMode::AllActive);
+        assert_eq!(evpn.segment[0].interfaces, vec!["bond0".to_string()]);
+        assert_eq!(evpn.segment[1].mode, EvpnRedundancyMode::SingleActive);
+        assert!(evpn.segment[1].interfaces.is_empty());
+        // Unknown modes and keys are refused by the parser itself.
+        for bad in ["mode = \"active-active\"", "df-preference = 100"] {
+            let text = format!(
+                "[bgp]\nenabled = true\nlocal-as = 1\n[bgp.evpn]\nvtep-ip = \"10.0.0.1\"\n\
+                 [[bgp.evpn.segment]]\nname = \"s\"\nesi = \"00:00:00:00:00:00:00:00:00:02\"\n\
+                 vnis = [1]\n{bad}\n"
+            );
+            assert!(Config::from_toml(&text).is_err(), "{bad} must be refused");
+        }
+    }
 
     #[test]
     fn parses_and_resolves_static_routes() {

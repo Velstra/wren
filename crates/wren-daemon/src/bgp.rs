@@ -44,6 +44,7 @@ use wren_bgp::capability::{BgpRole, Capability, ADD_PATH_BOTH, ADD_PATH_RECEIVE,
 use wren_bgp::community::format_community;
 use wren_bgp::decision::{Path, DEFAULT_LOCAL_PREF};
 use wren_bgp::evpn::{encap_ext_community, Esi, EvpnNlri, Rd, TUNNEL_TYPE_VXLAN};
+use wren_bgp::evpn_mh::MhTable;
 use wren_bgp::evpn_rib::{
     build_router_mac, EviChange, EviTable, EvpnRib, EvpnRibEvent, IpVrfChange, IpVrfTable,
 };
@@ -72,6 +73,11 @@ use wren_filter::Filter;
 use crate::bgp_vpn::{VpnAdvert, VpnChannels, VpnConfig, VpnOut, VpnState};
 use crate::monitor::{fanout as fanout_monitor, Feed, Subscriber};
 use crate::router::{Redistribution, RouteUpdate};
+
+// EVPN multihoming (RFC 7432 §8): segment config, origination, streaming, show.
+mod evpn_mh;
+pub(crate) use evpn_mh::resolve_segments;
+pub use evpn_mh::EvpnSegmentCfg;
 
 /// How long to wait for an outgoing TCP connection before retrying.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -224,6 +230,11 @@ pub struct EvpnConfig {
     pub instances: Vec<EvpnInstanceCfg>,
     /// The tenant IP-VRFs (one per L3 VNI) for inter-subnet forwarding (RFC 9136).
     pub ip_vrfs: Vec<IpVrfCfg>,
+    /// The multihomed Ethernet Segments this PE is attached to (RFC 7432 §8).
+    pub segments: Vec<EvpnSegmentCfg>,
+    /// The Route Distinguisher of this PE's Ethernet Segment and per-ES A-D routes:
+    /// a type-1 RD `router-id:0` (RFC 7432 §8.1.1, §8.2.1).
+    pub es_rd: Rd,
 }
 
 /// One resolved EVPN instance (EVI): its identifiers, Route Distinguisher, the
@@ -804,6 +815,8 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
             });
         }
     }
+    // Multihoming (RFC 7432 §8): per segment the type-4 route and the A-D routes.
+    out.extend(evpn_mh::mh_origination(evpn));
     out
 }
 
@@ -953,7 +966,7 @@ enum PeerMsg {
 }
 
 /// A `show bgp …` query, answered by the BGP task itself out of the state it owns.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum BgpQuery {
     /// The Loc-RIB best paths, with their path attributes.
     Routes,
@@ -975,6 +988,9 @@ pub enum BgpQuery {
     Evpn,
     /// The per-EVI MAC-VRF views (remote MACs and the VTEP flood set) — `show evpn`.
     EvpnVnis,
+    /// The multihomed Ethernet Segments (RFC 7432 §8): local segments with their
+    /// peers and DFs, and the A-D state of every segment — `show bgp evpn es`.
+    EvpnEs,
     /// The FlowSpec Loc-RIB installed rules (RFC 8955) — `show bgp flowspec`.
     FlowSpec,
     /// The SR Policy Loc-RIB installed policies (RFC 9256, SAFI 73) — `show bgp
@@ -1000,6 +1016,9 @@ pub enum BgpQuery {
         mac: [u8; 6],
         /// Optional host IP for remote ARP/ND suppression (type-2 MAC/IP).
         ip: Option<IpAddr>,
+        /// The local interface the MAC was learned on. On an interface of a
+        /// `[[bgp.evpn.segment]]` the route carries the segment's ESI.
+        interface: Option<String>,
         /// `true` to withdraw the route, `false` to advertise it.
         withdraw: bool,
     },
@@ -1392,6 +1411,7 @@ pub fn render_bgp_linkstate(rib: &LinkStateRib) -> String {
 pub fn render_evpn_vnis(
     evis: &[(EvpnInstanceCfg, EviTable)],
     ip_vrfs: &[(IpVrfCfg, IpVrfTable)],
+    mh: &MhTable,
 ) -> String {
     if evis.is_empty() && ip_vrfs.is_empty() {
         return "no evpn instances configured\n".to_string();
@@ -1399,17 +1419,31 @@ pub fn render_evpn_vnis(
     let mut out = String::new();
     for (inst, table) in evis {
         let _ = writeln!(out, "EVI {} vni {} rd {}", inst.evi, inst.vni, inst.rd);
-        for ((_eth_tag, mac), rm) in table.iter_macs() {
+        for ((eth_tag, mac), rm) in table.iter_macs() {
+            // A MAC behind a segment shows where it is forwarded after aliasing and
+            // mass withdrawal, and names its segment; a single-homed MAC reads as
+            // it always has.
+            let mh_mac = mh.mac(inst.vni, *eth_tag, *mac);
+            let target = match mh_mac {
+                Some((_, Some(t))) => (t.vtep, t.srv6_sid),
+                _ => (rm.vtep, rm.srv6_sid),
+            };
             let _ = write!(
                 out,
                 "  mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} -> vtep {}",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], rm.vtep
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], target.0
             );
             if let Some(ip) = rm.ip {
                 let _ = write!(out, " ip {ip}");
             }
-            if let Some(sid) = rm.srv6_sid {
+            if let Some(sid) = target.1 {
                 let _ = write!(out, " srv6 {}", wren_bgp::srv6::sid_to_string(&sid));
+            }
+            if let Some((esi, t)) = mh_mac {
+                let _ = write!(out, " esi {esi}");
+                if t.is_none() {
+                    out.push_str(" unreachable");
+                }
             }
             out.push('\n');
         }
@@ -1543,6 +1577,101 @@ pub enum EvpnEvent {
         /// The subnet that is gone.
         prefix: Prefix,
     },
+    /// A local multihomed segment, from configuration (snapshot only).
+    EsLocal {
+        /// The segment's ESI.
+        esi: Esi,
+        /// Its configured name.
+        name: String,
+        /// Single-Active (`true`) or All-Active redundancy.
+        single_active: bool,
+        /// The VNIs it carries.
+        vnis: Vec<u32>,
+        /// The local interfaces attached to it.
+        interfaces: Vec<String>,
+    },
+    /// A remote PE joined a local segment (its type-4 route was imported): BUM
+    /// traffic from `pe` must not be sent back onto the segment (split horizon,
+    /// RFC 8365 §8.3.1).
+    EsPeerUpdate {
+        /// The local segment.
+        esi: Esi,
+        /// The remote PE's originating IP.
+        pe: IpAddr,
+    },
+    /// A remote PE left a local segment.
+    EsPeerWithdraw {
+        /// The local segment.
+        esi: Esi,
+        /// The PE that left.
+        pe: IpAddr,
+    },
+    /// The Designated Forwarder of `(esi, vni)` (RFC 7432 §8.5, modulus).
+    DfUpdate {
+        /// The local segment.
+        esi: Esi,
+        /// The VNI elected for.
+        vni: u32,
+        /// The elected PE.
+        df: IpAddr,
+        /// Whether that is this router: only the DF sends BUM traffic onto the
+        /// segment.
+        local: bool,
+    },
+    /// A PE reaches segment `esi` (a per-ES A-D route).
+    AdUpdate {
+        /// The segment.
+        esi: Esi,
+        /// The advertising PE.
+        pe: IpAddr,
+        /// The Single-Active flag of its ESI Label community.
+        single_active: bool,
+        /// Its ESI label.
+        label: u32,
+    },
+    /// A PE's last per-ES A-D route for `esi` was withdrawn (mass withdrawal).
+    AdWithdraw {
+        /// The segment.
+        esi: Esi,
+        /// The PE that no longer reaches it.
+        pe: IpAddr,
+    },
+    /// MACs behind `esi` in `vni` are reachable through `vteps` (aliasing; with
+    /// `single_active`, the MAC's own PE is primary and the others are backups).
+    AliasUpdate {
+        /// The EVI's L2 VNI.
+        vni: u32,
+        /// The segment.
+        esi: Esi,
+        /// The PEs, ascending.
+        vteps: Vec<IpAddr>,
+        /// Whether the segment runs Single-Active.
+        single_active: bool,
+    },
+    /// No PE reaches `esi` in `vni` any more.
+    AliasWithdraw {
+        /// The EVI's L2 VNI.
+        vni: u32,
+        /// The segment.
+        esi: Esi,
+    },
+    /// A remote MAC sits behind segment `esi`.
+    MacEsUpdate {
+        /// The EVI's L2 VNI.
+        vni: u32,
+        /// The MAC.
+        mac: [u8; 6],
+        /// Its segment.
+        esi: Esi,
+    },
+    /// A remote MAC is no longer bound to a segment (withdrawn, or now
+    /// single-homed).
+    MacEsWithdraw {
+        /// The EVI's L2 VNI.
+        vni: u32,
+        /// The MAC.
+        mac: [u8; 6],
+    },
     /// Marks the end of the initial snapshot; subsequent events are live.
     EndOfDump,
 }
@@ -1606,21 +1735,19 @@ fn ip_vrf_event_for(l3_vni: u32, change: &IpVrfChange) -> EvpnEvent {
 /// it to the subscriber's own task, which delivers it before any live event. The
 /// BGP task never waits for the client.
 fn subscribe_evpn(
+    evpn: Option<&EvpnConfig>,
     evis: &[(EvpnInstanceCfg, EviTable)],
     ip_vrfs: &[(IpVrfCfg, IpVrfTable)],
+    mh: &MhTable,
     subscribers: &mut Vec<Subscriber<EvpnEvent>>,
     sub: EvpnSubscribe,
 ) {
     let mut snapshot = Vec::new();
     for (inst, table) in evis {
-        for ((_eth_tag, mac), rm) in table.iter_macs() {
-            snapshot.push(EvpnEvent::MacUpdate {
-                vni: inst.vni,
-                mac: *mac,
-                ip: rm.ip,
-                vtep: rm.vtep,
-                srv6_sid: rm.srv6_sid,
-            });
+        // A MAC behind a segment is reported toward the PE it resolves to after
+        // aliasing and mass withdrawal, and bound to its ESI.
+        for ((eth_tag, mac), rm) in table.iter_macs() {
+            snapshot.extend(evpn_mh::mac_snapshot(inst.vni, *eth_tag, *mac, rm, mh));
         }
         for (vtep, srv6_sid) in table.iter_vteps() {
             snapshot.push(EvpnEvent::FloodUpdate {
@@ -1645,6 +1772,8 @@ fn subscribe_evpn(
             });
         }
     }
+    // Multihoming: local segments, their peers and DFs, A-D state, alias sets.
+    snapshot.extend(evpn_mh::mh_snapshot(evpn, mh));
     snapshot.push(EvpnEvent::EndOfDump);
     subscribers.push(Subscriber::spawn(snapshot, sub.events, EVPN_SUBSCRIBER_CAP));
 }
@@ -2107,6 +2236,9 @@ pub async fn run(
         }
         evpn_originated = evpn_origination(evpn);
     }
+    // The multihoming view (RFC 7432 §8): segment peers, DF election, A-D state and
+    // alias sets. Empty, and ignoring every route, without `[bgp.evpn]`.
+    let mut mh = evpn_mh::mh_table(cfg.evpn.as_ref());
 
     // FlowSpec (RFC 8955): the local rules to originate to FlowSpec-activated peers,
     // and the FlowSpec Loc-RIB holding the rules received from them. Unlike EVPN there
@@ -2222,7 +2354,8 @@ pub async fn run(
                         None => format!("no established session to {addr}\n"),
                     },
                     BgpQuery::Evpn => render_bgp_evpn(&evpn_rib),
-                    BgpQuery::EvpnVnis => render_evpn_vnis(&evis, &ip_vrfs),
+                    BgpQuery::EvpnVnis => render_evpn_vnis(&evis, &ip_vrfs, &mh),
+                    BgpQuery::EvpnEs => evpn_mh::render_evpn_es(cfg.evpn.as_ref(), &mh),
                     BgpQuery::FlowSpec => render_bgp_flowspec(&flowspec_rib),
                     BgpQuery::SrPolicy => render_bgp_srpolicy(&srpolicy_rib),
                     BgpQuery::LinkState => render_bgp_linkstate(&link_state_rib),
@@ -2231,68 +2364,24 @@ pub async fn run(
                     // Dynamic type-2 origination/withdrawal (`evpn advertise|withdraw`).
                     // Update the persistent origination set (so peers that connect later
                     // still get it) then push to every established EVPN-activated session.
-                    BgpQuery::EvpnAdvertise { vni, mac, ip, withdraw } => match cfg.evpn.as_ref()
-                    {
-                        None => "evpn not configured\n".to_string(),
-                        Some(evpn) => match evis.iter().find(|(i, _)| i.vni == vni) {
-                            None => format!("no evpn instance for vni {vni}\n"),
-                            Some((inst, _)) => {
-                                // Same RD / export RTs / VXLAN-encap community and VTEP
-                                // next hop the static origination stamps (§6, RFC 8365).
-                                let rd = inst.rd;
-                                let mut ext = inst.rt_export.clone();
-                                ext.push(encap_ext_community(TUNNEL_TYPE_VXLAN));
-                                let nh = vtep_next_hop_octets(evpn.vtep_ip);
-                                let nlri = EvpnNlri::MacIp {
-                                    rd,
-                                    esi: Esi::ZERO,
-                                    eth_tag: 0,
-                                    mac,
-                                    ip,
-                                    label1: vni,
-                                    label2: None,
-                                };
-                                let mac_str = format!(
-                                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                                );
-                                if withdraw {
-                                    // Idempotent: drop any matching origination and tell
-                                    // every established EVPN peer to withdraw it.
-                                    evpn_originated.retain(|r| r.nlri != nlri);
-                                    evpn_nh.remove(&nlri);
-                                    for (addr, cmd_tx) in &sessions {
-                                        if local.peers.get(addr).map(|pp| pp.evpn) == Some(true) {
-                                            let cmd = SessionCmd::WithdrawEvpn(vec![nlri.clone()]);
-                                            fanout(cmd_tx, *addr, cmd, &teardown);
-                                        }
-                                    }
-                                    format!("withdrawing evpn vni {vni} mac {mac_str}\n")
-                                } else {
-                                    let route = EvpnOriginRoute {
-                                        nlri: nlri.clone(),
-                                        ext_communities: ext,
-                                        next_hop: nh.clone(),
-                                        srv6: evpn_srv6_tlvs(evpn, vni, false),
-                                    };
-                                    // Replace an existing origination with the same NLRI
-                                    // (dedup by key) or append a fresh one.
-                                    match evpn_originated.iter_mut().find(|r| r.nlri == nlri) {
-                                        Some(existing) => *existing = route.clone(),
-                                        None => evpn_originated.push(route.clone()),
-                                    }
-                                    evpn_nh.insert(nlri, nh);
-                                    for (addr, cmd_tx) in &sessions {
-                                        if local.peers.get(addr).map(|pp| pp.evpn) == Some(true) {
-                                            let cmd = SessionCmd::AdvertiseEvpn(vec![route.clone()]);
-                                            fanout(cmd_tx, *addr, cmd, &teardown);
-                                        }
-                                    }
-                                    format!("advertising evpn vni {vni} mac {mac_str}\n")
-                                }
-                            }
-                        },
-                    },
+                    BgpQuery::EvpnAdvertise { vni, mac, ip, interface, withdraw } => {
+                        match cfg.evpn.as_ref() {
+                            None => "evpn not configured\n".to_string(),
+                            Some(evpn) => match evis.iter().find(|(i, _)| i.vni == vni) {
+                                None => format!("no evpn instance for vni {vni}\n"),
+                                Some((inst, _)) => runtime_evpn_mac(
+                                    evpn,
+                                    inst,
+                                    RuntimeMac { mac, ip, interface, withdraw },
+                                    &mut evpn_originated,
+                                    &mut evpn_nh,
+                                    &local,
+                                    &sessions,
+                                    &teardown,
+                                ),
+                            },
+                        }
+                    }
                 };
                 let _ = req.respond.send(resp);
                 continue;
@@ -2376,7 +2465,7 @@ pub async fn run(
             // A new `wren monitor evpn` client: replay the MAC-VRF snapshot, then
             // retain it for live changes (the EVPN↔fabric bridge feed).
             Some(sub) = evpn_subscribes.recv() => {
-                subscribe_evpn(&evis, &ip_vrfs, &mut evpn_subscribers, sub);
+                subscribe_evpn(cfg.evpn.as_ref(), &evis, &ip_vrfs, &mh, &mut evpn_subscribers, sub);
                 continue;
             }
             // A new `wren monitor flowspec` client: replay the installed rules,
@@ -2431,6 +2520,7 @@ pub async fn run(
                             addr,
                             &mut evis,
                             &mut ip_vrfs,
+                            &mut mh,
                             &mut evpn_nh,
                             &mut evpn_subscribers,
                             &local,
@@ -2843,6 +2933,7 @@ pub async fn run(
                         p,
                         &mut evis,
                         &mut ip_vrfs,
+                        &mut mh,
                         &mut evpn_nh,
                         &mut evpn_subscribers,
                         &local,
@@ -3202,6 +3293,7 @@ pub async fn run(
                             peer,
                             &mut evis,
                             &mut ip_vrfs,
+                            &mut mh,
                             &mut evpn_nh,
                             &mut evpn_subscribers,
                             &local,
@@ -3228,6 +3320,7 @@ pub async fn run(
                                         peer,
                                         &mut evis,
                                         &mut ip_vrfs,
+                                        &mut mh,
                                         &mut evpn_nh,
                                         &mut evpn_subscribers,
                                         &local,
@@ -4477,6 +4570,114 @@ fn evpn_next_hop_ip(octets: &[u8]) -> Option<IpAddr> {
     }
 }
 
+/// A runtime `evpn advertise|withdraw` request for one MAC.
+struct RuntimeMac {
+    mac: [u8; 6],
+    ip: Option<IpAddr>,
+    interface: Option<String>,
+    withdraw: bool,
+}
+
+/// Dynamically originate or withdraw a type-2 route in EVI `inst`
+/// (`evpn advertise|withdraw`): update the persistent origination set, so peers
+/// that connect later still get it, and push the change to every established
+/// EVPN-activated session. A MAC learned on a segment interface carries the
+/// segment's ESI. Any earlier origination of the same MAC and IP under another
+/// ESI (it moved onto or off a segment) is withdrawn first, and a withdrawal
+/// finds the route whatever its ESI. Returns the status line.
+#[allow(clippy::too_many_arguments)] // the origination set plus the session fan-out
+fn runtime_evpn_mac(
+    evpn: &EvpnConfig,
+    inst: &EvpnInstanceCfg,
+    req: RuntimeMac,
+    evpn_originated: &mut Vec<EvpnOriginRoute>,
+    evpn_nh: &mut BTreeMap<EvpnNlri, Vec<u8>>,
+    local: &Local,
+    sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
+    teardown: &PendingTeardown,
+) -> String {
+    let RuntimeMac {
+        mac,
+        ip,
+        interface,
+        withdraw,
+    } = req;
+    let vni = inst.vni;
+    let esi = match evpn_mh::segment_esi(evpn, interface.as_deref(), vni) {
+        Ok(esi) => esi,
+        Err(reply) => return reply,
+    };
+    let mac_str = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+    let nlri = evpn_mh::runtime_mac_nlri(inst, mac, ip, esi);
+    // Every current origination of this MAC/IP the request replaces: all of them
+    // on a withdrawal, those under another ESI on an advertisement.
+    let mut stale: Vec<EvpnNlri> = evpn_originated
+        .iter()
+        .map(|r| &r.nlri)
+        .filter(|n| evpn_mh::same_mac_route(n, inst.rd, mac, ip) && (withdraw || **n != nlri))
+        .cloned()
+        .collect();
+    if withdraw && stale.is_empty() {
+        // Idempotent: nothing originated, but tell the peers anyway.
+        stale.push(nlri.clone());
+    }
+    evpn_originated.retain(|r| !stale.contains(&r.nlri));
+    for n in &stale {
+        evpn_nh.remove(n);
+    }
+    let evpn_peers = || {
+        sessions
+            .iter()
+            .filter(|(addr, _)| local.peers.get(addr).map(|pp| pp.evpn) == Some(true))
+    };
+    if !stale.is_empty() {
+        for (addr, cmd_tx) in evpn_peers() {
+            fanout(
+                cmd_tx,
+                *addr,
+                SessionCmd::WithdrawEvpn(stale.clone()),
+                teardown,
+            );
+        }
+    }
+    if withdraw {
+        return format!("withdrawing evpn vni {vni} mac {mac_str}\n");
+    }
+    // Same RD / export RTs / VXLAN-encap community and VTEP next hop the static
+    // origination stamps (§6, RFC 8365).
+    let mut ext = inst.rt_export.clone();
+    ext.push(encap_ext_community(TUNNEL_TYPE_VXLAN));
+    let nh = vtep_next_hop_octets(evpn.vtep_ip);
+    let route = EvpnOriginRoute {
+        nlri: nlri.clone(),
+        ext_communities: ext,
+        next_hop: nh.clone(),
+        srv6: evpn_srv6_tlvs(evpn, vni, false),
+    };
+    // Replace an existing origination with the same NLRI or append a fresh one.
+    match evpn_originated.iter_mut().find(|r| r.nlri == nlri) {
+        Some(existing) => *existing = route.clone(),
+        None => evpn_originated.push(route.clone()),
+    }
+    evpn_nh.insert(nlri, nh);
+    for (addr, cmd_tx) in evpn_peers() {
+        fanout(
+            cmd_tx,
+            *addr,
+            SessionCmd::AdvertiseEvpn(vec![route.clone()]),
+            teardown,
+        );
+    }
+    if esi.is_zero() {
+        format!("advertising evpn vni {vni} mac {mac_str}\n")
+    } else {
+        format!("advertising evpn vni {vni} mac {mac_str} esi {esi}\n")
+    }
+}
+
 /// Apply one EVPN Loc-RIB change to every EVI's MAC-VRF view, track the best route's
 /// raw next-hop octets (for next-hop-unchanged reflection, RFC 7432 §7.7), and
 /// re-advertise the change to every OTHER EVPN-activated session (the session-side
@@ -4488,6 +4689,7 @@ async fn handle_evpn_event(
     from_peer: IpAddr,
     evis: &mut [(EvpnInstanceCfg, EviTable)],
     ip_vrfs: &mut [(IpVrfCfg, IpVrfTable)],
+    mh: &mut MhTable,
     evpn_nh: &mut BTreeMap<EvpnNlri, Vec<u8>>,
     evpn_subscribers: &mut Vec<Subscriber<EvpnEvent>>,
     local: &Local,
@@ -4497,11 +4699,22 @@ async fn handle_evpn_event(
     // Fold the change into each per-EVI MAC-VRF view (RFC 7432 §9), and stream the
     // resulting forwarding delta to every `monitor evpn` subscriber (the EVPN↔
     // fabric bridge feed). A route may match several EVIs; each emits its own event
-    // keyed by that EVI's VNI.
+    // keyed by that EVI's VNI. A MAC behind a multihomed segment goes through the
+    // multihoming view on the way.
     for (inst, table) in evis.iter_mut() {
         if let Some(change) = table.apply(&ev) {
             info!(evi = inst.evi, vni = inst.vni, "EVPN MAC-VRF view updated");
-            fanout_monitor(evpn_subscribers, evpn_event_for(inst.vni, &change));
+            for event in evpn_mh::evi_change_events(inst.vni, &change, mh) {
+                fanout_monitor(evpn_subscribers, event);
+            }
+        }
+    }
+    // Multihoming (RFC 7432 §8): Ethernet Segment and A-D routes change segment
+    // peers, DFs, alias sets, and where MACs behind a segment are forwarded.
+    for change in mh.apply(&ev) {
+        info!(?change, "EVPN multihoming state updated");
+        for event in evpn_mh::mh_change_events(&change, mh.local_ip(), evis) {
+            fanout_monitor(evpn_subscribers, event);
         }
     }
     // The same fold for the tenant IP-VRFs: type-5 routes the MAC-VRFs skipped land
@@ -8932,6 +9145,8 @@ mod tests {
             srv6_locator,
             instances: vec![],
             ip_vrfs,
+            segments: vec![],
+            es_rd: Rd::from_ip(id([10, 0, 0, 1]), 0),
         }
     }
 
@@ -9048,7 +9263,7 @@ mod tests {
         table
             .apply(&ev)
             .expect("the route imports into this IP-VRF");
-        let out = render_evpn_vnis(&[], &[(vrf, table)]);
+        let out = render_evpn_vnis(&[], &[(vrf, table)], &evpn_mh::mh_table(None));
         assert!(out.contains("IP-VRF tenant-a l3vni 50100"), "{out}");
         assert!(
             out.contains("prefix 10.30.0.0/24 -> vtep 10.0.0.9 router-mac 02:aa:bb:cc:dd:ee"),
@@ -9128,9 +9343,12 @@ mod tests {
         // A `wren monitor evpn` client that connects and never reads: its queue
         // holds less than the snapshot.
         let (stuck, _never_read) = mpsc::channel(1);
+        let mh = evpn_mh::mh_table(None);
         subscribe_evpn(
+            None,
             &[],
             &ip_vrfs,
+            &mh,
             &mut subscribers,
             EvpnSubscribe { events: stuck },
         );
@@ -9138,8 +9356,10 @@ mod tests {
         // live change.
         let (healthy, mut stream) = mpsc::channel(1);
         subscribe_evpn(
+            None,
             &[],
             &ip_vrfs,
+            &mh,
             &mut subscribers,
             EvpnSubscribe { events: healthy },
         );
@@ -9223,7 +9443,15 @@ mod tests {
     async fn an_evpn_monitor_that_falls_behind_is_disconnected_with_the_reason() {
         let mut subscribers = Vec::new();
         let (slow, mut stream) = mpsc::channel(1);
-        subscribe_evpn(&[], &[], &mut subscribers, EvpnSubscribe { events: slow });
+        let mh = evpn_mh::mh_table(None);
+        subscribe_evpn(
+            None,
+            &[],
+            &[],
+            &mh,
+            &mut subscribers,
+            EvpnSubscribe { events: slow },
+        );
         for _ in 0..=EVPN_SUBSCRIBER_CAP {
             let withdraw = EvpnEvent::PrefixWithdraw {
                 l3_vni: 50100,
