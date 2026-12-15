@@ -3383,6 +3383,7 @@ fn build_redist_target(
         protocol,
         sources,
         filter,
+        table: None,
         tx,
     }))
 }
@@ -3433,6 +3434,7 @@ fn ospf3_redist_target(
         protocol: Protocol::Ospf,
         sources: HashSet::from([Protocol::Static]),
         filter: None,
+        table: None,
         tx,
     })
 }
@@ -4360,6 +4362,7 @@ default = "reject"
                         protocol: Protocol::Ospf,
                         sources: HashSet::from([Protocol::Static]),
                         filter: None,
+                        table: None,
                         tx,
                     }))
                 });
