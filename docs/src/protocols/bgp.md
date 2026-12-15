@@ -178,7 +178,7 @@ A received route that no VRF imports is listed with `vrf -`. [The two-PE lab](ht
 bash scripts/bgp-vpnv4-smoke.sh
 ```
 
-**Not covered:** VPN-IPv6 (VPNv6), an MPLS dataplane, RT-constraint (RFC 4684), inter-AS options, route reflection of VPN routes, graceful-restart retention of VPN routes, and leaking between two local VRFs without a peer. VPN settings take effect when Wren starts. A SIGHUP reload does not change them.
+**Not covered:** VPN-IPv6 (VPNv6), an MPLS dataplane, RT-constraint (RFC 4684), inter-AS options, route reflection of VPN routes, and leaking between two local VRFs without a peer. VPN settings take effect when Wren starts. A SIGHUP reload does not change them.
 
 ## Session states {#session-states}
 
@@ -241,4 +241,4 @@ A manual stop or a received NOTIFICATION returns any state to Idle. An UPDATE in
 | <a id="tcp-ao-authentication-rfc-5925"></a>TCP-AO | Negotiate a session on a kernel with TCP-AO support. | [bgp-tcp-ao](https://github.com/Velstra/wren/blob/main/scripts/bgp-tcp-ao-smoke.sh) |
 | <a id="maximum-prefix-limit-rfc-4486"></a>Maximum prefixes | Bound the number of prefixes accepted from one peer. | [bgp-max-prefix](https://github.com/Velstra/wren/blob/main/scripts/bgp-max-prefix-smoke.sh) |
 | <a id="route-refresh-rfc-2918"></a>Route refresh | Request advertisements again over an established session. | [bgp-route-refresh](https://github.com/Velstra/wren/blob/main/scripts/bgp-route-refresh-smoke.sh) |
-| <a id="graceful-restart-rfc-4724"></a><a id="helper-behaviour"></a>Graceful restart | Observe retained routes on a helper when its peer restarts. | [bgp-graceful-restart](https://github.com/Velstra/wren/blob/main/scripts/bgp-graceful-restart-smoke.sh) |
+| <a id="graceful-restart-rfc-4724"></a><a id="helper-behaviour"></a>Graceful restart | Observe retained routes on a helper when its peer restarts. Wren retains the IPv4, IPv6 and VPN-IPv4 routes of each family the peer lists, and ends each family on its own End-of-RIB. EVPN routes are withdrawn at once. | [bgp-graceful-restart](https://github.com/Velstra/wren/blob/main/scripts/bgp-graceful-restart-smoke.sh) |

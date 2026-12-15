@@ -98,6 +98,8 @@ What the leaves make of them:
 - **Aliasing.** A remote leaf sends traffic for a MAC learned behind a segment to the leaf that advertised it. It also knows every leaf with a per-EVI A-D route for that segment and VNI, so it can balance across them (all-active) or keep them as backups (single-active).
 - **Mass withdrawal.** When a leaf withdraws its per-ES route, every remote leaf drops it for all MACs on that segment at once. Each such MAC moves to another leaf on the segment without waiting for its type-2 withdrawal. When no leaf reaches the segment, the MAC is withdrawn.
 
+When a BGP session to a leaf goes down, Wren withdraws every EVPN route that leaf sent, of every type, including its A-D and ES routes. Mass withdrawal follows at once. Wren does not retain EVPN routes as a graceful-restart helper, even when the leaf lists L2VPN EVPN in its capability.
+
 ```sh
 bash scripts/bgp-evpn-multihoming-smoke.sh
 wren show bgp evpn es

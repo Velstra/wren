@@ -396,6 +396,12 @@ impl VpnState {
         }
     }
 
+    /// Every VPN route `peer` currently offers — what a graceful-restart helper
+    /// keeps as stale while the peer restarts.
+    pub fn keys_from(&self, peer: IpAddr) -> Vec<VpnKey> {
+        self.rib.keys_from(peer)
+    }
+
     /// A peer's session went down (or it was de-configured): drop everything it
     /// advertised, from the VPN table and every VRF that imported it.
     pub fn peer_down(&mut self, peer: IpAddr) -> Vec<RouteUpdate> {
@@ -932,6 +938,26 @@ mod tests {
             [RouteUpdate::Withdraw { table: 100, prefix, .. }] if *prefix == p("10.99.0.0/24")
         ));
         assert!(vpn.render_vrfs().contains("10.96.0.0/24"));
+    }
+
+    #[test]
+    fn keys_from_lists_only_that_peers_routes() {
+        let mut vpn = VpnState::new(two_vrfs());
+        vpn.received(
+            PEER,
+            nlri("65002:1", "10.99.0.0/24", 17),
+            path([10, 0, 0, 2], 100, &["65000:100"]),
+        );
+        let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        vpn.received(
+            other,
+            nlri("65003:1", "10.96.0.0/24", 20),
+            path([10, 0, 0, 3], 100, &["65000:100"]),
+        );
+        assert_eq!(
+            vpn.keys_from(PEER),
+            vec![nlri("65002:1", "10.99.0.0/24", 17).key()]
+        );
     }
 
     #[test]
