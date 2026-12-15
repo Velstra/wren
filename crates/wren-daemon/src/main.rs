@@ -28,6 +28,7 @@ mod logwriter;
 mod metrics;
 #[cfg(feature = "igmp")]
 mod mld;
+mod monitor;
 #[cfg(feature = "pim")]
 mod mroute;
 #[cfg(feature = "ospf")]

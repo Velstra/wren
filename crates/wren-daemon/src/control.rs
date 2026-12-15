@@ -28,6 +28,7 @@ use crate::bgp::{
 };
 #[cfg(feature = "isis")]
 use crate::isis::{IsisQuery, IsisQueryRequest};
+use crate::monitor::Feed;
 #[cfg(feature = "ospf")]
 use crate::ospf::{OspfQuery, OspfQueryRequest};
 #[cfg(feature = "ospf3")]
@@ -1034,9 +1035,12 @@ fn fd_is_closed(fd: std::os::fd::RawFd) -> std::io::Result<bool> {
     Ok(descriptor.revents & (libc::POLLERR | libc::POLLHUP) != 0)
 }
 
+/// Write a monitor stream to its client, one line per event. A subscriber that fell
+/// behind gets a last `error: monitor fell behind; reconnect` line before the stream
+/// closes, so its consumer knows the stream is incomplete rather than merely over.
 async fn stream_monitor<E>(
     stream: &mut UnixStream,
-    events: &mut mpsc::Receiver<E>,
+    events: &mut mpsc::Receiver<Feed<E>>,
     render: impl Fn(&E) -> String,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
@@ -1044,10 +1048,14 @@ async fn stream_monitor<E>(
     loop {
         tokio::select! {
             _ = closure.tick() => if fd_is_closed(stream.as_raw_fd())? { break; },
-            event = events.recv() => {
-                let Some(event) = event else { break; };
-                let line = render(&event);
+            item = events.recv() => {
+                let (line, last) = match item {
+                    None => break,
+                    Some(Feed::Event(event)) => (render(&event), false),
+                    Some(Feed::FellBehind) => (format!("error: {}\n", crate::monitor::FELL_BEHIND), true),
+                };
                 if !matches!(tokio::time::timeout(std::time::Duration::from_secs(5), stream.write_all(line.as_bytes())).await, Ok(Ok(()))) { break; }
+                if last { break; }
             }
         }
     }
@@ -1058,7 +1066,9 @@ async fn stream_monitor<E>(
 /// routes`), and print each event line as it arrives until the daemon closes the
 /// stream or the client is interrupted. Each line is flushed immediately so the
 /// feed is usable live (and survives a `timeout`/SIGTERM in tests, which would
-/// otherwise lose block-buffered output).
+/// otherwise lose block-buffered output). A stream the daemon ends with an
+/// `error: …` line (e.g. the monitor fell behind) is an error: the reason goes to
+/// stderr and the command exits non-zero.
 pub async fn run_monitor_client(path: &Path, command: &str) -> Result<()> {
     let stream = UnixStream::connect(path).await.with_context(|| {
         format!("connecting to control socket {path:?} (is wren running with --socket {path:?}?)")
@@ -1083,6 +1093,16 @@ where
             _ = closure.tick() => if fd_is_closed(out.as_raw_fd())? { return Ok(()); },
             line = lines.next_line() => {
                 let Some(line) = line.context("reading route-export stream")? else { return Ok(()); };
+                if let Some(reason) = line.strip_prefix("error: ") {
+                    // The daemon ends the stream after an error; whatever it still
+                    // sends (e.g. usage) belongs to the error, not the event feed.
+                    let mut message = reason.to_string();
+                    while let Some(more) = lines.next_line().await.context("reading route-export stream")? {
+                        message.push('\n');
+                        message.push_str(&more);
+                    }
+                    anyhow::bail!(message);
+                }
                 if let Err(error) = writeln!(out, "{line}").and_then(|()| out.flush()) {
                     if error.kind() == std::io::ErrorKind::BrokenPipe { return Ok(()); }
                     return Err(error).context("writing route-export output");
@@ -1174,7 +1194,7 @@ mod monitor_output_tests {
     #[tokio::test]
     async fn server_releases_a_quiet_subscription_on_full_client_close() {
         let (mut server, client) = UnixStream::pair().unwrap();
-        let (sender, mut events) = mpsc::channel::<RouteEvent>(1);
+        let (sender, mut events) = mpsc::channel::<Feed<RouteEvent>>(1);
         drop(client);
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -1190,12 +1210,15 @@ mod monitor_output_tests {
     #[tokio::test]
     async fn request_half_close_does_not_close_a_live_monitor_subscription() {
         let (mut server, mut client) = UnixStream::pair().unwrap();
-        let (sender, mut events) = mpsc::channel::<RouteEvent>(1);
+        let (sender, mut events) = mpsc::channel::<Feed<RouteEvent>>(1);
         client.shutdown().await.unwrap();
         let task = tokio::spawn(async move {
             stream_monitor(&mut server, &mut events, format_route_event).await
         });
-        sender.send(RouteEvent::EndOfDump).await.unwrap();
+        sender
+            .send(Feed::Event(RouteEvent::EndOfDump))
+            .await
+            .unwrap();
         let mut line = String::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -1211,6 +1234,66 @@ mod monitor_output_tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_monitor_that_fell_behind_is_told_why_and_closed() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let (sender, mut events) = mpsc::channel::<Feed<RouteEvent>>(4);
+        sender
+            .send(Feed::Event(RouteEvent::EndOfDump))
+            .await
+            .unwrap();
+        sender.send(Feed::FellBehind).await.unwrap();
+        // The stream ends at the reason even though the router side is still open.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            stream_monitor(&mut server, &mut events, format_route_event),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(server);
+        let mut lines = BufReader::new(client).lines();
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("% end-of-dump")
+        );
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("error: monitor fell behind; reconnect")
+        );
+        assert_eq!(lines.next_line().await.unwrap(), None);
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn the_monitor_command_fails_with_the_reason_the_daemon_gives() {
+        let mut fds = [-1; 2];
+        // SAFETY: pipe initializes two descriptors which are immediately and
+        // uniquely owned by Files; neither descriptor escapes those owners.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .write_all(b"% end-of-dump\nerror: monitor fell behind; reconnect\n")
+            .await
+            .unwrap();
+        drop(daemon);
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            relay_monitor_output(client, &mut writer),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "monitor fell behind; reconnect");
+        // The events before it were printed; the error line itself was not.
+        drop(writer);
+        let mut printed = String::new();
+        std::io::Read::read_to_string(&mut std::io::BufReader::new(reader), &mut printed).unwrap();
+        assert_eq!(printed, "% end-of-dump\n");
     }
 }
 

@@ -62,6 +62,8 @@ wren monitor routes
 
 The initial snapshot ends with `% end-of-dump`. A `+` record installs or replaces a route; a `-` record withdraws a prefix from a table. For example, `- 198.51.100.0/24 table 254` withdraws that prefix from Linux’s main table. Directly connected routes stay with the interface owner.
 
+Routing never waits for a subscriber. A subscriber that falls more than 1024 live events behind is disconnected rather than skipped past: the stream ends with `error: monitor fell behind; reconnect`, and `wren monitor` prints the reason and exits non-zero. Reconnect to start again from a fresh snapshot. `wren monitor flowspec` and `wren monitor evpn` behave the same way.
+
 ## Export FlowSpec decisions {#streaming-filter-rules--wren-monitor-flowspec}
 
 ```sh

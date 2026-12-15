@@ -18,6 +18,7 @@ use wren_core::{FibChange, Prefix, Protocol, Rib, Route};
 use wren_filter::{Decision, Filter};
 
 use crate::fib::FibHandle;
+use crate::monitor::{fanout, Feed, Subscriber};
 use crate::redist::Relay;
 
 /// How often the router re-tries prefixes whose last FIB write failed. A transient
@@ -319,20 +320,20 @@ pub enum RouteEvent {
 /// A request to subscribe to the route-export stream, carrying the channel the
 /// router pushes [`RouteEvent`]s down. The router replays the current forwarding
 /// table as [`Update`](RouteEvent::Update)s followed by an
-/// [`EndOfDump`](RouteEvent::EndOfDump), then retains the sender to deliver live
-/// changes until the subscriber disconnects.
+/// [`EndOfDump`](RouteEvent::EndOfDump), then delivers live changes until the
+/// subscriber disconnects or falls behind (see [`crate::monitor`]).
 #[derive(Debug)]
 pub struct RouteSubscribe {
-    /// Where to deliver the snapshot and subsequent live events. Bounded: a
-    /// subscriber that stops reading must not let the router queue events for it
-    /// without limit. The initial snapshot is delivered with backpressure (so it
-    /// is never truncated); subsequent live events use `try_send`, and a
-    /// subscriber whose buffer fills is dropped (it can reconnect and re-snapshot).
-    pub events: mpsc::Sender<RouteEvent>,
+    /// Where to deliver the snapshot and subsequent live events. The snapshot is
+    /// delivered with backpressure by the subscriber's own task (so it is never
+    /// truncated, and the router never waits for it); a subscriber that falls
+    /// [`SUBSCRIBER_CAP`] live events behind is sent [`Feed::FellBehind`] and
+    /// dropped (it can reconnect and re-snapshot).
+    pub events: mpsc::Sender<Feed<RouteEvent>>,
 }
 
-/// Capacity of each route-export subscriber channel. Bounds the memory a single
-/// slow/stuck `monitor routes` client can cause the router to hold.
+/// How many live route-export events may wait for one subscriber. Bounds the memory
+/// a single slow/stuck `monitor routes` client can cause the router to hold.
 pub(crate) const SUBSCRIBER_CAP: usize = 1024;
 
 /// Run the router until the update channel closes (every sender dropped).
@@ -378,7 +379,7 @@ pub async fn run(
     let mut failed: BTreeSet<(u32, Prefix)> = BTreeSet::new();
     // Open route-export subscriptions (`wren monitor routes`); each receives live
     // RouteEvents. Closed ones are pruned lazily on the next fan-out.
-    let mut subscribers: Vec<mpsc::Sender<RouteEvent>> = Vec::new();
+    let mut subscribers: Vec<Subscriber<RouteEvent>> = Vec::new();
     let mut monitor_valid = true;
     // Periodic FIB reconciliation. The first `tick()` completes immediately, so
     // consume it up front — there is nothing to reconcile before the loop runs.
@@ -445,7 +446,7 @@ pub async fn run(
             }
             Some(sub) = subscribes.recv() => {
                 if monitor_valid {
-                    subscribe_routes(&exported, &mut subscribers, sub).await;
+                    subscribe_routes(&exported, &mut subscribers, sub);
                 }
                 // Unknown or ambiguous FIB state: drop without EndOfDump. A
                 // reconnect must not mistake uncertainty for a clean empty FIB.
@@ -590,7 +591,7 @@ fn observed_exports(
     observed: &[Route],
     keys: &BTreeSet<(u32, Prefix)>,
     exported: &mut ExportedRoutes,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
 ) -> bool {
     let mut confirmed: ExportedRoutes = exported
         .iter()
@@ -647,7 +648,7 @@ async fn reconcile_desired_checked(
     vrf_exports: &HashMap<u32, Filter>,
     fib_export: Option<&Filter>,
     exported: &mut ExportedRoutes,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
     managed: &BTreeSet<(u32, Prefix)>,
     monitor_valid: &mut bool,
@@ -684,7 +685,7 @@ async fn reconcile_selected(
     desired: &ExportedRoutes,
     fib: &FibHandle,
     exported: &mut ExportedRoutes,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
     keys: &BTreeSet<(u32, Prefix)>,
     monitor_valid: &mut bool,
@@ -802,7 +803,7 @@ async fn reconcile_desired(
     vrf_exports: &HashMap<u32, Filter>,
     fib_export: Option<&Filter>,
     exported: &mut ExportedRoutes,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
     managed: &BTreeSet<(u32, Prefix)>,
 ) -> bool {
@@ -866,7 +867,7 @@ async fn retry_failed(
     fib: &FibHandle,
     fib_export: Option<&Filter>,
     exported: &mut BTreeMap<(u32, Prefix), Route>,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
 ) {
     let managed = failed.clone();
@@ -883,35 +884,23 @@ async fn retry_failed(
     .await;
 }
 
-/// Register a new route-export subscriber: replay the current forwarding table as
+/// Register a new route-export subscriber: take the current forwarding table as
 /// [`RouteEvent::Update`]s — a consistent snapshot, since the single-threaded
 /// router processes no route change while this runs — then a terminating
-/// [`RouteEvent::EndOfDump`], and finally retain the sender for live events. A
-/// subscriber that has already disconnected is simply dropped.
-async fn subscribe_routes(
+/// [`RouteEvent::EndOfDump`], and hand it to the subscriber's own task, which
+/// delivers it before any live event. The router never waits for the client.
+fn subscribe_routes(
     exported: &BTreeMap<(u32, Prefix), Route>,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     sub: RouteSubscribe,
 ) {
-    // Deliver the snapshot with backpressure (`send().await`) rather than
-    // `try_send`, so a large forwarding table (e.g. a full BGP feed) is never
-    // truncated when it exceeds the channel capacity. This briefly applies
-    // backpressure to the router, but a new subscription is a rare operator
-    // action.
-    for route in exported.values() {
-        if sub
-            .events
-            .send(RouteEvent::Update(route.clone()))
-            .await
-            .is_err()
-        {
-            return;
-        }
-    }
-    if sub.events.send(RouteEvent::EndOfDump).await.is_err() {
-        return;
-    }
-    subscribers.push(sub.events);
+    let snapshot = exported
+        .values()
+        .cloned()
+        .map(RouteEvent::Update)
+        .chain([RouteEvent::EndOfDump])
+        .collect();
+    subscribers.push(Subscriber::spawn(snapshot, sub.events, SUBSCRIBER_CAP));
 }
 
 /// Apply a static-route reload (SIGHUP hot-reload): diff the new desired static set
@@ -932,7 +921,7 @@ async fn reload_statics(
     fib: &FibHandle,
     fib_export: Option<&Filter>,
     exported: &mut BTreeMap<(u32, Prefix), Route>,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
     current: &mut BTreeMap<(u32, Prefix), Route>,
     new_statics: Vec<Route>,
@@ -964,15 +953,6 @@ async fn reload_statics(
         &managed,
     )
     .await;
-}
-
-/// Fan a route-export event out to every open subscriber. Live events use
-/// non-blocking `try_send` so the router never stalls; a subscriber that is
-/// closed OR whose bounded buffer has filled (a slow/stuck client) is dropped —
-/// it can reconnect and re-snapshot. This bounds the memory any one subscriber
-/// can cost the router.
-fn fanout(subscribers: &mut Vec<mpsc::Sender<RouteEvent>>, event: RouteEvent) {
-    subscribers.retain(|s| s.try_send(event.clone()).is_ok());
 }
 
 /// The redistribution targets the router currently feeds, each behind a [`Relay`] so
@@ -1225,7 +1205,7 @@ async fn apply(
     imports: &ImportFilters,
     fib_export: Option<&Filter>,
     exported: &mut BTreeMap<(u32, Prefix), Route>,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
 ) -> Option<RedistEvent> {
     let change = ingest(rib, update, imports)?;
@@ -1253,7 +1233,7 @@ async fn program_fib(
     change: FibChange,
     fib_export: Option<&Filter>,
     exported: &mut BTreeMap<(u32, Prefix), Route>,
-    subscribers: &mut Vec<mpsc::Sender<RouteEvent>>,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
 ) {
     let key = fib_key(&change);
@@ -1669,8 +1649,11 @@ mod tests {
             repair_missing_routes(&fib, &exported, &BTreeSet::new()).await;
             assert!(fib.owned_routes().await.unwrap().is_empty());
             let (tx, mut rx) = mpsc::channel(4);
-            subscribe_routes(&exported, &mut Vec::new(), RouteSubscribe { events: tx }).await;
-            assert!(matches!(rx.recv().await, Some(RouteEvent::EndOfDump)));
+            subscribe_routes(&exported, &mut Vec::new(), RouteSubscribe { events: tx });
+            assert!(matches!(
+                rx.recv().await,
+                Some(Feed::Event(RouteEvent::EndOfDump))
+            ));
             assert!(rx.recv().await.is_none());
         }
     }
@@ -1726,9 +1709,14 @@ mod tests {
         repair_missing_routes(&fib, &exported, &BTreeSet::new()).await;
         assert_eq!(fib.owned_routes().await.unwrap(), vec![expected.clone()]);
         let (tx, mut rx) = mpsc::channel(4);
-        subscribe_routes(&exported, &mut Vec::new(), RouteSubscribe { events: tx }).await;
-        assert!(matches!(rx.recv().await, Some(RouteEvent::Update(route)) if route == expected));
-        assert!(matches!(rx.recv().await, Some(RouteEvent::EndOfDump)));
+        subscribe_routes(&exported, &mut Vec::new(), RouteSubscribe { events: tx });
+        assert!(
+            matches!(rx.recv().await, Some(Feed::Event(RouteEvent::Update(route))) if route == expected)
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(Feed::Event(RouteEvent::EndOfDump))
+        ));
     }
 
     struct StartupInstallFib {
@@ -1865,12 +1853,14 @@ mod tests {
                 .unwrap();
             let mut expected = accepted;
             expected.metric = 9;
-            assert!(matches!(event, Some(RouteEvent::Update(route)) if route == expected));
+            assert!(
+                matches!(event, Some(Feed::Event(RouteEvent::Update(route))) if route == expected)
+            );
             assert!(matches!(
                 tokio::time::timeout(Duration::from_secs(1), rx.recv())
                     .await
                     .unwrap(),
-                Some(RouteEvent::EndOfDump)
+                Some(Feed::Event(RouteEvent::EndOfDump))
             ));
             // Ending the update stream exits the real central loop.
             drop(utx);
@@ -2177,11 +2167,11 @@ mod tests {
             // closed channel while the test runs.
             let _qtx = qtx;
             // A short timeout turns a hang (a missing event) into a test failure.
-            async fn next(rx: &mut mpsc::Receiver<RouteEvent>) -> RouteEvent {
-                timeout(Duration::from_secs(1), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap()
+            async fn next(rx: &mut mpsc::Receiver<Feed<RouteEvent>>) -> RouteEvent {
+                match timeout(Duration::from_secs(1), rx.recv()).await.unwrap() {
+                    Some(Feed::Event(event)) => event,
+                    other => panic!("expected an event, got {other:?}"),
+                }
             }
 
             // Subscribe before any route exists: the snapshot is empty — just
@@ -2245,7 +2235,7 @@ mod tests {
         let mut rib = Rib::new();
         let fib = crate::fib::spawn(Box::new(MemoryFib::default()));
         let mut exported: BTreeMap<(u32, Prefix), Route> = BTreeMap::new();
-        let mut subs: Vec<mpsc::Sender<RouteEvent>> = Vec::new();
+        let mut subs: Vec<Subscriber<RouteEvent>> = Vec::new();
         let mut failed = BTreeSet::new();
 
         // A learned BGP route and an initial static are already in the RIB/FIB —
@@ -2304,7 +2294,7 @@ mod tests {
         let mut rib = Rib::new();
         let fib = crate::fib::spawn(Box::new(MemoryFib::default()));
         let mut exported: BTreeMap<(u32, Prefix), Route> = BTreeMap::new();
-        let mut subs: Vec<mpsc::Sender<RouteEvent>> = Vec::new();
+        let mut subs: Vec<Subscriber<RouteEvent>> = Vec::new();
         let mut failed = BTreeSet::new();
 
         let kept = static_route("10.0.0.0/24");
@@ -2414,7 +2404,7 @@ mod tests {
         let rib = Rib::new();
         let fib = crate::fib::spawn(Box::new(MemoryFib::default()));
         let mut exported = BTreeMap::new();
-        let mut subs: Vec<mpsc::Sender<RouteEvent>> = Vec::new();
+        let mut subs: Vec<Subscriber<RouteEvent>> = Vec::new();
         let mut failed = BTreeSet::new();
         let key = (wren_core::RT_TABLE_MAIN, "203.0.113.0/24".parse().unwrap());
         failed.insert(key);
@@ -2443,7 +2433,7 @@ mod tests {
         let mut exported = BTreeMap::from([(key, route)]);
         let mut failed = BTreeSet::new();
         let (tx, mut rx) = mpsc::channel(2);
-        let mut subs = vec![tx];
+        let mut subs = vec![Subscriber::direct(tx)];
         program_fib(
             &fib,
             FibChange::Remove {
@@ -2478,7 +2468,7 @@ mod tests {
         assert!(exported.is_empty() && failed.is_empty());
         assert!(fib.owned_routes().await.unwrap().is_empty());
         assert!(
-            matches!(rx.try_recv().unwrap(), RouteEvent::Withdraw { table, prefix }
+            matches!(rx.try_recv().unwrap(), Feed::Event(RouteEvent::Withdraw { table, prefix })
             if (table, prefix) == key)
         );
     }
@@ -2553,7 +2543,7 @@ mod tests {
         let mut failed = BTreeSet::new();
         let managed = BTreeSet::from([key]);
         let (tx, mut events) = mpsc::channel(10);
-        let mut subscribers = vec![tx];
+        let mut subscribers = vec![Subscriber::direct(tx)];
         assert!(
             !reconcile_desired(
                 &rib,
@@ -2600,10 +2590,10 @@ mod tests {
         assert!(ops.last() == Some(&"read"));
         assert!(matches!(
             events.try_recv().unwrap(),
-            RouteEvent::Withdraw { .. }
+            Feed::Event(RouteEvent::Withdraw { .. })
         ));
         assert!(
-            matches!(events.try_recv().unwrap(), RouteEvent::Update(route) if route == desired)
+            matches!(events.try_recv().unwrap(), Feed::Event(RouteEvent::Update(route)) if route == desired)
         );
     }
 
@@ -2683,7 +2673,7 @@ mod tests {
         let mut exported = BTreeMap::new();
         let mut failed = BTreeSet::new();
         let (tx, mut rx) = mpsc::channel(10);
-        let mut subs = vec![tx];
+        let mut subs = vec![Subscriber::direct(tx)];
         let mut valid = true;
         assert!(!reconcile_selected(
             &desired,
@@ -2748,7 +2738,7 @@ mod tests {
         let mut exported = desired.clone();
         let mut failed = BTreeSet::new();
         let (tx, mut rx) = mpsc::channel(10);
-        let mut subs = vec![tx];
+        let mut subs = vec![Subscriber::direct(tx)];
         let mut valid = true;
         assert!(!reconcile_selected(
             &desired,
@@ -3006,17 +2996,17 @@ mod tests {
             let (events, mut stream) = mpsc::channel(4);
             subscribe.send(RouteSubscribe { events }).await.unwrap();
             assert!(
-                matches!(stream.recv().await.unwrap(), RouteEvent::Update(route) if route == last)
+                matches!(stream.recv().await.unwrap(), Feed::Event(RouteEvent::Update(route)) if route == last)
             );
             assert!(matches!(
                 stream.recv().await.unwrap(),
-                RouteEvent::EndOfDump
+                Feed::Event(RouteEvent::EndOfDump)
             ));
             commit(&reloads, &status, &mut progress, 2, vec![]).await;
             assert!(fib.owned_routes().await.unwrap().is_empty());
             assert!(matches!(
                 stream.recv().await.unwrap(),
-                RouteEvent::Withdraw { .. }
+                Feed::Event(RouteEvent::Withdraw { .. })
             ));
             // A historical prefix no longer configured/failed/exported must not
             // grant this router perpetual ownership over a later writer's route.
@@ -3450,5 +3440,174 @@ mod tests {
         })
         .await
         .expect("router and engines make progress");
+    }
+
+    /// A router fed by one engine that redistributes static routes into "ospf",
+    /// and the handles a test drives it with.
+    struct MonitoredRouter {
+        updates: mpsc::Sender<RouteUpdate>,
+        subscribe: mpsc::Sender<RouteSubscribe>,
+        redistributed: mpsc::Receiver<Redistribution>,
+        fib: FibHandle,
+        _queries: mpsc::Sender<QueryRequest>,
+        _reloads: mpsc::Sender<RouterReload>,
+        _registry: watch::Sender<RedistTargets>,
+    }
+
+    /// Run [`run`] alongside `driver`, which gets the handles to the router.
+    async fn with_monitored_router<D, F>(driver: D)
+    where
+        D: FnOnce(MonitoredRouter) -> F,
+        F: std::future::Future<Output = ()>,
+    {
+        let (engine_tx, redistributed) = mpsc::channel(SUBSCRIBER_CAP * 2);
+        let registry = RedistTargets::from([(
+            "ospf",
+            RedistTarget {
+                protocol: Protocol::Ospf,
+                sources: HashSet::from([Protocol::Static]),
+                filter: None,
+                tx: engine_tx,
+            },
+        )]);
+        let (registry, redist) = watch::channel(registry);
+        let (updates, urx) = mpsc::channel(4);
+        let (queries, qrx) = mpsc::channel::<QueryRequest>(4);
+        let (subscribe, srx) = mpsc::channel::<RouteSubscribe>(4);
+        let (reloads, rrx) = mpsc::channel::<RouterReload>(4);
+        let (status, _status_rx) = watch::channel(ReloadStatus::startup());
+        let fib = crate::fib::spawn(Box::new(MemoryFib::default()));
+        let handles = MonitoredRouter {
+            updates,
+            subscribe,
+            redistributed,
+            fib: fib.clone(),
+            _queries: queries,
+            _reloads: reloads,
+            _registry: registry,
+        };
+        let router = async move {
+            let mut rib = Rib::new();
+            run(
+                &mut rib,
+                &fib,
+                urx,
+                &ImportFilters::new(),
+                None,
+                redist,
+                &[],
+                qrx,
+                srx,
+                &[],
+                ExportedRoutes::new(),
+                rrx,
+                status,
+                &HashMap::new(),
+            )
+            .await;
+        };
+        // Dropping the handles at the end of `driver` closes the update channel,
+        // which ends the router.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(router, driver(handles))
+        })
+        .await
+        .expect("the router makes progress");
+    }
+
+    /// Announce a static route and wait until the router has redistributed it.
+    async fn install(router: &mut MonitoredRouter, prefix: &str) -> Route {
+        let route = static_route(prefix);
+        router
+            .updates
+            .send(RouteUpdate::Announce(route.clone()))
+            .await
+            .unwrap();
+        match next_redistribution(&mut router.redistributed).await {
+            Redistribution::Announce(announced) => assert_eq!(announced.prefix, route.prefix),
+            other => panic!("expected an announce for {prefix}, got {other:?}"),
+        }
+        route
+    }
+
+    #[tokio::test]
+    async fn a_routes_monitor_that_never_reads_never_stalls_installation_or_redistribution() {
+        with_monitored_router(|mut router| async move {
+            // A forwarding table larger than the monitor client's queue.
+            for i in 0..3 {
+                install(&mut router, &format!("10.0.{i}.0/24")).await;
+            }
+            // A `wren monitor routes` client that connects and never reads.
+            let (stuck, _never_read) = mpsc::channel(1);
+            router
+                .subscribe
+                .send(RouteSubscribe { events: stuck })
+                .await
+                .unwrap();
+            // The router has taken the subscription before anything else is sent.
+            while router.subscribe.capacity() != router.subscribe.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            // Another engine's route still reaches the kernel and is redistributed.
+            let later = install(&mut router, "10.1.0.0/24").await;
+            assert!(router.fib.owned_routes().await.unwrap().contains(&later));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_routes_monitor_that_falls_behind_is_disconnected_with_the_reason() {
+        with_monitored_router(|mut router| async move {
+            let (slow, mut stream) = mpsc::channel(1);
+            router
+                .subscribe
+                .send(RouteSubscribe { events: slow })
+                .await
+                .unwrap();
+            assert!(matches!(
+                stream.recv().await,
+                Some(Feed::Event(RouteEvent::EndOfDump))
+            ));
+            // More route changes than may wait for a client that stopped reading:
+            // the queue, the one its task holds, and the one in the client's buffer.
+            let mut pending = BTreeSet::new();
+            for i in 0..SUBSCRIBER_CAP + 3 {
+                let route = static_route(&format!("10.{}.{}.0/24", i / 256, i % 256));
+                pending.insert(route.prefix);
+                router
+                    .updates
+                    .send(RouteUpdate::Announce(route))
+                    .await
+                    .unwrap();
+            }
+            // Routing carries on regardless.
+            while !pending.is_empty() {
+                if let Redistribution::Announce(route) =
+                    next_redistribution(&mut router.redistributed).await
+                {
+                    pending.remove(&route.prefix);
+                }
+            }
+            // The client gets what it was sent before it fell behind, then the
+            // reason, and then the stream ends.
+            let mut items = Vec::new();
+            while let Some(item) = tokio::time::timeout(Duration::from_secs(1), stream.recv())
+                .await
+                .expect("the stream ends")
+            {
+                items.push(item);
+            }
+            assert!(matches!(items.pop(), Some(Feed::FellBehind)));
+            assert!((SUBSCRIBER_CAP..=SUBSCRIBER_CAP + 2).contains(&items.len()));
+            let prefixes: BTreeSet<_> = items
+                .iter()
+                .map(|item| match item {
+                    Feed::Event(RouteEvent::Update(route)) => route.prefix,
+                    other => panic!("expected an update, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(prefixes.len(), items.len(), "nothing was sent twice");
+        })
+        .await;
     }
 }
