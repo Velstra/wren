@@ -380,8 +380,11 @@ async fn main() -> Result<()> {
     let (updates_tx, updates_rx) = mpsc::channel(UPDATE_QUEUE);
 
     // Redistribution targets: protocol engines the router pushes RIB best-path
-    // changes to (currently BGP). Populated when a protocol declares `redistribute`.
-    let mut redist_targets: Vec<router::RedistTarget> = Vec::new();
+    // changes to, keyed by engine. An engine generation registers its target when it
+    // starts (if it declares `redistribute`) and the reload supervisor's stop removes it
+    // again, so the router always feeds the generation that is running.
+    let (redist_registry, redist_targets) =
+        tokio::sync::watch::channel(router::RedistTargets::new());
 
     // The control socket forwards `show` queries to the task that owns the state:
     // `show routes` to the router, `show bgp` to the BGP task. Both `_tx` ends are
@@ -418,37 +421,17 @@ async fn main() -> Result<()> {
     let mut bgp_queries_rx = Some(bgp_queries_rx);
     let bgp_enabled = cfg.bgp.as_ref().is_some_and(|b| b.enabled);
     // BFD (RFC 5880): one engine, registered with by every protocol that enables it.
-    // `bfd_register` carries Register/Deregister commands to the engine; each protocol
-    // has its own down channel the engine notifies (BGP's `bfd_down`, OSPF's
-    // `ospf_bfd`). `bfd_queries` answers `show bfd`. All `_tx` ends are held for the
-    // daemon's life so channels never close. The engine is spawned once when any
-    // protocol enables BFD.
+    // `bfd_register` carries Register/Deregister commands to the engine; every
+    // registration names the down channel the engine notifies — BGP's `bfd_down`, and
+    // for each supervised IGP the channel of the engine generation that registered (see
+    // `bfd_generation`). `show bfd` goes through a broker, routed once the engine runs.
+    // The engine is started once, by the first protocol that enables BFD — at startup or
+    // on a later reload.
     let (bfd_register_tx, bfd_register_rx) = mpsc::channel::<bfd::BfdCommand>(BFD_QUEUE);
-    let mut bfd_register_rx = Some(bfd_register_rx);
-    let (bfd_queries_tx, bfd_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    let mut bfd_queries_rx = Some(bfd_queries_rx);
+    let (bfd_queries, bfd_query_route) =
+        query::broker::<bfd::BfdQuery>(QUERY_QUEUE, query::Unrouted::protocol("bfd"));
     let (bfd_down_tx, bfd_down_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
     let mut bfd_down_rx = Some(bfd_down_rx);
-    #[cfg(feature = "ospf")]
-    let (ospf_bfd_tx, ospf_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "ospf")]
-    let mut ospf_bfd_rx = Some(ospf_bfd_rx);
-    #[cfg(feature = "ospf3")]
-    let (ospf3_bfd_tx, ospf3_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "ospf3")]
-    let mut ospf3_bfd_rx = Some(ospf3_bfd_rx);
-    #[cfg(feature = "isis")]
-    let (isis_bfd_tx, isis_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "isis")]
-    let mut isis_bfd_rx = Some(isis_bfd_rx);
-    #[cfg(feature = "rip")]
-    let (rip_bfd_tx, rip_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "rip")]
-    let mut rip_bfd_rx = Some(rip_bfd_rx);
-    #[cfg(feature = "babel")]
-    let (babel_bfd_tx, babel_bfd_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
-    #[cfg(feature = "babel")]
-    let mut babel_bfd_rx = Some(babel_bfd_rx);
     let bgp_bfd = cfg
         .bgp
         .as_ref()
@@ -490,48 +473,23 @@ async fn main() -> Result<()> {
 
     // Full-configuration hot-reload (SIGHUP): supervises the dynamic protocol engines
     // (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP) so a later SIGHUP can start a
-    // newly-enabled one, stop a newly-disabled one, or restart one whose interface set
-    // changed — each by (re)spawning just that engine's task, never the whole daemon.
+    // newly-enabled one, stop a newly-disabled one, or restart one whose effective
+    // settings changed — each by (re)spawning just that engine's task, never the whole
+    // daemon.
     // Startup-spawned engines call `mark_started` below (getting their stop signal from
     // it); their respawn closures are registered just before the reload task.
     let mut supervisor = reload::Supervisor::new(shutdown_tx.clone());
 
-    // Spawn the single BFD engine if any protocol enables it; protocols register
+    // Start the single BFD engine if any protocol enables it; protocols register
     // their peers over `bfd_register` once their sessions warrant it.
+    let bfd_launcher = std::sync::Arc::new(bfd::Launcher::new(
+        bfd_register_rx,
+        bfd_query_route,
+        QUERY_QUEUE,
+        shutdown_tx.clone(),
+    ));
     if bfd_enabled {
-        let session = bfd_session_config(cfg.bfd.as_ref());
-        let auth = match bfd_auth_config(cfg.bfd.as_ref()) {
-            Ok(a) => a,
-            Err(e) => {
-                error!(error = %e, "BFD authentication misconfigured; running without it");
-                None
-            }
-        };
-        let echo = bfd_echo_config(cfg.bfd.as_ref());
-        let rrx = bfd_register_rx.take().expect("bfd register rx taken once");
-        let bqrx = bfd_queries_rx.take().expect("bfd queries rx taken once");
-        info!(
-            auth = auth.is_some(),
-            echo = echo.is_some(),
-            "BFD engine starting"
-        );
-        let sd = shutdown_tx.subscribe();
-        proto_handles.push(tokio::spawn(async move {
-            if let Err(e) = bfd::run(
-                bfd::BfdConfig {
-                    session,
-                    auth,
-                    echo,
-                },
-                rrx,
-                bqrx,
-                sd,
-            )
-            .await
-            {
-                error!(error = %e, "BFD engine stopped");
-            }
-        }));
+        bfd_launcher.ensure_running(|| bfd_engine_config(cfg.bfd.as_ref()));
     }
     // The RTR (RFC 8210) ROA feed into the BGP engine. `rtr_tx` is held here for the
     // daemon's lifetime so the channel stays open even when no RTR cache is configured
@@ -546,54 +504,33 @@ async fn main() -> Result<()> {
     // so a slow/absent station never back-pressures routing.
     let (bmp_tx, bmp_rx) = mpsc::channel::<bmp::BmpEvent>(BMP_QUEUE);
     let mut bmp_rx = Some(bmp_rx);
+    // `show <proto>` for the protocols the reload supervisor manages goes through a
+    // broker: a stable sender for the control socket that forwards each query to the
+    // generation running at that moment (its `*_query_route`, swapped as the
+    // supervisor starts, stops and replaces the engine), and answers "not enabled"
+    // while the protocol is stopped.
     #[cfg(feature = "ospf")]
-    let (ospf_queries_tx, ospf_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "ospf")]
-    let mut ospf_queries_rx = Some(ospf_queries_rx);
-    #[cfg(feature = "ospf")]
-    let ospf_enabled = cfg.ospf.as_ref().is_some_and(|o| o.enabled);
+    let (ospf_queries, ospf_query_route) =
+        query::broker::<ospf::OspfQuery>(QUERY_QUEUE, query::Unrouted::protocol("ospf"));
     #[cfg(feature = "ospf3")]
-    let (ospf3_queries_tx, ospf3_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "ospf3")]
-    let mut ospf3_queries_rx = Some(ospf3_queries_rx);
-    #[cfg(feature = "ospf3")]
-    let ospf3_enabled = cfg.ospf3.as_ref().is_some_and(|o| o.enabled);
+    let (ospf3_queries, ospf3_query_route) =
+        query::broker::<ospf3::Ospf3Query>(QUERY_QUEUE, query::Unrouted::protocol("ospf3"));
     #[cfg(feature = "isis")]
-    let (isis_queries_tx, isis_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "isis")]
-    let mut isis_queries_rx = Some(isis_queries_rx);
-    #[cfg(feature = "isis")]
-    let isis_enabled = cfg.isis.as_ref().is_some_and(|i| i.enabled);
+    let (isis_queries, isis_query_route) =
+        query::broker::<isis::IsisQuery>(QUERY_QUEUE, query::Unrouted::protocol("isis"));
     #[cfg(feature = "babel")]
-    let (babel_queries_tx, babel_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "babel")]
-    let mut babel_queries_rx = Some(babel_queries_rx);
-    #[cfg(feature = "babel")]
-    let babel_enabled = cfg.babel.as_ref().is_some_and(|b| b.enabled);
+    let (babel_queries, babel_query_route) =
+        query::broker::<babel::BabelQuery>(QUERY_QUEUE, query::Unrouted::protocol("babel"));
     #[cfg(feature = "rip")]
-    let (rip_queries_tx, rip_queries_rx) = mpsc::channel(QUERY_QUEUE);
+    let (rip_queries, rip_query_route) =
+        query::broker::<rip::RipQuery>(QUERY_QUEUE, query::Unrouted::protocol("rip"));
     #[cfg(feature = "rip")]
-    let mut rip_queries_rx = Some(rip_queries_rx);
-    #[cfg(feature = "rip")]
-    let rip_enabled = cfg.rip.as_ref().is_some_and(|r| r.enabled);
-    #[cfg(feature = "rip")]
-    let (ripng_queries_tx, ripng_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "rip")]
-    let mut ripng_queries_rx = Some(ripng_queries_rx);
-    #[cfg(feature = "rip")]
-    let ripng_enabled = cfg.ripng.as_ref().is_some_and(|r| r.enabled);
+    let (ripng_queries, ripng_query_route) =
+        query::broker::<rip::RipQuery>(QUERY_QUEUE, query::Unrouted::protocol("ripng"));
     #[cfg(feature = "vrrp")]
-    let (vrrp_queries_tx, vrrp_routes) = vrrp::query_broker(QUERY_QUEUE);
-    #[cfg(feature = "vrrp")]
-    let (vrrp_actor_tx, vrrp_queries_rx) = mpsc::channel(QUERY_QUEUE);
-    #[cfg(feature = "vrrp")]
-    let mut vrrp_queries_rx = Some(vrrp_queries_rx);
+    let (vrrp_queries, vrrp_query_route) = vrrp::query_broker(QUERY_QUEUE);
     #[cfg(feature = "vrrp")]
     let vrrp_enabled = !cfg.vrrp.is_empty();
-    #[cfg(feature = "vrrp")]
-    {
-        vrrp_routes.send_replace(vrrp_enabled.then_some(vrrp_actor_tx));
-    }
     // PIM-SM (`show pim …`) query channel, and the IGMP→PIM membership feed. Both
     // exist only when PIM is enabled in `[multicast.pim]`.
     #[cfg(feature = "pim")]
@@ -623,21 +560,21 @@ async fn main() -> Result<()> {
             evpn_subscribe: bgp_enabled.then(|| evpn_subscribe_tx.clone()),
             flowspec_subscribe: bgp_enabled.then(|| flowspec_subscribe_tx.clone()),
             bgp: bgp_enabled.then(|| bgp_queries_tx.clone()),
-            bfd: bfd_enabled.then(|| bfd_queries_tx.clone()),
+            bfd: Some(bfd_queries.clone()),
             #[cfg(feature = "ospf")]
-            ospf: ospf_enabled.then(|| ospf_queries_tx.clone()),
+            ospf: Some(ospf_queries.clone()),
             #[cfg(feature = "ospf3")]
-            ospf3: ospf3_enabled.then(|| ospf3_queries_tx.clone()),
+            ospf3: Some(ospf3_queries.clone()),
             #[cfg(feature = "isis")]
-            isis: isis_enabled.then(|| isis_queries_tx.clone()),
+            isis: Some(isis_queries.clone()),
             #[cfg(feature = "babel")]
-            babel: babel_enabled.then(|| babel_queries_tx.clone()),
+            babel: Some(babel_queries.clone()),
             #[cfg(feature = "rip")]
-            rip: rip_enabled.then(|| rip_queries_tx.clone()),
+            rip: Some(rip_queries.clone()),
             #[cfg(feature = "rip")]
-            ripng: ripng_enabled.then(|| ripng_queries_tx.clone()),
+            ripng: Some(ripng_queries.clone()),
             #[cfg(feature = "vrrp")]
-            vrrp: Some(vrrp_queries_tx.clone()),
+            vrrp: Some(vrrp_queries.clone()),
             #[cfg(feature = "pim")]
             pim: pim_enabled.then(|| pim_queries_tx.clone()),
         };
@@ -653,8 +590,8 @@ async fn main() -> Result<()> {
     if vrrp_enabled {
         match build_vrrp_instances(&cfg) {
             Ok(instances) => {
-                let qrx = vrrp_queries_rx.take().expect("vrrp queries rx taken once");
-                let shutdown = supervisor.mark_started("vrrp", vrrp_sig(&cfg));
+                let (qrx, qroute) = query::open(&vrrp_query_route, QUERY_QUEUE);
+                let shutdown = supervisor.mark_started("vrrp", vrrp_sig(&cfg), vec![qroute]);
                 let ha = cfg.ha.clone();
                 proto_handles.push(tokio::spawn(async move {
                     let result = if let Some(ha) = ha {
@@ -680,22 +617,16 @@ async fn main() -> Result<()> {
         // Wire redistribution: the router pushes best-path routes of the configured
         // source protocols (through the optional `[export] rip` filter) for RIP to
         // advertise to its neighbours.
-        let (redist_tx, redist_rx) = mpsc::channel(REDIST_QUEUE);
         let rip_export = cfg.export.as_ref().and_then(|e| e.rip.as_deref());
-        match build_redist_target(
-            Protocol::Rip,
-            &ripcfg.redistribute,
-            rip_export,
-            &by_name,
-            redist_tx,
-        ) {
-            Ok(Some(target)) => {
-                info!(sources = target.sources.len(), "RIP redistribution active");
-                redist_targets.push(target);
-            }
-            Ok(None) => {}
-            Err(e) => error!(error = %e, "RIP redistribution not configured"),
-        }
+        let (redist_rx, mut parked) = open_redist(&redist_registry, "rip", |tx| {
+            build_redist_target(
+                Protocol::Rip,
+                &ripcfg.redistribute,
+                rip_export,
+                &by_name,
+                tx,
+            )
+        });
         let redistribute_metric = ripcfg.redistribute_metric.unwrap_or(1);
         let interfaces = ripcfg.interfaces.clone();
         let ripcfg_bfd = ripcfg.bfd;
@@ -707,14 +638,14 @@ async fn main() -> Result<()> {
             None => wren_core::RT_TABLE_MAIN,
         };
         let tx = updates_tx.clone();
-        let qrx = rip_queries_rx.take().expect("rip queries rx taken once");
+        let (qrx, qroute) = query::open(&rip_query_route, QUERY_QUEUE);
+        parked.push(qroute);
         // BFD (RFC 5880) plumbing: the engine registration channel, RIP's own notify
         // sender (included in each registration), and the down channel the engine
         // reports failures on. Inert unless `[rip] bfd` is set.
         let breg = bfd_register_tx.clone();
-        let bnotify = rip_bfd_tx.clone();
-        let bdrx = rip_bfd_rx.take().expect("rip bfd rx taken once");
-        let sd = supervisor.mark_started("rip", rip_sig(&cfg));
+        let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ripcfg_bfd);
+        let sd = supervisor.mark_started("rip", rip_sig(&cfg), parked);
         proto_handles.push(tokio::spawn(async move {
             if let Err(e) = rip::run(
                 interfaces,
@@ -745,32 +676,22 @@ async fn main() -> Result<()> {
         // Wire redistribution: the router pushes best-path routes of the configured
         // source protocols (through the optional `[export] ripng` filter) for RIPng
         // to advertise to its neighbours. Only IPv6 routes are carried.
-        let (redist_tx, redist_rx) = mpsc::channel(REDIST_QUEUE);
         let ripng_export = cfg.export.as_ref().and_then(|e| e.ripng.as_deref());
-        match build_redist_target(
-            Protocol::Rip,
-            &ripngcfg.redistribute,
-            ripng_export,
-            &by_name,
-            redist_tx,
-        ) {
-            Ok(Some(target)) => {
-                info!(
-                    sources = target.sources.len(),
-                    "RIPng redistribution active"
-                );
-                redist_targets.push(target);
-            }
-            Ok(None) => {}
-            Err(e) => error!(error = %e, "RIPng redistribution not configured"),
-        }
+        let (redist_rx, mut parked) = open_redist(&redist_registry, "ripng", |tx| {
+            build_redist_target(
+                Protocol::Rip,
+                &ripngcfg.redistribute,
+                ripng_export,
+                &by_name,
+                tx,
+            )
+        });
         let redistribute_metric = ripngcfg.redistribute_metric.unwrap_or(1);
         let interfaces = ripngcfg.interfaces.clone();
         let tx = updates_tx.clone();
-        let qrx = ripng_queries_rx
-            .take()
-            .expect("ripng queries rx taken once");
-        let sd = supervisor.mark_started("ripng", ripng_sig(&cfg));
+        let (qrx, qroute) = query::open(&ripng_query_route, QUERY_QUEUE);
+        parked.push(qroute);
+        let sd = supervisor.mark_started("ripng", ripng_sig(&cfg), parked);
         proto_handles.push(tokio::spawn(async move {
             if let Err(e) =
                 ripng::run(interfaces, tx, redist_rx, redistribute_metric, qrx, sd).await
@@ -791,31 +712,25 @@ async fn main() -> Result<()> {
                 // Wire redistribution: the router pushes best-path routes of the
                 // configured source protocols (through the optional `[export] ospf`
                 // filter) for OSPF to originate as AS-external (type-5) LSAs.
-                let (redist_tx, redist_rx) = mpsc::channel(REDIST_QUEUE);
                 let ospf_export = cfg.export.as_ref().and_then(|e| e.ospf.as_deref());
-                match build_redist_target(
-                    Protocol::Ospf,
-                    &ospfcfg.redistribute,
-                    ospf_export,
-                    &by_name,
-                    redist_tx,
-                ) {
-                    Ok(Some(target)) => {
-                        info!(sources = target.sources.len(), "OSPF redistribution active");
-                        redist_targets.push(target);
-                    }
-                    Ok(None) => {}
-                    Err(e) => error!(error = %e, "OSPF redistribution not configured"),
-                }
+                let (redist_rx, mut parked) = open_redist(&redist_registry, "ospf", |tx| {
+                    build_redist_target(
+                        Protocol::Ospf,
+                        &ospfcfg.redistribute,
+                        ospf_export,
+                        &by_name,
+                        tx,
+                    )
+                });
                 let tx = updates_tx.clone();
-                let qrx = ospf_queries_rx.take().expect("ospf queries rx taken once");
+                let (qrx, qroute) = query::open(&ospf_query_route, QUERY_QUEUE);
+                parked.push(qroute);
                 // BFD (RFC 5880) plumbing: the engine registration channel, OSPF's own
                 // notify sender (included in each registration), and the down channel
                 // the engine reports failures on. Inert unless `[ospf] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = ospf_bfd_tx.clone();
-                let bdrx = ospf_bfd_rx.take().expect("ospf bfd rx taken once");
-                let sd = supervisor.mark_started("ospf", ospf_sig(&cfg));
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ospfcfg.bfd);
+                let sd = supervisor.mark_started("ospf", ospf_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         ospf::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -839,27 +754,18 @@ async fn main() -> Result<()> {
                 // Wire redistribution: `redistribute_static` makes OSPFv3 follow the
                 // router's best static routes, so a reload that adds or removes one
                 // is advertised or withdrawn without restarting the engine.
-                let (redist_tx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                if ospf3cfg.redistribute_static {
-                    redist_targets.push(router::RedistTarget {
-                        protocol: Protocol::Ospf,
-                        sources: HashSet::from([Protocol::Static]),
-                        filter: None,
-                        tx: redist_tx,
-                    });
-                    info!("OSPFv3 redistribution of static routes active");
-                }
+                let (redist_rx, mut parked) = open_redist(&redist_registry, "ospf3", |tx| {
+                    Ok(ospf3_redist_target(ospf3cfg, tx))
+                });
                 let tx = updates_tx.clone();
-                let qrx = ospf3_queries_rx
-                    .take()
-                    .expect("ospf3 queries rx taken once");
+                let (qrx, qroute) = query::open(&ospf3_query_route, QUERY_QUEUE);
+                parked.push(qroute);
                 // BFD (RFC 5880) plumbing: the engine registration channel, OSPFv3's
                 // own notify channel, and the down channel the engine reports failures
                 // on. Inert unless `[ospf3] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = ospf3_bfd_tx.clone();
-                let bdrx = ospf3_bfd_rx.take().expect("ospf3 bfd rx taken once");
-                let sd = supervisor.mark_started("ospf3", ospf3_sig(&cfg));
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ospf3cfg.bfd);
+                let sd = supervisor.mark_started("ospf3", ospf3_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         ospf3::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -893,7 +799,9 @@ async fn main() -> Result<()> {
                 ) {
                     Ok(Some(target)) => {
                         info!(sources = target.sources.len(), "BGP redistribution active");
-                        redist_targets.push(target);
+                        redist_registry.send_modify(|targets| {
+                            targets.insert("bgp", target);
+                        });
                     }
                     Ok(None) => {}
                     Err(e) => error!(error = %e, "BGP redistribution not configured"),
@@ -1039,36 +947,25 @@ async fn main() -> Result<()> {
                 // Wire redistribution: the router pushes best-path routes of the
                 // configured source protocols (through the optional `[export] babel`
                 // filter) for Babel to originate to its neighbours.
-                let (redist_tx, redist_rx) = mpsc::channel(REDIST_QUEUE);
                 let babel_export = cfg.export.as_ref().and_then(|e| e.babel.as_deref());
-                match build_redist_target(
-                    Protocol::Babel,
-                    &babelcfg.redistribute,
-                    babel_export,
-                    &by_name,
-                    redist_tx,
-                ) {
-                    Ok(Some(target)) => {
-                        info!(
-                            sources = target.sources.len(),
-                            "Babel redistribution active"
-                        );
-                        redist_targets.push(target);
-                    }
-                    Ok(None) => {}
-                    Err(e) => error!(error = %e, "Babel redistribution not configured"),
-                }
+                let (redist_rx, mut parked) = open_redist(&redist_registry, "babel", |tx| {
+                    build_redist_target(
+                        Protocol::Babel,
+                        &babelcfg.redistribute,
+                        babel_export,
+                        &by_name,
+                        tx,
+                    )
+                });
                 let tx = updates_tx.clone();
-                let qrx = babel_queries_rx
-                    .take()
-                    .expect("babel queries rx taken once");
+                let (qrx, qroute) = query::open(&babel_query_route, QUERY_QUEUE);
+                parked.push(qroute);
                 // BFD (RFC 5880) plumbing: the engine registration channel, Babel's own
                 // notify sender (included in each registration), and the down channel
                 // the engine reports failures on. Inert unless `[babel] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = babel_bfd_tx.clone();
-                let bdrx = babel_bfd_rx.take().expect("babel bfd rx taken once");
-                let sd = supervisor.mark_started("babel", babel_sig(&cfg));
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, babelcfg.bfd);
+                let sd = supervisor.mark_started("babel", babel_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         babel::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -1154,34 +1051,25 @@ async fn main() -> Result<()> {
                 // Wire redistribution: the router pushes best-path routes of the
                 // configured source protocols (through the optional `[export] isis`
                 // filter) for IS-IS to advertise as reachability in its own LSP.
-                let (redist_tx, redist_rx) = mpsc::channel(REDIST_QUEUE);
                 let isis_export = cfg.export.as_ref().and_then(|e| e.isis.as_deref());
-                match build_redist_target(
-                    Protocol::Isis,
-                    &isiscfg.redistribute,
-                    isis_export,
-                    &by_name,
-                    redist_tx,
-                ) {
-                    Ok(Some(target)) => {
-                        info!(
-                            sources = target.sources.len(),
-                            "IS-IS redistribution active"
-                        );
-                        redist_targets.push(target);
-                    }
-                    Ok(None) => {}
-                    Err(e) => error!(error = %e, "IS-IS redistribution not configured"),
-                }
+                let (redist_rx, mut parked) = open_redist(&redist_registry, "isis", |tx| {
+                    build_redist_target(
+                        Protocol::Isis,
+                        &isiscfg.redistribute,
+                        isis_export,
+                        &by_name,
+                        tx,
+                    )
+                });
                 let tx = updates_tx.clone();
-                let qrx = isis_queries_rx.take().expect("isis queries rx taken once");
+                let (qrx, qroute) = query::open(&isis_query_route, QUERY_QUEUE);
+                parked.push(qroute);
                 // BFD (RFC 5880) plumbing: the engine registration channel, IS-IS's
                 // own notify channel, and the down channel the engine reports failures
                 // on. Inert unless `[isis] bfd` is set.
                 let breg = bfd_register_tx.clone();
-                let bnotify = isis_bfd_tx.clone();
-                let bdrx = isis_bfd_rx.take().expect("isis bfd rx taken once");
-                let sd = supervisor.mark_started("isis", isis_sig(&cfg));
+                let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, isiscfg.bfd);
+                let sd = supervisor.mark_started("isis", isis_sig(&cfg), parked);
                 proto_handles.push(tokio::spawn(async move {
                     if let Err(e) =
                         isis::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
@@ -1194,21 +1082,20 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Push the statically-seeded best routes to the redistribution targets once;
-    // they were installed directly above, bypassing the router loop's fan-out.
-    router::redistribute_seed(&redist_targets, &rib).await;
-
     // Register each dynamic protocol's hot-reload behaviour with the supervisor: how to
     // read its reload signature and how to (re)spawn its engine task from a freshly-read
     // config. A protocol that is *off* at startup is registered too, so a later SIGHUP
     // can start it. A supervisor-spawned generation runs with fresh internal channels;
-    // it therefore has no `show <proto>` control-socket route and does not re-register
-    // `redistribute` (documented deferrals — see `reload.rs`).
+    // it routes `show <proto>` to itself through its protocol's query broker, registers
+    // its `redistribute` target with the router (both withdrawn when it stops) and
+    // registers its BFD peers with a down channel of its own (`bfd_generation`).
     #[cfg(feature = "ospf")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = ospf_query_route.clone();
+        let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = ospf_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "ospf",
             Box::new(ospf_sig),
@@ -1221,12 +1108,16 @@ async fn main() -> Result<()> {
                         return None;
                     }
                 };
-                let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let by_name = reload_filters(cfg, "ospf")?;
+                let export = cfg.export.as_ref().and_then(|e| e.ospf.as_deref());
+                let (redist_rx, mut parked) = open_redist(&registry, "ospf", |tx| {
+                    build_redist_target(Protocol::Ospf, &ospfcfg.redistribute, export, &by_name, tx)
+                });
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
+                parked.push(qroute);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ospfcfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         ospf::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1234,18 +1125,17 @@ async fn main() -> Result<()> {
                         error!(error = %e, "OSPF engine stopped");
                     }
                 });
-                Some(reload::SpawnOut {
-                    join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
-                })
+                Some(reload::SpawnOut { join, parked })
             }),
         );
     }
     #[cfg(feature = "ospf3")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = ospf3_query_route.clone();
+        let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = ospf3_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "ospf3",
             Box::new(ospf3_sig),
@@ -1258,12 +1148,14 @@ async fn main() -> Result<()> {
                         return None;
                     }
                 };
-                let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let (redist_rx, mut parked) = open_redist(&registry, "ospf3", |tx| {
+                    Ok(ospf3_redist_target(ospf3cfg, tx))
+                });
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
+                parked.push(qroute);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ospf3cfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         ospf3::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1271,18 +1163,17 @@ async fn main() -> Result<()> {
                         error!(error = %e, "OSPFv3 engine stopped");
                     }
                 });
-                Some(reload::SpawnOut {
-                    join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
-                })
+                Some(reload::SpawnOut { join, parked })
             }),
         );
     }
     #[cfg(feature = "rip")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = rip_query_route.clone();
+        let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = rip_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "rip",
             Box::new(rip_sig),
@@ -1301,12 +1192,16 @@ async fn main() -> Result<()> {
                 let interfaces = ripcfg.interfaces.clone();
                 let ripcfg_bfd = ripcfg.bfd;
                 let metric = ripcfg.redistribute_metric.unwrap_or(1);
-                let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let by_name = reload_filters(cfg, "rip")?;
+                let export = cfg.export.as_ref().and_then(|e| e.rip.as_deref());
+                let (redist_rx, mut parked) = open_redist(&registry, "rip", |tx| {
+                    build_redist_target(Protocol::Rip, &ripcfg.redistribute, export, &by_name, tx)
+                });
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
+                parked.push(qroute);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ripcfg_bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) = rip::run(
                         interfaces, rip_table, tx, redist_rx, metric, qrx, ripcfg_bfd, breg,
@@ -1317,16 +1212,15 @@ async fn main() -> Result<()> {
                         error!(error = %e, "RIP engine stopped");
                     }
                 });
-                Some(reload::SpawnOut {
-                    join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
-                })
+                Some(reload::SpawnOut { join, parked })
             }),
         );
     }
     #[cfg(feature = "rip")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = ripng_query_route.clone();
+        let registry = redist_registry.clone();
         supervisor.register(
             "ripng",
             Box::new(ripng_sig),
@@ -1334,26 +1228,30 @@ async fn main() -> Result<()> {
                 let ripngcfg = cfg.ripng.as_ref().filter(|r| r.enabled)?;
                 let interfaces = ripngcfg.interfaces.clone();
                 let metric = ripngcfg.redistribute_metric.unwrap_or(1);
-                let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
+                let by_name = reload_filters(cfg, "ripng")?;
+                let export = cfg.export.as_ref().and_then(|e| e.ripng.as_deref());
+                let (redist_rx, mut parked) = open_redist(&registry, "ripng", |tx| {
+                    build_redist_target(Protocol::Rip, &ripngcfg.redistribute, export, &by_name, tx)
+                });
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
+                parked.push(qroute);
                 let tx = updates_tx.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) = ripng::run(interfaces, tx, redist_rx, metric, qrx, stop).await {
                         error!(error = %e, "RIPng engine stopped");
                     }
                 });
-                Some(reload::SpawnOut {
-                    join,
-                    parked: vec![Box::new(rtx), Box::new(qtx)],
-                })
+                Some(reload::SpawnOut { join, parked })
             }),
         );
     }
     #[cfg(feature = "babel")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = babel_query_route.clone();
+        let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = babel_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "babel",
             Box::new(babel_sig),
@@ -1366,12 +1264,22 @@ async fn main() -> Result<()> {
                         return None;
                     }
                 };
-                let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let by_name = reload_filters(cfg, "babel")?;
+                let export = cfg.export.as_ref().and_then(|e| e.babel.as_deref());
+                let (redist_rx, mut parked) = open_redist(&registry, "babel", |tx| {
+                    build_redist_target(
+                        Protocol::Babel,
+                        &babelcfg.redistribute,
+                        export,
+                        &by_name,
+                        tx,
+                    )
+                });
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
+                parked.push(qroute);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, babelcfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         babel::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1379,18 +1287,17 @@ async fn main() -> Result<()> {
                         error!(error = %e, "Babel engine stopped");
                     }
                 });
-                Some(reload::SpawnOut {
-                    join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
-                })
+                Some(reload::SpawnOut { join, parked })
             }),
         );
     }
     #[cfg(feature = "isis")]
     {
         let updates_tx = updates_tx.clone();
+        let query_route = isis_query_route.clone();
+        let registry = redist_registry.clone();
         let breg = bfd_register_tx.clone();
-        let bnotify = isis_bfd_tx.clone();
+        let bfd = bfd_launcher.clone();
         supervisor.register(
             "isis",
             Box::new(isis_sig),
@@ -1403,12 +1310,16 @@ async fn main() -> Result<()> {
                         return None;
                     }
                 };
-                let (rtx, redist_rx) = mpsc::channel(REDIST_QUEUE);
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
-                let (bdtx, bdrx) = mpsc::channel(QUERY_QUEUE);
+                let by_name = reload_filters(cfg, "isis")?;
+                let export = cfg.export.as_ref().and_then(|e| e.isis.as_deref());
+                let (redist_rx, mut parked) = open_redist(&registry, "isis", |tx| {
+                    build_redist_target(Protocol::Isis, &isiscfg.redistribute, export, &by_name, tx)
+                });
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
+                parked.push(qroute);
+                let (bnotify, bdrx) = bfd_generation(&bfd, cfg, isiscfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let bnotify = bnotify.clone();
                 let join = tokio::spawn(async move {
                     if let Err(e) =
                         isis::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
@@ -1416,21 +1327,17 @@ async fn main() -> Result<()> {
                         error!(error = %e, "IS-IS engine stopped");
                     }
                 });
-                Some(reload::SpawnOut {
-                    join,
-                    parked: vec![Box::new(rtx), Box::new(qtx), Box::new(bdtx)],
-                })
+                Some(reload::SpawnOut { join, parked })
             }),
         );
     }
     #[cfg(feature = "vrrp")]
     {
-        let routes = vrrp_routes.clone();
+        let query_route = vrrp_query_route.clone();
         supervisor.register(
             "vrrp",
             Box::new(vrrp_sig),
             Box::new(move |cfg, stop| {
-                routes.send_replace(None);
                 if cfg.vrrp.is_empty() {
                     return None;
                 }
@@ -1441,8 +1348,7 @@ async fn main() -> Result<()> {
                         return None;
                     }
                 };
-                let (qtx, qrx) = mpsc::channel(QUERY_QUEUE);
-                routes.send_replace(Some(qtx.clone()));
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let ha = cfg.ha.clone();
                 let join = tokio::spawn(async move {
                     let result = if let Some(ha) = ha {
@@ -1456,7 +1362,7 @@ async fn main() -> Result<()> {
                 });
                 Some(reload::SpawnOut {
                     join,
-                    parked: vec![Box::new(qtx)],
+                    parked: vec![qroute],
                 })
             }),
         );
@@ -1519,7 +1425,7 @@ async fn main() -> Result<()> {
         updates_rx,
         &imports,
         fib_export.as_ref(),
-        &redist_targets,
+        redist_targets,
         &vrfs,
         queries_rx,
         subscribe_rx,
@@ -1601,6 +1507,9 @@ async fn main() -> Result<()> {
                 // same window — their goodbye rides the same shutdown signal via the
                 // per-engine stop relay.
                 supervisor.join_all(deadline).await;
+                if let Some(join) = bfd_launcher.take_join() {
+                    let _ = tokio::time::timeout_at(deadline, join).await;
+                }
                 break;
             }
         }
@@ -1940,6 +1849,53 @@ fn parse_bgp_role(s: &str) -> Result<wren_bgp::capability::BgpRole> {
     })
 }
 
+/// Resolve the `[bfd]` section into the BFD engine's configuration (logged as the
+/// engine starts). A misconfigured key runs BFD without authentication.
+fn bfd_engine_config(bfd: Option<&wren_config::Bfd>) -> bfd::BfdConfig {
+    let session = bfd_session_config(bfd);
+    let auth = match bfd_auth_config(bfd) {
+        Ok(a) => a,
+        Err(e) => {
+            error!(error = %e, "BFD authentication misconfigured; running without it");
+            None
+        }
+    };
+    let echo = bfd_echo_config(bfd);
+    info!(
+        auth = auth.is_some(),
+        echo = echo.is_some(),
+        "BFD engine starting"
+    );
+    bfd::BfdConfig {
+        session,
+        auth,
+        echo,
+    }
+}
+
+/// The BFD wiring of a starting protocol engine generation: a down channel of its own,
+/// whose sender goes into every registration the generation makes, so BFD reports a
+/// peer's failure to *this* generation and retires the subscription when it ends. A
+/// generation that enables BFD also starts the BFD engine if no protocol needed it
+/// before (BFD enabled by a reload).
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+fn bfd_generation(
+    launcher: &bfd::Launcher,
+    cfg: &wren_config::Config,
+    enabled: bool,
+) -> (mpsc::Sender<IpAddr>, mpsc::Receiver<IpAddr>) {
+    if enabled {
+        launcher.ensure_running(|| bfd_engine_config(cfg.bfd.as_ref()));
+    }
+    mpsc::channel(QUERY_QUEUE)
+}
+
 /// Resolve the shared BFD (RFC 5880) session timing from the `[bfd]` block: the
 /// `min-tx` / `min-rx` intervals (milliseconds, default 300) and `detect-mult`
 /// (default 3), converted to the microsecond units the session FSM uses. Every BFD
@@ -2012,69 +1968,166 @@ fn admit_static_routes(
 
 // --- Reload signatures (hot-reload) -----------------------------------------------
 //
-// Each dynamic protocol's [`reload::Sig`] captures the two things a SIGHUP acts on for
-// it: whether it is enabled, and its interface set. A restart is triggered only when
-// one of those changes, so an unrelated edit elsewhere in the file never bounces an
-// adjacency. Other per-protocol knobs still need a full daemon restart to take effect.
+// Each dynamic protocol's [`reload::Sig`] covers the engine's *effective* settings: its
+// whole configuration section (rendered through `Debug`, so a knob added to the section
+// later is covered without touching this code) plus the shared top-level inputs its
+// resolver reads — the router-id, the VRF table, the `[export]` filter definition, the
+// static routes it bakes in. Any change to those restarts the engine; an edit that none
+// of them sees (another protocol, a BGP neighbour, an unrelated filter) never bounces it.
+
+/// The top-level inputs one dynamic protocol engine is built from, besides its own
+/// configuration section.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+#[derive(Default)]
+struct SharedInputs<'a> {
+    /// The engine reads the top-level `router-id`.
+    router_id: bool,
+    /// The VRF the engine runs in, resolved to its kernel table.
+    vrf: Option<&'a str>,
+    /// The `[export]` filter guarding what the router redistributes into the engine.
+    export: Option<&'a str>,
+    /// The engine bakes the configured static prefixes into its own state.
+    statics: bool,
+}
+
+/// Build a protocol's reload signature from its section and the shared inputs it reads.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+fn engine_sig<T: std::fmt::Debug>(
+    cfg: &wren_config::Config,
+    enabled: bool,
+    section: &T,
+    shared: SharedInputs<'_>,
+) -> reload::Sig {
+    let mut settings = vec![format!("section={section:?}")];
+    if shared.router_id {
+        settings.push(format!("router-id={:?}", cfg.router_id));
+    }
+    if let Some(vrf) = shared.vrf {
+        settings.push(format!("vrf={vrf:?}:{:?}", cfg.vrf_table(vrf)));
+    }
+    if let Some(name) = shared.export {
+        let def = cfg.filters.iter().find(|f| f.name == name);
+        settings.push(format!("export={name:?}:{def:?}"));
+    }
+    if shared.statics {
+        let prefixes: Vec<&str> = cfg.statics.iter().map(|s| s.prefix.as_str()).collect();
+        settings.push(format!("statics={prefixes:?}"));
+    }
+    reload::Sig::new(enabled, settings)
+}
+
+/// The signature of a protocol absent from the configuration.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+fn absent_sig() -> reload::Sig {
+    reload::Sig::new(false, Vec::<String>::new())
+}
+
+/// The `[export]` filter name configured for one protocol, if any.
+#[cfg(any(feature = "ospf", feature = "rip", feature = "babel", feature = "isis"))]
+fn export_name(
+    cfg: &wren_config::Config,
+    pick: impl Fn(&wren_config::Export) -> Option<&String>,
+) -> Option<&str> {
+    cfg.export.as_ref().and_then(pick).map(String::as_str)
+}
 
 #[cfg(feature = "ospf")]
 fn ospf_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.ospf.as_ref() {
-        Some(o) => reload::Sig::new(
-            o.enabled,
-            o.interfaces
-                .iter()
-                .cloned()
-                .chain(o.interface.iter().map(|i| i.name.clone())),
-        ),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(o) = cfg.ospf.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        router_id: true,
+        vrf: o.vrf.as_deref(),
+        export: export_name(cfg, |e| e.ospf.as_ref()),
+        statics: o.redistribute_static,
+    };
+    engine_sig(cfg, o.enabled, o, shared)
 }
 
 #[cfg(feature = "ospf3")]
 fn ospf3_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.ospf3.as_ref() {
-        Some(o) => reload::Sig::new(
-            o.enabled,
-            o.interfaces
-                .iter()
-                .cloned()
-                .chain(o.interface.iter().map(|i| i.name.clone())),
-        ),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(o) = cfg.ospf3.as_ref() else {
+        return absent_sig();
+    };
+    // `redistribute-static` is not a baked-in input here: OSPFv3 follows the router's
+    // static routes live through its redistribution target, without a restart.
+    let shared = SharedInputs {
+        router_id: true,
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, o.enabled, o, shared)
 }
 
 #[cfg(feature = "rip")]
 fn rip_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.rip.as_ref() {
-        Some(r) => reload::Sig::new(r.enabled, r.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(r) = cfg.rip.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        vrf: r.vrf.as_deref(),
+        export: export_name(cfg, |e| e.rip.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, r.enabled, r, shared)
 }
 
 #[cfg(feature = "rip")]
 fn ripng_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.ripng.as_ref() {
-        Some(r) => reload::Sig::new(r.enabled, r.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(r) = cfg.ripng.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        export: export_name(cfg, |e| e.ripng.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, r.enabled, r, shared)
 }
 
 #[cfg(feature = "babel")]
 fn babel_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.babel.as_ref() {
-        Some(b) => reload::Sig::new(b.enabled, b.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(b) = cfg.babel.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        router_id: b.router_id.is_none(),
+        vrf: b.vrf.as_deref(),
+        export: export_name(cfg, |e| e.babel.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, b.enabled, b, shared)
 }
 
 #[cfg(feature = "isis")]
 fn isis_sig(cfg: &wren_config::Config) -> reload::Sig {
-    match cfg.isis.as_ref() {
-        Some(i) => reload::Sig::new(i.enabled, i.interfaces.clone()),
-        None => reload::Sig::new(false, Vec::<String>::new()),
-    }
+    let Some(i) = cfg.isis.as_ref() else {
+        return absent_sig();
+    };
+    let shared = SharedInputs {
+        router_id: i.system_id.is_none(),
+        vrf: i.vrf.as_deref(),
+        export: export_name(cfg, |e| e.isis.as_ref()),
+        ..SharedInputs::default()
+    };
+    engine_sig(cfg, i.enabled, i, shared)
 }
 
 #[cfg(feature = "vrrp")]
@@ -2128,6 +2181,7 @@ fn reload_config(path: &std::path::Path) -> Result<ReloadedConfig> {
     let fib_export = resolve_fib_export(&cfg, &by_name).context("resolving export filters")?;
     let (vrf_imports, vrf_exports) =
         build_vrf_routemaps(&cfg, &by_name).context("resolving vrf route-maps")?;
+    validate_protocol_sections(&cfg, &by_name).context("resolving protocol sections")?;
     let statics = admit_static_routes(
         cfg.static_routes().context("resolving static routes")?,
         &imports,
@@ -2150,6 +2204,60 @@ fn reload_config(path: &std::path::Path) -> Result<ReloadedConfig> {
         vrf_imports,
         vrf_exports,
     })
+}
+
+/// Resolve every enabled supervised protocol exactly as its engine generation will be
+/// started from it, so a reload whose protocol settings cannot take effect is rejected
+/// at admission — before the supervisor stops the running generation — instead of
+/// leaving that protocol stopped.
+fn validate_protocol_sections(
+    cfg: &wren_config::Config,
+    by_name: &std::collections::HashMap<String, Filter>,
+) -> Result<()> {
+    // Resolve a `redistribute` list and its `[export]` filter as the engine will.
+    let redist = |protocol: Protocol, sources: &[String], export: Option<&String>| {
+        let (tx, _rx) = mpsc::channel(1);
+        build_redist_target(protocol, sources, export.map(String::as_str), by_name, tx).map(|_| ())
+    };
+    let export = cfg.export.clone().unwrap_or_default();
+    #[cfg(feature = "ospf")]
+    if let Some(o) = cfg.ospf.as_ref().filter(|o| o.enabled) {
+        build_ospf_config(cfg, o)?;
+        redist(Protocol::Ospf, &o.redistribute, export.ospf.as_ref())?;
+    }
+    #[cfg(feature = "ospf3")]
+    if let Some(o) = cfg.ospf3.as_ref().filter(|o| o.enabled) {
+        build_ospf3_config(cfg, o)?;
+    }
+    #[cfg(feature = "rip")]
+    if let Some(r) = cfg.rip.as_ref().filter(|r| r.enabled) {
+        if let Some(name) = &r.vrf {
+            cfg.vrf_table(name)
+                .with_context(|| format!("rip references unknown vrf {name:?}"))?;
+        }
+        redist(Protocol::Rip, &r.redistribute, export.rip.as_ref())?;
+    }
+    #[cfg(feature = "rip")]
+    if let Some(r) = cfg.ripng.as_ref().filter(|r| r.enabled) {
+        redist(Protocol::Rip, &r.redistribute, export.ripng.as_ref())?;
+    }
+    #[cfg(feature = "babel")]
+    if let Some(b) = cfg.babel.as_ref().filter(|b| b.enabled) {
+        build_babel_config(cfg, b)?;
+        redist(Protocol::Babel, &b.redistribute, export.babel.as_ref())?;
+    }
+    #[cfg(feature = "isis")]
+    if let Some(i) = cfg.isis.as_ref().filter(|i| i.enabled) {
+        build_isis_config(cfg, i)?;
+        redist(Protocol::Isis, &i.redistribute, export.isis.as_ref())?;
+    }
+    #[cfg(feature = "vrrp")]
+    if !cfg.vrrp.is_empty() {
+        build_vrrp_instances(cfg)?;
+    }
+    // A build without any of the IGPs above uses neither helper.
+    let _ = (&redist, &export);
+    Ok(())
 }
 
 /// Inputs whose already-admitted dynamic candidates cannot safely be replayed.
@@ -2310,7 +2418,7 @@ fn apply_protocol_reload(
         }
     }
     // Dynamic protocol engines (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP): start,
-    // stop, or restart just the ones whose enable flag or interface set changed.
+    // stop, or restart just the ones whose enable flag or effective settings changed.
     supervisor.apply(&reloaded.cfg);
 }
 
@@ -3276,6 +3384,72 @@ fn build_redist_target(
     }))
 }
 
+/// Open the redistribution channel of a starting engine generation and, when `target`
+/// builds a redistribution target on it, register that with the router under `key`.
+/// Returns the engine's receiving end and what to park with the generation: the sender
+/// end (so the channel stays open) and the registration guard, which removes the target
+/// from the router again when the generation is stopped.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "rip",
+    feature = "babel",
+    feature = "isis"
+))]
+fn open_redist(
+    registry: &tokio::sync::watch::Sender<router::RedistTargets>,
+    key: &'static str,
+    target: impl FnOnce(mpsc::Sender<router::Redistribution>) -> Result<Option<router::RedistTarget>>,
+) -> (mpsc::Receiver<router::Redistribution>, Vec<reload::Parked>) {
+    let (tx, rx) = mpsc::channel(REDIST_QUEUE);
+    let mut parked: Vec<reload::Parked> = vec![Box::new(tx.clone())];
+    match target(tx) {
+        Ok(Some(target)) => {
+            info!(
+                protocol = key,
+                sources = target.sources.len(),
+                "redistribution active"
+            );
+            parked.push(reload::publish_keyed(registry, key, target));
+        }
+        Ok(None) => {}
+        Err(e) => error!(protocol = key, error = %e, "redistribution not configured"),
+    }
+    (rx, parked)
+}
+
+/// OSPFv3's redistribution target: `redistribute-static` makes it follow the router's
+/// best static routes, so a reload that adds or removes one is advertised or withdrawn
+/// without restarting the engine.
+#[cfg(feature = "ospf3")]
+fn ospf3_redist_target(
+    ospf3: &wren_config::Ospf3,
+    tx: mpsc::Sender<router::Redistribution>,
+) -> Option<router::RedistTarget> {
+    ospf3.redistribute_static.then(|| router::RedistTarget {
+        protocol: Protocol::Ospf,
+        sources: HashSet::from([Protocol::Static]),
+        filter: None,
+        tx,
+    })
+}
+
+/// The named filters of a configuration a reload starts `protocol`'s engine from, or
+/// `None` (logged) when they do not compile.
+#[cfg(any(feature = "ospf", feature = "rip", feature = "babel", feature = "isis"))]
+fn reload_filters(
+    cfg: &wren_config::Config,
+    protocol: &str,
+) -> Option<std::collections::HashMap<String, Filter>> {
+    match compile_named_filters(cfg) {
+        Ok(by_name) => Some(by_name),
+        Err(e) => {
+            error!(protocol, error = %e, "hot-reload filters invalid; not started");
+            None
+        }
+    }
+}
+
 /// Resolve the `[multicast]` config into the IGMP runner's [`igmp::QuerierConfig`],
 /// sorting the interfaces by role (querier / proxy upstream / proxy downstream).
 /// RFC 4605 allows a single upstream interface, so more than one is rejected.
@@ -3867,7 +4041,7 @@ mod tests {
                 updates_rx,
                 &Default::default(),
                 None,
-                &[],
+                tokio::sync::watch::channel(router::RedistTargets::new()).1,
                 &[],
                 queries_rx,
                 subscribe_rx,
@@ -4003,6 +4177,293 @@ mod tests {
             ),
             vec![route]
         );
+    }
+
+    /// A supervisor managing one engine through its real reload signature, with a
+    /// respawn that only counts the generations it starts.
+    #[cfg(all(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "babel",
+        feature = "isis"
+    ))]
+    fn counting_engine(
+        name: &'static str,
+        sig_of: reload::SigOf,
+    ) -> (
+        reload::Supervisor,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (global, _) = tokio::sync::watch::channel(false);
+        let mut supervisor = reload::Supervisor::new(global);
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = spawned.clone();
+        supervisor.register(
+            name,
+            sig_of,
+            Box::new(move |_, mut stop| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(reload::SpawnOut {
+                    join: tokio::spawn(async move {
+                        let _ = stop.wait_for(|stopped| *stopped).await;
+                    }),
+                    parked: Vec::new(),
+                })
+            }),
+        );
+        (supervisor, spawned)
+    }
+
+    /// Issue #36: a reload whose only change is a protocol setting (priority, cost,
+    /// metric, an export filter's rules) restarts that engine so the new setting takes
+    /// effect, while an edit the engine does not read leaves it running untouched.
+    #[cfg(all(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "babel",
+        feature = "isis"
+    ))]
+    #[tokio::test]
+    async fn settings_only_change_restarts_the_engine_but_unrelated_edits_do_not() {
+        use std::sync::atomic::Ordering;
+        let unrelated = r#"
+[[static]]
+prefix = "10.9.0.0/24"
+via = "192.0.2.9"
+
+[[filter]]
+name = "unused"
+default = "reject"
+"#;
+        let rip_export = |default: &str| {
+            format!(
+                "[export]\nrip = \"rip-out\"\n\n[[filter]]\nname = \"rip-out\"\ndefault = \"{default}\"\n\n[rip]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute = [\"static\"]\n"
+            )
+        };
+        let cases: Vec<(&'static str, reload::SigOf, String, String)> = vec![
+            (
+                "ospf",
+                Box::new(ospf_sig),
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nrouter-priority = 1\n".into(),
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nrouter-priority = 7\n".into(),
+            ),
+            (
+                "ospf3",
+                Box::new(ospf3_sig),
+                "router-id = \"192.0.2.1\"\n[ospf3]\nenabled = true\ninterfaces = [\"veth0\"]\ncost = 10\n".into(),
+                "router-id = \"192.0.2.1\"\n[ospf3]\nenabled = true\ninterfaces = [\"veth0\"]\ncost = 40\n".into(),
+            ),
+            (
+                "rip",
+                Box::new(rip_sig),
+                "[rip]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 1\n".into(),
+                "[rip]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 5\n".into(),
+            ),
+            ("rip", Box::new(rip_sig), rip_export("accept"), rip_export("reject")),
+            (
+                "ripng",
+                Box::new(ripng_sig),
+                "[ripng]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 1\n".into(),
+                "[ripng]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 3\n".into(),
+            ),
+            (
+                "babel",
+                Box::new(babel_sig),
+                "router-id = \"192.0.2.1\"\n[babel]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 256\n".into(),
+                "router-id = \"192.0.2.1\"\n[babel]\nenabled = true\ninterfaces = [\"veth0\"]\nredistribute-metric = 512\n".into(),
+            ),
+            (
+                "isis",
+                Box::new(isis_sig),
+                "router-id = \"192.0.2.1\"\n[isis]\nenabled = true\ninterfaces = [\"veth0\"]\nmetric = 10\n".into(),
+                "router-id = \"192.0.2.1\"\n[isis]\nenabled = true\ninterfaces = [\"veth0\"]\nmetric = 20\n".into(),
+            ),
+        ];
+        for (name, sig_of, before, after) in cases {
+            let parse = |toml: &str| wren_config::Config::from_toml(toml).expect("valid toml");
+            let (mut supervisor, spawned) = counting_engine(name, sig_of);
+            supervisor.apply(&parse(&before));
+            assert_eq!(spawned.load(Ordering::SeqCst), 1, "{name}: started");
+            supervisor.apply(&parse(&after));
+            assert_eq!(
+                spawned.load(Ordering::SeqCst),
+                2,
+                "{name}: a settings-only change must restart the engine"
+            );
+            supervisor.apply(&parse(&format!("{after}{unrelated}")));
+            assert_eq!(
+                spawned.load(Ordering::SeqCst),
+                2,
+                "{name}: an edit the engine does not read must not bounce it"
+            );
+        }
+    }
+
+    /// Issue #36: a protocol setting that cannot take effect rejects the reload at
+    /// admission, before the running generation is stopped.
+    #[cfg(feature = "ospf")]
+    #[test]
+    fn an_unresolvable_protocol_setting_is_rejected_before_anything_stops() {
+        let check = |network_type: &str| {
+            let cfg = wren_config::Config::from_toml(&format!(
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nnetwork-type = \"{network_type}\"\n"
+            ))
+            .expect("valid toml");
+            validate_protocol_sections(&cfg, &std::collections::HashMap::new())
+        };
+        assert!(check("point-to-point").is_ok());
+        assert!(check("token-ring").is_err());
+    }
+
+    /// Issue #34: redistribution follows the engine generation that is running. A
+    /// generation the reload supervisor starts is registered with the router and seeded
+    /// with the routes already in the RIB; later best-path changes reach it; a stopped
+    /// generation is unregistered and hears nothing more.
+    #[cfg(any(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "babel",
+        feature = "isis"
+    ))]
+    #[tokio::test]
+    async fn redistribution_follows_the_running_generation() {
+        use router::{Redistribution, RouteUpdate};
+        use std::time::Duration;
+        let static_route = |prefix: &str| {
+            wren_core::Route::new(
+                prefix.parse().unwrap(),
+                Protocol::Static,
+                vec![wren_core::NextHop::via("192.0.2.1".parse().unwrap())],
+                0,
+            )
+        };
+        let (registry, targets) = tokio::sync::watch::channel(router::RedistTargets::new());
+        let (seen_tx, mut seen) = mpsc::unbounded_channel::<(String, Redistribution)>();
+        let (global, _) = tokio::sync::watch::channel(false);
+        let mut supervisor = reload::Supervisor::new(global);
+        // A test engine redistributing static routes; each generation reports what it
+        // is sent, tagged with the router-id it was started from.
+        supervisor.register(
+            "test",
+            Box::new(|cfg| reload::Sig::new(cfg.router_id.is_some(), cfg.router_id.clone())),
+            Box::new(move |cfg, mut stop| {
+                let id = cfg.router_id.clone()?;
+                let (mut redist, parked) = open_redist(&registry, "test", |tx| {
+                    Ok(Some(router::RedistTarget {
+                        protocol: Protocol::Ospf,
+                        sources: HashSet::from([Protocol::Static]),
+                        filter: None,
+                        tx,
+                    }))
+                });
+                let seen_tx = seen_tx.clone();
+                let join = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            message = redist.recv() => match message {
+                                Some(message) => { let _ = seen_tx.send((id.clone(), message)); }
+                                None => break,
+                            },
+                            _ = stop.wait_for(|stopped| *stopped) => break,
+                        }
+                    }
+                });
+                Some(reload::SpawnOut { join, parked })
+            }),
+        );
+        let generation = |id: &str| wren_config::Config {
+            router_id: Some(id.into()),
+            ..Default::default()
+        };
+        let (utx, urx) = mpsc::channel(16);
+        let (_qtx, qrx) = mpsc::channel(4);
+        let (_stx, srx) = mpsc::channel(4);
+        let (_rtx, rrx) = mpsc::channel(4);
+        let (status, _status_rx) = tokio::sync::watch::channel(router::ReloadStatus::startup());
+        let router = async move {
+            let mut rib = Rib::new();
+            rib.update(static_route("10.0.0.0/24"));
+            let fib = crate::fib::spawn(Box::new(MemoryFib::default()));
+            let imports = router::ImportFilters::new();
+            router::run(
+                &mut rib,
+                &fib,
+                urx,
+                &imports,
+                None,
+                targets,
+                &[],
+                qrx,
+                srx,
+                &[],
+                router::ExportedRoutes::new(),
+                rrx,
+                status,
+                &std::collections::HashMap::new(),
+            )
+            .await;
+        };
+        let driver = async move {
+            // The next redistribution any generation reports: (generation, prefix).
+            async fn next(
+                seen: &mut mpsc::UnboundedReceiver<(String, Redistribution)>,
+            ) -> (String, String) {
+                let (id, message) = tokio::time::timeout(Duration::from_secs(1), seen.recv())
+                    .await
+                    .expect("a redistribution arrives")
+                    .unwrap();
+                match message {
+                    Redistribution::Announce(route) => (id, route.prefix.to_string()),
+                    Redistribution::Withdraw(prefix) => {
+                        panic!("{id}: unexpected withdraw {prefix}")
+                    }
+                }
+            }
+            supervisor.apply(&generation("192.0.2.1"));
+            assert_eq!(
+                next(&mut seen).await,
+                ("192.0.2.1".into(), "10.0.0.0/24".into())
+            );
+            // A reload restarts the engine: the new generation is seeded with the
+            // route already in the RIB, and a new best route reaches it.
+            supervisor.apply(&generation("192.0.2.2"));
+            assert_eq!(
+                next(&mut seen).await,
+                ("192.0.2.2".into(), "10.0.0.0/24".into())
+            );
+            utx.send(RouteUpdate::Announce(static_route("10.1.0.0/24")))
+                .await
+                .unwrap();
+            assert_eq!(
+                next(&mut seen).await,
+                ("192.0.2.2".into(), "10.1.0.0/24".into())
+            );
+            // Stopped: unregistered, so a change while stopped reaches nobody; the
+            // generation a later reload starts gets it through its seed.
+            supervisor.apply(&wren_config::Config::default());
+            utx.send(RouteUpdate::Announce(static_route("10.2.0.0/24")))
+                .await
+                .unwrap();
+            supervisor.apply(&generation("192.0.2.3"));
+            let mut seeded = Vec::new();
+            while seeded.len() < 3 {
+                let (id, prefix) = next(&mut seen).await;
+                assert_eq!(id, "192.0.2.3", "only the running generation is fed");
+                seeded.push(prefix);
+            }
+            seeded.sort();
+            assert_eq!(seeded, ["10.0.0.0/24", "10.1.0.0/24", "10.2.0.0/24"]);
+            drop(utx);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(router, driver);
+        })
+        .await
+        .expect("router and driver finish");
     }
 
     /// Resolve a `[bgp]` block from TOML through [`build_bgp_config`] with no named
