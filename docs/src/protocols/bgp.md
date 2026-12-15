@@ -79,6 +79,107 @@ For a directly connected peer the next hop may be link-local. Check the egress i
 The default eBGP policy requires explicit filters for each direction. The [configuration example](../configuration.md#route-filters--filter-and-import) admits one prefix per direction. Run `bash scripts/bgp-default-deny-smoke.sh` to compare the four cases: neither filter, import only, export only, and both. A peer can remain Established throughout while its usable route set changes.
 
 
+## Carry VRF routes between PEs with VPNv4 {#vpnv4-l3vpn-rfc-4364}
+
+BGP/MPLS IP VPNs (RFC 4364) let two provider-edge routers exchange the routes of many [VRFs](../vrf.md) over one BGP session. Each route travels as a VPN-IPv4 route (AFI 1 / SAFI 128): its VRF's route distinguisher (RD) makes overlapping customer prefixes unique, its route targets (RTs) decide which VRFs on the far side import it, and an MPLS label names the VRF it came from.
+
+Wren implements the **control plane**. It negotiates the family, advertises and imports VPN routes, and reports labels and imports to a dataplane through `wren monitor vpnv4`. Wren itself pushes and pops no labels: it has no MPLS dataplane. For that reason an imported route stays out of the Linux table unless you opt in (see the install policy below).
+
+```mermaid
+flowchart LR
+  subgraph A["PE A · 10.0.12.1"]
+    ab["blue · rd 65000:1<br/>exports 10.1.1.0/24"]
+    ar["red · rd 65000:2"]
+  end
+  subgraph B["PE B · 10.0.12.2"]
+    bb["blue · imports rt 65000:100"]
+    br["red · imports rt 65000:200"]
+  end
+  A <-->|"iBGP, vpnv4 = true"| B
+  ab -.->|"rd 65000:1 10.1.1.0/24 label 16 rt 65000:100"| bb
+```
+
+**PE A · exports blue**
+
+```toml
+router-id = "10.0.12.1"
+[[vrf]]
+name       = "blue"
+table      = 100
+rd         = "65000:1"
+rt-import  = ["65000:100"]
+rt-export  = ["65000:100"]
+vpn-export = ["static"]
+[[static]]
+prefix    = "10.1.1.0/24"
+blackhole = true
+vrf       = "blue"
+[bgp]
+enabled  = true
+local-as = 65000
+[[bgp.neighbor]]
+address   = "10.0.12.2"
+remote-as = 65000
+vpnv4     = true
+```
+
+**PE B · imports into blue**
+
+```toml
+router-id = "10.0.12.2"
+[[vrf]]
+name      = "blue"
+table     = 100
+rt-import = ["65000:100"]
+[bgp]
+enabled  = true
+local-as = 65000
+[[bgp.neighbor]]
+address   = "10.0.12.1"
+remote-as = 65000
+vpnv4     = true
+passive   = true
+```
+
+The BGP session runs in the default VRF; the customer VRFs need no BGP instance of their own.
+
+| Key | Where | Meaning |
+| --- | --- | --- |
+| `vpnv4 = true` | `[[bgp.neighbor]]` | Offer AFI 1 / SAFI 128. VPN routes are sent only once both sides advertise it, and only a neighbour with this set may add or withdraw VPN routes. |
+| `rd` | `[[vrf]]` | The VRF's route distinguisher (`asn:nn`, `a.b.c.d:nn` or `4-octet-asn:nn`). Required to export; two exporting VRFs may not share one. |
+| `rt-export` | `[[vrf]]` | Route targets attached to every exported route. Same three forms, optionally prefixed `rt:`. Required to export. |
+| `rt-import` | `[[vrf]]` | Route targets that admit a received route into this VRF. A route carrying any one of them is imported. |
+| `vpn-export` | `[[vrf]]` | Source protocols (`static`, `connected`, `ospf`, …) whose best routes in the VRF's table are exported. `bgp` is refused. Empty exports nothing. |
+| `vpn-label` | `[[vrf]]` | The VRF's label, 16 to 1048575. If unset, Wren assigns the lowest unused label from 16 upwards, in configuration order. |
+| `vpn-install` | `[[vrf]]` | Also program imported routes into the VRF's Linux table. Defaults to `false`. |
+
+**Export.** Each exporting VRF follows its own table only. Its best routes of the `vpn-export` protocols go to every VPNv4 neighbour, with the VRF's RD, its `rt-export` targets, its label, and next-hop-self (the session's IPv4 address behind an all-zero RD). One label per VRF means a dataplane pops the label and looks the packet up in that VRF's table. A withdrawal is sent with the RFC 8277 compatibility label.
+
+**Import.** A received route is kept per RD and prefix, with the usual best-path selection across peers. Every VRF whose `rt-import` intersects the route's RTs imports it as a BGP route via the advertised next hop. If several RDs carry the same prefix into one VRF, the VRF picks one with the same decision process. A withdrawal, a session going down and a removed neighbour each take the route out of every VRF that imported it. Route targets alone decide VRF membership: neither the VRF's `import` and `export` route-maps nor per-neighbour `import` and `export` filters apply to this family. The RFC 8212 default-deny for policy-less eBGP peers does apply.
+
+**Install policy.** By default an imported route is **RIB-only**. It is selected and redistributed like any route, and `wren show routes` lists it with `rib-only`, but Wren never writes it to the Linux table, because forwarding it correctly requires pushing the label. With `vpn-install = true`, Wren installs it as a plain IP route via the advertised next hop, with no label. That is correct only where the next hop forwards unlabelled traffic for this VRF, such as a lab or a single-hop setup. The next hop must also resolve from the VRF's table; Linux accepts a gateway it can reach through the main table.
+
+Inspect the result:
+
+```sh
+wren show bgp vpnv4      # exported routes, then the best received path per RD and prefix
+wren show bgp vpnv4 vrf  # each VRF's RD, label, RTs, install policy and imports
+wren monitor vpnv4       # label bindings and imports for a dataplane
+```
+
+```text
+rd 65000:3 prefix 10.3.3.0/24 label 16 local vrf blue rt 65000:100
+rd 65000:1 prefix 10.1.1.0/24 label 16 nh 10.0.12.1 from 10.0.12.1 rt 65000:100 vrf blue
+```
+
+A received route that no VRF imports is listed with `vrf -`. [The two-PE lab](https://github.com/Velstra/wren/blob/main/scripts/bgp-vpnv4-smoke.sh) checks both directions, RT-based import into one VRF but not another, RIB-only versus installed imports, the monitor feed, and withdrawal on reload and on session loss:
+
+```sh
+bash scripts/bgp-vpnv4-smoke.sh
+```
+
+**Not covered:** VPN-IPv6 (VPNv6), an MPLS dataplane, RT-constraint (RFC 4684), inter-AS options, route reflection of VPN routes, graceful-restart retention of VPN routes, and leaking between two local VRFs without a peer. VPN settings take effect when Wren starts. A SIGHUP reload does not change them.
+
 ## Session states {#session-states}
 
 `wren show bgp neighbors` prints each peer's RFC 4271 state:

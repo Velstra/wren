@@ -62,7 +62,7 @@ wren monitor routes
 
 The initial snapshot ends with `% end-of-dump`. A `+` record installs or replaces a route; a `-` record withdraws a prefix from a table. For example, `- 198.51.100.0/24 table 254` withdraws that prefix from Linux’s main table. Directly connected routes stay with the interface owner.
 
-Routing never waits for a subscriber. A subscriber that falls more than 1024 live events behind is disconnected rather than skipped past: the stream ends with `error: monitor fell behind; reconnect`, and `wren monitor` prints the reason and exits non-zero. Reconnect to start again from a fresh snapshot. `wren monitor flowspec` and `wren monitor evpn` behave the same way.
+Routing never waits for a subscriber. A subscriber that falls more than 1024 live events behind is disconnected rather than skipped past: the stream ends with `error: monitor fell behind; reconnect`, and `wren monitor` prints the reason and exits non-zero. Reconnect to start again from a fresh snapshot. `wren monitor flowspec`, `wren monitor evpn` and `wren monitor vpnv4` behave the same way.
 
 ## Export FlowSpec decisions {#streaming-filter-rules--wren-monitor-flowspec}
 
@@ -72,6 +72,29 @@ wren monitor flowspec
 ```
 
 The stream carries `action` and `match` fields plus snapshot and withdrawal events. Downstream consumers apply forwarding policy. Actions include `discard`, `rate-limit:<bytes-per-second>` and `mark:<dscp>`. A `none` token means no recognized action. [FlowSpec integration test](https://github.com/Velstra/wren/blob/main/scripts/bgp-flowspec-smoke.sh).
+
+## Export VPNv4 labels and imports {#streaming-vpnv4--wren-monitor-vpnv4}
+
+```sh
+wren show bgp vpnv4
+wren show bgp vpnv4 vrf
+wren monitor vpnv4
+```
+
+`wren monitor vpnv4` is the feed for an MPLS dataplane. Wren selects the VPN routes, and the consumer pushes and pops the labels. The snapshot lists each exporting VRF's label binding, then every route a VRF imports. It ends with `% end-of-dump`; live changes follow.
+
+```text
++ vpnv4 local vrf blue table 100 rd 65000:3 label 16
++ vpnv4 import vrf blue table 100 prefix 10.1.1.0/24 rd 65000:1 label 16 nh 10.0.12.1 rt 65000:100 install no
+- vpnv4 import vrf blue table 100 prefix 10.1.1.0/24
+% end-of-dump
+```
+
+- **`local`:** traffic arriving with `label` belongs to the VRF's `table`. Pop the label and look the packet up there. Local records appear only in the snapshot, because labels come from the configuration.
+- **`+ import`:** the VRF reaches `prefix` through the remote PE `nh`. Push `label` and send towards `nh`. `rd` and `rt` say which VPN route was selected. `install yes` means Wren has also installed the prefix in the Linux table without a label (`vpn-install`).
+- **`- import`:** the VRF no longer imports anything for `prefix`.
+
+After the record kind, every field is a keyword/value pair, so a consumer can read fields by keyword and ignore ones it does not know. `rt` is a comma-separated list. [VPNv4 integration test](https://github.com/Velstra/wren/blob/main/scripts/bgp-vpnv4-smoke.sh).
 
 ## Collect metrics {#prometheus-metrics}
 

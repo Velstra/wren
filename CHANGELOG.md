@@ -6,6 +6,33 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **BGP/MPLS L3VPN control plane (VPNv4, RFC 4364).** A neighbour with
+  `vpnv4 = true` negotiates AFI 1 / SAFI 128. A `[[vrf]]` with `rd`,
+  `rt-export` and `vpn-export` exports its best routes of the listed protocols
+  as VPN-IPv4 routes: the VRF's RD, its route targets and one label per VRF
+  (`vpn-label`, or the lowest free label from 16). A VRF with `rt-import`
+  imports every received VPN route that carries one of its route targets, and
+  only those. The route enters the VRF's table via the advertised next hop, is
+  best per RD and prefix, and leaves every VRF on withdrawal or session loss.
+  Imported routes are RIB-only by default, marked `rib-only` in `show routes`
+  and kept out of the Linux table, because Wren has no MPLS dataplane.
+  `vpn-install = true` installs them as plain IP routes instead. The label is
+  control-plane only. `show bgp vpnv4`, `show bgp vpnv4 vrf` and
+  `monitor vpnv4` (label bindings and imports, for a dataplane to program)
+  expose the state, and BMP mirrors VPN routes. VPNv6, an MPLS dataplane,
+  RT-constraint and inter-AS options are not implemented.
+  `scripts/bgp-vpnv4-smoke.sh` runs two PEs that exchange routes between VRFs.
+
+### Changed
+
+- **BGP redistribution follows only the BGP instance's own table.** A route in
+  another VRF's table used to be redistributed into the instance's unicast
+  advertisements as if it were its own, leaking it out of the VRF. VRF routes
+  now reach BGP only through VPNv4 export (`vpn-export`). A configuration that
+  relied on the leak no longer advertises those routes.
+
 ### Fixed
 
 - **A two-node member no longer drops its VIPs for one late agent report.**
