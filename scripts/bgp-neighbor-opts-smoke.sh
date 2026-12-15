@@ -29,6 +29,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 # Honour CARGO_TARGET_DIR so the binary built in an out-of-tree target dir is reused;
 # fall back to the in-tree target/ like the sibling smoke scripts.
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
@@ -85,7 +87,7 @@ write_r2 up
 write_r2 down
 
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
   setsid unshare -n -- sleep 300 & BPID=$!

@@ -18,6 +18,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 echo "building wren (debug) ..."
@@ -98,7 +100,7 @@ open(sys.argv[1], "w").write("types=%s route=%s\n" % (sorted(types), saw_route))
 PY
 
 export WREN WORK
-timeout 80 unshare -Urn bash -c '
+smoke_ns --timeout 80 bash -c '
   set -e
   ip link set lo up
   setsid unshare -n -- sleep 40 & BPID=$!

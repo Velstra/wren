@@ -41,6 +41,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -111,7 +113,7 @@ for f in pe1 pe2 pe3 rr; do
 done
 
 export WREN WORK MAC
-timeout 120 unshare -Urn bash -c '
+smoke_ns --timeout 120 bash -c '
   set -e
   ip link set lo up
   ip link add br0 type bridge

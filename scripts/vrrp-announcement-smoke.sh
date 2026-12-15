@@ -2,6 +2,8 @@
 # Observe real gratuitous ARP retries, late refresh and withdrawal in netns.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="${WREN:-$REPO/target/debug/wren}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -41,7 +43,7 @@ print(f"Observed {count} VIP announcements; expected {minimum}..{maximum}", flus
 assert minimum <= count <= maximum
 PY
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -euo pipefail
   unshare -n -- sleep 120 & BPID=$!
   APID=; CAPID=

@@ -2,6 +2,8 @@
 # Real VRRP address-loss/recovery regression in disposable network namespaces.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="${WREN:-$REPO/target/debug/wren}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -19,7 +21,7 @@ prefix-length = 24
 EOF
 done
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -euo pipefail
   ip link set lo up
   unshare -n -- sleep 120 & BPID=$!

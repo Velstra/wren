@@ -24,6 +24,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 echo "building wren (debug) ..."
@@ -71,7 +73,7 @@ echo-interval = 100
 EOF
 
 export WREN WORK
-timeout 90 unshare -Urn bash -c '
+smoke_ns --timeout 90 bash -c '
   set -e
   ip link set lo up
   sysctl -wq net.ipv4.ip_forward=1

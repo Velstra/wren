@@ -43,6 +43,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -127,7 +129,7 @@ router-mac = "02:00:5e:00:00:bb"
 EOF
 
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
   # Leaf1 and Leaf2 live in their own namespaces; RR is this namespace and hosts the

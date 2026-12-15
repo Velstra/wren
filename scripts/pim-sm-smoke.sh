@@ -29,6 +29,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 GROUP="239.1.1.1"
 PORT=5000
@@ -107,7 +109,7 @@ for i in range(60):
 PYEOF
 
 export WREN WORK GROUP PORT
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
 
