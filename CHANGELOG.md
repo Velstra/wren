@@ -76,6 +76,9 @@ follows [Semantic Versioning](https://semver.org/).
   (3 × `detect-mult` packets) was refused until wren restarted. The number is now
   forgotten after twice the detection time (RFC 5880 §6.8.1). wren's own numbers start
   at a random value instead of 1, so packets from before a restart do not fit again.
+- **An IPv6 `blackhole = true` static route no longer stops wren at startup.** The
+  kernel reports such a route with the loopback as its device. Wren took that for
+  an unknown route and ended with "incomplete or ambiguous owned route identity".
 
 ## [0.5.0] — 2026-11-24
 
