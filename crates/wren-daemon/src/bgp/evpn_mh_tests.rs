@@ -426,10 +426,42 @@ fn a_remote_pe_aliases_then_mass_withdraws_a_multihomed_mac() {
     let show = super::super::render_evpn_vnis(&evis, &[], &mh);
     assert!(show.contains(" unreachable"), "{show}");
 
-    // The type-2 withdrawal finally arrives: the MAC and its binding go.
+    // The type-2 withdrawal finally arrives: the MAC was withdrawn already, so
+    // only its binding goes — no second `- evpn vni … mac` line.
     let gone = evis[0]
         .1
         .apply(&EvpnRibEvent::Withdrawn(mac_route.nlri.clone()))
+        .expect("forgotten");
+    let lines: Vec<String> = evi_change_events(10100, &gone, &mut mh)
+        .iter()
+        .map(crate::control::format_evpn_event)
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["- evpn mac-es vni 10100 mac 02:00:5e:00:01:01\n".to_string()]
+    );
+    assert!(mh.mac(10100, 0, MAC).is_none());
+}
+
+/// A multihomed MAC still reachable when its type-2 route is withdrawn goes like
+/// any other, followed by its binding.
+#[test]
+fn withdrawing_a_reachable_multihomed_mac_withdraws_mac_and_binding() {
+    let (c1, c3) = (pe_cfg(1, true, false), pe_cfg(3, false, false));
+    let mut mh = mh_table(Some(&c3));
+    learn_all(&mut mh, &c1);
+    let inst = &c3.instances[0];
+    let mut evi = EviTable::new(inst.rt_import.clone());
+    let route = EvpnOriginRoute {
+        nlri: runtime_mac_nlri(&c1.instances[0], MAC, None, ESI),
+        ext_communities: c1.instances[0].rt_export.clone(),
+        next_hop: vec![10, 0, 0, 1],
+        srv6: None,
+    };
+    let learned = evi.apply(&received(&route)).expect("imported");
+    evi_change_events(10100, &learned, &mut mh);
+    let gone = evi
+        .apply(&EvpnRibEvent::Withdrawn(route.nlri.clone()))
         .expect("forgotten");
     let lines: Vec<String> = evi_change_events(10100, &gone, &mut mh)
         .iter()

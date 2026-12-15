@@ -313,13 +313,19 @@ pub(super) fn evi_change_events(vni: u32, change: &EviChange, mh: &mut MhTable) 
             out
         }
         EviChange::MacForgotten { eth_tag, mac } => {
-            let had_esi = mh.mac(vni, *eth_tag, *mac).is_some();
+            let known = mh.mac(vni, *eth_tag, *mac);
             mh.mac_forgotten(vni, *eth_tag, *mac);
-            let mut out = vec![EvpnEvent::MacWithdraw { vni, mac: *mac }];
-            if had_esi {
-                out.push(EvpnEvent::MacEsWithdraw { vni, mac: *mac });
+            match known {
+                // Single-homed: the plain withdrawal.
+                None => vec![EvpnEvent::MacWithdraw { vni, mac: *mac }],
+                // Already withdrawn when its segment became unreachable; only the
+                // binding is left to remove.
+                Some((_, None)) => vec![EvpnEvent::MacEsWithdraw { vni, mac: *mac }],
+                Some((_, Some(_))) => vec![
+                    EvpnEvent::MacWithdraw { vni, mac: *mac },
+                    EvpnEvent::MacEsWithdraw { vni, mac: *mac },
+                ],
             }
-            out
         }
         other => vec![evpn_event_for(vni, other)],
     }
