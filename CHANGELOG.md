@@ -18,6 +18,12 @@ follows [Semantic Versioning](https://semver.org/).
   Description packets had length and checksum 0 for its own LSAs. FRR rejects
   such a packet as malformed, so no OSPFv3 adjacency with it reached Full. Both
   now have their real values.
+- **A BGP session with FRR is no longer dropped every few seconds.** When the
+  peer's connection had become the session, Wren went on opening its own every
+  5 s. FRR takes a new connection from an Established peer as a restart of that
+  peer and drops the working session, so the session and its routes came and
+  went without end. Wren now opens no connection to a peer that is Established
+  (RFC 4271 §8.2.2).
 - **A two-node member no longer drops its VIPs for one late agent report.**
   This corrects the 0.5.0 entry below that says that in two-node mode "the
   election refuses an ineligible request and zeroes the deadline, so the VIPs
