@@ -2,3 +2,5 @@
 /corpus/*/.state
 /artifacts
 Cargo.lock
+/ci-corpus
+/ci-results

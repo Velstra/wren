@@ -1,0 +1,7 @@
+# The nightly the fuzz targets are built with, here and in CI
+# (.github/workflows/fuzz.yml reads it through `fuzz/ci.sh toolchain`).
+# cargo-fuzz needs nightly for its sanitizer flags; the daemon itself is stable
+# (see ../rust-toolchain.toml). Pinned so a CI failure is a finding in Wren, not
+# a nightly regression: bump the date deliberately, in a commit of its own.
+[toolchain]
+channel = "nightly-2026-12-14"
