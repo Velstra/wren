@@ -17,6 +17,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 GROUP="ff15::1234"
 
@@ -42,7 +44,7 @@ role = "querier"
 EOF
 
 export WREN WORK GROUP
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   # Make IPv6 link-local addresses usable immediately (skip DAD delay).
   sysctl -wq net.ipv6.conf.all.dad_transmits=0 2>/dev/null || true

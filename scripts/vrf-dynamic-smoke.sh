@@ -17,6 +17,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 echo "building wren (debug) ..."
@@ -53,7 +55,7 @@ vrf        = "blue"
 EOF
 
 export WREN WORK
-timeout 90 unshare -Urn bash -c '
+smoke_ns --timeout 90 bash -c '
   set -e
   ip link set lo up
   setsid unshare -n -- sleep 80 & B=$!

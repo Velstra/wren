@@ -3,6 +3,8 @@
 # All network changes run in a disposable user/network namespace.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 cd "$REPO"
 cargo build -p wren-daemon --locked
 cargo test -p wren-daemon --locked --no-run
@@ -29,7 +31,7 @@ advert-interval = 100
 virtual-address = ["2001:db8::100"]
 prefix-length = 64
 EOF
-timeout 30 unshare -Urn bash -euo pipefail <<'TEST'
+smoke_ns --timeout 30 bash -euo pipefail <<'TEST'
 daemon_pid=""
 cleanup() {
   if [[ -n "$daemon_pid" ]]; then kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true; fi

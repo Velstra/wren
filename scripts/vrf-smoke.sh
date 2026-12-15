@@ -20,6 +20,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 echo "building wren (debug) ..."
@@ -66,7 +68,7 @@ vrf    = "blue"
 EOF
 
 export WREN WORK
-timeout 60 unshare -Urn bash -c '
+smoke_ns --timeout 60 bash -c '
   set -e
   ip link set lo up
   # VRF device blue → table 100.

@@ -24,6 +24,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -77,7 +79,7 @@ passive   = true
 EOF
 
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
   # A and C live in their own namespaces; B is this (the middle) namespace.

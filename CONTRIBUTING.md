@@ -39,8 +39,8 @@ not the core.
 ## Running the convergence smoke tests
 
 The protocol runners are exercised live by the scripts in `scripts/`. They are
-**rootless** — each runs inside a throwaway `unshare -Urn` network namespace and
-never touches your host's interfaces or uplink:
+**rootless** — each runs inside throwaway user, network, mount and PID namespaces
+and never touches your host's interfaces or uplink:
 
 ```sh
 bash scripts/ospf-show-smoke.sh
@@ -50,6 +50,11 @@ bash scripts/bgp-large-community-smoke.sh
 
 These are not run in CI (they need `CAP_NET_RAW`), so please run the relevant
 ones locally when you touch a protocol runner.
+
+A new smoke sources `scripts/lib/smoke.sh` and runs its topology through
+`smoke_ns` rather than a bare `unshare -Urn`: the PID namespace it adds means
+every daemon and helper the smoke starts dies with it. `scripts/run-all-tests.sh`
+fails any smoke that leaves a process running after it exits.
 
 ## Branches and releases
 

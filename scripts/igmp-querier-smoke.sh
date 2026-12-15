@@ -19,6 +19,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 GROUP="239.1.2.3"
 
@@ -44,7 +46,7 @@ role = "querier"
 EOF
 
 export WREN WORK GROUP
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
   setsid unshare -n -- sleep 120 & BPID=$!

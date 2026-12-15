@@ -25,6 +25,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -95,7 +97,7 @@ role      = "customer"
 EOF
 
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
   # PROV and PEER live in their own namespaces; MID is this namespace and hosts the

@@ -23,6 +23,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -76,7 +78,7 @@ redistribute = ["static"]
 EOF
 
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
   setsid unshare -n -- sleep 120 & BPID=$!

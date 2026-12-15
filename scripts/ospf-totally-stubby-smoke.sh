@@ -26,6 +26,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -76,7 +78,7 @@ write_b 'totally-stubby-areas = ["0.0.0.1"]'           tstub
 write_b 'totally-nssa-areas   = ["0.0.0.1"]'           tnssa
 
 export WREN WORK
-unshare -Urn bash -c '
+smoke_ns bash -c '
   set -e
   ip link set lo up
   setsid unshare -n -- sleep 240 & BPID=$!

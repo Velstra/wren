@@ -28,6 +28,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -77,7 +79,7 @@ echo-interval = 100
 EOF
 
 export WREN WORK
-timeout 90 unshare -Urn bash -c '
+smoke_ns --timeout 90 bash -c '
   set -e
   ip link set lo up
   sysctl -wq net.ipv6.conf.all.forwarding=1
@@ -115,13 +117,20 @@ timeout 90 unshare -Urn bash -c '
 
   # Phase 2 — break the path (bring A`s interface down). Both the looped Echo and the
   # Control stream stop, but Echo detects it in ~300 ms while Control would take 6 s.
-  t0=$(date +%s%3N)
+  # The clock starts before the link goes down, on the monotonic clock (smoke_now_ms):
+  # whatever is observed from here on happened at or after it, and the delay
+  # cannot come out negative the way a stepped wall clock once made it (#75).
+  # Only an Echo failure logged after this point counts.
+  t0=$(smoke_now_ms)
+  failures_before=$(grep -c "BFD Echo failed" "$WORK/a.log" || true)
   ip link set veth0 down
 
-  echo_failed=0
-  for _ in $(seq 1 40); do  # up to ~4s, far under the 6s Control detection
-    if grep -q "BFD Echo failed" "$WORK/a.log"; then
-      echo_failed=$(( $(date +%s%3N) - t0 )); break
+  # Polled against a deadline on that clock: up to 4 s, far under the 6 s
+  # Control detection.
+  echo_failed=-1 deadline=$(( t0 + 4000 ))
+  while (( $(smoke_now_ms) < deadline )); do
+    if (( $(grep -c "BFD Echo failed" "$WORK/a.log" || true) > failures_before )); then
+      echo_failed=$(( $(smoke_now_ms) - t0 )); break
     fi
     sleep 0.1
   done
@@ -142,7 +151,7 @@ check "phase 1 converged (BGP Established + BFD Up over IPv6)" "[[ '$res' != PHA
 check "show bfd reports Echo running for the v6 session"       "grep -Eq '2001:db8::2 +Up .*yes' '$WORK/bfd1.out'"
 check "A failed the session via Echo (diag echo-failed)"       "grep -q 'BFD Echo failed' '$WORK/a.log'"
 check "Echo detected it, not Control (no detect-timeout)"      "[[ '$ctrl' == 0 ]]"
-check "Echo failure was fast (well under 6s Control)"          "[[ '$ms' =~ ^[0-9]+$ && '$ms' -gt 0 && '$ms' -lt 4000 ]]"
+check "Echo failure was fast (well under 6s Control)"          "[[ '$ms' =~ ^[0-9]+$ && '$ms' -lt 4000 ]]"
 
 if [[ $ok -ne 1 ]]; then echo "--- A log ---"; cat "$WORK/a.log" 2>/dev/null | tail -40 || true; fi
 [[ $ok -eq 1 ]] || exit 1

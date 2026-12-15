@@ -3,9 +3,11 @@
 # namespace. Build first so dependency downloads do not need namespace routing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lib/smoke.sh
+source scripts/lib/smoke.sh
 cargo test -p wren-netlink --locked --no-run
 
-unshare -Urn bash -euo pipefail -c '
+smoke_ns bash -euo pipefail -c '
   ip link set lo up
   ip link add d0 type dummy
   ip address add 192.168.1.1/24 dev d0

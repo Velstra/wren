@@ -29,6 +29,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 echo "building wren (debug) ..."
@@ -64,7 +66,7 @@ bfd = true
 EOF
 
 export WREN WORK
-timeout 120 unshare -Urn bash -c '
+smoke_ns --timeout 120 bash -c '
   set -e
   ip link set lo up
   setsid unshare -n -- sleep 110 & BPID=$!
@@ -98,21 +100,26 @@ timeout 120 unshare -Urn bash -c '
   if [[ $up -ne 1 ]]; then echo "PHASE1_FAIL" >"$WORK/result.txt"; echo "--- A ---"; cat "$WORK/a.log"; echo "--- B ---"; cat "$WORK/b.log"; kill $BPID 2>/dev/null || true; exit 0; fi
 
   # Phase 2 — silently blackhole the path: down B is interface.
-  t0=$(date +%s%3N)
+  # The clock starts before the blackhole, on the monotonic clock (smoke_now_ms):
+  # whatever is observed from here on happened at or after it, and the delay
+  # cannot come out negative the way a stepped wall clock once made it (#75).
+  t0=$(smoke_now_ms)
   nsenter -t $BPID -n ip link set veth1 down
 
   # Wait for A is OSPFv3 neighbour to leave Full (the adjacency is removed).
-  down_ms=-1
-  for _ in $(seq 1 60); do  # up to ~6s
+  # Polled against a deadline on that clock, not an iteration count, which a
+  # slow `show` under load would stretch.
+  left=0 down_ms=-1 deadline=$(( t0 + 10000 ))
+  while (( $(smoke_now_ms) < deadline )); do
     if ! nbr_a | grep -q "10.0.0.2.*state Full"; then
-      down_ms=$(( $(date +%s%3N) - t0 )); break
+      left=1; down_ms=$(( $(smoke_now_ms) - t0 )); break
     fi
     sleep 0.1
   done
 
   echo "=== A: show ospf3 neighbors (after blackhole) ==="; nbr_a
   echo "=== A: show bfd (after blackhole) ==="; bfd_a
-  printf "down_ms=%s\n" "$down_ms" >"$WORK/result.txt"
+  printf "left=%s down_ms=%s\n" "$left" "$down_ms" >"$WORK/result.txt"
 
   kill $BPID 2>/dev/null || true
 '
@@ -125,10 +132,10 @@ if grep -q "PHASE1_FAIL" "$WORK/result.txt"; then
 fi
 
 # shellcheck disable=SC1090
-eval "$(cat "$WORK/result.txt")"  # sets down_ms
+eval "$(cat "$WORK/result.txt")"  # sets left, down_ms
 ok=1
-if [[ "${down_ms:--1}" -lt 0 ]]; then
-  echo "FAIL: OSPFv3 neighbour never left Full after the blackhole"; ok=0
+if [[ "${left:-0}" -ne 1 ]]; then
+  echo "FAIL: OSPFv3 neighbour never left Full within 10 s of the blackhole"; ok=0
 elif [[ "$down_ms" -gt 5000 ]]; then
   echo "FAIL: took ${down_ms}ms to drop the adjacency (expected well under a second)"; ok=0
 else

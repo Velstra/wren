@@ -6,9 +6,15 @@
 #
 # excluding `publish.sh` (a release tool, not a test) and this runner itself.
 #
-# The smoke tests are rootless — each spins up its own throwaway `unshare -Urn`
-# network namespaces and never touches the host — but they do need user-namespace +
-# CAP_NET_RAW/CAP_NET_ADMIN inside that namespace (the default on a normal Linux box).
+# The smoke tests are rootless — each spins up its own throwaway user, network,
+# mount and PID namespaces (`smoke_ns` in scripts/lib/smoke.sh) and never touches the
+# host — but they do need unprivileged user namespaces, with CAP_NET_RAW/CAP_NET_ADMIN
+# inside them (the default on a normal Linux box).
+#
+# Every test also runs under a leak guard: a test that leaves any process behind
+# (a wren daemon, a namespace holder, a helper) fails, and the leftovers are killed
+# so they cannot disturb the next test. Leftovers are found by an environment token
+# that only this test's processes carry, so nothing else on the machine is touched.
 # Several converge slowly (OSPF/IS-IS/Babel/BFD), so the full run takes a while
 # (roughly 25-40 minutes); each test has its own internal timeout.
 #
@@ -23,6 +29,8 @@ set -uo pipefail   # deliberately NOT -e: run every test, then summarise
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 
 FILTERS=("$@")
 matches() {
@@ -45,9 +53,15 @@ run() {
   local name="$1"; shift
   matches "$name" || return 0
   printf '%-44s ... ' "$name"
-  local start end st
+  local start end st leftovers token="run-all-tests.$$.$RANDOM.$name"
   start=$(date +%s)
-  if "$@" >"$LOGDIR/$name.log" 2>&1; then st="OK"; else st="FAIL"; fi
+  if WREN_SMOKE_RUN="$token" "$@" >"$LOGDIR/$name.log" 2>&1; then st="OK"; else st="FAIL"; fi
+  # The leak guard (see the header): whatever still carries the token outlived the test.
+  if ! leftovers="$(smoke_kill_leftovers "$token")"; then
+    st="FAIL"
+    printf 'FAIL: %s left processes running after it exited (now killed):\n%s\n' \
+      "$name" "$leftovers" >>"$LOGDIR/$name.log"
+  fi
   end=$(date +%s)
   names+=("$name"); statuses+=("$st"); durations+=("$((end - start))")
   printf '%s (%ds)\n' "$st" "$((end - start))"

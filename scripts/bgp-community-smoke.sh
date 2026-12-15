@@ -15,6 +15,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 
 if [[ ! -x "$WREN" ]]; then
@@ -58,7 +60,7 @@ EOF
 # whether B installed 10.10.0.0/24 via BGP.
 run_phase() {
   export WREN WORK
-  unshare -Urn bash -c '
+  smoke_ns bash -c '
     set -e
     ip link set lo up
     setsid unshare -n -- sleep 30 & BPID=$!
