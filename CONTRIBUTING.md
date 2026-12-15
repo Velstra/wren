@@ -21,6 +21,10 @@ is required.** A `Signed-off-by` line (`git commit -s`, the
 Wren aims to be RFC-correct and dependency-light. Please make sure:
 
 - `cargo build --workspace` succeeds;
+- the declared minimum Rust version still builds it:
+  `cargo +1.85 check --workspace --locked --all-targets` (when a dependency
+  update needs a newer compiler, raise `rust-version` in `Cargo.toml` and the
+  version named here and in the README together);
 - `cargo clippy --workspace --all-targets -- -D warnings` is clean;
 - `cargo test --workspace` passes (the library tests need no network);
 - new behaviour has tests — pure unit tests where possible, and a convergence

@@ -527,7 +527,7 @@ impl Engine {
         }
         let preferred_us = self
             .preferred
-            .map_or(true, |(node, _, _)| node == request.node);
+            .is_none_or(|(node, _, _)| node == request.node);
         let mut granted = false;
         if now >= self.quarantine && request.eligible {
             if current

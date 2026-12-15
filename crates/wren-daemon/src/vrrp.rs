@@ -958,7 +958,7 @@ pub async fn run_ha(
                 } else { wren_ha::exchange(&config, &request).await };
                 let took = asked.elapsed();
                 if config.mode == wren_ha::Mode::Witness && took > Duration::from_millis(config.io_ms * 3 / 4)
-                    && slow_warned.map_or(true, |at| at.elapsed() > Duration::from_secs(60)) {
+                    && slow_warned.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
                     slow_warned = Some(Instant::now());
                     warn!(elapsed_ms = took.as_millis() as u64, io_ms = config.io_ms, lease_ms = config.lease_ms,
                         "HA witness exchange is close to or beyond its I/O budget; raise lease-ms and io-timeout-ms on both members and the witness, or move the witness closer");

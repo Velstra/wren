@@ -252,11 +252,11 @@ impl Election {
                             && local.ready_term <= self.authority.term);
                 let cold = local.ready_term == 0
                     && startup_done
-                    && peer.map_or(true, |p| {
+                    && peer.is_none_or(|p| {
                         p.heartbeat.request.ready_term == 0
                             && p.heartbeat.request.policy == local.policy
                     });
-                let preferred = peer.map_or(true, |p| {
+                let preferred = peer.is_none_or(|p| {
                     let other = &p.heartbeat.request;
                     !other.eligible
                         || other.ready_term == 0 && local.ready_term > 0
