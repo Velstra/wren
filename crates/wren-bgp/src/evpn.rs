@@ -27,6 +27,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use wren_core::Prefix;
 
+use crate::attr::{PathAttribute, FLAG_OPTIONAL, FLAG_TRANSITIVE};
+
 /// Address Family Identifier: L2VPN (IANA).
 pub const AFI_L2VPN: u16 = 25;
 /// Subsequent Address Family Identifier: EVPN (RFC 7432).
@@ -65,6 +67,33 @@ pub fn encap_ext_community(tunnel_type: u16) -> [u8; 8] {
         t[0],
         t[1],
     ]
+}
+
+/// The PMSI Tunnel path attribute type code (RFC 6514 §5).
+pub const PMSI_TUNNEL_ATTR: u8 = 22;
+/// PMSI tunnel type: Ingress Replication (RFC 6514 §5), the type a VXLAN VTEP
+/// announces on its IMET route (RFC 8365 §5.1.3).
+pub const PMSI_TUNNEL_INGRESS_REPLICATION: u8 = 6;
+
+/// The PMSI Tunnel attribute (RFC 6514 §5) of a VXLAN IMET route: tunnel type
+/// Ingress Replication, the VNI in the 3-octet label field — as a plain 24-bit
+/// value, not an MPLS label shifted by four bits (RFC 8365 §5.1.3) — and the
+/// endpoint the BUM traffic of the EVI is replicated to. RFC 7432 §11.2 makes the
+/// attribute mandatory on a type-3 route; a receiver that does not find it has no
+/// flood entry for the sending VTEP. Optional transitive; no modelled codec, so it
+/// travels as an opaque attribute.
+pub fn pmsi_ingress_replication(vni: u32, endpoint: IpAddr) -> PathAttribute {
+    let mut value = vec![0, PMSI_TUNNEL_INGRESS_REPLICATION];
+    value.extend_from_slice(&vni.to_be_bytes()[1..]);
+    match endpoint {
+        IpAddr::V4(a) => value.extend_from_slice(&a.octets()),
+        IpAddr::V6(a) => value.extend_from_slice(&a.octets()),
+    }
+    PathAttribute::Unknown {
+        flags: FLAG_OPTIONAL | FLAG_TRANSITIVE,
+        type_code: PMSI_TUNNEL_ATTR,
+        value,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +640,26 @@ impl fmt::Display for EvpnNlri {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmsi_ingress_replication_carries_the_vni_and_vtep() {
+        // Byte for byte what FRR sends for VNI 10100 from VTEP 10.0.0.2.
+        let attr = pmsi_ingress_replication(10100, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let PathAttribute::Unknown {
+            flags,
+            type_code,
+            value,
+        } = attr
+        else {
+            panic!("an opaque attribute");
+        };
+        assert_eq!(flags, 0xc0);
+        assert_eq!(type_code, 22);
+        assert_eq!(value, [0, 6, 0x00, 0x27, 0x74, 10, 0, 0, 2]);
+        // An IPv6 VTEP carries a 16-octet endpoint.
+        let v6 = pmsi_ingress_replication(1, "2001:db8::1".parse().unwrap());
+        assert!(matches!(v6, PathAttribute::Unknown { value, .. } if value.len() == 21));
+    }
 
     fn rd() -> Rd {
         Rd::from_ip(Ipv4Addr::new(192, 0, 2, 1), 100)

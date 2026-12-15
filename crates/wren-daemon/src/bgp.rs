@@ -43,7 +43,9 @@ use wren_bgp::attr::{
 use wren_bgp::capability::{BgpRole, Capability, ADD_PATH_BOTH, ADD_PATH_RECEIVE, ADD_PATH_SEND};
 use wren_bgp::community::format_community;
 use wren_bgp::decision::{Path, DEFAULT_LOCAL_PREF};
-use wren_bgp::evpn::{encap_ext_community, Esi, EvpnNlri, Rd, TUNNEL_TYPE_VXLAN};
+use wren_bgp::evpn::{
+    encap_ext_community, pmsi_ingress_replication, Esi, EvpnNlri, Rd, TUNNEL_TYPE_VXLAN,
+};
 use wren_bgp::evpn_mh::MhTable;
 use wren_bgp::evpn_rib::{
     build_router_mac, EviChange, EviTable, EvpnRib, EvpnRibEvent, IpVrfChange, IpVrfTable,
@@ -704,6 +706,10 @@ struct EvpnOriginRoute {
     /// The SRv6 service SID to attach as a Prefix-SID (RFC 9252), if the instance
     /// uses SRv6; `None` for a plain-VXLAN instance.
     srv6: Option<Vec<Srv6ServiceTlv>>,
+    /// For a VXLAN IMET route, the VNI its PMSI Tunnel attribute (RFC 7432 §11.2,
+    /// RFC 8365 §5.1.3) announces, the tunnel endpoint being the route's
+    /// originating router IP. `None` for every other route.
+    pmsi_vni: Option<u32>,
 }
 
 /// Build the SRv6 L2 Service TLV for an EVPN route when the instance's owner has
@@ -788,6 +794,9 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
         let mut ext = inst.rt_export.clone();
         ext.push(encap_ext_community(TUNNEL_TYPE_VXLAN));
         // Type-3 IMET: "I participate in this EVI"; BUM floods toward our VTEP.
+        // A VXLAN VTEP says so with an Ingress Replication PMSI Tunnel attribute;
+        // the SRv6 flavour names its End.DT2M SID in the Prefix-SID instead.
+        let srv6 = evpn_srv6_tlvs(evpn, inst.vni, true);
         out.push(EvpnOriginRoute {
             nlri: EvpnNlri::Imet {
                 rd: inst.rd,
@@ -796,7 +805,8 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
             },
             ext_communities: ext.clone(),
             next_hop: nh.clone(),
-            srv6: evpn_srv6_tlvs(evpn, inst.vni, true),
+            pmsi_vni: srv6.is_none().then_some(inst.vni),
+            srv6,
         });
         // Type-2 MAC/IP for each static MAC.
         for (mac, ip) in &inst.macs {
@@ -813,6 +823,7 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
                 ext_communities: ext.clone(),
                 next_hop: nh.clone(),
                 srv6: evpn_srv6_tlvs(evpn, inst.vni, false),
+                pmsi_vni: None,
             });
         }
     }
@@ -845,6 +856,7 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
                 ext_communities: ext.clone(),
                 next_hop: nh.clone(),
                 srv6: ip_vrf_srv6_tlvs(evpn, vrf.l3_vni, prefix),
+                pmsi_vni: None,
             });
         }
     }
@@ -4693,6 +4705,7 @@ fn runtime_evpn_mac(
         ext_communities: ext,
         next_hop: nh.clone(),
         srv6: evpn_srv6_tlvs(evpn, vni, false),
+        pmsi_vni: None,
     };
     // Replace an existing origination with the same NLRI or append a fresh one.
     match evpn_originated.iter_mut().find(|r| r.nlri == nlri) {
@@ -7170,19 +7183,31 @@ impl Session<'_> {
     /// to this EVPN-activated peer. Routes are grouped by their ext-community set and
     /// next hop — one MP_REACH_NLRI UPDATE per group, next hop = our VTEP.
     async fn advertise_evpn(&mut self, routes: &[EvpnOriginRoute]) -> Result<()> {
-        type Key = (Vec<[u8; 8]>, Vec<u8>, Option<Vec<Srv6ServiceTlv>>);
+        // The PMSI Tunnel attribute is per IMET route (its VNI and endpoint), so an
+        // IMET never shares an UPDATE with a route of another VNI or another type.
+        type Key = (
+            Vec<[u8; 8]>,
+            Vec<u8>,
+            Option<Vec<Srv6ServiceTlv>>,
+            Option<(u32, IpAddr)>,
+        );
         let mut groups: BTreeMap<Key, Vec<EvpnNlri>> = BTreeMap::new();
         for r in routes {
+            let pmsi = match (&r.nlri, r.pmsi_vni) {
+                (EvpnNlri::Imet { orig_ip, .. }, Some(vni)) => Some((vni, *orig_ip)),
+                _ => None,
+            };
             groups
                 .entry((
                     r.ext_communities.clone(),
                     r.next_hop.clone(),
                     r.srv6.clone(),
+                    pmsi,
                 ))
                 .or_default()
                 .push(r.nlri.clone());
         }
-        for ((ext_communities, next_hop, srv6), nlri) in groups {
+        for ((ext_communities, next_hop, srv6, pmsi), nlri) in groups {
             let mut attributes = self.base_path_attrs();
             if !ext_communities.is_empty() {
                 attributes.push(PathAttribute::ExtendedCommunities(ext_communities));
@@ -7192,6 +7217,9 @@ impl Session<'_> {
                     srv6: tlvs,
                     other: vec![],
                 });
+            }
+            if let Some((vni, endpoint)) = pmsi {
+                attributes.push(pmsi_ingress_replication(vni, endpoint));
             }
             attributes.push(PathAttribute::MpReachEvpn { next_hop, nlri });
             self.send(&Message::Update(Update {
@@ -9358,6 +9386,38 @@ mod tests {
             segments: vec![],
             es_rd: Rd::from_ip(id([10, 0, 0, 1]), 0),
         }
+    }
+
+    #[test]
+    fn a_vxlan_imet_announces_ingress_replication_to_its_vtep() {
+        // Found against FRR (scripts/interop): our IMET carried no PMSI Tunnel
+        // attribute (mandatory, RFC 7432 §11.2), so FRR listed our VTEP with
+        // "flood: -" and installed no flood entry toward it. The IMET of a VXLAN
+        // instance names its VNI; MAC/IP routes and the SRv6 IMET carry none.
+        let inst = EvpnInstanceCfg {
+            evi: 100,
+            vni: 10100,
+            rd: Rd::from_ip(id([10, 0, 0, 1]), 100),
+            rt_import: vec![],
+            rt_export: vec![wren_bgp::evpn_rib::auto_route_target(65001, 10100)],
+            macs: vec![([0x02, 0, 0x5e, 0, 1, 1], None)],
+        };
+        let mut cfg = evpn_cfg(vec![], None);
+        cfg.instances = vec![inst];
+        let routes = evpn_origination(&cfg);
+        let imet = routes
+            .iter()
+            .find(|r| matches!(r.nlri, EvpnNlri::Imet { .. }))
+            .unwrap();
+        assert_eq!(imet.pmsi_vni, Some(10100));
+        let mac = routes
+            .iter()
+            .find(|r| matches!(r.nlri, EvpnNlri::MacIp { .. }))
+            .unwrap();
+        assert_eq!(mac.pmsi_vni, None);
+
+        cfg.srv6_locator = Some(("2001:db8:ff::".parse().unwrap(), 48));
+        assert!(evpn_origination(&cfg).iter().all(|r| r.pmsi_vni.is_none()));
     }
 
     /// The type-5 route we put on the wire is the interface-less IP-VRF-to-IP-VRF

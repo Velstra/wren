@@ -270,6 +270,34 @@ fn a_segment_originates_type4_per_es_and_per_evi_routes() {
     assert!(mh_origination(&pe_cfg(3, false, false)).is_empty());
 }
 
+/// The PMSI Tunnel attribute (RFC 7432 §11.2) belongs on the IMET alone: every
+/// VXLAN IMET names its VNI for ingress replication, while the type-1, type-2 and
+/// type-4 routes of a multihomed PE carry none.
+#[test]
+fn only_imets_carry_a_pmsi_tunnel_even_on_a_multihomed_pe() {
+    let mut cfg = pe_cfg(1, true, false);
+    cfg.instances[0].macs = vec![(MAC, None)];
+    let routes = evpn_origination(&cfg);
+    let mut imets = Vec::new();
+    for r in &routes {
+        match &r.nlri {
+            EvpnNlri::Imet { .. } => imets.push(r.pmsi_vni),
+            other => assert_eq!(r.pmsi_vni, None, "{other:?} carries a PMSI"),
+        }
+    }
+    assert_eq!(imets, vec![Some(10100), Some(10101)]);
+    // The multihoming routes are all there too: type 4, per-ES and per-EVI A-D.
+    assert!(routes
+        .iter()
+        .any(|r| matches!(r.nlri, EvpnNlri::EthernetSegment { .. })));
+    assert!(routes
+        .iter()
+        .any(|r| matches!(r.nlri, EvpnNlri::EthernetAd { .. })));
+    assert!(routes
+        .iter()
+        .any(|r| matches!(r.nlri, EvpnNlri::MacIp { .. })));
+}
+
 /// Both PEs on the segment import each other's type-4 route and arrive at the same
 /// DF per VNI, whichever order the routes come in: 10100 is even and goes to the
 /// lower address, 10101 to the higher.
@@ -376,6 +404,7 @@ fn a_remote_pe_aliases_then_mass_withdraws_a_multihomed_mac() {
         ext_communities: inst1.rt_export.clone(),
         next_hop: vec![10, 0, 0, 1],
         srv6: None,
+        pmsi_vni: None,
     };
     let ev = received(&mac_route);
     let change = evis[0].1.apply(&ev).expect("imported");
@@ -457,6 +486,7 @@ fn withdrawing_a_reachable_multihomed_mac_withdraws_mac_and_binding() {
         ext_communities: c1.instances[0].rt_export.clone(),
         next_hop: vec![10, 0, 0, 1],
         srv6: None,
+        pmsi_vni: None,
     };
     let learned = evi.apply(&received(&route)).expect("imported");
     evi_change_events(10100, &learned, &mut mh);
