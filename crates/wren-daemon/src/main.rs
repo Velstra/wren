@@ -16,6 +16,7 @@ mod bfd;
 mod bfd_echo;
 mod bgp;
 mod bmp;
+mod bmp_feed;
 mod connected;
 mod control;
 mod fib;
@@ -182,8 +183,8 @@ const QUERY_QUEUE: usize = 16;
 const BFD_QUEUE: usize = 256;
 
 /// The mpsc capacity for the BGP engine → BMP client event feed. Generous, since the
-/// engine offers events with `try_send` and drops on a full queue (best-effort
-/// monitoring must never back-pressure routing).
+/// engine offers events with `try_send` and, on a full queue, resynchronises the
+/// station from a snapshot instead (monitoring must never back-pressure routing).
 const BMP_QUEUE: usize = 1024;
 
 /// Where the daemon serves — and the client connects to — by default.
@@ -499,12 +500,11 @@ async fn main() -> Result<()> {
     let (rtr_tx, rtr_rx) = mpsc::channel::<Vec<wren_bgp::rpki::Roa>>(QUERY_QUEUE);
     let mut rtr_rx = Some(rtr_rx);
     // The BMP (RFC 7854) event feed from the BGP engine to the monitoring-station
-    // client. The receiver is taken when the client is spawned; the sender is handed
-    // to `bgp::run` only when `[bgp.bmp]` is configured, so otherwise no events are
-    // produced. The channel is bounded and the engine offers events with `try_send`,
-    // so a slow/absent station never back-pressures routing.
-    let (bmp_tx, bmp_rx) = mpsc::channel::<bmp::BmpEvent>(BMP_QUEUE);
-    let mut bmp_rx = Some(bmp_rx);
+    // client. Both ends are taken when the client is spawned: the client's source, and
+    // the engine's feed, handed to `bgp::run` only when `[bgp.bmp]` is configured, so
+    // otherwise no events are produced. The channel is bounded and the engine offers
+    // events with `try_send`, so a slow/absent station never back-pressures routing.
+    let mut bmp_channel = Some(bmp_feed::channel(BMP_QUEUE));
     // `show <proto>` for the protocols the reload supervisor manages goes through a
     // broker: a stable sender for the control socket that forwards each query to the
     // generation running at that moment (its `*_query_route`, swapped as the
@@ -840,7 +840,8 @@ async fn main() -> Result<()> {
                                 .sys_descr
                                 .clone()
                                 .unwrap_or_else(|| "wren".to_string());
-                            let brx = bmp_rx.take().expect("bmp rx taken once");
+                            let (feed, link, source) =
+                                bmp_channel.take().expect("bmp channel taken once");
                             info!(%station, "BMP client starting");
                             tokio::spawn(async move {
                                 bmp::run(
@@ -849,11 +850,11 @@ async fn main() -> Result<()> {
                                         sys_name,
                                         sys_descr,
                                     },
-                                    brx,
+                                    source,
                                 )
                                 .await
                             });
-                            Some(bmp_tx.clone())
+                            Some((feed, link))
                         }
                         Err(e) => {
                             error!(station = %bmpcfg.station, error = %e, "BMP station must be host:port; BMP disabled");

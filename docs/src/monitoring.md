@@ -88,4 +88,4 @@ The Unix socket returns Prometheus exposition text. Inspect `wren_bgp_neighbor_u
 station = "192.0.2.50:11019"
 ```
 
-Add this table to your BGP configuration. Wren connects to that BMP collector and emits peer-up, route-monitoring and peer-down messages. Reconnection resumes live observations; it does not replay the missed interval. [Collector test](https://github.com/Velstra/wren/blob/main/scripts/bgp-bmp-smoke.sh).
+Add this table to your BGP configuration. Wren connects to that BMP collector and emits peer-up, route-monitoring and peer-down messages. Every connection starts from the current state: a peer-up for each established peer, followed by route-monitoring messages for the routes that peer has sent (the pre-policy Adj-RIB-In), and then live observations. If the collector falls so far behind that Wren's event queue overflows, Wren sends a termination message, reconnects and starts again from the current state, so the collector never keeps a route that was withdrawn in the meantime. [Collector test](https://github.com/Velstra/wren/blob/main/scripts/bgp-bmp-smoke.sh).

@@ -1853,7 +1853,7 @@ pub async fn run(
     mut queries: mpsc::Receiver<BgpQueryRequest>,
     mut redist: mpsc::Receiver<Redistribution>,
     mut rtr_rx: mpsc::Receiver<Vec<Roa>>,
-    bmp_tx: Option<mpsc::Sender<crate::bmp::BmpEvent>>,
+    bmp: Option<(crate::bmp_feed::BmpFeed, crate::bmp_feed::BmpLink)>,
     mut bfd_down: mpsc::Receiver<IpAddr>,
     mut evpn_subscribes: mpsc::Receiver<EvpnSubscribe>,
     mut flowspec_subscribes: mpsc::Receiver<FlowSpecSubscribe>,
@@ -1881,9 +1881,13 @@ pub async fn run(
         })
         .collect();
 
-    // The BGP Identifier each Established peer last reported, so a later Peer Down's
-    // BMP Per-Peer Header can name it (the Down message itself carries no id).
-    let mut bmp_peer_ids: BTreeMap<IpAddr, Ipv4Addr> = BTreeMap::new();
+    // BMP (RFC 7854): the feed to the monitoring-station client, which mirrors every
+    // Established peer and its Adj-RIB-In so the station can always be resynchronised,
+    // and the link that wakes this loop when a resynchronisation is due.
+    let (mut bmp, mut bmp_link) = match bmp {
+        Some((feed, link)) => (Some(feed), Some(link)),
+        None => (None, None),
+    };
 
     // The origination set: the configured `network`s up front (each carrying the
     // configured communities), plus redistributed prefixes added as they arrive.
@@ -2177,6 +2181,13 @@ pub async fn run(
                 }
                 continue;
             }
+            wake = crate::bmp_feed::wake(&mut bmp_link, bmp.as_ref().is_some_and(|b| b.is_dirty())) => {
+                // A BMP snapshot was requested or can now be queued; never awaits the client.
+                if let Some(feed) = bmp.as_mut() {
+                    feed.on_wake(wake);
+                }
+                continue;
+            }
             Some(req) = queries.recv() => {
                 let resp = match req.query {
                     BgpQuery::Routes => render_bgp_routes(&rib, &roa),
@@ -2356,10 +2367,8 @@ pub async fn run(
                     }
                     info!(peer = %addr, "BGP neighbour de-configured; removing session");
                     // BMP Peer Down (RFC 7854 §4.9) for the removed peer, best-effort.
-                    if let Some(tx) = &bmp_tx {
-                        let asn = neighbors.get(&addr).map(|n| n.remote_as).unwrap_or(0);
-                        let bgp_id = bmp_peer_ids.remove(&addr).unwrap_or(Ipv4Addr::UNSPECIFIED);
-                        let _ = tx.try_send(crate::bmp::BmpEvent::PeerDown { peer: addr, asn, bgp_id });
+                    if let Some(feed) = bmp.as_mut() {
+                        feed.peer_down(addr);
                     }
                     // Forget every scrap of this peer's state.
                     neighbors.remove(&addr);
@@ -2573,10 +2582,9 @@ pub async fn run(
                 }
                 // BMP Peer Up (RFC 7854 §4.10): tell the monitoring station this
                 // session is up, with both OPENs. Best-effort — never block routing.
-                bmp_peer_ids.insert(p, peer_id);
-                if let Some(tx) = &bmp_tx {
+                if let Some(feed) = bmp.as_mut() {
                     let asn = neighbors.get(&p).map(|n| n.remote_as).unwrap_or(0);
-                    let _ = tx.try_send(crate::bmp::BmpEvent::PeerUp {
+                    feed.peer_up(crate::bmp::PeerUp {
                         peer: p,
                         asn,
                         bgp_id: peer_id,
@@ -2727,14 +2735,8 @@ pub async fn run(
                 }
                 // BMP Peer Down (RFC 7854 §4.9), named with the id the peer reported
                 // at Established. Best-effort.
-                if let Some(tx) = &bmp_tx {
-                    let asn = neighbors.get(&p).map(|n| n.remote_as).unwrap_or(0);
-                    let bgp_id = bmp_peer_ids.remove(&p).unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    let _ = tx.try_send(crate::bmp::BmpEvent::PeerDown {
-                        peer: p,
-                        asn,
-                        bgp_id,
-                    });
+                if let Some(feed) = bmp.as_mut() {
+                    feed.peer_down(p);
                 }
                 sessions.remove(&p);
                 est_inbound.remove(&p);
@@ -2894,15 +2896,10 @@ pub async fn run(
                 // BMP Route Monitoring (RFC 7854 §4.6): forward the UPDATE the peer
                 // sent to the monitoring station, re-encoded as a full BGP PDU
                 // (4-octet AS_PATH; the monitored copy does not reproduce ADD-PATH
-                // Path Identifiers). Best-effort — never block routing.
-                if let Some(tx) = &bmp_tx {
-                    let pdu = Message::Update(update.clone()).encode(true, AddPath::ipv4(false));
-                    let _ = tx.try_send(crate::bmp::BmpEvent::RouteMonitor {
-                        peer,
-                        asn: peer_as,
-                        bgp_id: peer_id,
-                        update: pdu,
-                    });
+                // Path Identifiers), and mirror it into the peer's monitored
+                // Adj-RIB-In. Best-effort — never block routing.
+                if let Some(feed) = bmp.as_mut() {
+                    feed.route_monitor(peer, &update);
                 }
                 let facts = PeerFacts {
                     addr: peer,
