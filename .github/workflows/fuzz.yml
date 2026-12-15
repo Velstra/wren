@@ -1,0 +1,220 @@
+name: Fuzz
+
+# The wire-decoder fuzz targets in fuzz/, at two speeds:
+#
+#   every push to main and pull request — each target fuzzed for 45 s, starting
+#   from the corpus the nightly runs have built up. A decoder change that
+#   panics on an input the corpus already reaches fails here, before merge.
+#
+#   nightly — each target fuzzed for 15 minutes, its own job, and the grown
+#   corpus saved for the next run (and for every PR after it).
+#
+# All of it goes through fuzz/ci.sh, which a maintainer runs by hand for the
+# same verdict (`fuzz/ci.sh all`); this file only schedules it. The target list
+# is never written down here: the build job derives it from fuzz/Cargo.toml, and
+# the report job fails for every listed target that did not pass, including the
+# ones whose job never finished. The `fuzz report` job is the one to require.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds of fuzzing per target
+        type: choice
+        options: ["60", "300", "900", "1800"]
+        default: "900"
+
+# Superseded PR runs are cancelled. A push to main must not cancel the nightly
+# run (or the other way round), so the event is part of the group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Least privilege; nothing here writes to the repository. Caches and artifacts
+# use the runner's own token.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  RUST_BACKTRACE: "1"
+  CARGO_FUZZ_VERSION: "0.13.2"
+  # Per target: the dispatch input, 15 min nightly, 45 s per push/PR.
+  FUZZ_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.seconds || github.event_name == 'schedule' && '900' || '45' }}
+  # Only the long runs write the corpus back; PR runs read it.
+  FUZZ_SAVE_CORPUS: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  build:
+    name: build fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      targets: ${{ steps.targets.outputs.json }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The nightly is pinned in fuzz/rust-toolchain.toml, not here.
+      - name: Install the pinned nightly
+        id: toolchain
+        run: |
+          tc="$(fuzz/ci.sh toolchain)"
+          rustup toolchain install --profile minimal --no-self-update "$tc"
+          echo "toolchain=$tc" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo-fuzz
+        id: cargo-fuzz
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      # Without the workflow's -D warnings: that is for our code, and a lint in
+      # a newer stable must not stop the tool from installing.
+      - name: Install cargo-fuzz
+        if: steps.cargo-fuzz.outputs.cache-hit != 'true'
+        env:
+          RUSTFLAGS: ""
+        run: cargo +stable install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          key: ${{ steps.toolchain.outputs.toolchain }}
+          # cargo-fuzz has its own cache entry above, keyed by its version.
+          cache-bin: false
+
+      # Fails if the list is empty or a fuzz_targets/*.rs has no [[bin]].
+      - name: List the fuzz targets
+        id: targets
+        run: |
+          fuzz/ci.sh targets | tee targets.txt
+          echo "json=$(jq -Rnc '[inputs | select(length > 0)]' < targets.txt)" >> "$GITHUB_OUTPUT"
+
+      # Fails naming every target that does not build.
+      - name: Build every target
+        run: fuzz/ci.sh build
+
+      - name: Pack the target binaries
+        run: fuzz/ci.sh pack "$RUNNER_TEMP/fuzz-targets.tar"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-targets
+          path: ${{ runner.temp }}/fuzz-targets.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    needs: build
+    runs-on: ubuntu-latest
+    # 45 s of fuzzing plus setup on a push/PR; up to 30 min plus a crash
+    # minimization, a corpus merge and setup on the long runs.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 45 || 10 }}
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        target: ${{ fromJSON(needs.build.outputs.targets) }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: fuzz-targets
+          path: ${{ runner.temp }}/fuzz-targets
+
+      - name: Unpack the target binaries
+        run: |
+          mkdir -p fuzz/target/x86_64-unknown-linux-gnu/release
+          tar -C fuzz/target/x86_64-unknown-linux-gnu/release -xf "$RUNNER_TEMP/fuzz-targets/fuzz-targets.tar"
+
+      # One cache entry per target and run; restore-keys picks the newest.
+      - name: Restore the corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/ci-corpus/${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-v1-${{ matrix.target }}-
+
+      # Replays fuzz/corpus/<target> and fuzz/regressions/<target> one file at a
+      # time, then fuzzes. Fails on a failing committed input, a crash, timeout,
+      # OOM or leak, and on a run that ends without libFuzzer's "Done N runs".
+      - name: Fuzz ${{ matrix.target }} for ${{ env.FUZZ_SECONDS }} s
+        run: fuzz/ci.sh run "$TARGET" "$FUZZ_SECONDS"
+
+      - name: Minimize the corpus
+        if: ${{ !cancelled() && env.FUZZ_SAVE_CORPUS == 'true' }}
+        run: fuzz/ci.sh cmin "$TARGET"
+
+      - name: Save the corpus
+        if: ${{ !cancelled() && env.FUZZ_SAVE_CORPUS == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/ci-corpus/${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # The reproducer (and its minimized form) plus the libFuzzer log. To keep
+      # one as a regression: README.md, "When a target fails".
+      - name: Upload the reproducers
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-reproducers-${{ matrix.target }}
+          path: |
+            fuzz/artifacts/${{ matrix.target }}/
+            fuzz/ci-results/${{ matrix.target }}.log
+            fuzz/ci-results/${{ matrix.target }}.tmin.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-result-${{ matrix.target }}
+          path: fuzz/ci-results/${{ matrix.target }}.tsv
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # One table for the whole run, and one verdict: a target with no result (its
+  # job was cancelled, timed out or never started) fails here like a crash does.
+  report:
+    name: fuzz report
+    needs: [build, fuzz]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        # No result artifacts at all is the report's to judge, not a crash here.
+        continue-on-error: true
+        with:
+          pattern: fuzz-result-*
+          path: fuzz/ci-results
+          merge-multiple: true
+
+      - name: Report
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          TARGETS_JSON: ${{ needs.build.outputs.targets }}
+        run: |
+          rc=0
+          if [[ "$BUILD_RESULT" != success ]]; then
+            echo "::error::the fuzz targets did not build (build job: $BUILD_RESULT)"
+            rc=1
+          fi
+          jq -r '.[]' <<< "${TARGETS_JSON:-[]}" > targets.txt
+          fuzz/ci.sh report targets.txt || rc=1
+          exit "$rc"

@@ -182,15 +182,21 @@ jobs:
             config-hotreload-smoke.sh      # full-config SIGHUP hot-reload
             pim-sm-smoke.sh                # PIM-SM sparse-mode multicast
           )
+          # The same leak guard as scripts/run-all-tests.sh: a smoke that leaves
+          # a process running after it exits fails, and the leftover is killed.
+          source scripts/lib/smoke.sh
           failed=()
           for s in "${smokes[@]}"; do
             echo "::group::$s"
-            if bash "scripts/$s"; then
-              echo "PASS: $s"
-            else
-              echo "FAIL: $s"
-              failed+=("$s")
+            token="ci.$s.$RANDOM"
+            st=PASS
+            WREN_SMOKE_RUN="$token" bash "scripts/$s" || st=FAIL
+            if ! smoke_kill_leftovers "$token"; then
+              echo "::error::$s left processes running after it exited"
+              st=FAIL
             fi
+            echo "$st: $s"
+            [[ $st == PASS ]] || failed+=("$s")
             echo "::endgroup::"
           done
           if (( ${#failed[@]} )); then
