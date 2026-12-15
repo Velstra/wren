@@ -57,9 +57,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 bash scripts/run-all-tests.sh   # live exchanges in disposable network namespaces
+bash scripts/interop-matrix.sh  # the same against pinned FRR and BIRD
 ```
 
-The last line needs `iproute2` and enabled user/network namespaces.
+The last two lines need `iproute2` and enabled user/network namespaces; the
+interoperability matrix also fetches its pinned peers with Nix. Its cases, pinned
+versions, release evidence and limits are in
+[Interoperability with FRR and BIRD](https://velstra.github.io/wren/interop.html).
 [Fuzzing](fuzz/README.md) is a separate nightly-toolchain workflow.
 
 ## Operator handbook
