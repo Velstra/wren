@@ -5,10 +5,15 @@
 //! layout depends on the route type. This module implements the route types the
 //! daemon speaks —
 //!
+//! - **Type 1** Ethernet Auto-Discovery (§7.1) — per Ethernet Segment (Ethernet
+//!   Tag `MAX-ET`, for mass withdrawal and the redundancy mode) or per EVI (for
+//!   aliasing and the backup path),
 //! - **Type 2** MAC/IP Advertisement (§7.2) — a MAC (optionally with an IP)
 //!   learned in an EVPN instance,
 //! - **Type 3** Inclusive Multicast Ethernet Tag (§7.3) — "I participate in
 //!   this EVI; send me BUM traffic",
+//! - **Type 4** Ethernet Segment (§7.4) — "I am attached to this segment",
+//!   imported only by the other PEs on it and used for DF election,
 //! - **Type 5** IP Prefix (RFC 9136 §3.1) — inter-subnet forwarding,
 //!
 //! plus decode-and-skip for every other type (§7: unknown route types MUST be
@@ -127,26 +132,13 @@ impl fmt::Display for Rd {
 // Ethernet Segment Identifier (RFC 7432 §5)
 // ---------------------------------------------------------------------------
 
-/// A 10-octet Ethernet Segment Identifier. All-zero means "single-homed"
-/// (RFC 7432 §5), which is what a non-multihomed VTEP always sends.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-pub struct Esi(pub [u8; 10]);
+/// The Ethernet Segment Identifier lives with the rest of the multihoming
+/// encodings; it is re-exported here because every route type but 3 carries one.
+pub use crate::evpn_es::Esi;
 
-impl Esi {
-    /// The reserved all-zero ESI of a single-homed segment.
-    pub const ZERO: Esi = Esi([0; 10]);
-}
-
-impl fmt::Display for Esi {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b = &self.0;
-        write!(
-            f,
-            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]
-        )
-    }
-}
+/// The `MAX-ET` Ethernet Tag (RFC 7432 §8.2.1): an Ethernet A-D route carrying it is
+/// the per-ES route, any other tag makes it the per-EVI route.
+pub const ETH_TAG_MAX: u32 = u32::MAX;
 
 // ---------------------------------------------------------------------------
 // The NLRI itself
@@ -157,6 +149,16 @@ impl fmt::Display for Esi {
 /// withdrawn by exact octets if the peer withdraws it).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum EvpnNlri {
+    /// Type 1 — Ethernet Auto-Discovery (§7.1). With `eth_tag` [`ETH_TAG_MAX`] it
+    /// is the per-ES route (§8.2.1); otherwise the per-EVI route (§8.4.1).
+    EthernetAd {
+        rd: Rd,
+        esi: Esi,
+        eth_tag: u32,
+        /// The MPLS label field: 0 on the per-ES route, the VNI on a per-EVI route
+        /// under VXLAN (RFC 8365 §5.1.3).
+        label: u32,
+    },
     /// Type 2 — MAC/IP Advertisement (§7.2).
     MacIp {
         rd: Rd,
@@ -177,6 +179,13 @@ pub enum EvpnNlri {
         /// The originating router's IP (the local VTEP).
         orig_ip: IpAddr,
     },
+    /// Type 4 — Ethernet Segment (§7.4): the originating PE is attached to `esi`.
+    EthernetSegment {
+        rd: Rd,
+        esi: Esi,
+        /// The originating router's IP — the address DF election orders by (§8.5).
+        orig_ip: IpAddr,
+    },
     /// Type 5 — IP Prefix (RFC 9136 §3.1): inter-subnet forwarding.
     IpPrefix {
         rd: Rd,
@@ -189,8 +198,8 @@ pub enum EvpnNlri {
         /// The L3 VNI under VXLAN encapsulation.
         label: u32,
     },
-    /// Any route type we don't interpret (types 1, 4, and future ones): kept as
-    /// raw octets so it round-trips and can be skipped per §7.
+    /// Any route type we don't interpret (types 6 and above, or a body that does
+    /// not parse): kept as raw octets so it round-trips and can be skipped per §7.
     Unknown { route_type: u8, body: Vec<u8> },
 }
 
@@ -198,8 +207,10 @@ impl EvpnNlri {
     /// The wire route type of this NLRI.
     pub fn route_type(&self) -> u8 {
         match self {
+            EvpnNlri::EthernetAd { .. } => ROUTE_TYPE_ETH_AUTO_DISCOVERY,
             EvpnNlri::MacIp { .. } => ROUTE_TYPE_MAC_IP,
             EvpnNlri::Imet { .. } => ROUTE_TYPE_IMET,
+            EvpnNlri::EthernetSegment { .. } => ROUTE_TYPE_ETH_SEGMENT,
             EvpnNlri::IpPrefix { .. } => ROUTE_TYPE_IP_PREFIX,
             EvpnNlri::Unknown { route_type, .. } => *route_type,
         }
@@ -208,10 +219,39 @@ impl EvpnNlri {
     /// The Route Distinguisher, when the variant carries one we interpret.
     pub fn rd(&self) -> Option<Rd> {
         match self {
-            EvpnNlri::MacIp { rd, .. }
+            EvpnNlri::EthernetAd { rd, .. }
+            | EvpnNlri::MacIp { rd, .. }
             | EvpnNlri::Imet { rd, .. }
+            | EvpnNlri::EthernetSegment { rd, .. }
             | EvpnNlri::IpPrefix { rd, .. } => Some(*rd),
             EvpnNlri::Unknown { .. } => None,
+        }
+    }
+
+    /// The Ethernet Segment Identifier, for the route types that carry one (all
+    /// but type 3). A single-homed route carries [`Esi::ZERO`].
+    pub fn esi(&self) -> Option<Esi> {
+        match self {
+            EvpnNlri::EthernetAd { esi, .. }
+            | EvpnNlri::MacIp { esi, .. }
+            | EvpnNlri::EthernetSegment { esi, .. }
+            | EvpnNlri::IpPrefix { esi, .. } => Some(*esi),
+            EvpnNlri::Imet { .. } | EvpnNlri::Unknown { .. } => None,
+        }
+    }
+}
+
+/// Push an IP address as `length-in-bits, octets` — the form the IMET and
+/// Ethernet Segment routes use for the originating router's IP.
+fn push_ip_with_len(out: &mut Vec<u8>, ip: &IpAddr) {
+    match ip {
+        IpAddr::V4(a) => {
+            out.push(32);
+            out.extend_from_slice(&a.octets());
+        }
+        IpAddr::V6(a) => {
+            out.push(128);
+            out.extend_from_slice(&a.octets());
         }
     }
 }
@@ -269,6 +309,17 @@ fn read_ip(buf: &[u8], bits: u8) -> Option<(Option<IpAddr>, usize)> {
 pub fn encode_evpn_nlri(out: &mut Vec<u8>, nlri: &EvpnNlri) {
     let mut body = Vec::new();
     match nlri {
+        EvpnNlri::EthernetAd {
+            rd,
+            esi,
+            eth_tag,
+            label,
+        } => {
+            body.extend_from_slice(&rd.0);
+            body.extend_from_slice(&esi.0);
+            body.extend_from_slice(&eth_tag.to_be_bytes());
+            push_u24(&mut body, *label);
+        }
         EvpnNlri::MacIp {
             rd,
             esi,
@@ -306,16 +357,12 @@ pub fn encode_evpn_nlri(out: &mut Vec<u8>, nlri: &EvpnNlri) {
         } => {
             body.extend_from_slice(&rd.0);
             body.extend_from_slice(&eth_tag.to_be_bytes());
-            match orig_ip {
-                IpAddr::V4(a) => {
-                    body.push(32);
-                    body.extend_from_slice(&a.octets());
-                }
-                IpAddr::V6(a) => {
-                    body.push(128);
-                    body.extend_from_slice(&a.octets());
-                }
-            }
+            push_ip_with_len(&mut body, orig_ip);
+        }
+        EvpnNlri::EthernetSegment { rd, esi, orig_ip } => {
+            body.extend_from_slice(&rd.0);
+            body.extend_from_slice(&esi.0);
+            push_ip_with_len(&mut body, orig_ip);
         }
         EvpnNlri::IpPrefix {
             rd,
@@ -379,6 +426,34 @@ pub fn decode_evpn_nlri(buf: &[u8]) -> Option<(EvpnNlri, usize)> {
 /// body that doesn't parse is ignored, not a session error — RFC 7606 spirit).
 fn decode_body(route_type: u8, body: &[u8]) -> Option<EvpnNlri> {
     match route_type {
+        ROUTE_TYPE_ETH_AUTO_DISCOVERY => {
+            // §7.1: a fixed 25-octet body.
+            if body.len() != 25 {
+                return None;
+            }
+            Some(EvpnNlri::EthernetAd {
+                rd: read_rd(body)?,
+                esi: read_esi(body.get(8..)?)?,
+                eth_tag: read_u32(body.get(18..)?)?,
+                label: read_u24(body.get(22..)?)?,
+            })
+        }
+        ROUTE_TYPE_ETH_SEGMENT => {
+            // §7.4: RD, ESI, then the originating IP with its length in bits —
+            // 23 octets for IPv4, 35 for IPv6, nothing trailing.
+            let rd = read_rd(body)?;
+            let esi = read_esi(body.get(8..)?)?;
+            let ip_bits = *body.get(18)?;
+            let (ip, ip_len) = read_ip(body.get(19..)?, ip_bits)?;
+            if body.len() != 19 + ip_len {
+                return None;
+            }
+            Some(EvpnNlri::EthernetSegment {
+                rd,
+                esi,
+                orig_ip: ip?, // §7.4: the originating IP is mandatory
+            })
+        }
         ROUTE_TYPE_MAC_IP => {
             let rd = read_rd(body)?;
             let esi = read_esi(body.get(8..)?)?;
@@ -481,8 +556,23 @@ pub fn decode_evpn_nlris(mut buf: &[u8]) -> Option<Vec<EvpnNlri>> {
 impl fmt::Display for EvpnNlri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            EvpnNlri::EthernetAd {
+                rd,
+                esi,
+                eth_tag,
+                label,
+            } => {
+                write!(f, "[1]:{rd}:{esi}:")?;
+                if *eth_tag == ETH_TAG_MAX {
+                    write!(f, "max-et")?;
+                } else {
+                    write!(f, "{eth_tag}")?;
+                }
+                write!(f, " label {label}")
+            }
             EvpnNlri::MacIp {
                 rd,
+                esi,
                 mac,
                 ip,
                 label1,
@@ -496,7 +586,16 @@ impl fmt::Display for EvpnNlri {
                 if let Some(ip) = ip {
                     write!(f, ":{ip}")?;
                 }
-                write!(f, " vni {label1}")
+                write!(f, " vni {label1}")?;
+                // Only a multihomed MAC names its segment, so a single-homed line
+                // reads exactly as it always has.
+                if !esi.is_zero() {
+                    write!(f, " esi {esi}")?;
+                }
+                Ok(())
+            }
+            EvpnNlri::EthernetSegment { rd, esi, orig_ip } => {
+                write!(f, "[4]:{rd}:{esi}:{orig_ip}")
             }
             EvpnNlri::Imet { rd, orig_ip, .. } => write!(f, "[3]:{rd}:{orig_ip}"),
             EvpnNlri::IpPrefix {
@@ -600,19 +699,209 @@ mod tests {
 
     #[test]
     fn unknown_route_type_is_skipped_not_rejected() {
-        // A type-4 (Ethernet Segment) route we don't interpret: framing is
-        // fine, so it decodes as Unknown and consumes exactly its length.
-        let mut buf = vec![ROUTE_TYPE_ETH_SEGMENT, 3, 0xaa, 0xbb, 0xcc];
+        // A route type we don't interpret: framing is fine, so it decodes as
+        // Unknown and consumes exactly its length.
+        let mut buf = vec![200, 3, 0xaa, 0xbb, 0xcc];
         buf.extend_from_slice(&[ROUTE_TYPE_IMET, 0]); // second, garbage-bodied
         let (first, used) = decode_evpn_nlri(&buf).unwrap();
         assert_eq!(
             first,
             EvpnNlri::Unknown {
-                route_type: ROUTE_TYPE_ETH_SEGMENT,
+                route_type: 200,
                 body: vec![0xaa, 0xbb, 0xcc],
             }
         );
         assert_eq!(used, 5);
+    }
+
+    /// A type-1 ESI used by the multihoming vectors below: LACP system MAC
+    /// 02:00:5e:00:00:01, port key 300.
+    const ESI_LACP: [u8; 10] = [0x01, 0x02, 0x00, 0x5e, 0x00, 0x00, 0x01, 0x01, 0x2c, 0x00];
+
+    /// Encode `nlri`, compare against the expected wire octets field by field, and
+    /// decode the octets back to the same value.
+    fn assert_wire(nlri: &EvpnNlri, expected: &[u8]) {
+        let mut buf = Vec::new();
+        encode_evpn_nlri(&mut buf, nlri);
+        assert_eq!(buf, expected, "encoding of {nlri}");
+        let (decoded, used) = decode_evpn_nlri(expected).expect("decodes");
+        assert_eq!(used, expected.len());
+        assert_eq!(&decoded, nlri);
+    }
+
+    /// RFC 7432 §7.1 / §8.2.1: the per-ES A-D route — RD, ESI, Ethernet Tag
+    /// MAX-ET, MPLS label 0 — is 25 octets.
+    #[test]
+    fn ethernet_ad_per_es_wire_layout() {
+        let nlri = EvpnNlri::EthernetAd {
+            rd: rd(),
+            esi: Esi(ESI_LACP),
+            eth_tag: ETH_TAG_MAX,
+            label: 0,
+        };
+        let mut expected = vec![ROUTE_TYPE_ETH_AUTO_DISCOVERY, 25];
+        expected.extend_from_slice(&[0x00, 0x01, 192, 0, 2, 1, 0x00, 100]); // RD 192.0.2.1:100
+        expected.extend_from_slice(&ESI_LACP);
+        expected.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // MAX-ET
+        expected.extend_from_slice(&[0, 0, 0]); // label
+        assert_wire(&nlri, &expected);
+        assert_eq!(nlri.esi(), Some(Esi(ESI_LACP)));
+        assert_eq!(
+            nlri.to_string(),
+            "[1]:192.0.2.1:100:01:02:00:5e:00:00:01:01:2c:00:max-et label 0"
+        );
+    }
+
+    /// RFC 8365 §5.1.3: the per-EVI A-D route under VXLAN carries Ethernet Tag 0
+    /// and the VNI in the label field.
+    #[test]
+    fn ethernet_ad_per_evi_wire_layout() {
+        let nlri = EvpnNlri::EthernetAd {
+            rd: rd(),
+            esi: Esi(ESI_LACP),
+            eth_tag: 0,
+            label: 10100,
+        };
+        let mut expected = vec![ROUTE_TYPE_ETH_AUTO_DISCOVERY, 25];
+        expected.extend_from_slice(&[0x00, 0x01, 192, 0, 2, 1, 0x00, 100]);
+        expected.extend_from_slice(&ESI_LACP);
+        expected.extend_from_slice(&[0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x00, 0x27, 0x74]); // 10100
+        assert_wire(&nlri, &expected);
+        assert!(nlri.to_string().ends_with(":0 label 10100"));
+    }
+
+    /// RFC 7432 §7.4: RD, ESI, IP length in bits, originating IP — 23 octets for
+    /// IPv4, 35 for IPv6.
+    #[test]
+    fn ethernet_segment_wire_layout_v4_and_v6() {
+        let v4 = EvpnNlri::EthernetSegment {
+            rd: rd(),
+            esi: Esi(ESI_LACP),
+            orig_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        };
+        let mut expected = vec![ROUTE_TYPE_ETH_SEGMENT, 23];
+        expected.extend_from_slice(&[0x00, 0x01, 192, 0, 2, 1, 0x00, 100]);
+        expected.extend_from_slice(&ESI_LACP);
+        expected.extend_from_slice(&[32, 10, 0, 0, 1]);
+        assert_wire(&v4, &expected);
+        assert_eq!(
+            v4.to_string(),
+            "[4]:192.0.2.1:100:01:02:00:5e:00:00:01:01:2c:00:10.0.0.1"
+        );
+
+        let v6 = EvpnNlri::EthernetSegment {
+            rd: rd(),
+            esi: Esi(ESI_LACP),
+            orig_ip: "2001:db8::1".parse().unwrap(),
+        };
+        let mut expected = vec![ROUTE_TYPE_ETH_SEGMENT, 35];
+        expected.extend_from_slice(&[0x00, 0x01, 192, 0, 2, 1, 0x00, 100]);
+        expected.extend_from_slice(&ESI_LACP);
+        expected.push(128);
+        expected.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_wire(&v6, &expected);
+        assert_eq!(v6.route_type(), ROUTE_TYPE_ETH_SEGMENT);
+        assert_eq!(v6.rd(), Some(rd()));
+    }
+
+    /// A MAC/IP route from a multihomed PE keeps its ESI through decode, and the
+    /// rendered route names it.
+    #[test]
+    fn mac_ip_with_nonzero_esi_surfaces_the_esi() {
+        let nlri = EvpnNlri::MacIp {
+            rd: rd(),
+            esi: Esi(ESI_LACP),
+            eth_tag: 0,
+            mac: [0x02, 0x00, 0x5e, 0x10, 0x00, 0x01],
+            ip: None,
+            label1: 10100,
+            label2: None,
+        };
+        let mut expected = vec![ROUTE_TYPE_MAC_IP, 33];
+        expected.extend_from_slice(&[0x00, 0x01, 192, 0, 2, 1, 0x00, 100]);
+        expected.extend_from_slice(&ESI_LACP);
+        expected.extend_from_slice(&[0, 0, 0, 0, 48, 0x02, 0x00, 0x5e, 0x10, 0x00, 0x01, 0]);
+        expected.extend_from_slice(&[0x00, 0x27, 0x74]);
+        assert_wire(&nlri, &expected);
+        let (decoded, _) = decode_evpn_nlri(&expected).unwrap();
+        assert_eq!(decoded.esi(), Some(Esi(ESI_LACP)));
+        assert_eq!(
+            decoded.to_string(),
+            "[2]:192.0.2.1:100:02:00:5e:10:00:01 vni 10100 esi 01:02:00:5e:00:00:01:01:2c:00"
+        );
+    }
+
+    /// Single-homed routes render exactly as before the ESI was shown.
+    #[test]
+    fn single_homed_mac_ip_display_is_unchanged() {
+        let nlri = EvpnNlri::MacIp {
+            rd: rd(),
+            esi: Esi::ZERO,
+            eth_tag: 0,
+            mac: [0x02, 0x00, 0x5e, 0x10, 0x00, 0x01],
+            ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+            label1: 10100,
+            label2: None,
+        };
+        assert_eq!(
+            nlri.to_string(),
+            "[2]:192.0.2.1:100:02:00:5e:10:00:01:10.0.0.5 vni 10100"
+        );
+    }
+
+    /// Bodies of the wrong size are ignored as Unknown, never misread.
+    #[test]
+    fn malformed_type1_and_type4_bodies_become_unknown() {
+        let mut ad = Vec::new();
+        encode_evpn_nlri(
+            &mut ad,
+            &EvpnNlri::EthernetAd {
+                rd: rd(),
+                esi: Esi(ESI_LACP),
+                eth_tag: 0,
+                label: 1,
+            },
+        );
+        // One octet short, and one octet long.
+        let mut short = ad[..ad.len() - 1].to_vec();
+        short[1] = 24;
+        let mut long = ad.clone();
+        long.push(0);
+        long[1] = 26;
+        for buf in [short, long] {
+            let (nlri, used) = decode_evpn_nlri(&buf).unwrap();
+            assert!(matches!(nlri, EvpnNlri::Unknown { route_type: 1, .. }));
+            assert_eq!(used, buf.len());
+        }
+
+        let mut es = Vec::new();
+        encode_evpn_nlri(
+            &mut es,
+            &EvpnNlri::EthernetSegment {
+                rd: rd(),
+                esi: Esi(ESI_LACP),
+                orig_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            },
+        );
+        // Trailing octet after the IPv4 address.
+        let mut trailing = es.clone();
+        trailing.push(0);
+        trailing[1] += 1;
+        // An IP length of 0: the originating IP is mandatory.
+        let mut no_ip = es[..2 + 19].to_vec();
+        no_ip[1] = 19;
+        no_ip[2 + 18] = 0;
+        // An IP length that is neither 32 nor 128.
+        let mut odd = es.clone();
+        odd[2 + 18] = 24;
+        for buf in [trailing, no_ip, odd] {
+            let (nlri, _) = decode_evpn_nlri(&buf).unwrap();
+            assert!(
+                matches!(nlri, EvpnNlri::Unknown { route_type: 4, .. }),
+                "{buf:?}"
+            );
+        }
     }
 
     #[test]

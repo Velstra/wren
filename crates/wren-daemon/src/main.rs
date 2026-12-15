@@ -131,7 +131,9 @@ enum Command {
     /// Run an EVPN action on a running wren daemon, e.g. `wren evpn advertise 100
     /// aa:bb:cc:dd:ee:ff 10.0.0.5` to dynamically originate a type-2 MAC/IP route
     /// (or `evpn withdraw …` to remove it). The write-side counterpart to `monitor
-    /// evpn`; the fabric datapath calls this as it learns/ages local MACs.
+    /// evpn`; the fabric datapath calls this as it learns/ages local MACs. A trailing
+    /// `interface <name>` names the interface the MAC was learned on: on an interface
+    /// of a `[[bgp.evpn.segment]]` the route carries the segment's ESI.
     Evpn {
         /// The action words, e.g. `advertise 100 aa:bb:cc:dd:ee:ff 10.0.0.5`.
         #[arg(trailing_var_arg = true)]
@@ -3291,11 +3293,18 @@ fn build_evpn_config(
             Some((addr, len))
         }
     };
+    // Multihomed Ethernet Segments (RFC 7432 §8), checked against the instances.
+    let segments = bgp::resolve_segments(&e.segment, &instances)?;
     Ok(bgp::EvpnConfig {
         vtep_ip,
         srv6_locator,
         instances,
         ip_vrfs,
+        segments,
+        // The type-1 RD of the Ethernet Segment and per-ES A-D routes (RFC 7432
+        // §8.1.1, §8.2.1): this PE's router ID and a value no EVI derives its own RD
+        // from unless it is configured with `evi = 0`.
+        es_rd: wren_bgp::evpn::Rd::from_ip(router_id, 0),
     })
 }
 

@@ -24,6 +24,27 @@ follows [Semantic Versioning](https://semver.org/).
   expose the state, and BMP mirrors VPN routes. VPNv6, an MPLS dataplane,
   RT-constraint and inter-AS options are not implemented.
   `scripts/bgp-vpnv4-smoke.sh` runs two PEs that exchange routes between VRFs.
+- **EVPN multihoming control plane (RFC 7432 §8, RFC 8365 §8).** The codec now
+  handles Ethernet Auto-Discovery (type 1, per-ES and per-EVI) and Ethernet
+  Segment (type 4) routes, ESI types 0 to 5, the ESI Label and ES-Import
+  extended communities and the RFC 8584 DF Election community. A type-2 route
+  with a nonzero ESI shows it. `[[bgp.evpn.segment]]` (name, esi, mode
+  `all-active` or `single-active`, vnis, interfaces) attaches the router to an
+  Ethernet Segment, and `wren check` validates it. Per segment the router
+  originates a type-4 route with the ES-Import Route Target, a per-ES A-D route
+  with the ESI Label, and a per-EVI A-D route per VNI. `evpn advertise … interface
+  <name>` gives a MAC learned on a segment interface the segment's ESI. Type-4
+  routes are imported only when their ES-Import Route Target matches a local
+  segment. The DF is elected per segment and VNI with the modulus rule, and
+  remote MACs behind a segment are aliased to every PE with a per-EVI A-D route.
+  A per-ES A-D withdrawal moves them all at once (mass withdrawal).
+  `show bgp evpn es` and new `monitor evpn` line kinds (`es`, `df`, `ad`,
+  `alias`, `mac-es`) expose the state. Existing lines are unchanged, and for a
+  multihomed MAC they name the PE to forward to. Control plane only: DF
+  blocking and split-horizon filtering are the forwarding plane's job. There is
+  no DF wait timer, only the modulus algorithm, and the ESI label is always 0
+  (VXLAN local bias). `scripts/bgp-evpn-multihoming-smoke.sh` runs two PEs on
+  one segment and a remote PE.
 
 ### Changed
 

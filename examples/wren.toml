@@ -50,3 +50,12 @@ interfaces = ["enp1s0f0"]
 # rt-export = ["rt:65001:10100"]
 # # Static MACs to advertise as type-2 routes (aa:bb:cc:dd:ee:ff or .../ip):
 # advertise-mac = ["02:00:5e:10:00:01/10.100.0.1"]
+#
+# # Multihoming: an Ethernet Segment this leaf shares with another (RFC 7432 §8).
+# # Give it the same esi on every leaf attached to it.
+# [[bgp.evpn.segment]]
+# name = "server-a"
+# esi = "03:02:00:5e:00:00:01:00:00:01"  # 10 octets; type 0-5, not all-zero/all-ones
+# mode = "all-active"       # or "single-active"
+# vnis = [10100]            # the instances (by VNI) the segment carries
+# interfaces = ["bond0"]    # `evpn advertise ... interface bond0` gives a MAC this ESI

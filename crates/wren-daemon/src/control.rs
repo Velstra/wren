@@ -265,8 +265,8 @@ async fn handle_conn(stream: UnixStream, channels: Channels) -> Result<()> {
     let response = response.unwrap_or_else(|| {
         format!(
             "error: unknown command {line:?}\n\
-             usage: show routes [protocol] | show bgp [routes|paths|neighbors|roa|evpn|flowspec|sr-policy|link-state|vpnv4 [vrf]] | \
-             show evpn | bgp refresh <peer> | evpn advertise|withdraw <vni> <mac> [ip] | \
+             usage: show routes [protocol] | show bgp [routes|paths|neighbors|roa|evpn [es]|flowspec|sr-policy|link-state|vpnv4 [vrf]] | \
+             show evpn | bgp refresh <peer> | evpn advertise|withdraw <vni> <mac> [ip] [interface <if>] | \
              show ospf [neighbors|interfaces|database] | show ospf3 [neighbors|interfaces] | \
              show isis [neighbors|interfaces|database] | show babel [neighbors|routes] | \
              show bfd | show rip | show ripng | show vrrp | show pim [neighbors|mroute] | show vrf | \
@@ -421,8 +421,26 @@ fn format_route_event(event: &RouteEvent) -> String {
 /// + evpn l3vni <vni> prefix <p> vtep <v> [router-mac <m>] [gw <g>] [srv6 <sid>]
 ///                                                     (remote subnet learn/change)
 /// - evpn l3vni <vni> prefix <p>                       (remote subnet withdraw)
+/// + evpn es <esi> local name <n> mode <m> vnis <v,..> [interfaces <i,..>]
+///                                                     (local segment, snapshot only)
+/// + evpn es <esi> peer <ip>                           (split-horizon peer joined)
+/// - evpn es <esi> peer <ip>                           (split-horizon peer left)
+/// + evpn df <esi> vni <vni> pe <ip> role df|non-df    (DF election result)
+/// + evpn ad <esi> pe <ip> mode <m> label <l>          (PE reaches the segment)
+/// - evpn ad <esi> pe <ip>                             (mass withdrawal)
+/// + evpn alias <esi> vni <vni> vteps <ip,..> mode <m> (aliasing / backup set)
+/// - evpn alias <esi> vni <vni>                        (no PE reaches it)
+/// + evpn mac-es vni <vni> mac <mac> esi <esi>         (MAC sits behind a segment)
+/// - evpn mac-es vni <vni> mac <mac>                   (binding gone)
 /// % end-of-dump                                       (snapshot done)
 /// ```
+///
+/// The multihoming lines (RFC 7432 §8) put a new keyword right after `evpn`, so a
+/// consumer that only knows the `vni`/`l3vni` lines skips them. For a MAC behind a
+/// segment the `vni … mac` line's `vtep` is where to forward it after aliasing and
+/// mass withdrawal (the advertiser while its per-ES route stands, otherwise the
+/// lowest PE left in the alias set), and the MAC is withdrawn when no PE reaches
+/// the segment — so an old consumer still converges.
 ///
 /// Line-based and stable so the fabric controller can parse it into overlay-map
 /// updates. The MAC is lower-case colon-hex; `vni` names the EVI's L2 VNI.
@@ -432,7 +450,7 @@ fn format_route_event(event: &RouteEvent) -> String {
 /// keyword after the verb, so an unrecognised line is skipped rather than mistaken
 /// for a bridging update on some VNI it serves. Extensions here stay append-only
 /// for that reason.
-fn format_evpn_event(event: &EvpnEvent) -> String {
+pub(crate) fn format_evpn_event(event: &EvpnEvent) -> String {
     let mut out = String::new();
     match event {
         EvpnEvent::MacUpdate {
@@ -496,9 +514,99 @@ fn format_evpn_event(event: &EvpnEvent) -> String {
         EvpnEvent::PrefixWithdraw { l3_vni, prefix } => {
             let _ = writeln!(out, "- evpn l3vni {l3_vni} prefix {prefix}");
         }
+        EvpnEvent::EsLocal {
+            esi,
+            name,
+            single_active,
+            vnis,
+            interfaces,
+        } => {
+            let _ = write!(
+                out,
+                "+ evpn es {esi} local name {name} mode {} vnis {}",
+                fmt_mode(*single_active),
+                vnis.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            if !interfaces.is_empty() {
+                let _ = write!(out, " interfaces {}", interfaces.join(","));
+            }
+            out.push('\n');
+        }
+        EvpnEvent::EsPeerUpdate { esi, pe } => {
+            let _ = writeln!(out, "+ evpn es {esi} peer {pe}");
+        }
+        EvpnEvent::EsPeerWithdraw { esi, pe } => {
+            let _ = writeln!(out, "- evpn es {esi} peer {pe}");
+        }
+        EvpnEvent::DfUpdate {
+            esi,
+            vni,
+            df,
+            local,
+        } => {
+            let role = if *local { "df" } else { "non-df" };
+            let _ = writeln!(out, "+ evpn df {esi} vni {vni} pe {df} role {role}");
+        }
+        EvpnEvent::AdUpdate {
+            esi,
+            pe,
+            single_active,
+            label,
+        } => {
+            let _ = writeln!(
+                out,
+                "+ evpn ad {esi} pe {pe} mode {} label {label}",
+                fmt_mode(*single_active)
+            );
+        }
+        EvpnEvent::AdWithdraw { esi, pe } => {
+            let _ = writeln!(out, "- evpn ad {esi} pe {pe}");
+        }
+        EvpnEvent::AliasUpdate {
+            vni,
+            esi,
+            vteps,
+            single_active,
+        } => {
+            let _ = writeln!(
+                out,
+                "+ evpn alias {esi} vni {vni} vteps {} mode {}",
+                vteps
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                fmt_mode(*single_active)
+            );
+        }
+        EvpnEvent::AliasWithdraw { vni, esi } => {
+            let _ = writeln!(out, "- evpn alias {esi} vni {vni}");
+        }
+        EvpnEvent::MacEsUpdate { vni, mac, esi } => {
+            let _ = writeln!(
+                out,
+                "+ evpn mac-es vni {vni} mac {} esi {esi}",
+                fmt_mac(mac)
+            );
+        }
+        EvpnEvent::MacEsWithdraw { vni, mac } => {
+            let _ = writeln!(out, "- evpn mac-es vni {vni} mac {}", fmt_mac(mac));
+        }
         EvpnEvent::EndOfDump => out.push_str("% end-of-dump\n"),
     }
     out
+}
+
+/// A segment's redundancy mode as `monitor evpn` writes it.
+fn fmt_mode(single_active: bool) -> &'static str {
+    if single_active {
+        "single-active"
+    } else {
+        "all-active"
+    }
 }
 
 /// Format a MAC address as lower-case colon-hex (`aa:bb:cc:dd:ee:ff`).
@@ -553,7 +661,13 @@ pub fn parse_bgp_query(line: &str) -> Option<BgpQuery> {
                     Some("paths") | Some("path") => BgpQuery::Paths,
                     Some("neighbors") | Some("neighbours") | Some("summary") => BgpQuery::Neighbors,
                     Some("roa") | Some("roas") => BgpQuery::Roa,
-                    Some("evpn") => BgpQuery::Evpn,
+                    // `show bgp evpn [es]`: the EVPN table, or the multihomed
+                    // Ethernet Segments (RFC 7432 §8).
+                    Some("evpn") => match tokens.next() {
+                        None => BgpQuery::Evpn,
+                        Some("es") | Some("segment") | Some("segments") => BgpQuery::EvpnEs,
+                        Some(_) => return None,
+                    },
                     Some("flowspec") => BgpQuery::FlowSpec,
                     Some("sr-policy") | Some("srpolicy") => BgpQuery::SrPolicy,
                     Some("link-state") | Some("linkstate") | Some("ls") => BgpQuery::LinkState,
@@ -599,10 +713,12 @@ pub fn parse_bgp_query(line: &str) -> Option<BgpQuery> {
             }
             Some(BgpQuery::Refresh(addr))
         }
-        // `evpn advertise|withdraw <vni> <mac> [ip]`: dynamically originate or withdraw
-        // a type-2 MAC/IP route at runtime — the write-side counterpart to the
-        // `monitor evpn` read feed. `<vni>` is the L2 VNI, `<mac>` is colon-hex, and the
-        // optional `<ip>` is a host address for ARP/ND suppression.
+        // `evpn advertise|withdraw <vni> <mac> [ip] [interface <if>]`: dynamically
+        // originate or withdraw a type-2 MAC/IP route at runtime — the write-side
+        // counterpart to the `monitor evpn` read feed. `<vni>` is the L2 VNI, `<mac>`
+        // is colon-hex, the optional `<ip>` is a host address for ARP/ND suppression,
+        // and `interface` names where the MAC was learned (a segment interface gives
+        // the route the segment's ESI).
         "evpn" => {
             let withdraw = match tokens.next()? {
                 "advertise" => false,
@@ -611,17 +727,26 @@ pub fn parse_bgp_query(line: &str) -> Option<BgpQuery> {
             };
             let vni: u32 = tokens.next()?.parse().ok()?;
             let mac = parse_mac(tokens.next()?)?;
-            let ip = match tokens.next() {
-                Some(s) => Some(s.parse::<std::net::IpAddr>().ok()?),
-                None => None,
-            };
-            if tokens.next().is_some() {
+            // `[ip] [interface <name>]`, in that order.
+            let mut ip = None;
+            let mut interface = None;
+            let mut next = tokens.next();
+            if let Some(s) = next.filter(|s| *s != "interface") {
+                ip = Some(s.parse::<std::net::IpAddr>().ok()?);
+                next = tokens.next();
+            }
+            if next == Some("interface") {
+                interface = Some(tokens.next()?.to_string());
+                next = tokens.next();
+            }
+            if next.is_some() {
                 return None;
             }
             Some(BgpQuery::EvpnAdvertise {
                 vni,
                 mac,
                 ip,
+                interface,
                 withdraw,
             })
         }
@@ -1785,6 +1910,7 @@ mod tests {
                 vni: 100,
                 mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
                 ip: Some("10.0.0.5".parse().unwrap()),
+                interface: None,
                 withdraw: false,
             })
         );
@@ -1795,6 +1921,7 @@ mod tests {
                 vni: 100,
                 mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
                 ip: Some("2001:db8::5".parse().unwrap()),
+                interface: None,
                 withdraw: false,
             })
         );
@@ -1805,6 +1932,7 @@ mod tests {
                 vni: 42,
                 mac: [0x02, 0x00, 0x5e, 0x10, 0x00, 0x01],
                 ip: None,
+                interface: None,
                 withdraw: false,
             })
         );
@@ -1815,13 +1943,47 @@ mod tests {
                 vni: 100,
                 mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
                 ip: None,
+                interface: None,
                 withdraw: true,
             })
+        );
+        // A MAC learned on a segment interface, with and without an IP.
+        let on_bond = |ip: Option<&str>| BgpQuery::EvpnAdvertise {
+            vni: 100,
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+            ip: ip.map(|i| i.parse().unwrap()),
+            interface: Some("bond0".into()),
+            withdraw: false,
+        };
+        assert_eq!(
+            parse_bgp_query("evpn advertise 100 aa:bb:cc:dd:ee:ff interface bond0"),
+            Some(on_bond(None))
+        );
+        assert_eq!(
+            parse_bgp_query("evpn advertise 100 aa:bb:cc:dd:ee:ff 10.0.0.5 interface bond0"),
+            Some(on_bond(Some("10.0.0.5")))
         );
     }
 
     #[test]
+    fn parse_bgp_query_understands_show_bgp_evpn_es() {
+        assert_eq!(parse_bgp_query("show bgp evpn es"), Some(BgpQuery::EvpnEs));
+        assert_eq!(
+            parse_bgp_query("show bgp evpn segments"),
+            Some(BgpQuery::EvpnEs)
+        );
+        assert!(parse_bgp_query("show bgp evpn es extra").is_none());
+        assert!(parse_bgp_query("show bgp evpn nonsense").is_none());
+    }
+
+    #[test]
     fn parse_bgp_query_rejects_malformed_evpn_advertise() {
+        // `interface` needs a name and comes after the IP.
+        assert!(parse_bgp_query("evpn advertise 100 aa:bb:cc:dd:ee:ff interface").is_none());
+        assert!(
+            parse_bgp_query("evpn advertise 100 aa:bb:cc:dd:ee:ff interface bond0 10.0.0.5")
+                .is_none()
+        );
         assert!(parse_bgp_query("evpn advertise").is_none()); // missing vni + mac
         assert!(parse_bgp_query("evpn advertise 100").is_none()); // missing mac
         assert!(parse_bgp_query("evpn advertise notanum aa:bb:cc:dd:ee:ff").is_none()); // bad vni
@@ -2068,6 +2230,98 @@ mod tests {
         assert!(!is_evpn_subscribe_command(""));
         // And `monitor evpn` must not be misread as a route subscription.
         assert!(!is_subscribe_command("monitor evpn"));
+    }
+
+    /// The multihoming lines, exactly as documented in docs/src/monitoring.md. Each
+    /// puts a new keyword after `evpn`, which a consumer written for the `vni` /
+    /// `l3vni` lines skips.
+    #[test]
+    fn format_evpn_event_renders_multihoming_lines() {
+        let esi: wren_bgp::evpn::Esi = "03:02:00:5e:00:00:01:00:00:01".parse().unwrap();
+        let pe: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        let mac = [0x02, 0x00, 0x5e, 0x00, 0x01, 0x01];
+        let cases = [
+            (
+                EvpnEvent::EsLocal {
+                    esi,
+                    name: "server-a".into(),
+                    single_active: false,
+                    vnis: vec![10100, 10101],
+                    interfaces: vec!["bond0".into()],
+                },
+                "+ evpn es 03:02:00:5e:00:00:01:00:00:01 local name server-a mode all-active vnis 10100,10101 interfaces bond0\n",
+            ),
+            (
+                EvpnEvent::EsLocal {
+                    esi,
+                    name: "s".into(),
+                    single_active: true,
+                    vnis: vec![10100],
+                    interfaces: vec![],
+                },
+                "+ evpn es 03:02:00:5e:00:00:01:00:00:01 local name s mode single-active vnis 10100\n",
+            ),
+            (
+                EvpnEvent::EsPeerUpdate { esi, pe },
+                "+ evpn es 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2\n",
+            ),
+            (
+                EvpnEvent::EsPeerWithdraw { esi, pe },
+                "- evpn es 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2\n",
+            ),
+            (
+                EvpnEvent::DfUpdate {
+                    esi,
+                    vni: 10101,
+                    df: pe,
+                    local: false,
+                },
+                "+ evpn df 03:02:00:5e:00:00:01:00:00:01 vni 10101 pe 10.0.0.2 role non-df\n",
+            ),
+            (
+                EvpnEvent::AdUpdate {
+                    esi,
+                    pe,
+                    single_active: true,
+                    label: 0,
+                },
+                "+ evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.0.0.2 mode single-active label 0\n",
+            ),
+            (
+                EvpnEvent::AdWithdraw { esi, pe },
+                "- evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.0.0.2\n",
+            ),
+            (
+                EvpnEvent::AliasUpdate {
+                    vni: 10100,
+                    esi,
+                    vteps: vec!["10.0.0.1".parse().unwrap(), pe],
+                    single_active: false,
+                },
+                "+ evpn alias 03:02:00:5e:00:00:01:00:00:01 vni 10100 vteps 10.0.0.1,10.0.0.2 mode all-active\n",
+            ),
+            (
+                EvpnEvent::AliasWithdraw { vni: 10100, esi },
+                "- evpn alias 03:02:00:5e:00:00:01:00:00:01 vni 10100\n",
+            ),
+            (
+                EvpnEvent::MacEsUpdate {
+                    vni: 10100,
+                    mac,
+                    esi,
+                },
+                "+ evpn mac-es vni 10100 mac 02:00:5e:00:01:01 esi 03:02:00:5e:00:00:01:00:00:01\n",
+            ),
+            (
+                EvpnEvent::MacEsWithdraw { vni: 10100, mac },
+                "- evpn mac-es vni 10100 mac 02:00:5e:00:01:01\n",
+            ),
+        ];
+        for (event, line) in cases {
+            assert_eq!(format_evpn_event(&event), line);
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            assert!(!matches!(tokens[2], "vni" | "l3vni"), "{line}");
+        }
     }
 
     #[test]

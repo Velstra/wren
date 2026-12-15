@@ -49,6 +49,8 @@ pub mod capability;
 pub mod community;
 pub mod decision;
 pub mod evpn;
+pub mod evpn_es;
+pub mod evpn_mh;
 pub mod evpn_rib;
 pub mod ext_community;
 pub mod flowspec;
