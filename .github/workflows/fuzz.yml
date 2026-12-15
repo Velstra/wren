@@ -58,7 +58,7 @@ jobs:
     outputs:
       targets: ${{ steps.targets.outputs.json }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       # The nightly is pinned in fuzz/rust-toolchain.toml, not here.
       - name: Install the pinned nightly
@@ -104,7 +104,7 @@ jobs:
       - name: Pack the target binaries
         run: fuzz/ci.sh pack "$RUNNER_TEMP/fuzz-targets.tar"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: fuzz-targets
           path: ${{ runner.temp }}/fuzz-targets.tar
@@ -126,9 +126,9 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: fuzz-targets
           path: ${{ runner.temp }}/fuzz-targets
@@ -167,7 +167,7 @@ jobs:
       # one as a regression: README.md, "When a target fails".
       - name: Upload the reproducers
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: fuzz-reproducers-${{ matrix.target }}
           path: |
@@ -179,7 +179,7 @@ jobs:
 
       - name: Upload the result
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: fuzz-result-${{ matrix.target }}
           path: fuzz/ci-results/${{ matrix.target }}.tsv
@@ -195,9 +195,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         # No result artifacts at all is the report's to judge, not a crash here.
         continue-on-error: true
         with:
