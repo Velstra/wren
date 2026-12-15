@@ -22,7 +22,8 @@ flowchart LR
 
 ## Quickstart
 
-Install Rust through Rustup. Linux is required for kernel routing and live
+Install Rust 1.85 or newer through Rustup (the checkout's `rust-toolchain.toml`
+selects current stable). Linux is required for kernel routing and live
 protocol tests; the core libraries can be tested without it.
 
 ```sh

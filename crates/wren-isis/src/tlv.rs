@@ -192,7 +192,7 @@ impl Tlv {
                     v.extend_from_slice(m);
                 }
             }
-            Tlv::Padding(n) => v.extend(std::iter::repeat(0u8).take(*n)),
+            Tlv::Padding(n) => v.extend(std::iter::repeat_n(0u8, *n)),
             Tlv::LspEntries(entries) => {
                 for e in entries {
                     v.extend_from_slice(&e.remaining_lifetime.to_be_bytes());

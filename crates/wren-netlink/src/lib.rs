@@ -550,7 +550,7 @@ pub fn same_kernel_route(expected: &Route, observed: &Route) -> bool {
                     && want
                         .iface
                         .as_ref()
-                        .map_or(true, |iface| Some(iface) == have.iface.as_ref())
+                        .is_none_or(|iface| Some(iface) == have.iface.as_ref())
                     && (expected.nexthops.len() == 1 || want.weight.clamp(1, 256) == have.weight)
             })
 }

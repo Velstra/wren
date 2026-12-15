@@ -4,7 +4,7 @@
 
 <a id="requirements"></a>
 
-Install Git, a C linker, and stable Rust with Cargo. Use Linux for the kernel backend. All commands below run from the checkout root.
+Install Git, a C linker, and stable Rust (1.85 or newer) with Cargo. Use Linux for the kernel backend. All commands below run from the checkout root.
 
 ```sh
 git clone https://github.com/Velstra/wren.git

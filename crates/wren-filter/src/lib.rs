@@ -205,10 +205,10 @@ impl Match {
     pub fn test(&self, route: &Route) -> bool {
         self.prefix
             .as_ref()
-            .map_or(true, |pl| pl.matches(&route.prefix))
-            && self.protocol.map_or(true, |p| route.protocol == p)
-            && self.metric_le.map_or(true, |m| route.metric <= m)
-            && self.metric_ge.map_or(true, |m| route.metric >= m)
+            .is_none_or(|pl| pl.matches(&route.prefix))
+            && self.protocol.is_none_or(|p| route.protocol == p)
+            && self.metric_le.is_none_or(|m| route.metric <= m)
+            && self.metric_ge.is_none_or(|m| route.metric >= m)
     }
 }
 
