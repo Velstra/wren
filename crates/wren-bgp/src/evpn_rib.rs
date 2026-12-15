@@ -187,7 +187,7 @@ pub struct RemoteMac {
     /// The Ethernet Segment the MAC sits behind, from the route's ESI field (RFC
     /// 7432 §7.2). [`Esi::ZERO`] for a single-homed MAC; anything else means the
     /// MAC is also reachable through the other PEs attached to that segment
-    /// (aliasing, §8.4).
+    /// (aliasing, §8.4) — see [`crate::evpn_mh::MhTable`].
     pub esi: Esi,
 }
 
