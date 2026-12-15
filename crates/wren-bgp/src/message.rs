@@ -118,6 +118,21 @@ impl Open {
         })
     }
 
+    /// Whether IPv4 unicast is negotiated with the speaker that sent this OPEN. RFC
+    /// 4760 §8 assumes IPv4 unicast only of a speaker that advertises no
+    /// Multiprotocol capability at all; one that advertises any must name IPv4
+    /// unicast for the family to be carried. An IPv6-only session — FRR's usual
+    /// dual-stack layout, `no neighbor X activate` under `address-family ipv4` —
+    /// does not, and FRR logs every IPv4 UPDATE sent on it as one "for non-enabled
+    /// AFI/SAFI".
+    pub fn supports_ipv4_unicast(&self) -> bool {
+        let any_mp = self
+            .capabilities
+            .iter()
+            .any(|c| matches!(c, Capability::Multiprotocol { .. }));
+        !any_mp || self.supports_multiprotocol(crate::AFI_IPV4, crate::SAFI_UNICAST)
+    }
+
     /// Whether this OPEN advertised the Route Refresh capability (RFC 2918 §3) —
     /// i.e. the peer will honour a ROUTE-REFRESH we send by re-advertising.
     pub fn supports_route_refresh(&self) -> bool {
@@ -1255,6 +1270,25 @@ mod tests {
         // A family nobody offered is still absent.
         assert!(!open.supports_multiprotocol(AFI_IPV6, crate::SAFI_FLOWSPEC));
         roundtrip(Message::Open(open));
+    }
+
+    #[test]
+    fn ipv4_unicast_needs_naming_once_any_family_is() {
+        use crate::{AFI_IPV4, SAFI_UNICAST};
+        // Both unicast families named: IPv4 is on.
+        let mut open = Open::new(VERSION, 65002, DEFAULT_HOLD_TIME, ip([10, 0, 0, 2]));
+        assert!(open.supports_ipv4_unicast());
+        // An IPv6-only session (FRR with IPv4 deactivated for the neighbour): the
+        // OPEN lists IPv6 unicast and not IPv4, so IPv4 is not negotiated.
+        open.capabilities.retain(|c| {
+            !matches!(c, Capability::Multiprotocol { afi, safi }
+                if *afi == AFI_IPV4 && *safi == SAFI_UNICAST)
+        });
+        assert!(!open.supports_ipv4_unicast());
+        // No Multiprotocol capability at all: a base-protocol speaker, IPv4 only.
+        open.capabilities
+            .retain(|c| !matches!(c, Capability::Multiprotocol { .. }));
+        assert!(open.supports_ipv4_unicast());
     }
 
     #[test]

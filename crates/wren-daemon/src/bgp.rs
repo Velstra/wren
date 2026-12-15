@@ -5803,6 +5803,7 @@ async fn drive_session(
         // A placeholder until the peer's OPEN supplies its real BGP Identifier.
         peer_id: Ipv4Addr::UNSPECIFIED,
         four_octet: false,
+        mp_ipv4: false,
         mp_ipv6: false,
         evpn_cfg: peer.evpn,
         mp_evpn: false,
@@ -5879,7 +5880,9 @@ async fn drive_session(
                             // 4-octet AS_PATH only when both speakers advertised the
                             // capability (RFC 6793 §4); we always do.
                             sess.four_octet = o.supports_four_octet_as();
-                            // Send IPv6 NLRI only if the peer can receive it (RFC 4760).
+                            // Send IPv4 / IPv6 NLRI only if the peer can receive them
+                            // (RFC 4760 §8).
+                            sess.mp_ipv4 = o.supports_ipv4_unicast();
                             sess.mp_ipv6 = o.supports_multiprotocol(AFI_IPV6, SAFI_UNICAST);
                             // Send EVPN NLRI only if the peer negotiated the family AND
                             // it is configured here (RFC 7432 §4).
@@ -6094,16 +6097,18 @@ async fn drive_session(
                 break;
             }
             // The central task asks us to send a ROUTE-REFRESH to the peer (the
-            // operator ran `bgp refresh <peer>`). Send it for IPv4 unicast, and for
-            // IPv6 unicast too when that family is negotiated (RFC 2918 §3).
+            // operator ran `bgp refresh <peer>`). Send it for each unicast family
+            // that is negotiated (RFC 2918 §3).
             Step::Cmd(SessionCmd::SendRefresh) => {
                 if sess.established && sess.peer_route_refresh {
-                    let _ = sess
-                        .send(&Message::RouteRefresh {
-                            afi: AFI_IPV4,
-                            safi: SAFI_UNICAST,
-                        })
-                        .await;
+                    if sess.mp_ipv4 {
+                        let _ = sess
+                            .send(&Message::RouteRefresh {
+                                afi: AFI_IPV4,
+                                safi: SAFI_UNICAST,
+                            })
+                            .await;
+                    }
                     if sess.mp_ipv6 {
                         let _ = sess
                             .send(&Message::RouteRefresh {
@@ -6115,16 +6120,18 @@ async fn drive_session(
                 }
             }
             // Send the End-of-RIB marker(s) (RFC 4724 §2) now the initial
-            // advertisement to this peer is complete: IPv4 unicast always, and IPv6
-            // unicast too when that family is negotiated.
+            // advertisement to this peer is complete, for each unicast family that
+            // is negotiated.
             Step::Cmd(SessionCmd::SendEndOfRib) => {
                 if sess.established {
-                    let _ = sess
-                        .send(&Message::Update(Update::end_of_rib_marker(
-                            AFI_IPV4,
-                            SAFI_UNICAST,
-                        )))
-                        .await;
+                    if sess.mp_ipv4 {
+                        let _ = sess
+                            .send(&Message::Update(Update::end_of_rib_marker(
+                                AFI_IPV4,
+                                SAFI_UNICAST,
+                            )))
+                            .await;
+                    }
                     if sess.mp_ipv6 {
                         let _ = sess
                             .send(&Message::Update(Update::end_of_rib_marker(
@@ -6367,6 +6374,10 @@ struct Session<'a> {
     /// Whether the peer advertised the 4-octet AS capability (RFC 6793) — sets the
     /// AS_PATH wire width for UPDATEs we send and receive.
     four_octet: bool,
+    /// Whether IPv4 unicast is negotiated with the peer (RFC 4760 §8): it named the
+    /// family in a Multiprotocol capability, or advertised none at all. Every IPv4
+    /// advertisement, withdrawal and End-of-RIB is gated on it.
+    mp_ipv4: bool,
     /// Whether the peer advertised the IPv6-unicast Multiprotocol capability
     /// (RFC 4760) — only then do we send it IPv6 NLRI in MP_REACH_NLRI.
     mp_ipv6: bool,
@@ -6825,11 +6836,14 @@ impl Session<'_> {
         v4: Vec<Prefix>,
         v6: Vec<Prefix>,
     ) -> Result<()> {
-        // IPv4 unicast. Normally base NLRI with the IPv4 NEXT_HOP (next-hop-self).
-        // With Extended Next Hop (RFC 5549) negotiated and a next-hop6 configured,
-        // advertise the IPv4 prefixes in MP_REACH_NLRI (AFI IPv4) with our IPv6
-        // next-hop-self instead, so the peer installs them via that IPv6 gateway.
-        if !v4.is_empty() {
+        // IPv4 unicast, if the peer negotiated it. Normally base NLRI with the IPv4
+        // NEXT_HOP (next-hop-self). With Extended Next Hop (RFC 5549) negotiated and a
+        // next-hop6 configured, advertise the IPv4 prefixes in MP_REACH_NLRI (AFI
+        // IPv4) with our IPv6 next-hop-self instead, so the peer installs them via
+        // that IPv6 gateway.
+        if !v4.is_empty() && !self.mp_ipv4 {
+            debug!(peer = %self.peer.addr, "IPv4 unicast not negotiated; not advertising IPv4 NLRI");
+        } else if !v4.is_empty() {
             match (self.ext_nexthop_send, self.local.next_hop6) {
                 (true, Some(nh6)) => {
                     // MP_REACH (AFI IPv4): the prefixes live inside the attribute,
@@ -6985,7 +6999,7 @@ impl Session<'_> {
         }
         let (v4, v6): (Vec<Prefix>, Vec<Prefix>) =
             prefixes.iter().copied().partition(|p| p.is_ipv4());
-        if !v4.is_empty() {
+        if !v4.is_empty() && self.mp_ipv4 {
             self.send(&Message::Update(Update {
                 withdrawn: v4,
                 attributes: vec![],
@@ -7045,8 +7059,11 @@ impl Session<'_> {
                 attributes.push(PathAttribute::OnlyToCustomer(otc));
             }
             if r.prefix.is_ipv4() {
-                // IPv4: base NLRI with the IPv4 NEXT_HOP — preserved for iBGP, set
-                // to ourselves for eBGP.
+                // IPv4, if the peer negotiated it: base NLRI with the IPv4 NEXT_HOP —
+                // preserved for iBGP, set to ourselves for eBGP.
+                if !self.mp_ipv4 {
+                    continue;
+                }
                 let nh = if self.from_ebgp {
                     self.local_ip
                 } else if let IpAddr::V4(v4) = path.next_hop {
@@ -8734,16 +8751,29 @@ mod tests {
         mpsc::Sender<SessionCmd>,
         u64,
     ) {
-        let (rd, rx, cmd_tx, conn_id, _) =
-            established_session_with(test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)), vec![]).await;
+        let (rd, rx, cmd_tx, conn_id, _) = established_session_with(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
         (rd, rx, cmd_tx, conn_id)
     }
 
-    /// [`established_session`] for a chosen local view of the peer, with the test
-    /// peer's OPEN carrying `peer_caps`; also returns the OPEN our side sent.
+    /// The test peer's OPEN (AS 65001, hold time 3, id 192.0.2.2) with `caps` added
+    /// to what [`Open::new`] advertises.
+    fn test_peer_open(caps: Vec<Capability>) -> Open {
+        let mut open = Open::new(VERSION, 65001, 3, Ipv4Addr::new(192, 0, 2, 2));
+        open.capabilities.extend(caps);
+        open
+    }
+
+    /// [`established_session`] for the speaker `local` and its view `peer` of the
+    /// test peer, which answers with `peer_open`; also returns the OPEN our side sent.
     async fn established_session_with(
+        local: Local,
         peer: PeerInfo,
-        peer_caps: Vec<Capability>,
+        peer_open: Open,
     ) -> (
         OwnedReadHalf,
         mpsc::Receiver<PeerMsg>,
@@ -8764,7 +8794,6 @@ mod tests {
         let (theirs, _) = listener.accept().await.unwrap();
         let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
         tokio::spawn(async move {
-            let local = test_local();
             let _ = drive_session(ours, peer, &local, &tx, false).await;
         });
         let (mut rd, mut wr) = theirs.into_split();
@@ -8774,10 +8803,7 @@ mod tests {
         else {
             panic!("expected our OPEN first");
         };
-        let id = Ipv4Addr::new(192, 0, 2, 2);
-        let mut their_open = Open::new(VERSION, 65001, 3, id);
-        their_open.capabilities.extend(peer_caps);
-        peer_send(&mut wr, &Message::Open(their_open)).await;
+        peer_send(&mut wr, &Message::Open(peer_open)).await;
         peer_send(&mut wr, &Message::Keepalive).await;
         let deadline = Duration::from_secs(5);
         let Some(PeerMsg::Established {
@@ -8842,7 +8868,7 @@ mod tests {
         let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
         peer.vpnv4 = true;
         let (mut rd, _rx, cmd_tx, _, our_open) =
-            established_session_with(peer, vec![VPNV4_CAP]).await;
+            established_session_with(test_local(), peer, test_peer_open(vec![VPNV4_CAP])).await;
         // A VPNv4-activated neighbour is offered AFI 1 / SAFI 128 (RFC 4760).
         assert!(our_open.supports_multiprotocol(AFI_IPV4, SAFI_MPLS_VPN));
 
@@ -8898,7 +8924,8 @@ mod tests {
         // Configured here, but the peer's OPEN does not carry AFI 1 / SAFI 128.
         let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
         peer.vpnv4 = true;
-        let (mut rd, _rx, cmd_tx, _, _) = established_session_with(peer, vec![]).await;
+        let (mut rd, _rx, cmd_tx, _, _) =
+            established_session_with(test_local(), peer, test_peer_open(vec![])).await;
         cmd_tx
             .send(SessionCmd::AdvertiseVpn(vec![vpn_advert()]))
             .await
@@ -8919,9 +8946,12 @@ mod tests {
         assert!(!markers.contains(&(AFI_IPV4, SAFI_MPLS_VPN)));
 
         // Not configured here: the capability is not even offered.
-        let (_, _, _, _, our_open) =
-            established_session_with(test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)), vec![VPNV4_CAP])
-                .await;
+        let (_, _, _, _, our_open) = established_session_with(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![VPNV4_CAP]),
+        )
+        .await;
         assert!(!our_open.supports_multiprotocol(AFI_IPV4, SAFI_MPLS_VPN));
     }
 
@@ -8958,6 +8988,113 @@ mod tests {
             seen += nlri.len();
         }
         assert_eq!(seen, nlris.len());
+    }
+
+    #[tokio::test]
+    async fn a_vpnv4_only_peer_gets_vpn_routes_and_markers_but_no_ipv4_unicast() {
+        // A VPNv4-only session (a PE that activated only AFI 1 / SAFI 128 for this
+        // neighbour) names VPN-IPv4 and not IPv4 unicast in its OPEN: VPN-IPv4 is
+        // gated by its own negotiation, IPv4 unicast by `mp_ipv4`, and neither one
+        // by the other.
+        let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        peer.vpnv4 = true;
+        let mut open = test_peer_open(vec![VPNV4_CAP]);
+        open.capabilities.retain(
+            |c| !matches!(c, Capability::Multiprotocol { safi, .. } if *safi == SAFI_UNICAST),
+        );
+        let (mut rd, _rx, cmd_tx, _, _) = established_session_with(test_local(), peer, open).await;
+        let unicast = OriginRoute {
+            prefix: "10.11.0.0/24".parse().unwrap(),
+            communities: vec![],
+            large_communities: vec![],
+            ext_communities: vec![],
+            atomic_aggregate: false,
+        };
+        cmd_tx
+            .try_send(SessionCmd::Advertise(vec![unicast]))
+            .unwrap();
+        cmd_tx
+            .try_send(SessionCmd::AdvertiseVpn(vec![vpn_advert()]))
+            .unwrap();
+        cmd_tx.try_send(SessionCmd::SendEndOfRib).unwrap();
+        let mut saw_vpn_route = false;
+        loop {
+            let u = next_update(&mut rd).await.expect("only UPDATEs");
+            assert!(u.nlri.is_empty(), "IPv4 unicast NLRI sent: {:?}", u.nlri);
+            let eor = u.end_of_rib();
+            assert_ne!(eor, Some((AFI_IPV4, SAFI_UNICAST)), "IPv4 End-of-RIB sent");
+            assert_ne!(eor, Some((AFI_IPV6, SAFI_UNICAST)), "IPv6 End-of-RIB sent");
+            if u.attributes
+                .iter()
+                .any(|a| matches!(a, PathAttribute::MpReachVpn { .. }))
+            {
+                saw_vpn_route = true;
+            }
+            if eor == Some((AFI_IPV4, SAFI_MPLS_VPN)) {
+                break;
+            }
+        }
+        assert!(saw_vpn_route, "the VPN-IPv4 route is still advertised");
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_only_peer_is_sent_no_ipv4_unicast() {
+        // Found against FRR (scripts/interop): on a session where the peer negotiated
+        // IPv6 unicast only, wren sent IPv4 NLRI (with its router id as NEXT_HOP) and
+        // an IPv4 End-of-RIB, which FRR logs as "UPDATE for non-enabled AFI/SAFI".
+        let mut open = Open::new(VERSION, 65001, 3, Ipv4Addr::new(192, 0, 2, 2));
+        open.capabilities.retain(|c| {
+            !matches!(c, Capability::Multiprotocol { afi, safi }
+                if *afi == AFI_IPV4 && *safi == SAFI_UNICAST)
+        });
+        // An IPv6 next-hop-self, so the IPv6 route has a next hop on this IPv4 session.
+        let local = Local {
+            next_hop6: Some("2001:db8::1".parse().unwrap()),
+            ..test_local()
+        };
+        let peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (mut rd, _rx, cmd_tx, _, _) = established_session_with(local, peer, open).await;
+        let route = |p: &str| OriginRoute {
+            prefix: p.parse().unwrap(),
+            communities: vec![],
+            large_communities: vec![],
+            ext_communities: vec![],
+            atomic_aggregate: false,
+        };
+        let routes = vec![route("10.11.0.0/24"), route("2001:db8:11::/48")];
+        cmd_tx.try_send(SessionCmd::Advertise(routes)).unwrap();
+        cmd_tx.try_send(SessionCmd::SendEndOfRib).unwrap();
+
+        // Everything up to the IPv6 End-of-RIB — the last thing queued — is IPv6.
+        let mut saw_v6_route = false;
+        loop {
+            let msg = timeout(
+                Duration::from_secs(5),
+                read_message(&mut rd, true, AddPath::ipv4(false)),
+            )
+            .await
+            .expect("the session sends the queued UPDATEs")
+            .unwrap();
+            let Message::Update(u) = msg else { continue };
+            assert!(u.nlri.is_empty(), "IPv4 NLRI sent: {:?}", u.nlri);
+            assert!(
+                u.end_of_rib() != Some((AFI_IPV4, SAFI_UNICAST)),
+                "IPv4 End-of-RIB sent"
+            );
+            assert!(
+                !u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::NextHop(_))),
+                "IPv4 NEXT_HOP sent"
+            );
+            if mp_reach_v6(&u).is_some() {
+                saw_v6_route = true;
+            }
+            if u.end_of_rib() == Some((AFI_IPV6, SAFI_UNICAST)) {
+                break;
+            }
+        }
+        assert!(saw_v6_route, "the IPv6 route is still advertised");
     }
 
     #[tokio::test]
