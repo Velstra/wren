@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-17
+
 ### Added
 
 - **BGP/MPLS L3VPN control plane (VPNv4, RFC 4364).** A neighbour with
