@@ -2102,6 +2102,9 @@ struct SharedInputs<'a> {
     export: Option<&'a str>,
     /// The engine bakes the configured static prefixes into its own state.
     statics: bool,
+    /// Keys the section holds: its `Debug` hides them, so they are added on
+    /// their own and a new key restarts the engine.
+    keys: Vec<Option<&'a str>>,
 }
 
 /// Build a protocol's reload signature from its section and the shared inputs it reads.
@@ -2132,6 +2135,9 @@ fn engine_sig<T: std::fmt::Debug>(
     if shared.statics {
         let prefixes: Vec<&str> = cfg.statics.iter().map(|s| s.prefix.as_str()).collect();
         settings.push(format!("statics={prefixes:?}"));
+    }
+    if !shared.keys.is_empty() {
+        settings.push(format!("keys={:?}", shared.keys));
     }
     reload::Sig::new(enabled, settings)
 }
@@ -2167,6 +2173,7 @@ fn ospf_sig(cfg: &wren_config::Config) -> reload::Sig {
         vrf: o.vrf.as_deref(),
         export: export_name(cfg, |e| e.ospf.as_ref()),
         statics: o.redistribute_static,
+        ..SharedInputs::default()
     };
     engine_sig(cfg, o.enabled, o, shared)
 }
@@ -2233,6 +2240,7 @@ fn isis_sig(cfg: &wren_config::Config) -> reload::Sig {
         router_id: i.system_id.is_none(),
         vrf: i.vrf.as_deref(),
         export: export_name(cfg, |e| e.isis.as_ref()),
+        keys: vec![i.password.as_deref(), i.auth_key.as_deref()],
         ..SharedInputs::default()
     };
     engine_sig(cfg, i.enabled, i, shared)
@@ -4046,9 +4054,9 @@ fn build_isis_auth(isis: &wren_config::Isis) -> Result<Option<wren_isis::auth::I
         // working unchanged.
         None => Ok(isis
             .password
-            .clone()
+            .as_deref()
             .filter(|p| !p.is_empty())
-            .map(|p| IsisAuth::Cleartext(p.into_bytes()))),
+            .map(|p| IsisAuth::Cleartext(p.as_bytes().to_vec()))),
         Some("none") => Ok(None),
         Some("text") => Ok(Some(IsisAuth::Cleartext(key("text")?))),
         Some("hmac-md5") => Ok(Some(IsisAuth::HmacMd5 {
@@ -4127,6 +4135,27 @@ fn build_vrrp_instances(cfg: &wren_config::Config) -> Result<Vec<vrrp::InstanceC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "isis")]
+    #[test]
+    fn a_new_isis_key_restarts_isis_and_the_section_never_shows_it() {
+        let cfg = |key: &str| {
+            wren_config::Config::from_toml(&format!(
+                "[isis]\nenabled = true\nsystem-id = \"0000.0000.0001\"\n\
+                 auth-type = \"hmac-sha256\"\nauth-key = \"{key}\"\n\
+                 password = \"old-{key}\"\n"
+            ))
+            .expect("valid toml")
+        };
+        let (a, b) = (cfg("first-key"), cfg("second-key"));
+        assert!(
+            isis_sig(&a) != isis_sig(&b),
+            "a key change must restart IS-IS"
+        );
+        assert!(isis_sig(&a) == isis_sig(&cfg("first-key")));
+        let shown = format!("{:?} {:?}", a.isis, isis_sig(&a));
+        assert!(!shown.contains("first-key"), "{shown}");
+    }
 
     #[cfg(feature = "spb")]
     #[test]

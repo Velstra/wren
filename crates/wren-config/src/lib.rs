@@ -1415,7 +1415,7 @@ pub struct Isis {
     /// PDU we receive must carry a matching one, or it is dropped — so an on-link
     /// attacker cannot form adjacencies or inject LSPs. Unset ⇒ no authentication.
     /// Equivalent to `auth-type = "text"` with this string as `auth-key`.
-    pub password: Option<String>,
+    pub password: Option<Secret>,
     /// Packet authentication scheme: `"text"` for the cleartext password above,
     /// `"hmac-md5"` for RFC 5304, or `"hmac-sha256"` for the Generic Cryptographic
     /// Authentication of RFC 5310. Prefer a keyed scheme: a cleartext password is
@@ -1429,7 +1429,7 @@ pub struct Isis {
     /// scheme, any length). Required when `auth-type` is set; falls back to
     /// `password`.
     #[serde(rename = "auth-key")]
-    pub auth_key: Option<String>,
+    pub auth_key: Option<Secret>,
     /// The Key ID advertised in the clear alongside the digest (`"hmac-sha256"`
     /// only, RFC 5310 §3.1), so keys can be rolled without an outage. Defaults to 1.
     /// RFC 5304 has no Key ID, so `"hmac-md5"` ignores this.
