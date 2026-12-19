@@ -71,7 +71,11 @@ follows [Semantic Versioning](https://semver.org/).
   CSNP and PSNP requests at a bounded rate, and opens a port that is missing at
   start once it appears. `monitor spb` queues one computation's changes as a
   single item, so a large recompute cannot disconnect a client that keeps
-  reading; the line format is unchanged.
+  reading; the line format is unchanged. At most 262 144 events may wait for
+  one client before it is disconnected to resynchronise. Only bridges with a
+  two-way path count towards the computation limits, a refused snapshot still
+  withdraws entries through ports that went down, a failed computation is
+  retried with a backoff, and a port whose interface is replaced is reopened.
 
 ### Fixed
 
@@ -81,7 +85,11 @@ follows [Semantic Versioning](https://semver.org/).
   interface stayed deaf after the link came back, so its adjacency never
   returned. The receiver now keeps listening. It also ends with its IS-IS
   instance (on disable or reload) instead of lingering, and gives up after 100
-  consecutive errors instead of spinning.
+  consecutive errors instead of spinning; a link going down never counts
+  towards those.
+- **`[isis]` and `[spb]` keys no longer appear in Debug output.** The
+  password and `auth-key` are `wren_config::Secret` values, printed as
+  `"<redacted>"`; a changed key still restarts the protocol on reload.
 - **IS-IS no longer requests purged LSPs it does not hold.** A CSNP entry for
   an unknown LSP with zero lifetime, checksum or sequence number was answered
   with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the

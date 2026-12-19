@@ -24,7 +24,8 @@
 #     NLPID 0xC1, matching B-VID/ECT sets).
 #  2. Port ae is missing when a starts; a runs on without it and opens it once
 #     the link exists. Bridge e there, with the wrong key, never gets an
-#     adjacency: both ends refuse its PDUs as failing authentication.
+#     adjacency: both ends refuse its PDUs as failing authentication. When the
+#     link is deleted and created again, a reopens the port.
 #  3. Each bridge's `show spb fdb` equals scripts/spb-smoke/expected-fdb.txt,
 #     which `cargo test -p wren-daemon spb::smoke` derives offline from the
 #     same configuration files with wren-spb. Opposite corners have two
@@ -144,6 +145,18 @@ smoke_ns --timeout 300 bash -c '
   show e adjacency | grep -q "refused \"authentication failed\"" \
     && echo "ok    e: refuses a for authentication too" \
     || fail "e: does not refuse a for authentication"
+  # The link is deleted and created again: a new interface under the old
+  # name. a must notice, reopen the port and hear e on the new socket.
+  ip link del dev ae
+  link a e
+  reopened() {
+    [[ "$(sed "s/\x1b\[[0-9;]*m//g" "$WORK/a.log" | grep "SPB listening" | grep -c "interface=ae")" -ge 2 ]]
+  }
+  if wait_for 20 reopened && wait_for 20 ae_refused; then
+    echo "ok    a: port ae reopened after its interface was replaced, and hears e again"
+  else
+    fail "a: port ae was not reopened after its interface was replaced"
+  fi
 
   # 3. FDB against the offline computation.
   wait_for 20 all_expected || true

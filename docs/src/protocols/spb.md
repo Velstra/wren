@@ -16,12 +16,12 @@ SPB is its own IS-IS instance, separate from `[isis]`:
 - A port is either an SPB port or an `[isis]` interface, never both.
 - An adjacency forms only with a bridge that lists NLPID `0xC1`, shares an area and advertises the same set of (ECT-ALGORITHM, Base VID, SPBM/SPBV) tuples in its Hello. A refused Hello is shown with its reason in `show spb adjacency`.
 - LSPs are split over sub-TLVs, TLVs and up to 256 fragments as needed. Content that does not fit is refused at startup, never cut.
-- A change to the database is recomputed at most once a second, the cadence of the IP IS-IS SPF. The computation runs off the protocol task. An instance beyond 1000 bridges or 200 000 I-SID memberships and SPBV MACs is not computed: the forwarding state stays as it was and `show spb` says why. At most 64 issues are kept per computation; new ones are logged at most once a minute.
+- A change to the database is recomputed at most once a second, the cadence of the IP IS-IS SPF. The computation runs off the protocol task. Only bridges with a two-way path to this one count towards its limits: beyond 1000 such bridges, or 200 000 I-SID memberships and SPBV MACs on them, a snapshot is not computed. The last computed state is then kept, but only through ports that are still up, and `show spb` says why. At most 64 issues are kept per computation; new ones are logged at most once a minute. A computation that fails is logged as an error and retried with a backoff of up to a minute; `show spb` counts the failures.
 - The database holds at most `max-lsps` LSPs of other bridges. A new LSP ID beyond that is dropped and logged once a minute. The bridge's own fragments always fit.
-- An LSP sequence number never wraps. If one of the bridge's fragments reaches `0xFFFFFFFF` (for example because a forged copy arrived), the fragment is purged and withdrawn for MaxAge plus ZeroAgeLifetime (21 minutes) and then restarts at 1 (ISO 10589 §7.3.16.1). This is logged as an error.
+- An LSP sequence number never wraps. If one of the bridge's fragments reaches `0xFFFFFFFF` (for example because a forged copy arrived), the fragment is purged and withdrawn for MaxAge plus ZeroAgeLifetime (21 minutes) and then restarts at 1 (ISO 10589 §7.3.16.1). This is logged as an error, and `show spb` counts such holds. Without authentication, any neighbour can do this on purpose and repeat it every 21 minutes, keeping the fragment withdrawn for as long as it likes; ISO 10589 behaves the same. More than three holds in a row log an error saying so. Authentication is the remedy: a copy without a valid digest is dropped before it is looked at.
 - Purges carry the LSP header only, plus authentication (ISO 10589 §7.3.16.4).
 - LSPs that a neighbour asks for with a CSNP or PSNP are queued per port and sent at most 100 a second per port.
-- A port whose interface does not exist yet is retried with a backoff of up to 16 seconds; the other ports run meanwhile. `show spb adjacency` marks it `not-open (retrying)`.
+- A port whose interface does not exist yet is retried with a backoff of up to 16 seconds; the other ports run meanwhile. `show spb adjacency` marks it `not-open (retrying)`. A port whose interface is deleted, or deleted and created again, is closed and opened again the same way.
 - A Hello with the bridge's own System ID is refused (a looped port). A refused Hello tears down an up adjacency only if it came from that neighbour.
 
 The IP IS-IS runner is unchanged whether `[spb]` is present or not. SPB needs the `spb` cargo feature, which is in the default set.
@@ -160,7 +160,7 @@ wren monitor spb                             # the forwarding database as a stre
 % end-of-dump
 ```
 
-A new port is announced before any entry names it, and a removed port after the last entry that named it. An entry whose neighbour has no adjacency for a moment is left out until it has one again. `show spb fdb` prints the same entry lines without the leading `+ spb `. The changes of one computation are queued for a subscriber as one item, however many lines they are; a subscriber that falls more than 1024 computations behind is disconnected, as for the other monitor streams.
+A new port is announced before any entry names it, and a removed port after the last entry that named it. An entry whose neighbour has no adjacency for a moment is left out until it has one again. `show spb fdb` prints the same entry lines without the leading `+ spb `. The changes of one computation are queued for a subscriber as one item, however many lines they are. A subscriber falls behind when more than 1024 such items, or more than 262 144 lines, wait for it; one item always may, however large. It is then disconnected with `error: monitor fell behind; reconnect`, as for the other monitor streams, and gets a fresh snapshot when it reconnects. The stream is never resynchronised in place.
 
 ## Lab
 
@@ -171,6 +171,15 @@ bash scripts/spb-smoke.sh
 Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key, rootless in throwaway namespaces. The lab checks that all adjacencies come up, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item.
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/spb-smoke.sh).
+
+## Security {#security}
+
+Configure `auth-type` on every bridge. Without it:
+
+- Any host on an NNI link can form an adjacency and flood LSPs. It can fill the slots for other bridges' LSPs (`max-lsps`) with junk, which crowds out real bridges once the slots are full. This bridge's own LSPs are always kept, and made-up bridges with no two-way path to it do not count towards its computation limits.
+- It can keep this bridge's fragments withdrawn by sending copies at the largest sequence number (see [How it runs](#how-it-runs)).
+
+With authentication, the HMAC schemes of RFC 5304 and RFC 5310 do not cover an LSP's remaining lifetime or checksum. A neighbour on the link can therefore replay a valid LSP as a purge, which causes churn until the originator floods a newer instance. The purge originator identification of RFC 6232 and the purge authentication of RFC 6233 are not implemented.
 
 ## Not yet implemented {#not-yet-implemented}
 
