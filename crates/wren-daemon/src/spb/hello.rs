@@ -187,11 +187,21 @@ pub(crate) fn check_hello(
 }
 
 /// `vid/ect/mode,…`, e.g. `4051/01/m,100/02/v`.
+/// The most tuples a refusal reason lists: a neighbour chooses its set, and
+/// the reason is kept for `show spb adjacency`.
+const MAX_LISTED_KEYS: usize = 8;
+
 fn fmt_keys(keys: &BTreeSet<BvidKey>) -> String {
-    keys.iter()
+    let mut out = keys
+        .iter()
+        .take(MAX_LISTED_KEYS)
         .map(|(ect, vid, m)| format!("{vid}/{:02x}/{}", ect & 0xff, if *m { "m" } else { "v" }))
         .collect::<Vec<_>>()
-        .join(",")
+        .join(",");
+    if keys.len() > MAX_LISTED_KEYS {
+        out.push_str(&format!(",… ({} in all)", keys.len()));
+    }
+    out
 }
 
 #[cfg(test)]

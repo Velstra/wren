@@ -2283,7 +2283,7 @@ pub(crate) fn strip_llc(payload: &[u8]) -> Option<&[u8]> {
 /// The Authentication TLV an outgoing PDU carries under `auth`, as it goes on the
 /// wire before sealing. Shared by the runner and its tests so both build the TLV
 /// the same way.
-fn auth_tlv(auth: &IsisAuth) -> Tlv {
+pub(crate) fn auth_tlv(auth: &IsisAuth) -> Tlv {
     Tlv::Authentication {
         auth_type: auth.auth_type(),
         data: auth.placeholder(),
@@ -2295,7 +2295,7 @@ fn auth_tlv(auth: &IsisAuth) -> Tlv {
 /// configured password (ISO 10589 §9.8) or a digest over these very bytes (RFC
 /// 5310). Pulled out of the runner so the accept/reject logic is unit-testable
 /// without a live IS-IS instance.
-fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
+pub(crate) fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
     match auth {
         None => true,
         Some(auth) => auth.verify(bytes),

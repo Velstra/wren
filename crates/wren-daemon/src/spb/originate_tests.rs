@@ -325,3 +325,70 @@ fn too_much_content_is_refused_not_cut() {
     let e = lsp_fragments(&cfg, &[]).unwrap_err();
     assert!(e.contains("at most 256"), "{e}");
 }
+
+/// Thousands of I-SIDs on two B-VIDs, enough for several fragments.
+fn many_services(cfg: &mut SpbSettings) {
+    cfg.services = (0..3000u32)
+        .map(|i| SpbServiceSettings {
+            isid: 1000 + i,
+            bvid: 4051,
+            transmit: true,
+            receive: i % 2 == 0,
+        })
+        .collect();
+}
+
+#[test]
+fn full_fragments_leave_room_for_the_authentication_tlv() {
+    for auth in [
+        SpbAuth::Text(vec![b'k'; 254]),
+        SpbAuth::HmacMd5(b"key".to_vec()),
+        SpbAuth::HmacSha256 {
+            key: b"key".to_vec(),
+            key_id: 1,
+        },
+    ] {
+        let mut cfg = settings(0);
+        many_services(&mut cfg);
+        cfg.auth = Some(auth.clone());
+        let isis_auth = super::super::isis_auth(&auth);
+        let frags = lsp_fragments(&cfg, &[adj(1), adj(2)]).unwrap();
+        assert!(frags.len() > 2);
+        for (i, tlvs) in frags.into_iter().enumerate() {
+            let mut tlvs = tlvs;
+            tlvs.insert(0, crate::isis::auth_tlv(&isis_auth));
+            let bytes = Pdu {
+                max_area_addresses: 0,
+                body: PduBody::Lsp(Lsp {
+                    level: IsLevel::L1,
+                    remaining_lifetime: 1200,
+                    lsp_id: LspId::new(SystemId(cfg.system_id), 0, i as u8),
+                    sequence_number: 1,
+                    checksum: 0,
+                    partition: false,
+                    attached: 0,
+                    overload: false,
+                    is_type: IsLevel::L1,
+                    tlvs,
+                }),
+            }
+            .encode();
+            assert!(
+                bytes.len() <= LSP_MAX_LEN,
+                "{auth:?}: fragment {i} is {} bytes",
+                bytes.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn an_adjacency_change_leaves_the_service_fragments_alone() {
+    let mut cfg = settings(0);
+    many_services(&mut cfg);
+    let before = lsp_fragments(&cfg, &[adj(1)]).unwrap();
+    let after = lsp_fragments(&cfg, &[adj(1), adj(2), adj(3)]).unwrap();
+    let last = before.len() - 1;
+    assert_eq!(before[..last], after[..last], "only the tail changes");
+    assert_ne!(before[last..], after[last..]);
+}

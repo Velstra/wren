@@ -19,7 +19,7 @@
 //! fragments of at most [`LSP_MAX_LEN`] bytes. Nothing is ever cut: the codec
 //! below truncates a value over 255 bytes, so every split happens here.
 
-use wren_config::spb::{SpbMode, SpbSettings};
+use wren_config::spb::{SpbAuth, SpbMode, SpbSettings};
 use wren_isis::mt::{MtCap, MtField, MtIsReach};
 use wren_isis::spb::{
     ect_algorithm, encode_is_reach_sub_tlvs, IsReachSubTlv, IsidEntry, MtCapSubTlv, SpbInstance,
@@ -230,6 +230,18 @@ fn reach_tlvs(mt_id: u16, adjs: &[AdjAdvert]) -> Vec<Tlv> {
     out
 }
 
+/// The encoded length of the Authentication TLV every PDU carries under
+/// `cfg.auth` (0 without authentication): type, length, auth type, then the
+/// password, the HMAC-MD5 digest, or the RFC 5310 Key ID and SHA-256 digest.
+pub(crate) fn auth_tlv_len(cfg: &SpbSettings) -> usize {
+    match &cfg.auth {
+        None => 0,
+        Some(SpbAuth::Text(pw)) => 3 + pw.len(),
+        Some(SpbAuth::HmacMd5(_)) => 3 + 16,
+        Some(SpbAuth::HmacSha256 { .. }) => 3 + 2 + 32,
+    }
+}
+
 /// This bridge's LSP fragments: the TLVs of fragment 0, 1, … in order. Fails
 /// only if the content needs more than 256 fragments.
 pub(crate) fn lsp_fragments(
@@ -247,10 +259,13 @@ pub(crate) fn lsp_fragments(
         mt: MtField::new(cfg.mt_id),
         sub_tlvs: vec![MtCapSubTlv::SpbInstance(spb_instance(cfg))],
     }));
-    let mut rest = reach_tlvs(cfg.mt_id, adjs);
-    rest.extend(mtcap_tlvs(cfg.mt_id, service_sub_tlvs(cfg)));
+    // Services before the adjacencies: the services change only with the
+    // configuration, the adjacencies with every link event, and packed in this
+    // order an adjacency change re-originates the last fragment(s) only.
+    let mut rest = mtcap_tlvs(cfg.mt_id, service_sub_tlvs(cfg));
+    rest.extend(reach_tlvs(cfg.mt_id, adjs));
 
-    let room = LSP_MAX_LEN - LSP_HEADER_LEN;
+    let room = LSP_MAX_LEN - LSP_HEADER_LEN - auth_tlv_len(cfg);
     let mut frags: Vec<Vec<Tlv>> = vec![head];
     let mut used: usize = frags[0].iter().map(tlv_len).sum();
     for t in rest {

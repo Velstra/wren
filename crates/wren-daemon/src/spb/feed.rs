@@ -35,9 +35,16 @@
 //! (possible for a moment between an adjacency change and the next
 //! computation) is left out, and a neighbour without a port is dropped from a
 //! replicate-to set; the entry appears once the port is known again.
+//!
+//! The changes of one computation reach a subscriber as one queue item
+//! ([`SpbEvent::Batch`]) and are written as their lines, in order: the stream
+//! is the same as if they had been queued one by one, but a single large
+//! recompute can no longer overflow the backlog of a client that keeps
+//! reading.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use wren_isis::SystemId;
 use wren_spb::diff::{diff_map, Change};
@@ -114,6 +121,10 @@ pub(crate) enum SpbEvent {
     SpbvMcast(Change<SpbvMulticastKey, SpbvMcTree>),
     SpbvUnicast(Change<UnicastKey, Hop>),
     EndOfDump,
+    /// The changes of one computation, delivered to a subscriber as one queue
+    /// item (so a large recompute counts once against its backlog) and written
+    /// as the lines of its events, in order.
+    Batch(Arc<Vec<SpbEvent>>),
     /// No SPB instance is running (the stream ends after it).
     NotRunning,
 }
@@ -386,6 +397,9 @@ fn hop_words(h: &Hop) -> String {
 
 /// One line of the `monitor spb` stream (see the module docs).
 pub(crate) fn format_spb_event(e: &SpbEvent) -> String {
+    if let SpbEvent::Batch(events) = e {
+        return events.iter().map(format_spb_event).collect();
+    }
     if let Some(body) = entry_line(e) {
         return format!("+ spb {body}\n");
     }

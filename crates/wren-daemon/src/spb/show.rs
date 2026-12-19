@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use wren_config::spb::{SpbBvidSettings, SpbMode};
+use wren_config::spb::{SpbAuth, SpbBvidSettings, SpbMode};
 use wren_isis::adjacency::AdjState;
 use wren_isis::SystemId;
 use wren_spb::{EctAlgorithm, Issue, SpbTopology, Spt};
@@ -78,6 +78,8 @@ pub(crate) struct AdjInfo {
     pub port: String,
     pub port_id: u16,
     pub metric: u32,
+    /// Whether the interface could be opened (a missing one is retried).
+    pub open: bool,
     /// The neighbour heard on the port, its SNPA, the adjacency state and the
     /// seconds of holding time left.
     pub neighbor: Option<(SystemId, [u8; 6], AdjState, u64)>,
@@ -95,7 +97,12 @@ pub(crate) struct Summary<'a> {
     pub ports: usize,
     pub adjacencies_up: usize,
     pub lsps: usize,
+    pub max_lsps: u32,
     pub bridges: usize,
+    /// The authentication scheme, `"none"` without.
+    pub auth: &'static str,
+    /// Why the last computation was refused.
+    pub over_limit: Option<&'a str>,
     pub computations: u64,
     pub last_change_secs: Option<u64>,
     pub feed: &'a FeedState,
@@ -143,8 +150,15 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
     }
     let _ = writeln!(
         out,
-        "  services {} spbv-macs {} ports {} adjacencies-up {} lsps {} bridges {}",
-        s.services, s.spbv_macs, s.ports, s.adjacencies_up, s.lsps, s.bridges
+        "  services {} spbv-macs {} ports {} adjacencies-up {} lsps {} (max {} remote) bridges {} auth {}",
+        s.services,
+        s.spbv_macs,
+        s.ports,
+        s.adjacencies_up,
+        s.lsps,
+        s.max_lsps,
+        s.bridges,
+        s.auth
     );
     let _ = writeln!(
         out,
@@ -164,6 +178,9 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
         "  computations {} last-fdb-change {last}",
         s.computations
     );
+    if let Some(why) = s.over_limit {
+        let _ = writeln!(out, "  computation refused, forwarding frozen: {why}");
+    }
     if s.issues.is_empty() {
         out.push_str("  issues none\n");
     } else {
@@ -232,6 +249,9 @@ pub(crate) fn render_adjacencies(adjs: &[AdjInfo]) -> String {
                 );
             }
             None => out.push_str(" neighbor - state Down"),
+        }
+        if !a.open {
+            out.push_str(" not-open (retrying)");
         }
         if let Some(r) = &a.refused {
             let _ = write!(out, " refused \"{r}\"");
@@ -336,6 +356,68 @@ pub(crate) fn render_path(
     out
 }
 
+impl super::Runner {
+    /// Answer a `show spb …` query from the runner's state.
+    pub(super) fn answer(&self, q: SpbQuery) -> String {
+        match q {
+            SpbQuery::Summary => render_summary(&Summary {
+                local: self.local(),
+                bridge_priority: self.cfg.bridge_priority,
+                bvids: &self.cfg.bvids,
+                services: self.cfg.services.len(),
+                spbv_macs: self.cfg.spbv_macs.len(),
+                ports: self.ports.len(),
+                adjacencies_up: self.ports.iter().filter(|p| p.up()).count(),
+                lsps: self.db.len(),
+                max_lsps: self.cfg.max_lsps,
+                bridges: self
+                    .db
+                    .iter()
+                    .filter(|l| l.lsp_id.pseudonode == 0 && l.lsp_id.fragment == 0)
+                    .filter(|l| l.remaining_lifetime > 0)
+                    .count(),
+                auth: match &self.cfg.auth {
+                    None => "none",
+                    Some(SpbAuth::Text(_)) => "text",
+                    Some(SpbAuth::HmacMd5(_)) => "hmac-md5",
+                    Some(SpbAuth::HmacSha256 { .. }) => "hmac-sha256",
+                },
+                over_limit: self.over_limit.as_deref(),
+                computations: self.computations,
+                last_change_secs: self.last_change.map(|t| self.now.saturating_sub(t)),
+                feed: &self.feed,
+                issues: &self.state.issues,
+            }),
+            SpbQuery::Adjacency => render_adjacencies(&self.adj_infos()),
+            SpbQuery::Fdb(table) => render_fdb(&self.local(), &self.feed, table),
+            SpbQuery::Path { to, ect } => render_path(
+                &SpbTopology::from_lsdb(&self.db, self.cfg.mt_id),
+                self.me,
+                to,
+                ect,
+                &self.cfg.bvids,
+            ),
+            SpbQuery::Database => {
+                let infos: Vec<crate::isis::IsisLspInfo> = self
+                    .db
+                    .iter()
+                    .map(|l| crate::isis::IsisLspInfo {
+                        level: 1,
+                        lsp_id: l.lsp_id,
+                        seq: l.sequence_number,
+                        checksum: l.checksum,
+                        lifetime: l.remaining_lifetime,
+                        attached: l.attached,
+                        partition: l.partition,
+                        overload: l.overload,
+                    })
+                    .collect();
+                crate::isis::render_isis_database(&infos)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +490,7 @@ mod tests {
                 port: "ab".into(),
                 port_id: 0x8001,
                 metric: 10,
+                open: true,
                 neighbor: Some((
                     SystemId([2, 0, 0x5e, 0, 0, 2]),
                     [0xaa, 0, 0, 0, 0, 2],
@@ -420,6 +503,7 @@ mod tests {
                 port: "ad".into(),
                 port_id: 0x8002,
                 metric: 20,
+                open: false,
                 neighbor: None,
                 refused: Some("no NLPID 0xC1 (not an SPB bridge)".into()),
             },
@@ -427,7 +511,7 @@ mod tests {
         assert_eq!(
             s,
             "ab port-id 0x8001 metric 10 neighbor 0200.5e00.0002 snpa aa:00:00:00:00:02 state Up hold 3s\n\
-             ad port-id 0x8002 metric 20 neighbor - state Down refused \"no NLPID 0xC1 (not an SPB bridge)\"\n"
+             ad port-id 0x8002 metric 20 neighbor - state Down not-open (retrying) refused \"no NLPID 0xC1 (not an SPB bridge)\"\n"
         );
     }
 }

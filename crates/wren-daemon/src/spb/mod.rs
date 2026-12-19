@@ -6,34 +6,40 @@
 //! bridge's network-to-network (NNI) ports, with the bridge's nodal B-MAC as its
 //! System ID (§9). It shares the IP runner's socket plumbing (one `AF_PACKET`
 //! 802.2 LLC socket per port, [`crate::isis::open_isis_socket`]) and the
-//! `wren-isis` library (codec, database, adjacency machine, CSNP evaluation),
-//! but none of its state: IP IS-IS behaves exactly as before whether `[spb]`
-//! is configured or not, and a port cannot be in both (`wren-config` refuses).
+//! `wren-isis` library (codec, database, adjacency machine, CSNP evaluation,
+//! authentication), but none of its state: IP IS-IS behaves exactly as before
+//! whether `[spb]` is configured or not, and a port cannot be in both.
 //!
+//! * **Ports** ([`port`]): every port that exists is opened at start; a missing
+//!   one is retried with backoff. One neighbour per port.
 //! * **Hellos** ([`hello`]) carry NLPID `0xC1` and an MT-Port-Cap TLV with the
-//!   ECT-VID tuples. An adjacency forms only with a bridge that lists `0xC1`,
-//!   shares the area and advertises the same (ECT-ALGORITHM, Base VID, mode)
-//!   set; MCID and Agreement Digest are placeholders until the agreement
-//!   protocol exists (see [`hello`]).
-//! * **LSPs** ([`originate`]) carry SPB-Inst, SPBM-SI, SPBV-ADDR and one
-//!   SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
-//!   never cut. A fragment is re-originated only when its content changed or
-//!   its lifetime runs low.
+//!   ECT-VID tuples. An adjacency forms only with another bridge that lists
+//!   `0xC1`, shares the area and advertises the same (ECT-ALGORITHM, Base VID,
+//!   mode) set; MCID and Agreement Digest are placeholders until the agreement
+//!   protocol exists.
+//! * **LSPs** ([`originate`], [`lsdb`]) carry SPB-Inst, SPBM-SI, SPBV-ADDR and
+//!   one SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
+//!   never cut. Sequence numbers never wrap (ISO 10589 §7.3.16.1). The database
+//!   holds at most `max-lsps` LSPs of other bridges; ours always fit.
 //! * **Flooding**: a new LSP goes out of every other port with an up
-//!   adjacency; both ends send CSNPs every [`CSNP_SECS`] seconds and as soon as
-//!   an adjacency comes up, and PSNPs request what is missing. LSPs and SNPs
-//!   are accepted only on a port with an up adjacency.
-//! * **Computation**: a change to the database marks it dirty; at most once per
-//!   [`HOUSEKEEPING_SECS`] (the cadence of the IP runner's SPF) the forwarding
-//!   state is recomputed with `wren-spb`, resolved to ports ([`feed`]) and the
-//!   difference to the previous state is streamed to `monitor spb`
-//!   subscribers. Nothing is programmed into the kernel, which has no 802.1ah:
-//!   the data plane is fabric's, fed by that stream.
+//!   adjacency at once; LSPs a CSNP or PSNP asks for are queued per port and
+//!   sent at a bounded rate. CSNPs every [`CSNP_SECS`] seconds and as soon as
+//!   an adjacency comes up.
+//! * **Authentication**: with `auth-type` set, every PDU sent carries the
+//!   Authentication TLV and every PDU received must verify, as for `[isis]`.
+//! * **Computation** ([`compute`]): a change marks the database dirty; at most
+//!   once per [`HOUSEKEEPING_SECS`] a snapshot goes to a worker that computes
+//!   the forwarding state with `wren-spb` off the runner task, within hard
+//!   limits, and returns the difference to the previous state, which is
+//!   streamed to `monitor spb` subscribers as one batch. Nothing is programmed
+//!   into the kernel, which has no 802.1ah: the data plane is fabric's.
 
+mod compute;
 mod feed;
 mod hello;
 mod lsdb;
 mod originate;
+mod port;
 mod show;
 #[cfg(test)]
 mod smoke_tests;
@@ -42,33 +48,31 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info, warn};
+use tracing::info;
 
-use wren_config::spb::SpbSettings;
-use wren_isis::adjacency::{AdjEvent, Adjacency};
+use wren_config::spb::{SpbAuth, SpbSettings};
+use wren_isis::auth::IsisAuth;
 use wren_isis::lsdb::Lsdb;
-use wren_isis::pdu::{Csnp, P2pHello, Pdu, PduBody};
 use wren_isis::spb::BvidTuple;
 use wren_isis::tlv::Tlv;
-use wren_isis::{IsLevel, LspId, SystemId, ALL_L1_ISS};
-use wren_spb::{ForwardingState, SpbTopology};
+use wren_isis::{LspId, SystemId};
+use wren_spb::ForwardingState;
 
-use crate::isis::{
-    csnp_fragments, mac_str, open_isis_socket, spawn_receiver, strip_llc, IsisLspInfo, PacketSock,
-    RxFrame,
-};
-use crate::monitor::{fanout, Feed, Subscriber};
+use crate::isis::RxFrame;
+use crate::monitor::{Feed, Subscriber};
+use compute::{ComputeInput, ComputeOutput};
 use feed::{FeedState, LocalInfo};
 use hello::BvidKey;
-use show::{AdjInfo, Summary};
+use port::Port;
 
 pub(crate) use feed::{format_spb_event, SpbEvent};
 pub(crate) use show::{parse_spb_query, SpbQuery};
 
-/// The lifetime stamped on an originated LSP (seconds).
+/// The lifetime stamped on an originated LSP (seconds); also the MaxAge an LSP
+/// can live for anywhere in the domain.
 const LSP_LIFETIME: u16 = 1200;
 /// Re-originate a fragment once its remaining lifetime drops below this.
 const LSP_REFRESH_BELOW: u16 = 300;
@@ -76,12 +80,15 @@ const LSP_REFRESH_BELOW: u16 = 300;
 const HOUSEKEEPING_SECS: u64 = 1;
 /// How often each port sends a CSNP describing the database.
 const CSNP_SECS: u64 = 10;
+/// How often each port's queue of requested LSPs is served.
+const PACE_MILLIS: u64 = 100;
 /// LSP entries per CSNP (as in the IP runner: ~1 KB of entries).
 const MAX_CSNP_LSP_ENTRIES: usize = 64;
 /// How long a purged (zero-lifetime) LSP is kept before it is dropped (ISO
 /// 10589 ZeroAgeLifetime).
 const ZERO_AGE_LIFETIME: u64 = 60;
-/// How many live events may wait for one `monitor spb` subscriber.
+/// How many live items (one per computation) may wait for one `monitor spb`
+/// subscriber before it is disconnected.
 pub(crate) const SPB_SUBSCRIBER_CAP: usize = 1024;
 
 /// A `show spb …` request.
@@ -129,37 +136,43 @@ pub(crate) fn open_subscribe(
     (rx, crate::reload::publish(route, tx))
 }
 
-/// The neighbour heard on one port.
-struct Nbr {
-    system_id: SystemId,
-    snpa: [u8; 6],
-    adj: Adjacency,
-    last_seen: u64,
-    holding: u16,
-    /// The neighbour's Extended Local Circuit ID, echoed in our three-way TLV.
-    ext_id: Option<u32>,
+/// The `wren-isis` authentication of a configured scheme.
+fn isis_auth(auth: &SpbAuth) -> IsisAuth {
+    match auth {
+        SpbAuth::Text(pw) => IsisAuth::Cleartext(pw.clone()),
+        SpbAuth::HmacMd5(key) => IsisAuth::HmacMd5 { key: key.clone() },
+        SpbAuth::HmacSha256 { key, key_id } => IsisAuth::HmacSha256 {
+            key: key.clone(),
+            key_id: *key_id,
+        },
+    }
 }
 
-/// One NNI port.
-struct Port {
-    name: String,
-    ifindex: u32,
-    snpa: [u8; 6],
-    sock: Arc<PacketSock>,
-    metric: u32,
-    port_id: u16,
-    /// The port's local circuit ID (and Extended Local Circuit ID).
-    circuit_id: u8,
-    nbr: Option<Nbr>,
-    /// Why the last Hello on the port was refused.
-    refused: Option<String>,
-    /// The last send failed (logged once, not per Hello).
-    send_failing: bool,
+/// A log line allowed at most once per interval, counting the ones left out.
+#[derive(Default)]
+struct LogLimit {
+    last: Option<u64>,
+    suppressed: u64,
 }
 
-impl Port {
-    fn up(&self) -> bool {
-        self.nbr.as_ref().is_some_and(|n| n.adj.is_up())
+impl LogLimit {
+    /// Whether to log now, at most once per `every` seconds; counts the rest.
+    fn allow(&mut self, now: u64, every: u64) -> bool {
+        match self.last {
+            Some(t) if now.saturating_sub(t) < every => {
+                self.suppressed += 1;
+                false
+            }
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+
+    /// The count left out since the last allowed line, reset.
+    fn take_suppressed(&mut self) -> u64 {
+        std::mem::take(&mut self.suppressed)
     }
 }
 
@@ -168,28 +181,134 @@ struct Runner {
     cfg: SpbSettings,
     me: SystemId,
     keys: BTreeSet<BvidKey>,
+    auth: Option<IsisAuth>,
     /// Every Hello TLV but the per-port three-way TLV.
     hello_base: Vec<Tlv>,
     holding: u16,
     ports: Vec<Port>,
+    /// Where receivers of ports opened later deliver their frames.
+    frames: mpsc::Sender<RxFrame>,
     db: Lsdb,
     /// The content of each fragment we originate now.
     own: BTreeMap<u8, Vec<Tlv>>,
     /// The last sequence number used per fragment, purged ones included.
     seqs: BTreeMap<u8, u32>,
+    /// Fragments whose sequence number ran out, and when they may restart at 1.
+    seq_hold: BTreeMap<u8, u64>,
     /// When each zero-lifetime LSP was first seen at zero.
     zero_since: HashMap<LspId, u64>,
-    /// The database or the adjacencies changed since the last computation.
+    /// The database or the adjacencies changed since the last snapshot went to
+    /// the computation.
     dirty: bool,
+    compute: watch::Sender<Option<Arc<ComputeInput>>>,
     state: ForwardingState,
     feed: FeedState,
+    /// Why the last computation was refused, if it was.
+    over_limit: Option<String>,
     computations: u64,
     last_change: Option<u64>,
     subscribers: Vec<Subscriber<SpbEvent>>,
+    issue_log: LogLimit,
+    full_log: LogLimit,
     now: u64,
 }
 
-/// Run the SPB instance until `shutdown` fires or a port cannot be opened.
+impl Runner {
+    /// A runner with no port open yet. `frames` is where receivers deliver;
+    /// `compute` where snapshots for the computation go.
+    fn new(
+        cfg: SpbSettings,
+        frames: mpsc::Sender<RxFrame>,
+        compute: watch::Sender<Option<Arc<ComputeInput>>>,
+    ) -> Self {
+        let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg);
+        Runner {
+            me: SystemId(cfg.system_id),
+            keys: hello::bvid_keys(&tuples),
+            auth: cfg.auth.as_ref().map(isis_auth),
+            hello_base: hello::hello_tlvs(&cfg, &tuples),
+            holding: cfg.hello_interval.saturating_mul(cfg.hello_multiplier),
+            ports: cfg
+                .interfaces
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Port::new(p, i as u8 + 1))
+                .collect(),
+            cfg,
+            frames,
+            db: Lsdb::new(),
+            own: BTreeMap::new(),
+            seqs: BTreeMap::new(),
+            seq_hold: BTreeMap::new(),
+            zero_since: HashMap::new(),
+            dirty: true,
+            compute,
+            state: ForwardingState::default(),
+            feed: FeedState::default(),
+            over_limit: None,
+            computations: 0,
+            last_change: None,
+            subscribers: Vec::new(),
+            issue_log: LogLimit::default(),
+            full_log: LogLimit::default(),
+            now: 0,
+        }
+    }
+
+    fn local(&self) -> LocalInfo {
+        LocalInfo {
+            system_id: self.me,
+            sp_source_id: self.cfg.sp_source_id,
+            mt_id: self.cfg.mt_id,
+        }
+    }
+
+    fn own_id(&self, fragment: u8) -> LspId {
+        LspId::new(self.me, 0, fragment)
+    }
+
+    /// Hand a snapshot to the computation if anything changed since the last.
+    /// A snapshot the worker has not picked up yet is replaced, so a burst of
+    /// changes costs one computation.
+    fn request_compute(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let input = ComputeInput {
+            db: self.db.clone(),
+            ports: self.up_ports(),
+            mt_id: self.cfg.mt_id,
+            me: self.me,
+        };
+        self.compute.send_replace(Some(Arc::new(input)));
+    }
+
+    /// Take in a finished computation: keep it, and stream its changes.
+    fn computed(&mut self, out: ComputeOutput) {
+        self.computations += 1;
+        self.log_compute(&out);
+        self.over_limit = out.over_limit;
+        let Some(done) = out.result else {
+            return; // refused: the previous forwarding state stands
+        };
+        if !done.events.is_empty() {
+            self.last_change = Some(self.now);
+            info!(
+                changes = done.events.len(),
+                unicast = done.feed.spbm_unicast.len(),
+                multicast = done.feed.spbm_multicast.len(),
+                spvid = done.feed.spbv_spvid.len(),
+                "SPB forwarding changed"
+            );
+            compute::publish(&mut self.subscribers, done.events);
+        }
+        self.state = done.state;
+        self.feed = done.feed;
+    }
+}
+
+/// Run the SPB instance until `shutdown` fires.
 pub(crate) async fn run(
     cfg: SpbSettings,
     mut queries: mpsc::Receiver<SpbQueryRequest>,
@@ -199,81 +318,48 @@ pub(crate) async fn run(
     // Refuse a configuration whose LSPs cannot be built at all, before touching
     // a socket (more than 256 fragments of services).
     originate::lsp_fragments(&cfg, &[]).map_err(anyhow::Error::msg)?;
-    let mut ports = Vec::with_capacity(cfg.interfaces.len());
-    for (i, p) in cfg.interfaces.iter().enumerate() {
-        let (ifindex, snpa, sock) = open_isis_socket(&p.name)
-            .with_context(|| format!("opening SPB IS-IS socket on {:?}", p.name))?;
-        info!(interface = %p.name, ifindex, snpa = %mac_str(&snpa), "SPB listening (802.2 LLC)");
-        ports.push(Port {
-            name: p.name.clone(),
-            ifindex,
-            snpa,
-            sock: Arc::new(sock),
-            metric: p.metric,
-            port_id: p.port_id,
-            circuit_id: i as u8 + 1,
-            nbr: None,
-            refused: None,
-            send_failing: false,
-        });
-    }
-    let (tx, mut rx) = mpsc::channel::<RxFrame>(256);
-    for (idx, port) in ports.iter().enumerate() {
-        spawn_receiver(idx, port.sock.clone(), tx.clone());
-    }
-    drop(tx);
-
-    let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg);
-    let mut r = Runner {
-        me: SystemId(cfg.system_id),
-        keys: hello::bvid_keys(&tuples),
-        hello_base: hello::hello_tlvs(&cfg, &tuples),
-        holding: cfg.hello_interval.saturating_mul(cfg.hello_multiplier),
-        cfg,
-        ports,
-        db: Lsdb::new(),
-        own: BTreeMap::new(),
-        seqs: BTreeMap::new(),
-        zero_since: HashMap::new(),
-        dirty: true,
-        state: ForwardingState::default(),
-        feed: FeedState::default(),
-        computations: 0,
-        last_change: None,
-        subscribers: Vec::new(),
-        now: 0,
-    };
+    let (frames, mut rx) = mpsc::channel::<RxFrame>(256);
+    let (compute_tx, compute_rx) = watch::channel(None);
+    let (results_tx, mut results) = mpsc::channel::<ComputeOutput>(4);
+    compute::spawn_worker(compute_rx, results_tx, compute::Limits::default());
+    let mut r = Runner::new(cfg, frames, compute_tx);
     info!(system_id = %r.me, mt = r.cfg.mt_id, "SPB instance starting");
+    r.open_ports();
     r.reoriginate().await;
     r.send_hellos().await;
-    r.recompute();
+    r.request_compute();
 
     let start = Instant::now();
-    let tick = |secs: u64| {
-        let mut t = tokio::time::interval(Duration::from_secs(secs));
+    let tick = |every: Duration| {
+        let mut t = tokio::time::interval(every);
         t.set_missed_tick_behavior(MissedTickBehavior::Delay);
         t
     };
-    let mut hello = tick(u64::from(r.cfg.hello_interval));
-    let mut csnp = tick(CSNP_SECS);
-    let mut house = tick(HOUSEKEEPING_SECS);
+    let mut hello = tick(Duration::from_secs(u64::from(r.cfg.hello_interval)));
+    let mut csnp = tick(Duration::from_secs(CSNP_SECS));
+    let mut house = tick(Duration::from_secs(HOUSEKEEPING_SECS));
+    let mut pace = tick(Duration::from_millis(PACE_MILLIS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 info!("SPB shutting down");
                 return Ok(());
             }
-            frame = rx.recv() => {
-                let Some(frame) = frame else { return Ok(()) };
+            Some(frame) = rx.recv() => {
                 r.now = start.elapsed().as_secs();
                 r.handle_frame(frame).await;
             }
             _ = hello.tick() => r.send_hellos().await,
             _ = csnp.tick() => r.send_csnps(None).await,
+            _ = pace.tick() => r.serve_requests().await,
             _ = house.tick() => {
                 r.now = start.elapsed().as_secs();
                 r.housekeeping().await;
-                r.recompute();
+                r.request_compute();
+            }
+            Some(out) = results.recv() => {
+                r.now = start.elapsed().as_secs();
+                r.computed(out);
             }
             Some(req) = queries.recv() => {
                 r.now = start.elapsed().as_secs();
@@ -287,403 +373,6 @@ pub(crate) async fn run(
     }
 }
 
-/// The three-way TLV of a Hello: the sender's Extended Local Circuit ID and the
-/// neighbour it reports (System ID, Extended Local Circuit ID).
-type ThreeWay = (u32, Option<([u8; 6], u32)>);
-
-fn three_way(tlvs: &[Tlv]) -> Option<ThreeWay> {
-    tlvs.iter().find_map(|t| match t {
-        Tlv::P2pThreeWay {
-            ext_local_circuit_id,
-            neighbor,
-            ..
-        } => Some((*ext_local_circuit_id, *neighbor)),
-        _ => None,
-    })
-}
-
-impl Runner {
-    fn local(&self) -> LocalInfo {
-        LocalInfo {
-            system_id: self.me,
-            sp_source_id: self.cfg.sp_source_id,
-            mt_id: self.cfg.mt_id,
-        }
-    }
-
-    fn own_id(&self, fragment: u8) -> LspId {
-        LspId::new(self.me, 0, fragment)
-    }
-
-    // --- receive -----------------------------------------------------------
-
-    async fn handle_frame(&mut self, frame: RxFrame) {
-        if frame.src == self.ports[frame.idx].snpa {
-            return; // our own transmission, looped back by AF_PACKET
-        }
-        let Some(bytes) = strip_llc(&frame.data) else {
-            return;
-        };
-        let pdu = match Pdu::decode(bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                debug!(error = %e, port = %self.ports[frame.idx].name, "dropping malformed SPB IS-IS PDU");
-                return;
-            }
-        };
-        let idx = frame.idx;
-        match pdu.body {
-            PduBody::P2pHello(h) => self.process_hello(idx, h, frame.src).await,
-            PduBody::LanHello(_) => {
-                self.refuse(idx, "LAN Hello: SPB runs point-to-point only (RFC 6329 §7)")
-                    .await
-            }
-            PduBody::Lsp(lsp) => self.process_lsp(idx, lsp, bytes).await,
-            PduBody::Csnp(c) => self.process_csnp(idx, c).await,
-            PduBody::Psnp(p) => self.process_psnp(idx, p).await,
-        }
-    }
-
-    /// Refuse the neighbour on port `idx` for `reason`, tearing an adjacency
-    /// down if one was up.
-    async fn refuse(&mut self, idx: usize, reason: &str) {
-        let port = &mut self.ports[idx];
-        if port.refused.as_deref() != Some(reason) {
-            info!(port = %port.name, reason, "SPB Hello refused");
-            port.refused = Some(reason.to_string());
-        }
-        if let Some(nbr) = port.nbr.take() {
-            if nbr.adj.is_up() {
-                self.adjacency_changed(idx, nbr.system_id, false).await;
-            }
-        }
-    }
-
-    async fn process_hello(&mut self, idx: usize, h: P2pHello, src: [u8; 6]) {
-        if !h.circuit_type.has_l1() {
-            return self.refuse(idx, "circuit type without level 1").await;
-        }
-        if let Err(reason) = hello::check_hello(&self.cfg, &self.keys, &h.tlvs) {
-            return self.refuse(idx, &reason).await;
-        }
-        let Some((their_ext, echoed)) = three_way(&h.tlvs) else {
-            return self
-                .refuse(idx, "no three-way TLV (RFC 6329 §7 requires RFC 5303)")
-                .await;
-        };
-        let me = self.me;
-        let now = self.now;
-        let port = &mut self.ports[idx];
-        if port.refused.take().is_some() {
-            info!(port = %port.name, neighbor = %h.source_id, "SPB Hello accepted again");
-        }
-        if let Some(old) = &port.nbr {
-            if old.system_id != h.source_id {
-                if old.adj.is_up() {
-                    debug!(port = %port.name, heard = %h.source_id, have = %old.system_id,
-                        "second bridge on a point-to-point SPB port ignored");
-                    return;
-                }
-                port.nbr = None;
-            }
-        }
-        let our_ext = u32::from(port.circuit_id);
-        let event = match echoed {
-            Some((sys, ext)) if sys == me.0 && ext == our_ext => AdjEvent::HelloTwoWay,
-            _ => AdjEvent::HelloOneWay,
-        };
-        let nbr = port.nbr.get_or_insert_with(|| Nbr {
-            system_id: h.source_id,
-            snpa: src,
-            adj: Adjacency::new(h.source_id, IsLevel::L1),
-            last_seen: now,
-            holding: h.holding_time,
-            ext_id: None,
-        });
-        nbr.snpa = src;
-        nbr.last_seen = now;
-        nbr.holding = h.holding_time;
-        nbr.ext_id = Some(their_ext);
-        let was_up = nbr.adj.is_up();
-        nbr.adj.handle(event);
-        let up_now = nbr.adj.is_up();
-        let sys = nbr.system_id;
-        if was_up != up_now {
-            self.adjacency_changed(idx, sys, up_now).await;
-        }
-    }
-
-    /// An adjacency came up or went down: re-originate (the SPB-Metric set
-    /// changed), recompute, and on the way up describe the database to the new
-    /// neighbour at once rather than at the next CSNP tick.
-    async fn adjacency_changed(&mut self, idx: usize, nbr: SystemId, up: bool) {
-        info!(port = %self.ports[idx].name, neighbor = %nbr,
-            state = if up { "Up" } else { "Down" }, "SPB adjacency changed");
-        self.dirty = true;
-        self.reoriginate().await;
-        if up {
-            self.send_csnps(Some(idx)).await;
-        }
-    }
-
-    // --- transmit ------------------------------------------------------------
-
-    async fn send_on(&mut self, idx: usize, bytes: &[u8]) {
-        let port = &self.ports[idx];
-        let (sock, ifindex) = (port.sock.clone(), port.ifindex);
-        let result = sock.send(bytes, ALL_L1_ISS, ifindex).await;
-        let port = &mut self.ports[idx];
-        match result {
-            Ok(()) => port.send_failing = false,
-            Err(e) if !port.send_failing => {
-                warn!(port = %port.name, error = %e, "SPB send failed");
-                port.send_failing = true;
-            }
-            Err(_) => {}
-        }
-    }
-
-    /// Send our copy of `id`, if we hold one, out of port `idx`.
-    async fn send_lsp(&mut self, idx: usize, id: &LspId) {
-        let Some(lsp) = self.db.get(id) else { return };
-        let bytes = Pdu {
-            max_area_addresses: 0,
-            body: PduBody::Lsp(lsp.clone()),
-        }
-        .encode();
-        self.send_on(idx, &bytes).await;
-    }
-
-    /// Send an encoded LSP out of every port with an up adjacency but `except`.
-    async fn flood(&mut self, bytes: &[u8], except: Option<usize>) {
-        for idx in 0..self.ports.len() {
-            if Some(idx) != except && self.ports[idx].up() {
-                self.send_on(idx, bytes).await;
-            }
-        }
-    }
-
-    async fn send_hellos(&mut self) {
-        for idx in 0..self.ports.len() {
-            let port = &self.ports[idx];
-            let adj_state = match &port.nbr {
-                Some(n) if n.adj.is_up() => 0,
-                Some(_) => 1,
-                None => 2,
-            };
-            let mut tlvs = self.hello_base.clone();
-            tlvs.push(Tlv::P2pThreeWay {
-                adj_state,
-                ext_local_circuit_id: u32::from(port.circuit_id),
-                neighbor: port
-                    .nbr
-                    .as_ref()
-                    .and_then(|n| n.ext_id.map(|e| (n.system_id.0, e))),
-            });
-            let bytes = Pdu {
-                max_area_addresses: 0,
-                body: PduBody::P2pHello(P2pHello {
-                    circuit_type: IsLevel::L1,
-                    source_id: self.me,
-                    holding_time: self.holding,
-                    local_circuit_id: port.circuit_id,
-                    tlvs,
-                }),
-            }
-            .encode();
-            self.send_on(idx, &bytes).await;
-        }
-    }
-
-    /// Describe the database in CSNPs on `only`, or on every port with an up
-    /// adjacency.
-    async fn send_csnps(&mut self, only: Option<usize>) {
-        let frags = csnp_fragments(self.db.summary(), MAX_CSNP_LSP_ENTRIES);
-        for idx in 0..self.ports.len() {
-            if only.is_some_and(|o| o != idx) || !self.ports[idx].up() {
-                continue;
-            }
-            for (start, end, chunk) in &frags {
-                let bytes = Pdu {
-                    max_area_addresses: 0,
-                    body: PduBody::Csnp(Csnp {
-                        level: IsLevel::L1,
-                        source_id: (self.me, 0),
-                        start_lsp_id: *start,
-                        end_lsp_id: *end,
-                        tlvs: vec![Tlv::LspEntries(chunk.clone())],
-                    }),
-                }
-                .encode();
-                self.send_on(idx, &bytes).await;
-            }
-        }
-    }
-
-    // --- timers ----------------------------------------------------------------
-
-    async fn housekeeping(&mut self) {
-        let now = self.now;
-        for idx in 0..self.ports.len() {
-            let expired = self.ports[idx]
-                .nbr
-                .as_ref()
-                .is_some_and(|n| now.saturating_sub(n.last_seen) >= u64::from(n.holding));
-            if !expired {
-                continue;
-            }
-            let nbr = self.ports[idx].nbr.take().expect("checked above");
-            info!(port = %self.ports[idx].name, neighbor = %nbr.system_id,
-                "SPB neighbor lost (holding time expired)");
-            if nbr.adj.is_up() {
-                self.adjacency_changed(idx, nbr.system_id, false).await;
-            }
-        }
-
-        if !self.db.age(HOUSEKEEPING_SECS as u16).is_empty() {
-            self.dirty = true;
-        }
-        let zero: Vec<LspId> = self
-            .db
-            .iter()
-            .filter(|l| l.remaining_lifetime == 0)
-            .map(|l| l.lsp_id)
-            .collect();
-        self.zero_since.retain(|id, _| zero.contains(id));
-        for id in zero {
-            let since = *self.zero_since.entry(id).or_insert(now);
-            if now.saturating_sub(since) >= ZERO_AGE_LIFETIME {
-                self.db.remove(&id);
-                self.zero_since.remove(&id);
-            }
-        }
-
-        let low: Vec<u8> = self
-            .own
-            .keys()
-            .copied()
-            .filter(|&f| {
-                self.db
-                    .get(&self.own_id(f))
-                    .is_none_or(|l| l.remaining_lifetime < LSP_REFRESH_BELOW)
-            })
-            .collect();
-        for f in low {
-            let tlvs = self.own[&f].clone();
-            self.originate_fragment(f, tlvs).await;
-        }
-    }
-
-    // --- computation -----------------------------------------------------------
-
-    /// The port → neighbour map of the up adjacencies.
-    fn up_ports(&self) -> BTreeMap<String, SystemId> {
-        self.ports
-            .iter()
-            .filter_map(|p| {
-                let n = p.nbr.as_ref().filter(|n| n.adj.is_up())?;
-                Some((p.name.clone(), n.system_id))
-            })
-            .collect()
-    }
-
-    /// Recompute the forwarding state if anything changed, and stream the
-    /// difference to the subscribers.
-    fn recompute(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        self.dirty = false;
-        self.computations += 1;
-        let state = wren_spb::compute_from_lsdb(&self.db, self.cfg.mt_id, self.me);
-        for issue in state
-            .issues
-            .iter()
-            .filter(|i| !self.state.issues.contains(i))
-        {
-            warn!(?issue, "SPB computation issue");
-        }
-        let feed = feed::resolve(&state, &self.up_ports());
-        let events = feed::events_between(&self.feed, &feed);
-        if !events.is_empty() {
-            self.last_change = Some(self.now);
-            info!(
-                changes = events.len(),
-                unicast = feed.spbm_unicast.len(),
-                multicast = feed.spbm_multicast.len(),
-                spvid = feed.spbv_spvid.len(),
-                "SPB forwarding changed"
-            );
-            for e in events {
-                fanout(&mut self.subscribers, e);
-            }
-        }
-        self.state = state;
-        self.feed = feed;
-    }
-
-    // --- show ----------------------------------------------------------------------
-
-    fn answer(&self, q: SpbQuery) -> String {
-        match q {
-            SpbQuery::Summary => show::render_summary(&Summary {
-                local: self.local(),
-                bridge_priority: self.cfg.bridge_priority,
-                bvids: &self.cfg.bvids,
-                services: self.cfg.services.len(),
-                spbv_macs: self.cfg.spbv_macs.len(),
-                ports: self.ports.len(),
-                adjacencies_up: self.ports.iter().filter(|p| p.up()).count(),
-                lsps: self.db.len(),
-                bridges: SpbTopology::from_lsdb(&self.db, self.cfg.mt_id).len(),
-                computations: self.computations,
-                last_change_secs: self.last_change.map(|t| self.now.saturating_sub(t)),
-                feed: &self.feed,
-                issues: &self.state.issues,
-            }),
-            SpbQuery::Adjacency => show::render_adjacencies(&self.adj_infos()),
-            SpbQuery::Fdb(table) => show::render_fdb(&self.local(), &self.feed, table),
-            SpbQuery::Path { to, ect } => show::render_path(
-                &SpbTopology::from_lsdb(&self.db, self.cfg.mt_id),
-                self.me,
-                to,
-                ect,
-                &self.cfg.bvids,
-            ),
-            SpbQuery::Database => {
-                let infos: Vec<IsisLspInfo> = self
-                    .db
-                    .iter()
-                    .map(|l| IsisLspInfo {
-                        level: 1,
-                        lsp_id: l.lsp_id,
-                        seq: l.sequence_number,
-                        checksum: l.checksum,
-                        lifetime: l.remaining_lifetime,
-                        attached: l.attached,
-                        partition: l.partition,
-                        overload: l.overload,
-                    })
-                    .collect();
-                crate::isis::render_isis_database(&infos)
-            }
-        }
-    }
-
-    fn adj_infos(&self) -> Vec<AdjInfo> {
-        self.ports
-            .iter()
-            .map(|p| AdjInfo {
-                port: p.name.clone(),
-                port_id: p.port_id,
-                metric: p.metric,
-                neighbor: p.nbr.as_ref().map(|n| {
-                    let left =
-                        u64::from(n.holding).saturating_sub(self.now.saturating_sub(n.last_seen));
-                    (n.system_id, n.snpa, n.adj.state, left)
-                }),
-                refused: p.refused.clone(),
-            })
-            .collect()
-    }
-}
+#[cfg(test)]
+#[path = "runner_tests.rs"]
+mod runner_tests;
