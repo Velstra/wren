@@ -177,6 +177,12 @@ impl Runner {
                 continue;
             };
             info!(interface = %port.name, reason = why, "SPB port closed; reopening it");
+            // What was heard there was heard on the old socket: start afresh.
+            // A neighbour that was up is dropped by the next housekeeping.
+            if let Some(n) = &mut port.nbr {
+                n.holding = 0;
+            }
+            port.refused = None;
             port.link = None;
             port.next_open = now;
             port.open_backoff = 0;
