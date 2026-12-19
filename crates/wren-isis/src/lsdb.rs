@@ -193,8 +193,19 @@ impl Lsdb {
     /// decide what to do about it (ISO 10589 §7.3.15.2).
     pub fn evaluate_entry(&self, entry: &LspEntry) -> SyncAction {
         match self.entries.get(&entry.lsp_id) {
-            // We hold nothing: the neighbour knows an LSP we do not — request it.
-            None => SyncAction::Request,
+            // We hold nothing: the neighbour knows an LSP we do not — request
+            // it, unless the entry describes a purge or carries no real
+            // instance. §7.3.15.2 b) 5) creates (and requests) an entry only
+            // when Remaining Lifetime, Checksum and Sequence Number are all
+            // non-zero: requesting a purged LSP we never held would pull the
+            // purge in and keep it circulating as a zombie.
+            None if entry.remaining_lifetime != 0
+                && entry.checksum != 0
+                && entry.sequence_number != 0 =>
+            {
+                SyncAction::Request
+            }
+            None => SyncAction::InSync,
             Some(ours) => match entry_recency(entry, ours) {
                 // Their advertised copy is newer than ours — request it.
                 Ordering::Greater => SyncAction::Request,
@@ -446,6 +457,26 @@ mod tests {
             db.evaluate_entry(&entry(1, 5, 1000, 0xaa)),
             SyncAction::InSync
         );
+    }
+
+    #[test]
+    fn an_unknown_purge_or_empty_entry_is_not_requested() {
+        let db = Lsdb::new();
+        // A live LSP we lack is requested ...
+        assert_eq!(
+            db.evaluate_entry(&entry(9, 1, 1000, 1)),
+            SyncAction::Request
+        );
+        // ... a purge of one we never held is not (ISO 10589 §7.3.15.2 b 5),
+        assert_eq!(
+            db.evaluate_entry(&entry(9, 7, 0, 0x1234)),
+            SyncAction::InSync
+        );
+        // nor an entry without a sequence number or checksum.
+        assert_eq!(db.evaluate_entry(&entry(9, 0, 1000, 1)), SyncAction::InSync);
+        assert_eq!(db.evaluate_entry(&entry(9, 1, 1000, 0)), SyncAction::InSync);
+        let sync = db.evaluate_csnp(&[entry(9, 7, 0, 0x1234)], id(0), id(0xff));
+        assert!(sync.request.is_empty() && sync.send.is_empty());
     }
 
     #[test]
