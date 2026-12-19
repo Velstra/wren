@@ -1,0 +1,18 @@
+[package]
+name = "wren-spb"
+description = "IEEE 802.1aq Shortest Path Bridging (SPBM and SPBV): symmetric shortest-path trees with ECT tie-breaking and the forwarding state computed from an IS-IS (RFC 6329) database."
+keywords = ["routing", "spb", "802-1aq", "is-is", "networking"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# Pure computation, like `wren-isis` itself: it reads a level-1 IS-IS database
+# (decoded by `wren-isis`) and returns plain forwarding state. No sockets, no
+# clock and no third-party dependency; the runner that floods the SPB IS-IS
+# instance and feeds the data plane lives in `wren-daemon`.
+[dependencies]
+wren-isis.workspace = true

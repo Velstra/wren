@@ -24,6 +24,22 @@ follows [Semantic Versioning](https://semver.org/).
   (`isis_spb`) asserts the byte-exact re-encode, and
   `scripts/isis-spb-wireshark-check.sh` has Wireshark dissect an SPB IIH and
   LSP written by wren and checks 48 decoded fields.
+- **Shortest Path Bridging computation (IEEE 802.1aq, SPBM and SPBV).** A new
+  crate, `wren-spb`, reads one SPB instance (an MT ID) out of a level-1 IS-IS
+  database and computes the forwarding state of a bridge: SPBM unicast
+  (B-VID, B-MAC) next hops, SPBM source-specific multicast trees per
+  (B-VID, I-SID, transmitter) with their group B-DA, SPBV per-SPVID trees, and
+  SPBV group and unicast MACs. Trees are computed with the sixteen standard
+  ECT-ALGORITHMs (`00-80-C2-01` to `00-80-C2-10`): lowest cost, then fewest
+  hops, then the lowest PATH ID after XOR-ing every Bridge ID byte with the
+  algorithm's mask. Links count only when both ends advertise an SPB-Metric,
+  at the larger of the two metrics; pseudonodes and overloaded bridges are not
+  transited. A diff turns two states into ordered add / replace / remove
+  updates. The tests reproduce the FDB tables of RFC 6329 §5 and §6, compare
+  every tree against a brute-force enumeration of all paths, and forward
+  frames hop by hop through every bridge's own state to check symmetry, the
+  ingress check and one copy per multicast receiver. Computation only: no
+  runner, configuration or data plane uses it yet.
 
 ## [0.6.0] — 2026-12-17
 

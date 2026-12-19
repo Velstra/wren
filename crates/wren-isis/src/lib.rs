@@ -36,7 +36,8 @@
 //! The codec also reads and writes the multi-topology TLVs ([`mt`]: RFC 5120's
 //! 222 and 229, RFC 6165's MT-Port-Cap 143, RFC 6329's MT-Capability 144) and
 //! the IEEE 802.1aq Shortest Path Bridging sub-TLVs they carry ([`spb`], RFC
-//! 6329, SPBM and SPBV). Nothing computes SPB paths from them yet.
+//! 6329, SPBM and SPBV). The `wren-spb` crate computes the SPB trees and
+//! forwarding state from them.
 
 #![forbid(unsafe_code)]
 
