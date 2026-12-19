@@ -15,11 +15,17 @@
 # Topology: A (0000.0000.0001) <--IS-IS point-to-point, L1L2--> B (0000.0000.0002)
 # over a veth.
 #
+# Once the adjacency is Up, A's end of the veth is flapped a few times and the
+# adjacency must still be Up a full holding time later on both sides. A link
+# going down makes the kernel report ENETDOWN once on the AF_PACKET socket; a
+# receiver that ended on it left A deaf, so B's Hellos stopped reaching A and
+# A's adjacency timed out for good.
+#
 # Usage:  bash scripts/isis-threeway-smoke.sh
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-WREN="$REPO/target/debug/wren"
+WREN="${WREN:-$REPO/target/debug/wren}"
 
 if [[ ! -x "$WREN" ]]; then
   echo "building wren (debug) ..."
@@ -80,6 +86,23 @@ unshare -Urn bash -c '
     || { echo "FAIL: A does not see B Up (three-way did not converge on A)"; ok=0; }
   grep -Eq "0000.0000.0001 via .* dev veth1 level 1 state Up" "$WORK/nbr_b.out" \
     || { echo "FAIL: B does not see A Up (three-way did not converge on B)"; ok=0; }
+
+  if [[ $ok -eq 1 ]]; then
+    # Flap the veth on A; each down is one ENETDOWN on its AF_PACKET socket.
+    for _ in 1 2 3 4 5; do
+      ip link set veth0 down; sleep 0.5; ip link set veth0 up; sleep 1.5
+    done
+    # Longer than the 9 s holding time: a deaf A has dropped B by now.
+    sleep 14
+    echo "=== wren show isis neighbors after link flaps (on A) ==="
+    "$WREN" --socket "$WORK/a.sock" show isis neighbors 2>&1 | tee "$WORK/flap_a.out" || true
+    echo "=== wren show isis neighbors after link flaps (on B) ==="
+    nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show isis neighbors 2>&1 | tee "$WORK/flap_b.out" || true
+    grep -Eq "0000.0000.0002 via .* dev veth0 level 1 state Up" "$WORK/flap_a.out" \
+      || { echo "FAIL: A lost B after its link flapped (receiver went deaf?)"; ok=0; }
+    grep -Eq "0000.0000.0001 via .* dev veth1 level 1 state Up" "$WORK/flap_b.out" \
+      || { echo "FAIL: B lost A after the link flapped"; ok=0; }
+  fi
 
   if [[ $ok -ne 1 ]]; then echo "--- A log ---"; cat "$WORK/a.log"; echo "--- B log ---"; cat "$WORK/b.log"; fi
   pkill -f "$WORK/a.sock" 2>/dev/null || true

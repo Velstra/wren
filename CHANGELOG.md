@@ -23,6 +23,20 @@ follows [Semantic Versioning](https://semver.org/).
   The standby's takeover is unchanged: it still waits its peer timeout, at
   least four leases, from the owner's last active heartbeat, so the kept lease
   always ends before the standby may take over.
+- **IS-IS keeps receiving after a link goes down.** When an interface goes
+  down, the kernel reports `ENETDOWN` once on the `AF_PACKET` socket bound to
+  it. If the receive side saw it first, the receiver task ended and the
+  interface stayed deaf after the link came back, so its adjacency never
+  returned. The receiver now keeps listening, however often the link flaps.
+- **An IS-IS receiver no longer spins or outlives its instance.** It gives up
+  on an interface after 100 consecutive receive errors instead of retrying
+  without end (a link going down never counts towards those), and it ends with
+  its IS-IS instance on disable or reload instead of keeping a quiet
+  interface's socket open.
+- **IS-IS no longer requests purged LSPs it does not hold.** A CSNP entry for
+  an unknown LSP with zero lifetime, checksum or sequence number was answered
+  with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
+  purge back into the database and kept it circulating between neighbours.
 
 ## [0.5.0] — 2026-11-24
 
