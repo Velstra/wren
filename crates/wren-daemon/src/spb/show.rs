@@ -103,6 +103,14 @@ pub(crate) struct Summary<'a> {
     pub auth: &'static str,
     /// Why the last computation was refused.
     pub over_limit: Option<&'a str>,
+    /// Failed computations, the last reason, and computation worker restarts.
+    pub compute_failures: u64,
+    pub last_compute_failure: Option<&'a str>,
+    pub worker_restarts: u32,
+    /// Sequence-number holds so far, in a row, and fragments withdrawn now.
+    pub seq_holds: u64,
+    pub consecutive_holds: u32,
+    pub held_fragments: usize,
     pub computations: u64,
     pub last_change_secs: Option<u64>,
     pub feed: &'a FeedState,
@@ -179,7 +187,26 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
         s.computations
     );
     if let Some(why) = s.over_limit {
-        let _ = writeln!(out, "  computation refused, forwarding frozen: {why}");
+        let _ = writeln!(
+            out,
+            "  computation refused, last state kept (through ports still up): {why}"
+        );
+    }
+    if s.compute_failures > 0 || s.worker_restarts > 0 {
+        let _ = writeln!(
+            out,
+            "  computation failures {} worker-restarts {} last-failure \"{}\"",
+            s.compute_failures,
+            s.worker_restarts,
+            s.last_compute_failure.unwrap_or("-")
+        );
+    }
+    if s.seq_holds > 0 {
+        let _ = writeln!(
+            out,
+            "  sequence-number holds {} consecutive {} fragments-withdrawn {}",
+            s.seq_holds, s.consecutive_holds, s.held_fragments
+        );
     }
     if s.issues.is_empty() {
         out.push_str("  issues none\n");
@@ -383,6 +410,12 @@ impl super::Runner {
                     Some(SpbAuth::HmacSha256 { .. }) => "hmac-sha256",
                 },
                 over_limit: self.over_limit.as_deref(),
+                compute_failures: self.compute_failures,
+                last_compute_failure: self.last_compute_failure.as_deref(),
+                worker_restarts: self.worker_restarts,
+                seq_holds: self.holds,
+                consecutive_holds: self.consecutive_holds,
+                held_fragments: self.seq_hold.len(),
                 computations: self.computations,
                 last_change_secs: self.last_change.map(|t| self.now.saturating_sub(t)),
                 feed: &self.feed,

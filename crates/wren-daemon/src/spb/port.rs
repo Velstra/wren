@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use wren_config::spb::SpbPortSettings;
 use wren_isis::adjacency::{AdjEvent, Adjacency};
@@ -34,11 +35,35 @@ pub(super) struct Nbr {
     pub(super) ext_id: Option<u32>,
 }
 
-/// An open port's socket.
+/// An open port's socket and the task receiving on it.
 pub(super) struct Link {
     pub(super) ifindex: u32,
     pub(super) snpa: [u8; 6],
     pub(super) sock: Arc<PacketSock>,
+    receiver: JoinHandle<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // The receiver holds the socket too: release it with the link.
+        self.receiver.abort();
+    }
+}
+
+/// Why an open port must be opened again, if it must: its receiver ended (it
+/// gave up on the socket), or the interface is gone or is another one now
+/// (deleted, perhaps created again under the same name). `current` is the
+/// interface index the name has now, 0 if none.
+pub(super) fn link_stale(receiver_ended: bool, ifindex: u32, current: u32) -> Option<&'static str> {
+    if receiver_ended {
+        Some("its receiver ended")
+    } else if current == 0 {
+        Some("the interface is gone")
+    } else if current != ifindex {
+        Some("the interface was replaced")
+    } else {
+        None
+    }
 }
 
 /// One NNI port.
@@ -117,11 +142,12 @@ impl Runner {
                     info!(interface = %port.name, ifindex, snpa = %mac_str(&snpa),
                         "SPB listening (802.2 LLC)");
                     let sock = Arc::new(sock);
-                    spawn_receiver(idx, sock.clone(), self.frames.clone());
+                    let receiver = spawn_receiver(idx, sock.clone(), self.frames.clone());
                     port.link = Some(Link {
                         ifindex,
                         snpa,
                         sock,
+                        receiver,
                     });
                     port.open_backoff = 0;
                 }
@@ -137,6 +163,23 @@ impl Runner {
                     port.next_open = now + port.open_backoff;
                 }
             }
+        }
+    }
+
+    /// Close the ports whose socket no longer serves (see [`link_stale`]), so
+    /// that [`Self::open_ports`] opens them again, at once.
+    pub(super) fn check_links(&mut self) {
+        let now = self.now;
+        for port in &mut self.ports {
+            let Some(link) = &port.link else { continue };
+            let current = crate::bfd_echo::name_to_index(&port.name);
+            let Some(why) = link_stale(link.receiver.is_finished(), link.ifindex, current) else {
+                continue;
+            };
+            info!(interface = %port.name, reason = why, "SPB port closed; reopening it");
+            port.link = None;
+            port.next_open = now;
+            port.open_backoff = 0;
         }
     }
 

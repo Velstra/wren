@@ -12,8 +12,8 @@ use wren_isis::{IsLevel, LspId};
 
 use super::originate::{self, AdjAdvert};
 use super::{
-    Runner, HOUSEKEEPING_SECS, LSP_LIFETIME, LSP_REFRESH_BELOW, MAX_CSNP_LSP_ENTRIES,
-    ZERO_AGE_LIFETIME,
+    Runner, HOLDS_BEFORE_ALARM, HOUSEKEEPING_SECS, LSP_LIFETIME, LSP_REFRESH_BELOW,
+    MAX_CSNP_LSP_ENTRIES, ZERO_AGE_LIFETIME,
 };
 use crate::isis::csnp_fragments;
 
@@ -257,7 +257,34 @@ impl Runner {
         );
         self.seqs.insert(frag, u32::MAX);
         self.seq_hold.insert(frag, self.now + SEQ_HOLD_SECS);
+        self.count_hold();
         self.flood_purge(frag, u32::MAX).await;
+    }
+
+    /// Count a hold; one that starts while another runs, or within a hold time
+    /// after the last ended, continues a series. A long series means someone
+    /// keeps sending copies of our LSPs at the largest sequence number, which
+    /// without authentication nothing stops (ISO 10589 behaves the same).
+    fn count_hold(&mut self) {
+        self.holds += 1;
+        let ongoing = self.seq_hold.len() > 1
+            || self
+                .last_hold_end
+                .is_some_and(|end| self.now.saturating_sub(end) <= SEQ_HOLD_SECS);
+        self.consecutive_holds = if ongoing {
+            self.consecutive_holds + 1
+        } else {
+            1
+        };
+        if self.consecutive_holds > HOLDS_BEFORE_ALARM {
+            error!(
+                consecutive = self.consecutive_holds,
+                authenticated = self.auth.is_some(),
+                "SPB LSPs keep being forced to the largest sequence number; this bridge's \
+                 fragments stay withdrawn while it lasts. Configure [spb] authentication \
+                 to refuse such copies"
+            );
+        }
     }
 
     /// Restart the withdrawn fragments whose hold has passed, at sequence 1.
@@ -270,6 +297,7 @@ impl Runner {
             .collect();
         for frag in due {
             self.seq_hold.remove(&frag);
+            self.last_hold_end = Some(self.now);
             self.seqs.insert(frag, 0);
             self.db.remove(&self.own_id(frag));
             info!(
@@ -377,6 +405,7 @@ impl Runner {
     // --- timers ----------------------------------------------------------------
 
     pub(super) async fn housekeeping(&mut self) {
+        self.check_links();
         self.open_ports();
         self.expire_neighbours().await;
         if !self.db.age(HOUSEKEEPING_SECS as u16).is_empty() {

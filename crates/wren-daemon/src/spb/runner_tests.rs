@@ -10,6 +10,7 @@ use wren_isis::tlv::Tlv;
 use wren_isis::{IsLevel, LspId, SystemId};
 use wren_spb::diff::Change;
 
+use super::compute::ComputeOutput;
 use super::lsdb::{REQUEST_BURST, SEQ_HOLD_SECS};
 use super::port::Nbr;
 use super::*;
@@ -220,7 +221,7 @@ fn spvid_removals(n: usize) -> Vec<SpbEvent> {
 #[tokio::test]
 async fn a_recompute_larger_than_the_backlog_reaches_a_draining_client_whole() {
     let (client, mut stream) = mpsc::channel(16);
-    let mut subs = vec![Subscriber::spawn(Vec::new(), client, SPB_SUBSCRIBER_CAP)];
+    let mut subs = vec![compute::subscribe(Vec::new(), client)];
     compute::publish(&mut subs, spvid_removals(6000));
     compute::publish(&mut subs, spvid_removals(3));
     assert_eq!(subs.len(), 1, "still subscribed");
@@ -423,4 +424,106 @@ fn a_missing_interface_leaves_the_port_closed_and_the_runner_running() {
     assert!(r
         .answer(SpbQuery::Adjacency)
         .contains("not-open (retrying)"));
+}
+
+#[tokio::test]
+async fn a_client_holding_too_many_events_back_is_disconnected_not_buffered() {
+    // The client reads nothing: one batch sits in its queue, one in the
+    // subscriber task's hands, and the third would make the backlog too heavy.
+    let (client, mut stream) = mpsc::channel(1);
+    let mut subs = vec![compute::subscribe(Vec::new(), client)];
+    let big = SPB_MAX_PENDING_EVENTS / 2 + 1;
+    for _ in 0..3 {
+        compute::publish(&mut subs, spvid_removals(big));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(subs.is_empty(), "disconnected");
+    let mut items = Vec::new();
+    while let Some(item) = stream.recv().await {
+        items.push(item);
+    }
+    assert_eq!(items.len(), 3, "two batches, then the reason");
+    assert!(matches!(items[2], Feed::FellBehind));
+}
+
+// --- sequence-number holds ---------------------------------------------------------
+
+#[tokio::test]
+async fn repeated_holds_are_counted_and_shown() {
+    let mut r = runner(settings());
+    r.reoriginate().await;
+    for round in 0..5u64 {
+        r.now = round * SEQ_HOLD_SECS;
+        if round > 0 {
+            r.housekeeping().await; // releases the previous hold
+        }
+        r.process_own_lsp(lsp(r.own_id(0), u32::MAX, 1200)).await;
+    }
+    assert_eq!(r.holds, 5);
+    assert_eq!(r.consecutive_holds, 5);
+    let summary = r.answer(SpbQuery::Summary);
+    assert!(
+        summary.contains("sequence-number holds 5 consecutive 5 fragments-withdrawn 1"),
+        "{summary}"
+    );
+    // A hold long after the last one starts a new series.
+    r.now += SEQ_HOLD_SECS;
+    r.housekeeping().await;
+    r.now += 10 * SEQ_HOLD_SECS;
+    r.process_own_lsp(lsp(r.own_id(0), u32::MAX, 1200)).await;
+    assert_eq!(r.consecutive_holds, 1);
+}
+
+// --- the computation worker -----------------------------------------------------
+
+#[tokio::test]
+async fn a_failed_computation_is_retried_and_shown() {
+    let mut r = runner(settings());
+    r.dirty = false;
+    r.computed(ComputeOutput {
+        result: None,
+        over_limit: None,
+        failed: Some("injected".into()),
+        new_issues: Vec::new(),
+        issues_dropped: 0,
+        millis: 0,
+    });
+    assert!(
+        r.dirty,
+        "the next housekeeping hands the snapshot over again"
+    );
+    let summary = r.answer(SpbQuery::Summary);
+    assert!(
+        summary.contains("computation failures 1 worker-restarts 0 last-failure \"injected\""),
+        "{summary}"
+    );
+}
+
+#[tokio::test]
+async fn a_worker_that_ended_is_replaced_and_fed_again() {
+    let mut r = runner(settings());
+    r.dirty = false;
+    let _results = r.restart_worker(compute::Limits::default());
+    assert_eq!(r.worker_restarts, 1);
+    assert!(r.dirty);
+    r.request_compute();
+    assert!(
+        r.compute.borrow().is_some(),
+        "the new worker gets the snapshot"
+    );
+    assert!(r.answer(SpbQuery::Summary).contains("worker-restarts 1"));
+}
+
+// --- ports ------------------------------------------------------------------------
+
+#[test]
+fn a_port_is_reopened_when_its_receiver_ended_or_its_interface_changed() {
+    use super::port::link_stale;
+    assert_eq!(link_stale(false, 7, 7), None);
+    assert!(link_stale(true, 7, 7).is_some());
+    assert!(link_stale(false, 7, 0).is_some(), "deleted");
+    assert!(
+        link_stale(false, 7, 9).is_some(),
+        "deleted and created again"
+    );
 }

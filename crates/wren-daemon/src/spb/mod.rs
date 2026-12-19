@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
-use tracing::info;
+use tracing::{error, info};
 
 use wren_config::spb::{SpbAuth, SpbSettings};
 use wren_isis::auth::IsisAuth;
@@ -90,6 +90,19 @@ const ZERO_AGE_LIFETIME: u64 = 60;
 /// How many live items (one per computation) may wait for one `monitor spb`
 /// subscriber before it is disconnected.
 pub(crate) const SPB_SUBSCRIBER_CAP: usize = 1024;
+/// How many events (the lines of the queued batches) may wait for one
+/// `monitor spb` subscriber before it is disconnected; a single batch always
+/// may. Bounds the memory a slow client pins while the topology flaps.
+pub(crate) const SPB_MAX_PENDING_EVENTS: usize = 262_144;
+/// The control socket's own queue towards one `monitor spb` client: kept
+/// short, because what waits there no longer counts against the budget above.
+pub(crate) const SPB_CLIENT_CAP: usize = 4;
+/// The longest wait before a computation worker that ended is started again
+/// (seconds).
+const MAX_WORKER_RESTART_BACKOFF: u64 = 60;
+/// Consecutive sequence-number holds beyond which the runner says loudly that
+/// someone keeps forcing them.
+const HOLDS_BEFORE_ALARM: u32 = 3;
 
 /// A `show spb …` request.
 pub(crate) type SpbQueryRequest = crate::query::QueryRequest<SpbQuery>;
@@ -195,6 +208,12 @@ struct Runner {
     seqs: BTreeMap<u8, u32>,
     /// Fragments whose sequence number ran out, and when they may restart at 1.
     seq_hold: BTreeMap<u8, u64>,
+    /// Sequence-number holds so far, those in a row (each starting while
+    /// another ran or within a hold time after it ended), and when the last
+    /// one ended.
+    holds: u64,
+    consecutive_holds: u32,
+    last_hold_end: Option<u64>,
     /// When each zero-lifetime LSP was first seen at zero.
     zero_since: HashMap<LspId, u64>,
     /// The database or the adjacencies changed since the last snapshot went to
@@ -205,6 +224,10 @@ struct Runner {
     feed: FeedState,
     /// Why the last computation was refused, if it was.
     over_limit: Option<String>,
+    /// Computations that failed, the last reason, and worker restarts.
+    compute_failures: u64,
+    last_compute_failure: Option<String>,
+    worker_restarts: u32,
     computations: u64,
     last_change: Option<u64>,
     subscribers: Vec<Subscriber<SpbEvent>>,
@@ -240,12 +263,18 @@ impl Runner {
             own: BTreeMap::new(),
             seqs: BTreeMap::new(),
             seq_hold: BTreeMap::new(),
+            holds: 0,
+            consecutive_holds: 0,
+            last_hold_end: None,
             zero_since: HashMap::new(),
             dirty: true,
             compute,
             state: ForwardingState::default(),
             feed: FeedState::default(),
             over_limit: None,
+            compute_failures: 0,
+            last_compute_failure: None,
+            worker_restarts: 0,
             computations: 0,
             last_change: None,
             subscribers: Vec::new(),
@@ -286,11 +315,18 @@ impl Runner {
 
     /// Take in a finished computation: keep it, and stream its changes.
     fn computed(&mut self, out: ComputeOutput) {
+        if let Some(why) = out.failed {
+            // Logged by the worker; try again with the next snapshot.
+            self.compute_failures += 1;
+            self.last_compute_failure = Some(why);
+            self.dirty = true;
+            return;
+        }
         self.computations += 1;
         self.log_compute(&out);
         self.over_limit = out.over_limit;
         let Some(done) = out.result else {
-            return; // refused: the previous forwarding state stands
+            return;
         };
         if !done.events.is_empty() {
             self.last_change = Some(self.now);
@@ -306,6 +342,23 @@ impl Runner {
         self.state = done.state;
         self.feed = done.feed;
     }
+
+    /// The computation worker ended (it should not): start a new one, seeded
+    /// with the state subscribers have, after a backoff, and recompute.
+    fn restart_worker(&mut self, limits: compute::Limits) -> mpsc::Receiver<ComputeOutput> {
+        self.worker_restarts += 1;
+        let wait = (1u64 << (self.worker_restarts - 1).min(6)).min(MAX_WORKER_RESTART_BACKOFF);
+        error!(
+            restarts = self.worker_restarts,
+            retry_in_secs = wait,
+            "SPB computation worker ended; starting a new one"
+        );
+        let seed = compute::Previous::of(&self.state, &self.feed);
+        let (tx, rx) = compute::start(limits, seed, Duration::from_secs(wait));
+        self.compute = tx;
+        self.dirty = true;
+        rx
+    }
 }
 
 /// Run the SPB instance until `shutdown` fires.
@@ -319,9 +372,8 @@ pub(crate) async fn run(
     // a socket (more than 256 fragments of services).
     originate::lsp_fragments(&cfg, &[]).map_err(anyhow::Error::msg)?;
     let (frames, mut rx) = mpsc::channel::<RxFrame>(256);
-    let (compute_tx, compute_rx) = watch::channel(None);
-    let (results_tx, mut results) = mpsc::channel::<ComputeOutput>(4);
-    compute::spawn_worker(compute_rx, results_tx, compute::Limits::default());
+    let limits = compute::Limits::default();
+    let (compute_tx, mut results) = compute::start(limits, Default::default(), Duration::ZERO);
     let mut r = Runner::new(cfg, frames, compute_tx);
     info!(system_id = %r.me, mt = r.cfg.mt_id, "SPB instance starting");
     r.open_ports();
@@ -357,9 +409,12 @@ pub(crate) async fn run(
                 r.housekeeping().await;
                 r.request_compute();
             }
-            Some(out) = results.recv() => {
+            out = results.recv() => {
                 r.now = start.elapsed().as_secs();
-                r.computed(out);
+                match out {
+                    Some(out) => r.computed(out),
+                    None => results = r.restart_worker(limits),
+                }
             }
             Some(req) = queries.recv() => {
                 r.now = start.elapsed().as_secs();
@@ -367,7 +422,7 @@ pub(crate) async fn run(
             }
             Some(sub) = subscribes.recv() => {
                 let snap = feed::snapshot(&r.local(), &r.feed);
-                r.subscribers.push(Subscriber::spawn(snap, sub.events, SPB_SUBSCRIBER_CAP));
+                r.subscribers.push(compute::subscribe(snap, sub.events));
             }
         }
     }

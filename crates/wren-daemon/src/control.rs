@@ -1240,7 +1240,7 @@ async fn stream_spb(
             .ok();
         return Ok(());
     };
-    let (tx, mut rx) = mpsc::channel(crate::spb::SPB_SUBSCRIBER_CAP);
+    let (tx, mut rx) = mpsc::channel(crate::spb::SPB_CLIENT_CAP);
     if subscribe.send(SpbSubscribe { events: tx }).await.is_err() {
         reader
             .get_mut()
