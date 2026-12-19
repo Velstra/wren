@@ -37,6 +37,8 @@ fn settings(text: &str) -> SpbSettings {
 }
 
 /// Every bridge's ports with the neighbour behind each: port `xy` leads to `y`.
+/// A port to a bridge that is not one of the four (`ae`, to the wrong-key
+/// bridge e) never has an adjacency and is left out.
 fn ports(
     bridges: &BTreeMap<&str, SpbSettings>,
 ) -> BTreeMap<&'static str, BTreeMap<String, SystemId>> {
@@ -47,9 +49,9 @@ fn ports(
             let map = cfg
                 .interfaces
                 .iter()
-                .map(|p| {
-                    let peer = &p.name[1..];
-                    (p.name.clone(), SystemId(bridges[peer].system_id))
+                .filter_map(|p| {
+                    let peer = bridges.get(&p.name[1..])?;
+                    Some((p.name.clone(), SystemId(peer.system_id)))
                 })
                 .collect();
             (*name, map)
@@ -68,10 +70,12 @@ fn flooded(
         let adjs: Vec<AdjAdvert> = cfg
             .interfaces
             .iter()
-            .map(|p| AdjAdvert {
-                neighbor: ports[name][&p.name],
-                metric: p.metric,
-                port_id: p.port_id,
+            .filter_map(|p| {
+                Some(AdjAdvert {
+                    neighbor: *ports[name].get(&p.name)?,
+                    metric: p.metric,
+                    port_id: p.port_id,
+                })
             })
             .collect();
         for (i, tlvs) in lsp_fragments(cfg, &adjs)

@@ -5,6 +5,9 @@
 enabled = true
 system-id = "0200.5e00.0003"
 hello-interval = 1
+auth-type = "hmac-sha256"
+auth-key = "spb-smoke-key"
+auth-key-id = 1
 
 [[spb.interface]]
 name = "cb"

@@ -1,0 +1,28 @@
+# SPB smoke fixture: bridge e, attached to a with the WRONG key (scripts/spb-smoke.sh).
+# It never forms an adjacency, so the offline expectation leaves it out.
+[spb]
+enabled = true
+system-id = "0200.5e00.0005"
+hello-interval = 1
+auth-type = "hmac-sha256"
+auth-key = "not-the-smoke-key"
+auth-key-id = 1
+
+[[spb.interface]]
+name = "ea"
+
+[[spb.bvid]]
+vid = 4051
+mode = "spbm"
+ect = 1
+
+[[spb.bvid]]
+vid = 4052
+mode = "spbm"
+ect = 2
+
+[[spb.bvid]]
+vid = 100
+mode = "spbv"
+ect = 1
+spvid = 105

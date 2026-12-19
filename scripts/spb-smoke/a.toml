@@ -5,12 +5,20 @@
 enabled = true
 system-id = "0200.5e00.0001"
 hello-interval = 1
+auth-type = "hmac-sha256"
+auth-key = "spb-smoke-key"
+auth-key-id = 1
 
 [[spb.interface]]
 name = "ab"
 
 [[spb.interface]]
 name = "ad"
+
+# To bridge e, whose key is wrong (the adjacency must never come up). The
+# smoke creates this link only after a has started: a retries opening it.
+[[spb.interface]]
+name = "ae"
 
 # Two SPBM B-VIDs over the same bridges, with different ECT algorithms:
 # equal-cost paths split between them.

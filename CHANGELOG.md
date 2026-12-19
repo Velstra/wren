@@ -63,6 +63,15 @@ follows [Semantic Versioning](https://semver.org/).
   configuration files, the two B-VIDs must take different equal-cost paths,
   `monitor spb` must follow two link flaps, and Wireshark must dissect the
   captured Hellos and LSPs as configured. Cargo feature `spb`, on by default.
+  The instance authenticates its PDUs like `[isis]` (`auth-type`, `auth-key`,
+  `auth-key-id`), bounds its database (`max-lsps`, default 4096; its own
+  fragments always fit), never wraps an LSP sequence number (a fragment at
+  `0xFFFFFFFF` is purged and withdrawn for MaxAge + ZeroAgeLifetime, ISO 10589
+  §7.3.16.1), computes off the protocol task within fixed limits, answers
+  CSNP and PSNP requests at a bounded rate, and opens a port that is missing at
+  start once it appears. `monitor spb` queues one computation's changes as a
+  single item, so a large recompute cannot disconnect a client that keeps
+  reading; the line format is unchanged.
 
 ### Fixed
 
@@ -70,7 +79,13 @@ follows [Semantic Versioning](https://semver.org/).
   down, the kernel reports `ENETDOWN` once on the `AF_PACKET` socket bound to
   it. If the receive side saw it first, the receiver task ended and the
   interface stayed deaf after the link came back, so its adjacency never
-  returned. The receiver now keeps listening.
+  returned. The receiver now keeps listening. It also ends with its IS-IS
+  instance (on disable or reload) instead of lingering, and gives up after 100
+  consecutive errors instead of spinning.
+- **IS-IS no longer requests purged LSPs it does not hold.** A CSNP entry for
+  an unknown LSP with zero lifetime, checksum or sequence number was answered
+  with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
+  purge back into the database.
 
 ## [0.6.0] — 2026-12-17
 

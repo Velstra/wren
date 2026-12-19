@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # Shortest Path Bridging (IEEE 802.1aq, RFC 6329) end to end: four wren bridges
 # in a square, SPBM on two B-VIDs with different ECT algorithms, SPBV on one
-# Base VID.
+# Base VID. A fifth bridge e hangs off a.
 #
-#        ab   ba
-#    a ---------- b          system-ids 0200.5e00.000{1,2,3,4}
-#  ad |          | bc        every link metric 10
-#  da |          | cb
-#    d ---------- c          B-VID 4051  SPBM  ECT 1 (00-80-C2-01, low PATH ID)
-#        dc   cd             B-VID 4052  SPBM  ECT 2 (00-80-C2-02, high PATH ID)
-#                            VID 100     SPBV  ECT 1, SPVIDs 101..104
+#   e
+#   | ea
+#   | ae     ab   ba
+#   +---- a ---------- b     system-ids 0200.5e00.000{1,2,3,4,5}
+#      ad |            | bc  every link metric 10
+#      da |            | cb
+#         d ---------- c     B-VID 4051  SPBM  ECT 1 (00-80-C2-01, low PATH ID)
+#             dc   cd        B-VID 4052  SPBM  ECT 2 (00-80-C2-02, high PATH ID)
+#                            VID 100     SPBV  ECT 1, SPVIDs 101..105
+#
+# Every PDU carries HMAC-SHA-256 authentication (RFC 5310). Bridge e
+# (scripts/spb-smoke/e.toml) has the wrong key.
 #
 # The configurations are scripts/spb-smoke/{a,b,c,d}.toml (I-SID 10000 on 4051:
 # a T/R, c T/R, d R; I-SID 20000 on 4052: a T/R, b T, d R; an SPBV group a→c
@@ -17,16 +22,19 @@
 #
 #  1. All eight point-to-point SPB adjacencies come up (three-way handshake,
 #     NLPID 0xC1, matching B-VID/ECT sets).
-#  2. Each bridge's `show spb fdb` equals scripts/spb-smoke/expected-fdb.txt,
+#  2. Port ae is missing when a starts; a runs on without it and opens it once
+#     the link exists. Bridge e there, with the wrong key, never gets an
+#     adjacency: both ends refuse its PDUs as failing authentication.
+#  3. Each bridge's `show spb fdb` equals scripts/spb-smoke/expected-fdb.txt,
 #     which `cargo test -p wren-daemon spb::smoke` derives offline from the
 #     same configuration files with wren-spb. Opposite corners have two
 #     equal-cost paths: a→c takes b on B-VID 4051 and d on 4052, b→d takes a
 #     on 4051 and c on 4052.
-#  3. `monitor spb` on a sends the snapshot (equal to the expectation), then,
+#  4. `monitor spb` on a sends the snapshot (equal to the expectation), then,
 #     when link b-c goes down, moves a→c on B-VID 4051 to port ad, and moves it
 #     back to ab when the link returns (twice); afterwards every FDB is the
 #     expected one again and no port stopped receiving.
-#  4. Wireshark's dissector reads the Hellos and LSPs captured on a's port ab
+#  5. Wireshark's dissector reads the Hellos and LSPs captured on a's port ab
 #     as configured (NLPID 0xC1, B-VIDs and ECT algorithms, SPSourceID,
 #     I-SIDs with T/R, SPB-Metric and port IDs, SPVIDs) with no expert-info or
 #     malformed item. Skipped (not passed) without tshark and tcpdump.
@@ -61,7 +69,7 @@ smoke_ns --timeout 300 bash -c '
   set -euo pipefail
   ip link set lo up
   declare -A PID
-  for n in b c d; do
+  for n in b c d e; do
     setsid unshare -n -- sleep 600 &
     PID[$n]=$!
   done
@@ -80,7 +88,7 @@ smoke_ns --timeout 300 bash -c '
     on "$1" ip link set dev "$1$2" up
     on "$2" ip link set dev "$2$1" up
   }
-  for n in b c d; do on $n ip link set lo up; done
+  for n in b c d e; do on $n ip link set lo up; done
   link a b; link b c; link c d; link d a
 
   if [[ $TSHARK == 1 ]]; then
@@ -113,7 +121,31 @@ smoke_ns --timeout 300 bash -c '
   wait_for 30 all_up || fail "not every SPB adjacency came up"
   for n in a b c d; do echo "=== $n: show spb adjacency ==="; show $n adjacency; done
 
-  # 2. FDB against the offline computation.
+  # 2. The missing port, and a neighbour with the wrong key.
+  grep "SPB port not available; retrying" "$WORK/a.log" | sed "s/\x1b\[[0-9;]*m//g" \
+    | grep -q "interface=ae" \
+    && echo "ok    a: port ae missing at start, the other ports run, ae is retried" \
+    || fail "a: no retry notice for the missing port ae"
+  link a e
+  on e "$WREN" --config "$FIX/e.toml" --socket "$WORK/e.sock" >"$WORK/e.log" 2>&1 &
+  ae_line() { show a adjacency | grep "^ae "; }
+  ae_refused() { ae_line | grep -q "refused \"authentication failed\""; }
+  if wait_for 30 ae_refused; then
+    echo "ok    a: port ae opened after it appeared; e (wrong key) refused: authentication failed"
+  else
+    fail "a: port ae did not open, or e was not refused for authentication"
+  fi
+  sleep 5
+  if ae_line | grep -q " state Up " || show e adjacency | grep -q " state Up "; then
+    fail "an adjacency with the wrong-key bridge e came up"
+  else
+    echo "ok    a-e: no adjacency with the wrong key ($(ae_line))"
+  fi
+  show e adjacency | grep -q "refused \"authentication failed\"" \
+    && echo "ok    e: refuses a for authentication too" \
+    || fail "e: does not refuse a for authentication"
+
+  # 3. FDB against the offline computation.
   wait_for 20 all_expected || true
   for n in a b c d; do
     if fdb_is_expected $n; then
@@ -138,7 +170,7 @@ smoke_ns --timeout 300 bash -c '
   echo "=== a: show spb ==="; show a
   echo "=== a: show spb path 0200.5e00.0003 ==="; show a path 0200.5e00.0003
 
-  # 3. monitor spb: snapshot, then the diffs of a link failure and repair.
+  # 4. monitor spb: snapshot, then the diffs of a link failure and repair.
   on a "$WREN" --socket "$WORK/a.sock" monitor spb >"$WORK/mon.out" 2>&1 &
   MON=$!
   wait_for 10 grep -q "^% end-of-dump" "$WORK/mon.out" || fail "monitor spb sent no end-of-dump"
@@ -179,9 +211,11 @@ smoke_ns --timeout 300 bash -c '
   wait_for 30 all_expected && echo "ok    every FDB is the expected one again" \
     || fail "the FDBs did not return to the expectation after the link came back"
   kill $MON 2>/dev/null || true
-  if grep -l "receive failed" "$WORK"/?.log; then fail "a receiver stopped (see the logs above)"; fi
+  if grep -lE "receive failed|giving up on the interface" "$WORK"/?.log; then
+    fail "a receiver stopped (see the logs above)"
+  fi
 
-  # 4. Wireshark reads what wren sent.
+  # 5. Wireshark reads what wren sent.
   if [[ $TSHARK == 1 ]]; then
     sleep 2
     pkill -INT tcpdump || true
@@ -236,7 +270,7 @@ smoke_ns --timeout 300 bash -c '
   fi
 
   if [[ $ok -ne 1 ]]; then
-    for n in a b c d; do echo "--- $n log ---"; tail -40 "$WORK/$n.log"; done
+    for n in a b c d e; do echo "--- $n log ---"; tail -40 "$WORK/$n.log"; done
   fi
   exit $(( ok == 1 ? 0 : 1 ))
 '
