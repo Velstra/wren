@@ -83,6 +83,7 @@ impl<E: Clone + Send + 'static> Subscriber<E> {
     /// subscriber task's hands) may also weigh at most `max_weight` together, by
     /// `weight`. An event offered while nothing waits is always taken, however
     /// heavy, so a client that keeps up is never dropped for one large event.
+    #[cfg_attr(not(feature = "spb"), allow(dead_code))]
     pub(crate) fn spawn_weighted(
         snapshot: Vec<E>,
         client: mpsc::Sender<Feed<E>>,
