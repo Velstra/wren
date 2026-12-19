@@ -1993,8 +1993,13 @@ const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 100;
 /// The pause after a transient receive error other than `ENETDOWN`.
 const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 
-/// Spawn a receiver task funnelling frames from one interface into `tx`.
-pub(crate) fn spawn_receiver(idx: usize, sock: Arc<PacketSock>, tx: mpsc::Sender<RxFrame>) {
+/// Spawn a receiver task funnelling frames from one interface into `tx`. The
+/// handle tells a caller that reopens interfaces when the receiver has ended.
+pub(crate) fn spawn_receiver(
+    idx: usize,
+    sock: Arc<PacketSock>,
+    tx: mpsc::Sender<RxFrame>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(receive_loop(
         idx,
         move || {
@@ -2002,13 +2007,14 @@ pub(crate) fn spawn_receiver(idx: usize, sock: Arc<PacketSock>, tx: mpsc::Sender
             async move { sock.recv().await }
         },
         tx,
-    ));
+    ))
 }
 
 /// The receiver's loop over `recv`. Ends when the task `tx` feeds is gone,
 /// whether or not a frame arrives (so a quiet interface does not keep its socket
 /// open past its runner), on an error that leaves the socket unusable, and
-/// after [`MAX_CONSECUTIVE_RECV_ERRORS`] transient errors in a row.
+/// after [`MAX_CONSECUTIVE_RECV_ERRORS`] transient errors in a row. A link
+/// going down is not an error of the socket and never counts towards that.
 async fn receive_loop<F, Fut>(idx: usize, mut recv: F, tx: mpsc::Sender<RxFrame>)
 where
     F: FnMut() -> Fut,
@@ -2027,18 +2033,20 @@ where
                     return; // central task gone
                 }
             }
+            Err(e) if e.raw_os_error() == Some(libc::ENETDOWN) => {
+                // Reported once per link going down: however often the link
+                // flaps, the socket is fine.
+                errors = 0;
+                info!(error = %e, "IS-IS receive: the interface went down; still listening");
+            }
             Err(e) if receive_error_is_transient(&e) => {
                 errors += 1;
                 if errors >= MAX_CONSECUTIVE_RECV_ERRORS {
                     warn!(error = %e, errors, "IS-IS receive keeps failing; giving up on the interface");
                     return;
                 }
-                if e.raw_os_error() == Some(libc::ENETDOWN) {
-                    info!(error = %e, "IS-IS receive: the interface went down; still listening");
-                } else {
-                    debug!(error = %e, "IS-IS receive failed; retrying");
-                    tokio::time::sleep(RECV_ERROR_BACKOFF).await;
-                }
+                debug!(error = %e, "IS-IS receive failed; retrying");
+                tokio::time::sleep(RECV_ERROR_BACKOFF).await;
             }
             Err(e) => {
                 warn!(error = %e, "IS-IS receive failed");
@@ -2337,6 +2345,23 @@ mod tests {
             .await
             .expect("the receiver ends with its runner")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn any_number_of_link_flaps_never_makes_the_receiver_give_up() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut script: Vec<_> = (0..MAX_CONSECUTIVE_RECV_ERRORS * 3)
+            .map(|_| Err(io::Error::from_raw_os_error(libc::ENETDOWN)))
+            .collect();
+        // Interleaved with other transient errors, short of the cap each time.
+        script.insert(10, Err(io::Error::from_raw_os_error(libc::ENOBUFS)));
+        script.push(Ok((vec![7], [1; 6])));
+        tokio::spawn(receive_loop(0, scripted(script), tx));
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("still receiving")
+            .expect("a frame");
+        assert_eq!(frame.data, vec![7]);
     }
 
     #[tokio::test]
