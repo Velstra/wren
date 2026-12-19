@@ -32,6 +32,11 @@
 //! §7.2): a Dijkstra over one level's database with the L1/L2 hierarchy and the
 //! attached-bit default route. The `AF_PACKET` runner follows, RFC-section by
 //! RFC-section, as it did for OSPF.
+//!
+//! The codec also reads and writes the multi-topology TLVs ([`mt`]: RFC 5120's
+//! 222 and 229, RFC 6165's MT-Port-Cap 143, RFC 6329's MT-Capability 144) and
+//! the IEEE 802.1aq Shortest Path Bridging sub-TLVs they carry ([`spb`], RFC
+//! 6329, SPBM and SPBV). Nothing computes SPB paths from them yet.
 
 #![forbid(unsafe_code)]
 
@@ -41,7 +46,9 @@ pub mod adjacency;
 pub mod auth;
 pub mod dis;
 pub mod lsdb;
+pub mod mt;
 pub mod pdu;
+pub mod spb;
 pub mod spf;
 pub mod tlv;
 
@@ -86,6 +93,11 @@ pub const NLPID_IPV4: u8 = 0xCC;
 
 /// NLPID for IPv6 (RFC 5308) — advertised in the Protocols Supported TLV.
 pub const NLPID_IPV6: u8 = 0x8E;
+
+/// NLPID for IEEE 802.1aq Shortest Path Bridging (RFC 6328, RFC 6329 §13) —
+/// advertised in the Protocols Supported TLV of an SPB bridge's IIHs. SPB treats
+/// an adjacency that does not list it in both directions as non-existent.
+pub const NLPID_SPB: u8 = 0xC1;
 
 /// The metric meaning "do not use this for the SPF" in the wide-metric encoding
 /// (RFC 5305 reserves `2^24 - 1` for extended IS reachability).

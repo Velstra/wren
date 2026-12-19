@@ -8,9 +8,16 @@
 //! several LSP fragments. This module models the TLVs IS-IS needs for modern dual
 //! IPv4/IPv6 operation; any type it does not interpret is preserved verbatim as
 //! [`Tlv::Unknown`] so a PDU still round-trips.
+//!
+//! The multi-topology TLVs (143, 144, 222, 229 — see [`crate::mt`]) and the SPB
+//! sub-TLVs inside them ([`crate::spb`]) are typed but never refused: a value
+//! that does not decode, or would not re-encode to the same bytes, stays
+//! [`Tlv::Unknown`]. These TLVs were passed through raw before they were typed,
+//! and a PDU wren used to accept must not start failing because of them.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::mt::{self, MtCap, MtField, MtIsReach, MtPortCap};
 use crate::{AreaAddress, LspId};
 
 // TLV type codes.
@@ -23,6 +30,10 @@ const T_EXTENDED_IS_REACH: u8 = 22;
 const T_PROTOCOLS_SUPPORTED: u8 = 129;
 const T_IPV4_IFACE_ADDRS: u8 = 132;
 const T_EXTENDED_IP_REACH: u8 = 135;
+const T_MT_PORT_CAP: u8 = 143;
+const T_MT_CAPABILITY: u8 = 144;
+const T_MT_IS_REACH: u8 = 222;
+const T_MULTI_TOPOLOGY: u8 = 229;
 const T_IPV6_IFACE_ADDRS: u8 = 232;
 const T_IPV6_REACH: u8 = 236;
 const T_P2P_THREE_WAY: u8 = 240;
@@ -50,7 +61,10 @@ pub struct ExtIsReach {
     pub neighbor_id: [u8; 7],
     /// The 24-bit metric to the neighbour.
     pub metric: u32,
-    /// The opaque sub-TLV block (preserved verbatim; ≤255 bytes).
+    /// The opaque sub-TLV block (preserved verbatim; ≤255 bytes). The RFC 6329
+    /// SPB sub-TLVs in it are read with [`ExtIsReach::typed_sub_tlvs`] /
+    /// [`ExtIsReach::spb_link_metric`] and built with
+    /// [`crate::spb::encode_is_reach_sub_tlvs`].
     pub sub_tlvs: Vec<u8>,
 }
 
@@ -117,6 +131,19 @@ pub enum Tlv {
     Ipv6InterfaceAddresses(Vec<Ipv6Addr>),
     /// IPv6 Reachability (type 236): wide-metric IPv6 prefixes.
     Ipv6Reachability(Vec<Ipv6Reach>),
+    /// MT-Port-Cap (type 143, RFC 6165 §2.1), in IIHs: per-topology port
+    /// capabilities; carries the SPB-MCID, SPB-Digest and SPB-B-VID sub-TLVs
+    /// (RFC 6329 §13).
+    MtPortCap(MtPortCap),
+    /// MT-Capability (type 144, RFC 6329 §14), in LSPs: per-topology node
+    /// capabilities; carries SPB-Inst, SPB-I-OALG, SPBM-SI and SPBV-ADDR.
+    MtCapability(MtCap),
+    /// MT IS Reachability (type 222, RFC 5120 §7.2): TLV 22 entries for one
+    /// topology. Carries the SPB-Metric sub-TLV for SPB (RFC 6329 §15.1).
+    MtIsReachability(MtIsReach),
+    /// Multi-Topology (type 229, RFC 5120 §7.1), in IIHs and LSP fragment 0: the
+    /// topologies the sender participates in.
+    MultiTopology(Vec<MtField>),
     /// Point-to-Point Three-Way Adjacency (type 240, RFC 5303 §3): the three-way
     /// handshake state on a p2p link. Carries the sender's adjacency state
     /// (`Up`/`Initializing`/`Down`) and Extended Local Circuit ID, and — once the
@@ -152,6 +179,10 @@ impl Tlv {
             Tlv::ExtendedIpReachability(_) => T_EXTENDED_IP_REACH,
             Tlv::Ipv6InterfaceAddresses(_) => T_IPV6_IFACE_ADDRS,
             Tlv::Ipv6Reachability(_) => T_IPV6_REACH,
+            Tlv::MtPortCap(_) => T_MT_PORT_CAP,
+            Tlv::MtCapability(_) => T_MT_CAPABILITY,
+            Tlv::MtIsReachability(_) => T_MT_IS_REACH,
+            Tlv::MultiTopology(_) => T_MULTI_TOPOLOGY,
             Tlv::P2pThreeWay { .. } => T_P2P_THREE_WAY,
             Tlv::Unknown { typ, .. } => *typ,
         }
@@ -205,14 +236,11 @@ impl Tlv {
                 v.push(*auth_type);
                 v.extend_from_slice(data);
             }
-            Tlv::ExtendedIsReachability(reaches) => {
-                for r in reaches {
-                    v.extend_from_slice(&r.neighbor_id);
-                    put_u24(v, r.metric);
-                    v.push(r.sub_tlvs.len().min(u8::MAX as usize) as u8);
-                    v.extend_from_slice(&r.sub_tlvs);
-                }
-            }
+            Tlv::ExtendedIsReachability(reaches) => encode_ext_is_reaches(reaches, v),
+            Tlv::MtPortCap(c) => c.encode(v),
+            Tlv::MtCapability(c) => c.encode(v),
+            Tlv::MtIsReachability(r) => r.encode(v),
+            Tlv::MultiTopology(entries) => mt::encode_mt_entries(entries, v),
             Tlv::ProtocolsSupported(nlpids) => v.extend_from_slice(nlpids),
             Tlv::Ipv4InterfaceAddresses(addrs) => {
                 for a in addrs {
@@ -368,29 +396,14 @@ impl Tlv {
                     data: v[1..].to_vec(),
                 }
             }
-            T_EXTENDED_IS_REACH => {
-                let mut reaches = Vec::new();
-                let mut p = 0;
-                while p < v.len() {
-                    if p + 11 > v.len() {
-                        return None;
-                    }
-                    let mut nid = [0u8; 7];
-                    nid.copy_from_slice(&v[p..p + 7]);
-                    let metric = get_u24(&v[p + 7..p + 10]);
-                    let sub_len = v[p + 10] as usize;
-                    p += 11;
-                    if p + sub_len > v.len() {
-                        return None;
-                    }
-                    reaches.push(ExtIsReach {
-                        neighbor_id: nid,
-                        metric,
-                        sub_tlvs: v[p..p + sub_len].to_vec(),
-                    });
-                    p += sub_len;
-                }
-                Tlv::ExtendedIsReachability(reaches)
+            T_EXTENDED_IS_REACH => Tlv::ExtendedIsReachability(decode_ext_is_reaches(v)?),
+            T_MT_PORT_CAP => typed_or_raw(typ, v, |v| MtPortCap::decode(v).map(Tlv::MtPortCap)),
+            T_MT_CAPABILITY => typed_or_raw(typ, v, |v| MtCap::decode(v).map(Tlv::MtCapability)),
+            T_MT_IS_REACH => {
+                typed_or_raw(typ, v, |v| MtIsReach::decode(v).map(Tlv::MtIsReachability))
+            }
+            T_MULTI_TOPOLOGY => {
+                typed_or_raw(typ, v, |v| mt::decode_mt_entries(v).map(Tlv::MultiTopology))
             }
             T_PROTOCOLS_SUPPORTED => Tlv::ProtocolsSupported(v.to_vec()),
             T_IPV4_IFACE_ADDRS => {
@@ -573,6 +586,62 @@ pub fn decode_all(buf: &[u8]) -> Option<Vec<Tlv>> {
         p += len;
     }
     Some(tlvs)
+}
+
+/// Decode `v` with `typed`, keeping the result only if it re-encodes to exactly
+/// `v`; otherwise keep the TLV as [`Tlv::Unknown`]. Used for the TLVs that were
+/// passed through raw before they were typed, so typing them can neither drop a
+/// PDU nor alter a byte of an LSP that wren floods on.
+fn typed_or_raw(typ: u8, v: &[u8], typed: impl FnOnce(&[u8]) -> Option<Tlv>) -> Tlv {
+    if let Some(t) = typed(v) {
+        let mut again = Vec::with_capacity(v.len());
+        t.encode_value(&mut again);
+        if again == v {
+            return t;
+        }
+    }
+    Tlv::Unknown {
+        typ,
+        value: v.to_vec(),
+    }
+}
+
+/// Serialize Extended IS Reachability entries (the body of TLV 22, and of TLV
+/// 222 after its MT field).
+pub(crate) fn encode_ext_is_reaches(reaches: &[ExtIsReach], v: &mut Vec<u8>) {
+    for r in reaches {
+        v.extend_from_slice(&r.neighbor_id);
+        put_u24(v, r.metric);
+        v.push(r.sub_tlvs.len().min(u8::MAX as usize) as u8);
+        v.extend_from_slice(&r.sub_tlvs);
+    }
+}
+
+/// Parse Extended IS Reachability entries: 7-byte neighbour ID, 24-bit metric,
+/// sub-TLV length and block (RFC 5305 §3). `None` if an entry is truncated.
+pub(crate) fn decode_ext_is_reaches(v: &[u8]) -> Option<Vec<ExtIsReach>> {
+    let mut reaches = Vec::new();
+    let mut p = 0;
+    while p < v.len() {
+        if p + 11 > v.len() {
+            return None;
+        }
+        let mut nid = [0u8; 7];
+        nid.copy_from_slice(&v[p..p + 7]);
+        let metric = get_u24(&v[p + 7..p + 10]);
+        let sub_len = v[p + 10] as usize;
+        p += 11;
+        if p + sub_len > v.len() {
+            return None;
+        }
+        reaches.push(ExtIsReach {
+            neighbor_id: nid,
+            metric,
+            sub_tlvs: v[p..p + sub_len].to_vec(),
+        });
+        p += sub_len;
+    }
+    Some(reaches)
 }
 
 // --- helpers ---------------------------------------------------------------

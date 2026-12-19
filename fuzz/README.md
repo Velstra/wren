@@ -22,6 +22,7 @@ table in step with it (`fuzz/ci.sh targets` warns about a missing row).
 | `flowspec_nlri` | `wren_bgp::flowspec::FlowSpec::decode`, `decode_nlris` |
 | `igmp_wire` | `wren_igmp::wire::Message::decode` |
 | `isis_pdu` | `wren_isis::pdu::Pdu::decode` |
+| `isis_spb` | `wren_isis::tlv` MT TLVs 143/144/222/229 with the RFC 6329 SPB sub-TLVs; asserts a byte-exact re-encode |
 | `link_state` | `wren_bgp::link_state` NLRI and BGP-LS attribute decode |
 | `mld_wire` | `wren_igmp::mld::Message::decode` |
 | `ospf_packet` | `wren_ospf::packet::Packet::decode` |
