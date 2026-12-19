@@ -81,6 +81,14 @@ pub const SPB_MAX_ISID: u32 = 0x00ff_ffff;
 pub const SPB_MAX_SP_SOURCE_ID: u32 = 0x000f_ffff;
 /// The most NNI ports: the circuit ID of a port is one byte, and zero is not used.
 pub const SPB_MAX_INTERFACES: usize = 254;
+/// The longest Linux interface name (`IFNAMSIZ` less its terminating NUL).
+pub const SPB_MAX_IFNAME_LEN: usize = 15;
+/// The default bound on LSPs from other bridges in the SPB database: room for
+/// a region of several hundred bridges with many fragments each, and far below
+/// the 65 536 the shared IS-IS database stops at.
+pub const SPB_DEFAULT_MAX_LSPS: u32 = 4096;
+/// The range `max-lsps` may be set in.
+pub const SPB_MAX_LSPS_RANGE: std::ops::RangeInclusive<u32> = 64..=32768;
 
 /// The `[spb]` section as written.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -115,6 +123,22 @@ pub struct Spb {
     /// Holding Time = hello-interval × this. Defaults to 3.
     #[serde(rename = "hello-multiplier")]
     pub hello_multiplier: Option<u16>,
+    /// The most LSPs from other bridges the SPB database holds; new LSP IDs
+    /// beyond it are dropped (our own LSPs always fit). Defaults to 4096.
+    #[serde(rename = "max-lsps")]
+    pub max_lsps: Option<u32>,
+    /// PDU authentication, as for `[isis]`: `"none"`, `"text"` (cleartext
+    /// password), `"hmac-md5"` (RFC 5304) or `"hmac-sha256"` (RFC 5310).
+    /// Every Hello, LSP and SNP we send carries it and every one received must
+    /// match. Unset means none.
+    #[serde(rename = "auth-type")]
+    pub auth_type: Option<String>,
+    /// The password or HMAC key. Required with any `auth-type` but `"none"`.
+    #[serde(rename = "auth-key")]
+    pub auth_key: Option<String>,
+    /// The Key ID sent with `"hmac-sha256"` (RFC 5310 §3.1). Defaults to 1.
+    #[serde(rename = "auth-key-id")]
+    pub auth_key_id: Option<u16>,
     /// The network-to-network ports SPB runs on.
     #[serde(default, rename = "interface")]
     pub interfaces: Vec<SpbInterface>,
@@ -212,6 +236,10 @@ pub struct SpbSettings {
     pub area: Vec<u8>,
     pub hello_interval: u16,
     pub hello_multiplier: u16,
+    /// The bound on LSPs from other bridges.
+    pub max_lsps: u32,
+    /// PDU authentication, if configured.
+    pub auth: Option<SpbAuth>,
     pub interfaces: Vec<SpbPortSettings>,
     /// Sorted by VID.
     pub bvids: Vec<SpbBvidSettings>,
@@ -219,6 +247,30 @@ pub struct SpbSettings {
     pub services: Vec<SpbServiceSettings>,
     /// Sorted by (Base VID, MAC).
     pub spbv_macs: Vec<SpbvMacSettings>,
+}
+
+/// A validated `[spb]` authentication scheme and its key.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SpbAuth {
+    /// A cleartext password (ISO 10589 §9.8).
+    Text(Vec<u8>),
+    /// HMAC-MD5 (RFC 5304).
+    HmacMd5(Vec<u8>),
+    /// HMAC-SHA-256 (RFC 5310) with its Key ID.
+    HmacSha256 { key: Vec<u8>, key_id: u16 },
+}
+
+impl std::fmt::Debug for SpbAuth {
+    // Never print the key (the settings are logged as a reload signature).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpbAuth::Text(_) => f.write_str("Text(..)"),
+            SpbAuth::HmacMd5(_) => f.write_str("HmacMd5(..)"),
+            SpbAuth::HmacSha256 { key_id, .. } => {
+                write!(f, "HmacSha256 {{ key_id: {key_id}, .. }}")
+            }
+        }
+    }
 }
 
 /// A validated NNI port.
@@ -307,6 +359,27 @@ impl Spb {
         if mt_id > 0x0fff {
             return Err(invalid(format!("mt-id {mt_id} is out of range (0..=4095)")));
         }
+        if (1..=4).contains(&mt_id) || mt_id == 0x0fff {
+            return Err(invalid(format!(
+                "mt-id {mt_id} is reserved (RFC 5120: 1-4 are the IP topologies, 4095 is reserved)"
+            )));
+        }
+        let bridge_priority = self.bridge_priority.unwrap_or(SPB_DEFAULT_BRIDGE_PRIORITY);
+        if bridge_priority & 0x0fff != 0 {
+            return Err(invalid(format!(
+                "bridge-priority {bridge_priority:#06x} must be a multiple of 4096 \
+                 (IEEE 802.1Q: the low 12 bits belong to the system ID extension)"
+            )));
+        }
+        let max_lsps = self.max_lsps.unwrap_or(SPB_DEFAULT_MAX_LSPS);
+        if !SPB_MAX_LSPS_RANGE.contains(&max_lsps) {
+            return Err(invalid(format!(
+                "max-lsps {max_lsps} is out of range ({}..={})",
+                SPB_MAX_LSPS_RANGE.start(),
+                SPB_MAX_LSPS_RANGE.end()
+            )));
+        }
+        let auth = self.resolve_auth()?;
         let area_text = self.area.as_deref().unwrap_or(SPB_DEFAULT_AREA);
         let area = parse_area(area_text).ok_or_else(|| {
             invalid(format!(
@@ -344,17 +417,58 @@ impl Spb {
         let spbv_macs = self.resolve_spbv_macs(&bvids)?;
         Ok(SpbSettings {
             system_id,
-            bridge_priority: self.bridge_priority.unwrap_or(SPB_DEFAULT_BRIDGE_PRIORITY),
+            bridge_priority,
             sp_source_id,
             mt_id,
             area,
             hello_interval,
             hello_multiplier,
+            max_lsps,
+            auth,
             interfaces,
             bvids,
             services,
             spbv_macs,
         })
+    }
+
+    fn resolve_auth(&self) -> Result<Option<SpbAuth>, ConfigError> {
+        let key = |ty: &str| -> Result<Vec<u8>, ConfigError> {
+            match self.auth_key.as_deref() {
+                Some(k) if !k.is_empty() => Ok(k.as_bytes().to_vec()),
+                _ => Err(invalid(format!(
+                    "auth-type {ty:?} requires a non-empty auth-key"
+                ))),
+            }
+        };
+        let auth = match self.auth_type.as_deref() {
+            None | Some("none") => None,
+            Some("text") => {
+                let pw = key("text")?;
+                if pw.len() > 254 {
+                    return Err(invalid(
+                        "a \"text\" auth-key is at most 254 bytes (it travels in one TLV)".into(),
+                    ));
+                }
+                Some(SpbAuth::Text(pw))
+            }
+            Some("hmac-md5") => Some(SpbAuth::HmacMd5(key("hmac-md5")?)),
+            Some("hmac-sha256") => Some(SpbAuth::HmacSha256 {
+                key: key("hmac-sha256")?,
+                key_id: self.auth_key_id.unwrap_or(1),
+            }),
+            Some(other) => {
+                return Err(invalid(format!(
+                    "unknown auth-type {other:?} (want none, text, hmac-md5 or hmac-sha256)"
+                )))
+            }
+        };
+        if auth.is_none() && self.auth_key.is_some() {
+            return Err(invalid(
+                "auth-key is set but auth-type is not: set auth-type (e.g. \"hmac-sha256\")".into(),
+            ));
+        }
+        Ok(auth)
     }
 
     fn resolve_system_id(&self) -> Result<[u8; 6], ConfigError> {
@@ -411,6 +525,12 @@ impl Spb {
         for (i, ifc) in self.interfaces.iter().enumerate() {
             if ifc.name.is_empty() {
                 return Err(invalid("an interface has an empty name".into()));
+            }
+            if ifc.name.len() > SPB_MAX_IFNAME_LEN {
+                return Err(invalid(format!(
+                    "interface {:?} is longer than {SPB_MAX_IFNAME_LEN} bytes, the Linux limit",
+                    ifc.name
+                )));
             }
             if !names.insert(ifc.name.as_str()) {
                 return Err(invalid(format!("interface {:?} is listed twice", ifc.name)));
@@ -577,6 +697,12 @@ impl Spb {
                     m.mac
                 ))
             })?;
+            if mac == [0; 6] || mac == [0xff; 6] {
+                return Err(invalid(format!(
+                    "spbv-mac {}: the all-zero and broadcast addresses cannot be advertised",
+                    m.mac
+                )));
+            }
             match bvids.iter().find(|b| b.vid == m.vid) {
                 Some(b) if b.mode == SpbMode::Spbv => {}
                 Some(_) => {

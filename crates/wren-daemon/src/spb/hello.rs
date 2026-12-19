@@ -208,6 +208,8 @@ mod tests {
             area: vec![0],
             hello_interval: 1,
             hello_multiplier: 3,
+            max_lsps: 4096,
+            auth: None,
             interfaces: vec![SpbPortSettings {
                 name: "eth1".into(),
                 metric: 10,

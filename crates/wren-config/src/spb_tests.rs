@@ -268,7 +268,7 @@ fn hello_timer_rules() {
 fn mt_id_and_area() {
     let with = |k: &str| base_with("enabled = true", &format!("enabled = true\n{k}"));
     assert!(err(&with("mt-id = 4096")).contains("mt-id 4096"));
-    assert_eq!(resolve(&with("mt-id = 4095")).unwrap().mt_id, 4095);
+    assert_eq!(resolve(&with("mt-id = 4094")).unwrap().mt_id, 4094);
     assert!(err(&with("area = \"4\"")).contains("area"));
     assert!(err(&with("area = \"zz\"")).contains("area"));
     assert_eq!(
@@ -294,4 +294,105 @@ fn parse_mac_accepts_the_three_spellings() {
     assert_eq!(parse_mac("aabb.ccdd.eeff"), want);
     assert_eq!(parse_mac("aabb.ccdd.eef"), None);
     assert_eq!(parse_mac("gabb.ccdd.eeff"), None);
+}
+
+/// `BASE` with `extra` added to the `[spb]` table.
+fn spb_with(extra: &str) -> String {
+    base_with("enabled = true", &format!("enabled = true\n{extra}"))
+}
+
+#[test]
+fn bridge_priority_keeps_the_system_id_extension_free() {
+    assert!(err(&spb_with("bridge-priority = 0x8001")).contains("multiple of 4096"));
+    assert!(err(&spb_with("bridge-priority = 4097")).contains("multiple of 4096"));
+    assert_eq!(
+        resolve(&spb_with("bridge-priority = 0x1000"))
+            .unwrap()
+            .bridge_priority,
+        0x1000
+    );
+    assert_eq!(
+        resolve(&spb_with("bridge-priority = 0"))
+            .unwrap()
+            .bridge_priority,
+        0
+    );
+}
+
+#[test]
+fn reserved_mt_ids_are_refused() {
+    for mt in [1, 2, 3, 4, 4095] {
+        assert!(
+            err(&spb_with(&format!("mt-id = {mt}"))).contains("reserved"),
+            "{mt}"
+        );
+    }
+    assert_eq!(resolve(&spb_with("mt-id = 5")).unwrap().mt_id, 5);
+    assert_eq!(resolve(&spb_with("mt-id = 4094")).unwrap().mt_id, 4094);
+}
+
+#[test]
+fn spbv_mac_may_not_be_zero_or_broadcast() {
+    for bad in ["00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"] {
+        let text = base_with("mac = \"01:00:5e:00:00:01\"", &format!("mac = \"{bad}\""));
+        assert!(err(&text).contains("broadcast"), "{bad}");
+    }
+}
+
+#[test]
+fn interface_names_fit_the_linux_limit() {
+    let long = base_with("name = \"eth1\"", "name = \"abcdefghijklmnop\"");
+    assert!(err(&long).contains("longer than 15"));
+    let fits = base_with("name = \"eth1\"", "name = \"abcdefghijklmno\"");
+    assert_eq!(resolve(&fits).unwrap().interfaces[0].name.len(), 15);
+}
+
+#[test]
+fn max_lsps_defaults_and_is_bounded() {
+    assert_eq!(resolve(BASE).unwrap().max_lsps, SPB_DEFAULT_MAX_LSPS);
+    assert_eq!(resolve(&spb_with("max-lsps = 64")).unwrap().max_lsps, 64);
+    assert!(err(&spb_with("max-lsps = 63")).contains("max-lsps 63 is out of range"));
+    assert!(err(&spb_with("max-lsps = 65536")).contains("out of range"));
+}
+
+#[test]
+fn authentication_resolves_like_isis() {
+    assert_eq!(resolve(BASE).unwrap().auth, None);
+    assert_eq!(
+        resolve(&spb_with("auth-type = \"none\"")).unwrap().auth,
+        None
+    );
+    assert_eq!(
+        resolve(&spb_with("auth-type = \"text\"\nauth-key = \"pw\""))
+            .unwrap()
+            .auth,
+        Some(SpbAuth::Text(b"pw".to_vec()))
+    );
+    assert_eq!(
+        resolve(&spb_with("auth-type = \"hmac-md5\"\nauth-key = \"k\""))
+            .unwrap()
+            .auth,
+        Some(SpbAuth::HmacMd5(b"k".to_vec()))
+    );
+    assert_eq!(
+        resolve(&spb_with(
+            "auth-type = \"hmac-sha256\"\nauth-key = \"k\"\nauth-key-id = 7"
+        ))
+        .unwrap()
+        .auth,
+        Some(SpbAuth::HmacSha256 {
+            key: b"k".to_vec(),
+            key_id: 7
+        })
+    );
+    assert!(err(&spb_with("auth-type = \"hmac-sha256\"")).contains("requires a non-empty auth-key"));
+    assert!(err(&spb_with("auth-type = \"hmac-sha256\"\nauth-key = \"\"")).contains("non-empty"));
+    assert!(err(&spb_with("auth-type = \"md4\"\nauth-key = \"k\"")).contains("unknown auth-type"));
+    assert!(err(&spb_with("auth-key = \"k\"")).contains("auth-type is not"));
+    // The key never shows in the settings' Debug output.
+    let s = resolve(&spb_with(
+        "auth-type = \"hmac-sha256\"\nauth-key = \"s3cret\"",
+    ))
+    .unwrap();
+    assert!(!format!("{s:?}").contains("s3cret"));
 }
