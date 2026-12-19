@@ -15,6 +15,7 @@
 - [OSPFv2](protocols/ospf.md)
 - [OSPFv3](protocols/ospfv3.md)
 - [IS-IS](protocols/isis.md)
+- [Shortest Path Bridging (SPB)](protocols/spb.md)
 - [Babel](protocols/babel.md)
 - [RIPv2 and RIPng](protocols/rip.md)
 - [Static and connected routes](protocols/static-connected.md)

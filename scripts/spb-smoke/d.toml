@@ -1,0 +1,44 @@
+# SPB smoke fixture: bridge d of the square a-b-c-d-a (scripts/spb-smoke.sh).
+# Port names are "<this><peer>"; the offline expectation test in
+# crates/wren-daemon/src/spb/smoke_tests.rs reads these same files.
+[spb]
+enabled = true
+system-id = "0200.5e00.0004"
+hello-interval = 1
+auth-type = "hmac-sha256"
+auth-key = "spb-smoke-key"
+auth-key-id = 1
+
+[[spb.interface]]
+name = "dc"
+
+[[spb.interface]]
+name = "da"
+
+# Two SPBM B-VIDs over the same bridges, with different ECT algorithms:
+# equal-cost paths split between them.
+[[spb.bvid]]
+vid = 4051
+mode = "spbm"
+ect = 1
+
+[[spb.bvid]]
+vid = 4052
+mode = "spbm"
+ect = 2
+
+[[spb.bvid]]
+vid = 100
+mode = "spbv"
+ect = 1
+spvid = 104
+
+[[spb.service]]
+isid = 10000
+bvid = 4051
+transmit = false
+
+[[spb.service]]
+isid = 20000
+bvid = 4052
+transmit = false

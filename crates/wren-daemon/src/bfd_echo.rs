@@ -506,7 +506,7 @@ fn is_link_local_v6(ip: &Ipv6Addr) -> bool {
 }
 
 /// `if_nametoindex`, or 0 if the name is invalid or unknown.
-fn name_to_index(name: &str) -> u32 {
+pub(crate) fn name_to_index(name: &str) -> u32 {
     let Ok(cname) = CString::new(name) else {
         return 0;
     };

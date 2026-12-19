@@ -1,0 +1,188 @@
+# Shortest Path Bridging (IEEE 802.1aq) {#spb}
+
+Shortest Path Bridging replaces spanning tree with a link-state control plane: every bridge floods its links and services in IS-IS, computes shortest-path trees and forwards on all of them. Wren implements both variants of RFC 6329:
+
+- **SPBM** (MAC-in-MAC, 802.1ah): the core forwards on backbone MACs in B-VIDs. Services are I-SIDs; each bridge says whether it transmits and/or receives each one.
+- **SPBV** (Q-in-Q, 802.1ad): customer frames are tagged with the source bridge's SPVID and travel on that bridge's shortest-path tree.
+
+Wren is the control plane only. It forms the adjacencies, floods and computes, and hands the resulting forwarding database to a data plane through `monitor spb`. It programs nothing into the Linux kernel, which has no 802.1ah bridge.
+
+## How it runs
+
+SPB is its own IS-IS instance, separate from `[isis]`:
+
+- Level 1 only, point-to-point adjacencies only, with the RFC 5303 three-way handshake (RFC 6329 §7). A LAN Hello is refused.
+- Hellos and LSPs list NLPID `0xC1` only. The System ID is the bridge's nodal B-MAC (§9).
+- A port is either an SPB port or an `[isis]` interface, never both.
+- An adjacency forms only with a bridge that lists NLPID `0xC1`, shares an area and advertises the same set of (ECT-ALGORITHM, Base VID, SPBM/SPBV) tuples in its Hello. A refused Hello is shown with its reason in `show spb adjacency`.
+- LSPs are split over sub-TLVs, TLVs and up to 256 fragments as needed. Content that does not fit is refused at startup, never cut.
+- A change to the database is recomputed at most once a second, the cadence of the IP IS-IS SPF. The computation runs off the protocol task. Only bridges with a two-way path to this one count towards its limits: beyond 1000 such bridges, or 200 000 I-SID memberships and SPBV MACs on them, a snapshot is not computed. The last computed state is then kept, but only through ports that are still up, and `show spb` says why. At most 64 issues are kept per computation; new ones are logged at most once a minute. A computation that fails is logged as an error and retried with a backoff of up to a minute; `show spb` counts the failures.
+- The database holds at most `max-lsps` LSPs of other bridges. A new LSP ID beyond that is dropped and logged once a minute. The bridge's own fragments always fit.
+- An LSP sequence number never wraps. If one of the bridge's fragments reaches `0xFFFFFFFF` (for example because a forged copy arrived), the fragment is purged and withdrawn for MaxAge plus ZeroAgeLifetime (21 minutes) and then restarts at 1 (ISO 10589 §7.3.16.1). This is logged as an error, and `show spb` counts such holds. Without authentication, any neighbour can do this on purpose and repeat it every 21 minutes, keeping the fragment withdrawn for as long as it likes; ISO 10589 behaves the same. More than three holds in a row log an error saying so. Authentication is the remedy: a copy without a valid digest is dropped before it is looked at.
+- Purges carry the LSP header only, plus authentication (ISO 10589 §7.3.16.4).
+- LSPs that a neighbour asks for with a CSNP or PSNP are queued per port and sent at most 100 a second per port.
+- A port whose interface does not exist yet is retried with a backoff of up to 16 seconds; the other ports run meanwhile. `show spb adjacency` marks it `not-open (retrying)`. A port whose interface is deleted, or deleted and created again, is closed and opened again the same way.
+- A Hello with the bridge's own System ID is refused (a looped port). A refused Hello tears down an up adjacency only if it came from that neighbour.
+
+The IP IS-IS runner is unchanged whether `[spb]` is present or not. SPB needs the `spb` cargo feature, which is in the default set.
+
+## Configure a bridge {#configuration}
+
+This bridge has two NNI ports, two SPBM B-VIDs with different ECT algorithms, one SPBV VID, two I-SIDs and one SPBV group address:
+
+```toml
+[spb]
+enabled = true
+system-id = "0200.5e00.0001"
+hello-interval = 1
+
+[[spb.interface]]
+name = "ab"
+
+[[spb.interface]]
+name = "ad"
+metric = 20
+
+[[spb.bvid]]
+vid = 4051
+mode = "spbm"
+ect = 1
+
+[[spb.bvid]]
+vid = 4052
+mode = "spbm"
+ect = 2
+
+[[spb.bvid]]
+vid = 100
+mode = "spbv"
+spvid = 101
+
+[[spb.service]]
+isid = 10000
+bvid = 4051
+
+[[spb.service]]
+isid = 20000
+bvid = 4052
+receive = false
+
+[[spb.spbv-mac]]
+vid = 100
+mac = "01:00:5e:00:00:01"
+receive = false
+```
+
+Equal-cost paths are split between B-VIDs by their ECT algorithms. In a square, the two paths between opposite corners cost the same: ECT 1 (`00-80-C2-01`, lowest PATH ID) takes one, ECT 2 (`00-80-C2-02`, highest PATH ID) the other.
+
+### `[spb]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Run the SPB instance. |
+| `system-id` | required | The nodal B-MAC, as `xxxx.xxxx.xxxx` or `xx:xx:xx:xx:xx:xx`. Must be a unicast MAC and not all zero. |
+| `bridge-priority` | `0x8000` | The 16-bit bridge priority: the high half of the Bridge ID that ECT tie-breaking uses. A multiple of 4096 (`0x1000`): IEEE 802.1Q keeps the low 12 bits for the system ID extension. |
+| `sp-source-id` | low 20 bits of `system-id` | The SPSourceID used in SPBM group addresses, `1`–`0xfffff`. Must be unique in the region; a clash is reported in `show spb`. |
+| `mt-id` | `0` | The IS-IS topology of the instance: `0` or `5`–`4094`. `1`–`4` are the IP topologies of RFC 5120 and `4095` is reserved. A non-zero MT ID adds the Multi-Topology TLV and uses TLV 222 for adjacencies. |
+| `area` | `"00"` | The area address. A stand-alone SPB bridge uses area 0 (RFC 6329 §9). |
+| `hello-interval` | `10` | Seconds between Hellos. |
+| `hello-multiplier` | `3` | Hellos missed before an adjacency is dropped, `2`–`100`. |
+| `max-lsps` | `4096` | The most LSPs of other bridges the database holds, `64`–`32768`. |
+| `auth-type` | `"none"` | PDU authentication, as for `[isis]`: `"none"`, `"text"` (cleartext, RFC 1195), `"hmac-md5"` (RFC 5304) or `"hmac-sha256"` (RFC 5310). With it set, every Hello, LSP, CSNP and PSNP sent carries the Authentication TLV, and one received without a valid one is dropped; a port that hears only such PDUs shows `refused "authentication failed"`. |
+| `auth-key` | — | The password or key; required with any `auth-type` but `"none"`. A `"text"` password is at most 254 bytes. |
+| `auth-key-id` | `1` | The Key ID of `"hmac-sha256"` (RFC 5310). |
+
+### `[[spb.interface]]` — NNI ports
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | The interface, at most 15 bytes. At most 254 ports; no duplicates; not also in `[isis]`. |
+| `metric` | `10` | The SPB-Metric, `1`–`16777214`. A link counts at the larger of its two ends' metrics. |
+| `port-id` | `0x8000` + position | The 16-bit port identifier carried in the SPB-Metric. Its port number (low 12 bits) must be non-zero and unique. |
+
+### `[[spb.bvid]]` — VIDs and their ECT algorithms
+
+| Key | Default | Meaning |
+|---|---|---|
+| `vid` | required | A B-VID (SPBM) or Base VID (SPBV), `1`–`4094`, each listed once. At most 29, the limit of the SPB-Inst sub-TLV. |
+| `mode` | required | `"spbm"` or `"spbv"`. |
+| `ect` | `1` | ECT algorithm index `1`–`16`, meaning `00-80-C2-01` to `00-80-C2-10`. |
+| `spvid` | — | SPBV only, and required there: this bridge's SPVID for the Base VID, `1`–`4094`, distinct from every configured VID. |
+
+### `[[spb.service]]` — SPBM I-SIDs
+
+| Key | Default | Meaning |
+|---|---|---|
+| `isid` | required | The I-SID, `1`–`0xffffff`. `0x0000ff` is reserved (RFC 6329 erratum 3503) and refused. |
+| `bvid` | required | An SPBM `vid` from `[[spb.bvid]]`. An I-SID is listed once per B-VID. |
+| `transmit` | `true` | This bridge transmits to the I-SID: it roots a multicast tree. |
+| `receive` | `true` | This bridge receives the I-SID: trees of transmitters reach it. |
+
+### `[[spb.spbv-mac]]` — SPBV addresses
+
+| Key | Default | Meaning |
+|---|---|---|
+| `vid` | required | An SPBV `vid` from `[[spb.bvid]]`. |
+| `mac` | required | A group MAC (multicast tree) or a unicast MAC (reached on this bridge), listed once per VID. |
+| `transmit`, `receive` | `true` | As for services. |
+
+`wren check` reports every violation of these rules with the key that causes it.
+
+## Observe the result {#inspecting-it}
+
+```sh
+wren show spb                                # instance, VIDs, counts, computation issues
+wren show spb adjacency                      # ports, neighbours, states, refusals
+wren show spb database                       # the SPB IS-IS LSPs
+wren show spb fdb [unicast|multicast|spbv]   # the forwarding database
+wren show spb path 0200.5e00.0003 [ect 2]    # the path to a bridge per VID, or under one ECT
+wren monitor spb                             # the forwarding database as a stream
+```
+
+## Stream the forwarding database {#monitor}
+
+`wren monitor spb` sends a snapshot, `% end-of-dump`, then one line per change. A `+` line installs or replaces the entry with that key; a `-` line removes it. System IDs are printed as the MACs they are. `in local` marks a tree this bridge roots; `out -` an empty port set. Ports are names, so a data plane can program replication directly.
+
+```text
++ spb local system-id <mac> sp-source-id <hex> mt <id>
++ spb port <if> neighbor <mac>
+- spb port <if>
++ spb unicast bvid <vid> mac <mac> port <if> nexthop <mac> owner <mac>
+- spb unicast bvid <vid> mac <mac>
++ spb mcast bvid <vid> isid <isid> source <mac> da <mac> spsrc <hex> in <if|local> out <if,..|-> local yes|no
+- spb mcast bvid <vid> isid <isid> source <mac>
++ spb spvid <spvid> base <vid> source <mac> in <if|local> out <if,..|->
+- spb spvid <spvid>
++ spb spbv-mcast spvid <spvid> group <mac> base <vid> source <mac> in <if|local> out <if,..|-> local yes|no
+- spb spbv-mcast spvid <spvid> group <mac>
++ spb spbv-unicast vid <vid> mac <mac> port <if> nexthop <mac> owner <mac>
+- spb spbv-unicast vid <vid> mac <mac>
+% end-of-dump
+```
+
+A new port is announced before any entry names it, and a removed port after the last entry that named it. An entry whose neighbour has no adjacency for a moment is left out until it has one again. `show spb fdb` prints the same entry lines without the leading `+ spb `. The changes of one computation are queued for a subscriber as one item, however many lines they are. A subscriber falls behind when more than 1024 such items, or more than 262 144 lines, wait for it; one item always may, however large. It is then disconnected with `error: monitor fell behind; reconnect`, as for the other monitor streams, and gets a fresh snapshot when it reconnects. The stream is never resynchronised in place.
+
+## Lab
+
+```sh
+bash scripts/spb-smoke.sh
+```
+
+Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key, rootless in throwaway namespaces. The lab checks that all adjacencies come up, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item.
+
+[Lab source](https://github.com/Velstra/wren/blob/main/scripts/spb-smoke.sh).
+
+## Security {#security}
+
+Configure `auth-type` on every bridge. Without it:
+
+- Any host on an NNI link can form an adjacency and flood LSPs. It can fill the slots for other bridges' LSPs (`max-lsps`) with junk, which crowds out real bridges once the slots are full. This bridge's own LSPs are always kept, and made-up bridges with no two-way path to it do not count towards its computation limits.
+- It can keep this bridge's fragments withdrawn by sending copies at the largest sequence number (see [How it runs](#how-it-runs)).
+
+With authentication, the HMAC schemes of RFC 5304 and RFC 5310 do not cover an LSP's remaining lifetime or checksum. A neighbour on the link can therefore replay a valid LSP as a purge, which causes churn until the originator floods a newer instance. The purge originator identification of RFC 6232 and the purge authentication of RFC 6233 are not implemented.
+
+## Not yet implemented {#not-yet-implemented}
+
+- **Agreement protocol.** The SPB-MCID and SPB-Digest in Hellos are placeholders (an all-zero MCID, digest convention V=0, all-zero digest) and are not compared. A neighbour whose B-VID/ECT set differs is refused outright, where RFC 6329 instead advertises the link at maximum metric until the digests agree.
+- **Automatic SPSourceID and SPVID allocation.** Both are configured; the A bit is never set.
+- **Data plane.** Wren streams the FDB; programming 802.1ah or SPVID forwarding is the consumer's job.

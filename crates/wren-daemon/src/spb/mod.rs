@@ -1,0 +1,433 @@
+//! # The SPB runner (IEEE 802.1aq, RFC 6329)
+//!
+//! Shortest Path Bridging runs **its own IS-IS instance**, separate from the IP
+//! IS-IS of [`crate::isis`]: level 1 only, point-to-point adjacencies only with
+//! the RFC 5303 three-way handshake (RFC 6329 §7), NLPID `0xC1` only, on the
+//! bridge's network-to-network (NNI) ports, with the bridge's nodal B-MAC as its
+//! System ID (§9). It shares the IP runner's socket plumbing (one `AF_PACKET`
+//! 802.2 LLC socket per port, [`crate::isis::open_isis_socket`]) and the
+//! `wren-isis` library (codec, database, adjacency machine, CSNP evaluation,
+//! authentication), but none of its state: IP IS-IS behaves exactly as before
+//! whether `[spb]` is configured or not, and a port cannot be in both.
+//!
+//! * **Ports** ([`port`]): every port that exists is opened at start; a missing
+//!   one is retried with backoff. One neighbour per port.
+//! * **Hellos** ([`hello`]) carry NLPID `0xC1` and an MT-Port-Cap TLV with the
+//!   ECT-VID tuples. An adjacency forms only with another bridge that lists
+//!   `0xC1`, shares the area and advertises the same (ECT-ALGORITHM, Base VID,
+//!   mode) set; MCID and Agreement Digest are placeholders until the agreement
+//!   protocol exists.
+//! * **LSPs** ([`originate`], [`lsdb`]) carry SPB-Inst, SPBM-SI, SPBV-ADDR and
+//!   one SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
+//!   never cut. Sequence numbers never wrap (ISO 10589 §7.3.16.1). The database
+//!   holds at most `max-lsps` LSPs of other bridges; ours always fit.
+//! * **Flooding**: a new LSP goes out of every other port with an up
+//!   adjacency at once; LSPs a CSNP or PSNP asks for are queued per port and
+//!   sent at a bounded rate. CSNPs every [`CSNP_SECS`] seconds and as soon as
+//!   an adjacency comes up.
+//! * **Authentication**: with `auth-type` set, every PDU sent carries the
+//!   Authentication TLV and every PDU received must verify, as for `[isis]`.
+//! * **Computation** ([`compute`]): a change marks the database dirty; at most
+//!   once per [`HOUSEKEEPING_SECS`] a snapshot goes to a worker that computes
+//!   the forwarding state with `wren-spb` off the runner task, within hard
+//!   limits, and returns the difference to the previous state, which is
+//!   streamed to `monitor spb` subscribers as one batch. Nothing is programmed
+//!   into the kernel, which has no 802.1ah: the data plane is fabric's.
+
+mod compute;
+mod feed;
+mod hello;
+mod lsdb;
+mod originate;
+mod port;
+mod show;
+#[cfg(test)]
+mod smoke_tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
+use tracing::{error, info};
+
+use wren_config::spb::{SpbAuth, SpbSettings};
+use wren_isis::auth::IsisAuth;
+use wren_isis::lsdb::Lsdb;
+use wren_isis::spb::BvidTuple;
+use wren_isis::tlv::Tlv;
+use wren_isis::{LspId, SystemId};
+use wren_spb::ForwardingState;
+
+use crate::isis::RxFrame;
+use crate::monitor::{Feed, Subscriber};
+use compute::{ComputeInput, ComputeOutput};
+use feed::{FeedState, LocalInfo};
+use hello::BvidKey;
+use port::Port;
+
+pub(crate) use feed::{format_spb_event, SpbEvent};
+pub(crate) use show::{parse_spb_query, SpbQuery};
+
+/// The lifetime stamped on an originated LSP (seconds); also the MaxAge an LSP
+/// can live for anywhere in the domain.
+const LSP_LIFETIME: u16 = 1200;
+/// Re-originate a fragment once its remaining lifetime drops below this.
+const LSP_REFRESH_BELOW: u16 = 300;
+/// How often the database and holding timers age, and the computation may run.
+const HOUSEKEEPING_SECS: u64 = 1;
+/// How often each port sends a CSNP describing the database.
+const CSNP_SECS: u64 = 10;
+/// How often each port's queue of requested LSPs is served.
+const PACE_MILLIS: u64 = 100;
+/// LSP entries per CSNP (as in the IP runner: ~1 KB of entries).
+const MAX_CSNP_LSP_ENTRIES: usize = 64;
+/// How long a purged (zero-lifetime) LSP is kept before it is dropped (ISO
+/// 10589 ZeroAgeLifetime).
+const ZERO_AGE_LIFETIME: u64 = 60;
+/// How many live items (one per computation) may wait for one `monitor spb`
+/// subscriber before it is disconnected.
+pub(crate) const SPB_SUBSCRIBER_CAP: usize = 1024;
+/// How many events (the lines of the queued batches) may wait for one
+/// `monitor spb` subscriber before it is disconnected; a single batch always
+/// may. Bounds the memory a slow client pins while the topology flaps.
+pub(crate) const SPB_MAX_PENDING_EVENTS: usize = 262_144;
+/// The control socket's own queue towards one `monitor spb` client: kept
+/// short, because what waits there no longer counts against the budget above.
+pub(crate) const SPB_CLIENT_CAP: usize = 4;
+/// The longest wait before a computation worker that ended is started again
+/// (seconds).
+const MAX_WORKER_RESTART_BACKOFF: u64 = 60;
+/// Consecutive sequence-number holds beyond which the runner says loudly that
+/// someone keeps forcing them.
+const HOLDS_BEFORE_ALARM: u32 = 3;
+
+/// A `show spb …` request.
+pub(crate) type SpbQueryRequest = crate::query::QueryRequest<SpbQuery>;
+
+/// A `monitor spb` subscription: the snapshot, then the live changes, go to
+/// `events`.
+pub(crate) struct SpbSubscribe {
+    pub events: mpsc::Sender<Feed<SpbEvent>>,
+}
+
+/// Where `monitor spb` subscriptions currently go: the running generation's
+/// subscribe channel, or `None` while SPB is stopped (see
+/// [`crate::query::QueryRoute`], the same idea for queries).
+pub(crate) type SubscribeRoute = watch::Sender<Option<mpsc::Sender<SpbSubscribe>>>;
+
+/// A stable subscribe sender for the control socket in front of an SPB engine
+/// the reload supervisor may stop, start or replace. A subscription made while
+/// SPB is stopped is answered with [`SpbEvent::NotRunning`].
+pub(crate) fn subscribe_broker(capacity: usize) -> (mpsc::Sender<SpbSubscribe>, SubscribeRoute) {
+    let (sender, mut input) = mpsc::channel::<SpbSubscribe>(capacity);
+    let (route, current) = watch::channel::<Option<mpsc::Sender<SpbSubscribe>>>(None);
+    tokio::spawn(async move {
+        while let Some(sub) = input.recv().await {
+            let target = current.borrow().clone();
+            let unrouted = match target {
+                Some(target) => target.send(sub).await.err().map(|e| e.0),
+                None => Some(sub),
+            };
+            if let Some(sub) = unrouted {
+                let _ = sub.events.try_send(Feed::Event(SpbEvent::NotRunning));
+            }
+        }
+    });
+    (sender, route)
+}
+
+/// Open the subscribe channel of a starting generation and route `route` to it;
+/// park the guard with the generation (as [`crate::query::open`]).
+pub(crate) fn open_subscribe(
+    route: &SubscribeRoute,
+    capacity: usize,
+) -> (mpsc::Receiver<SpbSubscribe>, crate::reload::Parked) {
+    let (tx, rx) = mpsc::channel(capacity);
+    (rx, crate::reload::publish(route, tx))
+}
+
+/// The `wren-isis` authentication of a configured scheme.
+fn isis_auth(auth: &SpbAuth) -> IsisAuth {
+    match auth {
+        SpbAuth::Text(pw) => IsisAuth::Cleartext(pw.clone()),
+        SpbAuth::HmacMd5(key) => IsisAuth::HmacMd5 { key: key.clone() },
+        SpbAuth::HmacSha256 { key, key_id } => IsisAuth::HmacSha256 {
+            key: key.clone(),
+            key_id: *key_id,
+        },
+    }
+}
+
+/// A log line allowed at most once per interval, counting the ones left out.
+#[derive(Default)]
+struct LogLimit {
+    last: Option<u64>,
+    suppressed: u64,
+}
+
+impl LogLimit {
+    /// Whether to log now, at most once per `every` seconds; counts the rest.
+    fn allow(&mut self, now: u64, every: u64) -> bool {
+        match self.last {
+            Some(t) if now.saturating_sub(t) < every => {
+                self.suppressed += 1;
+                false
+            }
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+
+    /// The count left out since the last allowed line, reset.
+    fn take_suppressed(&mut self) -> u64 {
+        std::mem::take(&mut self.suppressed)
+    }
+}
+
+/// The SPB IS-IS instance, owned by one task.
+struct Runner {
+    cfg: SpbSettings,
+    me: SystemId,
+    keys: BTreeSet<BvidKey>,
+    auth: Option<IsisAuth>,
+    /// Every Hello TLV but the per-port three-way TLV.
+    hello_base: Vec<Tlv>,
+    holding: u16,
+    ports: Vec<Port>,
+    /// Where receivers of ports opened later deliver their frames.
+    frames: mpsc::Sender<RxFrame>,
+    db: Lsdb,
+    /// The content of each fragment we originate now.
+    own: BTreeMap<u8, Vec<Tlv>>,
+    /// The last sequence number used per fragment, purged ones included.
+    seqs: BTreeMap<u8, u32>,
+    /// Fragments whose sequence number ran out, and when they may restart at 1.
+    seq_hold: BTreeMap<u8, u64>,
+    /// Sequence-number holds so far, those in a row (each starting while
+    /// another ran or within a hold time after it ended), and when the last
+    /// one ended.
+    holds: u64,
+    consecutive_holds: u32,
+    last_hold_end: Option<u64>,
+    /// When each zero-lifetime LSP was first seen at zero.
+    zero_since: HashMap<LspId, u64>,
+    /// The database or the adjacencies changed since the last snapshot went to
+    /// the computation.
+    dirty: bool,
+    compute: watch::Sender<Option<Arc<ComputeInput>>>,
+    state: ForwardingState,
+    feed: FeedState,
+    /// Why the last computation was refused, if it was.
+    over_limit: Option<String>,
+    /// Computations that failed, the last reason, and worker restarts.
+    compute_failures: u64,
+    last_compute_failure: Option<String>,
+    worker_restarts: u32,
+    computations: u64,
+    last_change: Option<u64>,
+    subscribers: Vec<Subscriber<SpbEvent>>,
+    issue_log: LogLimit,
+    full_log: LogLimit,
+    now: u64,
+}
+
+impl Runner {
+    /// A runner with no port open yet. `frames` is where receivers deliver;
+    /// `compute` where snapshots for the computation go.
+    fn new(
+        cfg: SpbSettings,
+        frames: mpsc::Sender<RxFrame>,
+        compute: watch::Sender<Option<Arc<ComputeInput>>>,
+    ) -> Self {
+        let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg);
+        Runner {
+            me: SystemId(cfg.system_id),
+            keys: hello::bvid_keys(&tuples),
+            auth: cfg.auth.as_ref().map(isis_auth),
+            hello_base: hello::hello_tlvs(&cfg, &tuples),
+            holding: cfg.hello_interval.saturating_mul(cfg.hello_multiplier),
+            ports: cfg
+                .interfaces
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Port::new(p, i as u8 + 1))
+                .collect(),
+            cfg,
+            frames,
+            db: Lsdb::new(),
+            own: BTreeMap::new(),
+            seqs: BTreeMap::new(),
+            seq_hold: BTreeMap::new(),
+            holds: 0,
+            consecutive_holds: 0,
+            last_hold_end: None,
+            zero_since: HashMap::new(),
+            dirty: true,
+            compute,
+            state: ForwardingState::default(),
+            feed: FeedState::default(),
+            over_limit: None,
+            compute_failures: 0,
+            last_compute_failure: None,
+            worker_restarts: 0,
+            computations: 0,
+            last_change: None,
+            subscribers: Vec::new(),
+            issue_log: LogLimit::default(),
+            full_log: LogLimit::default(),
+            now: 0,
+        }
+    }
+
+    fn local(&self) -> LocalInfo {
+        LocalInfo {
+            system_id: self.me,
+            sp_source_id: self.cfg.sp_source_id,
+            mt_id: self.cfg.mt_id,
+        }
+    }
+
+    fn own_id(&self, fragment: u8) -> LspId {
+        LspId::new(self.me, 0, fragment)
+    }
+
+    /// Hand a snapshot to the computation if anything changed since the last.
+    /// A snapshot the worker has not picked up yet is replaced, so a burst of
+    /// changes costs one computation.
+    fn request_compute(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let input = ComputeInput {
+            db: self.db.clone(),
+            ports: self.up_ports(),
+            mt_id: self.cfg.mt_id,
+            me: self.me,
+        };
+        self.compute.send_replace(Some(Arc::new(input)));
+    }
+
+    /// Take in a finished computation: keep it, and stream its changes.
+    fn computed(&mut self, out: ComputeOutput) {
+        if let Some(why) = out.failed {
+            // Logged by the worker; try again with the next snapshot.
+            self.compute_failures += 1;
+            self.last_compute_failure = Some(why);
+            self.dirty = true;
+            return;
+        }
+        self.computations += 1;
+        self.log_compute(&out);
+        self.over_limit = out.over_limit;
+        let Some(done) = out.result else {
+            return;
+        };
+        if !done.events.is_empty() {
+            self.last_change = Some(self.now);
+            info!(
+                changes = done.events.len(),
+                unicast = done.feed.spbm_unicast.len(),
+                multicast = done.feed.spbm_multicast.len(),
+                spvid = done.feed.spbv_spvid.len(),
+                "SPB forwarding changed"
+            );
+            compute::publish(&mut self.subscribers, done.events);
+        }
+        self.state = done.state;
+        self.feed = done.feed;
+    }
+
+    /// The computation worker ended (it should not): start a new one, seeded
+    /// with the state subscribers have, after a backoff, and recompute.
+    fn restart_worker(&mut self, limits: compute::Limits) -> mpsc::Receiver<ComputeOutput> {
+        self.worker_restarts += 1;
+        let wait = (1u64 << (self.worker_restarts - 1).min(6)).min(MAX_WORKER_RESTART_BACKOFF);
+        error!(
+            restarts = self.worker_restarts,
+            retry_in_secs = wait,
+            "SPB computation worker ended; starting a new one"
+        );
+        let seed = compute::Previous::of(&self.state, &self.feed);
+        let (tx, rx) = compute::start(limits, seed, Duration::from_secs(wait));
+        self.compute = tx;
+        self.dirty = true;
+        rx
+    }
+}
+
+/// Run the SPB instance until `shutdown` fires.
+pub(crate) async fn run(
+    cfg: SpbSettings,
+    mut queries: mpsc::Receiver<SpbQueryRequest>,
+    mut subscribes: mpsc::Receiver<SpbSubscribe>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    // Refuse a configuration whose LSPs cannot be built at all, before touching
+    // a socket (more than 256 fragments of services).
+    originate::lsp_fragments(&cfg, &[]).map_err(anyhow::Error::msg)?;
+    let (frames, mut rx) = mpsc::channel::<RxFrame>(256);
+    let limits = compute::Limits::default();
+    let (compute_tx, mut results) = compute::start(limits, Default::default(), Duration::ZERO);
+    let mut r = Runner::new(cfg, frames, compute_tx);
+    info!(system_id = %r.me, mt = r.cfg.mt_id, "SPB instance starting");
+    r.open_ports();
+    r.reoriginate().await;
+    r.send_hellos().await;
+    r.request_compute();
+
+    let start = Instant::now();
+    let tick = |every: Duration| {
+        let mut t = tokio::time::interval(every);
+        t.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        t
+    };
+    let mut hello = tick(Duration::from_secs(u64::from(r.cfg.hello_interval)));
+    let mut csnp = tick(Duration::from_secs(CSNP_SECS));
+    let mut house = tick(Duration::from_secs(HOUSEKEEPING_SECS));
+    let mut pace = tick(Duration::from_millis(PACE_MILLIS));
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                info!("SPB shutting down");
+                return Ok(());
+            }
+            Some(frame) = rx.recv() => {
+                r.now = start.elapsed().as_secs();
+                r.handle_frame(frame).await;
+            }
+            _ = hello.tick() => r.send_hellos().await,
+            _ = csnp.tick() => r.send_csnps(None).await,
+            _ = pace.tick() => r.serve_requests().await,
+            _ = house.tick() => {
+                r.now = start.elapsed().as_secs();
+                r.housekeeping().await;
+                r.request_compute();
+            }
+            out = results.recv() => {
+                r.now = start.elapsed().as_secs();
+                match out {
+                    Some(out) => r.computed(out),
+                    None => results = r.restart_worker(limits),
+                }
+            }
+            Some(req) = queries.recv() => {
+                r.now = start.elapsed().as_secs();
+                let _ = req.respond.send(r.answer(req.query));
+            }
+            Some(sub) = subscribes.recv() => {
+                let snap = feed::snapshot(&r.local(), &r.feed);
+                r.subscribers.push(compute::subscribe(snap, sub.events));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "runner_tests.rs"]
+mod runner_tests;

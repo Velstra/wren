@@ -1,0 +1,452 @@
+//! The SPB instance's ports: opening them (and retrying the missing ones),
+//! receiving and authenticating PDUs, Hellos and adjacencies, and sending.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+use wren_config::spb::SpbPortSettings;
+use wren_isis::adjacency::{AdjEvent, Adjacency};
+use wren_isis::pdu::{P2pHello, Pdu, PduBody};
+use wren_isis::tlv::Tlv;
+use wren_isis::{IsLevel, LspId, SystemId, ALL_L1_ISS};
+
+use super::show::AdjInfo;
+use super::{hello, LogLimit, Runner};
+use crate::isis::{
+    auth_tlv, mac_str, open_isis_socket, spawn_receiver, strip_llc, verify_pdu_auth, PacketSock,
+    RxFrame,
+};
+
+/// The longest wait between two attempts to open a missing port (seconds).
+const MAX_OPEN_BACKOFF: u64 = 16;
+/// How often a port may log a refused Hello at info (seconds).
+const REFUSE_LOG_SECS: u64 = 60;
+
+/// The neighbour heard on one port.
+pub(super) struct Nbr {
+    pub(super) system_id: SystemId,
+    pub(super) snpa: [u8; 6],
+    pub(super) adj: Adjacency,
+    pub(super) last_seen: u64,
+    pub(super) holding: u16,
+    /// The neighbour's Extended Local Circuit ID, echoed in our three-way TLV.
+    pub(super) ext_id: Option<u32>,
+}
+
+/// An open port's socket and the task receiving on it.
+pub(super) struct Link {
+    pub(super) ifindex: u32,
+    pub(super) snpa: [u8; 6],
+    pub(super) sock: Arc<PacketSock>,
+    receiver: JoinHandle<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // The receiver holds the socket too: release it with the link.
+        self.receiver.abort();
+    }
+}
+
+/// Why an open port must be opened again, if it must: its receiver ended (it
+/// gave up on the socket), or the interface is gone or is another one now
+/// (deleted, perhaps created again under the same name). `current` is the
+/// interface index the name has now, 0 if none.
+pub(super) fn link_stale(receiver_ended: bool, ifindex: u32, current: u32) -> Option<&'static str> {
+    if receiver_ended {
+        Some("its receiver ended")
+    } else if current == 0 {
+        Some("the interface is gone")
+    } else if current != ifindex {
+        Some("the interface was replaced")
+    } else {
+        None
+    }
+}
+
+/// One NNI port.
+pub(super) struct Port {
+    pub(super) name: String,
+    pub(super) metric: u32,
+    pub(super) port_id: u16,
+    /// The port's local circuit ID (and Extended Local Circuit ID).
+    pub(super) circuit_id: u8,
+    /// The socket, once the interface could be opened.
+    pub(super) link: Option<Link>,
+    /// When to try opening a missing interface next, and the current backoff.
+    next_open: u64,
+    open_backoff: u64,
+    pub(super) nbr: Option<Nbr>,
+    /// Why the last Hello on the port was refused.
+    pub(super) refused: Option<String>,
+    refuse_log: LogLimit,
+    /// The last send failed (logged once, not per Hello).
+    send_failing: bool,
+    /// LSPs the neighbour asked for (by CSNP or PSNP), sent at a bounded rate.
+    pub(super) requested: BTreeSet<LspId>,
+}
+
+impl Port {
+    pub(super) fn new(cfg: &SpbPortSettings, circuit_id: u8) -> Self {
+        Port {
+            name: cfg.name.clone(),
+            metric: cfg.metric,
+            port_id: cfg.port_id,
+            circuit_id,
+            link: None,
+            next_open: 0,
+            open_backoff: 0,
+            nbr: None,
+            refused: None,
+            refuse_log: LogLimit::default(),
+            send_failing: false,
+            requested: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn up(&self) -> bool {
+        self.nbr.as_ref().is_some_and(|n| n.adj.is_up())
+    }
+}
+
+/// The three-way TLV of a Hello: the sender's Extended Local Circuit ID and the
+/// neighbour it reports (System ID, Extended Local Circuit ID).
+type ThreeWay = (u32, Option<([u8; 6], u32)>);
+
+fn three_way(tlvs: &[Tlv]) -> Option<ThreeWay> {
+    tlvs.iter().find_map(|t| match t {
+        Tlv::P2pThreeWay {
+            ext_local_circuit_id,
+            neighbor,
+            ..
+        } => Some((*ext_local_circuit_id, *neighbor)),
+        _ => None,
+    })
+}
+
+impl Runner {
+    /// Open every port not open yet whose retry time has come. A missing
+    /// interface does not stop the others: it is tried again with a backoff
+    /// doubling up to [`MAX_OPEN_BACKOFF`] seconds.
+    pub(super) fn open_ports(&mut self) {
+        let now = self.now;
+        for idx in 0..self.ports.len() {
+            let port = &mut self.ports[idx];
+            if port.link.is_some() || port.next_open > now {
+                continue;
+            }
+            match open_isis_socket(&port.name) {
+                Ok((ifindex, snpa, sock)) => {
+                    info!(interface = %port.name, ifindex, snpa = %mac_str(&snpa),
+                        "SPB listening (802.2 LLC)");
+                    let sock = Arc::new(sock);
+                    let receiver = spawn_receiver(idx, sock.clone(), self.frames.clone());
+                    port.link = Some(Link {
+                        ifindex,
+                        snpa,
+                        sock,
+                        receiver,
+                    });
+                    port.open_backoff = 0;
+                }
+                Err(e) => {
+                    if port.open_backoff == 0 {
+                        warn!(interface = %port.name, error = format_args!("{e:#}"),
+                            "SPB port not available; retrying");
+                    } else {
+                        debug!(interface = %port.name, error = format_args!("{e:#}"),
+                            "SPB port still not available");
+                    }
+                    port.open_backoff = (port.open_backoff * 2).clamp(1, MAX_OPEN_BACKOFF);
+                    port.next_open = now + port.open_backoff;
+                }
+            }
+        }
+    }
+
+    /// Close the ports whose socket no longer serves (see [`link_stale`]), so
+    /// that [`Self::open_ports`] opens them again, at once.
+    pub(super) fn check_links(&mut self) {
+        let now = self.now;
+        for port in &mut self.ports {
+            let Some(link) = &port.link else { continue };
+            let current = crate::bfd_echo::name_to_index(&port.name);
+            let Some(why) = link_stale(link.receiver.is_finished(), link.ifindex, current) else {
+                continue;
+            };
+            info!(interface = %port.name, reason = why, "SPB port closed; reopening it");
+            // What was heard there was heard on the old socket: start afresh.
+            // A neighbour that was up is dropped by the next housekeeping.
+            if let Some(n) = &mut port.nbr {
+                n.holding = 0;
+            }
+            port.refused = None;
+            port.link = None;
+            port.next_open = now;
+            port.open_backoff = 0;
+        }
+    }
+
+    /// Encode a PDU we send, with the Authentication TLV first and sealed when
+    /// authentication is configured.
+    pub(super) fn encode(&self, mut pdu: Pdu) -> Vec<u8> {
+        if let Some(auth) = &self.auth {
+            let tlvs = match &mut pdu.body {
+                PduBody::LanHello(h) => &mut h.tlvs,
+                PduBody::P2pHello(h) => &mut h.tlvs,
+                PduBody::Lsp(l) => &mut l.tlvs,
+                PduBody::Csnp(c) => &mut c.tlvs,
+                PduBody::Psnp(p) => &mut p.tlvs,
+            };
+            tlvs.insert(0, auth_tlv(auth));
+        }
+        let mut bytes = pdu.encode();
+        if let Some(auth) = &self.auth {
+            auth.seal(&mut bytes);
+        }
+        bytes
+    }
+
+    // --- receive -----------------------------------------------------------
+
+    pub(super) async fn handle_frame(&mut self, frame: RxFrame) {
+        let idx = frame.idx;
+        let link = self.ports[idx].link.as_ref();
+        if link.is_some_and(|l| l.snpa == frame.src) {
+            return; // our own transmission, looped back by AF_PACKET
+        }
+        let Some(bytes) = strip_llc(&frame.data) else {
+            return;
+        };
+        // Checked on the raw bytes before decoding, as in the IP runner: the
+        // digest covers the encoded PDU, and an unauthenticated frame is never
+        // parsed.
+        if !verify_pdu_auth(self.auth.as_ref(), bytes) {
+            let port = &mut self.ports[idx];
+            debug!(port = %port.name, "dropping SPB PDU with missing or invalid authentication");
+            if !port.up() {
+                port.refused = Some("authentication failed".into());
+            }
+            return;
+        }
+        let pdu = match Pdu::decode(bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(error = %e, port = %self.ports[idx].name, "dropping malformed SPB IS-IS PDU");
+                return;
+            }
+        };
+        match pdu.body {
+            PduBody::P2pHello(h) => self.process_hello(idx, h, frame.src).await,
+            PduBody::LanHello(_) => {
+                let reason = "LAN Hello: SPB runs point-to-point only (RFC 6329 §7)";
+                self.refuse(idx, frame.src, reason.into()).await
+            }
+            PduBody::Lsp(lsp) => self.process_lsp(idx, lsp, bytes).await,
+            PduBody::Csnp(c) => self.process_csnp(idx, c).await,
+            PduBody::Psnp(p) => self.process_psnp(idx, p).await,
+        }
+    }
+
+    /// Refuse a Hello heard on port `idx` from `src` for `reason`. An up
+    /// adjacency is torn down only if the Hello came from that neighbour's own
+    /// SNPA: a refused Hello from anyone else on the link leaves it alone.
+    async fn refuse(&mut self, idx: usize, src: [u8; 6], reason: String) {
+        let now = self.now;
+        let port = &mut self.ports[idx];
+        if port.refused.as_deref() != Some(reason.as_str()) {
+            // The part before any ':' is ours; what follows may be the
+            // neighbour's (its B-VID set) and goes to debug and `show` only.
+            let kind = reason.split(':').next().unwrap_or_default();
+            if port.refuse_log.allow(now, REFUSE_LOG_SECS) {
+                let left_out = port.refuse_log.take_suppressed();
+                info!(port = %port.name, reason = kind, left_out, "SPB Hello refused");
+            }
+            debug!(port = %port.name, %reason, "SPB Hello refused");
+            port.refused = Some(reason);
+        }
+        if port.nbr.as_ref().is_some_and(|n| n.snpa == src) {
+            let nbr = port.nbr.take().expect("checked above");
+            if nbr.adj.is_up() {
+                self.adjacency_changed(idx, nbr.system_id, false).await;
+            }
+        }
+    }
+
+    pub(super) async fn process_hello(&mut self, idx: usize, h: P2pHello, src: [u8; 6]) {
+        if h.source_id == self.me {
+            let reason = "our own System ID: the port is looped back to this bridge";
+            return self.refuse(idx, src, reason.into()).await;
+        }
+        if !h.circuit_type.has_l1() {
+            return self
+                .refuse(idx, src, "circuit type without level 1".into())
+                .await;
+        }
+        if let Err(reason) = hello::check_hello(&self.cfg, &self.keys, &h.tlvs) {
+            return self.refuse(idx, src, reason).await;
+        }
+        let Some((their_ext, echoed)) = three_way(&h.tlvs) else {
+            let reason = "no three-way TLV (RFC 6329 §7 requires RFC 5303)";
+            return self.refuse(idx, src, reason.into()).await;
+        };
+        let me = self.me;
+        let now = self.now;
+        let port = &mut self.ports[idx];
+        if port.refused.take().is_some() {
+            info!(port = %port.name, neighbor = %h.source_id, "SPB Hello accepted again");
+        }
+        if let Some(old) = &port.nbr {
+            if old.system_id != h.source_id {
+                if old.adj.is_up() {
+                    debug!(port = %port.name, heard = %h.source_id, have = %old.system_id,
+                        "second bridge on a point-to-point SPB port ignored");
+                    return;
+                }
+                port.nbr = None;
+            }
+        }
+        let our_ext = u32::from(port.circuit_id);
+        let event = match echoed {
+            Some((sys, ext)) if sys == me.0 && ext == our_ext => AdjEvent::HelloTwoWay,
+            _ => AdjEvent::HelloOneWay,
+        };
+        let nbr = port.nbr.get_or_insert_with(|| Nbr {
+            system_id: h.source_id,
+            snpa: src,
+            adj: Adjacency::new(h.source_id, IsLevel::L1),
+            last_seen: now,
+            holding: h.holding_time,
+            ext_id: None,
+        });
+        nbr.snpa = src;
+        nbr.last_seen = now;
+        nbr.holding = h.holding_time;
+        nbr.ext_id = Some(their_ext);
+        let was_up = nbr.adj.is_up();
+        nbr.adj.handle(event);
+        let up_now = nbr.adj.is_up();
+        let sys = nbr.system_id;
+        if was_up != up_now {
+            self.adjacency_changed(idx, sys, up_now).await;
+        }
+    }
+
+    /// An adjacency came up or went down: re-originate (the SPB-Metric set
+    /// changed), recompute, and on the way up describe the database to the new
+    /// neighbour at once rather than at the next CSNP tick.
+    pub(super) async fn adjacency_changed(&mut self, idx: usize, nbr: SystemId, up: bool) {
+        info!(port = %self.ports[idx].name, neighbor = %nbr,
+            state = if up { "Up" } else { "Down" }, "SPB adjacency changed");
+        self.ports[idx].requested.clear();
+        self.dirty = true;
+        self.reoriginate().await;
+        if up {
+            self.send_csnps(Some(idx)).await;
+        }
+    }
+
+    /// Drop neighbours whose holding time ran out.
+    pub(super) async fn expire_neighbours(&mut self) {
+        let now = self.now;
+        for idx in 0..self.ports.len() {
+            let expired = self.ports[idx]
+                .nbr
+                .as_ref()
+                .is_some_and(|n| now.saturating_sub(n.last_seen) >= u64::from(n.holding));
+            if !expired {
+                continue;
+            }
+            let nbr = self.ports[idx].nbr.take().expect("checked above");
+            info!(port = %self.ports[idx].name, neighbor = %nbr.system_id,
+                "SPB neighbor lost (holding time expired)");
+            if nbr.adj.is_up() {
+                self.adjacency_changed(idx, nbr.system_id, false).await;
+            }
+        }
+    }
+
+    // --- transmit ------------------------------------------------------------
+
+    pub(super) async fn send_on(&mut self, idx: usize, bytes: &[u8]) {
+        let Some(link) = &self.ports[idx].link else {
+            return;
+        };
+        let (sock, ifindex) = (link.sock.clone(), link.ifindex);
+        let result = sock.send(bytes, ALL_L1_ISS, ifindex).await;
+        let port = &mut self.ports[idx];
+        match result {
+            Ok(()) => port.send_failing = false,
+            Err(e) if !port.send_failing => {
+                warn!(port = %port.name, error = %e, "SPB send failed");
+                port.send_failing = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    pub(super) async fn send_hellos(&mut self) {
+        for idx in 0..self.ports.len() {
+            let port = &self.ports[idx];
+            if port.link.is_none() {
+                continue;
+            }
+            let adj_state = match &port.nbr {
+                Some(n) if n.adj.is_up() => 0,
+                Some(_) => 1,
+                None => 2,
+            };
+            let mut tlvs = self.hello_base.clone();
+            tlvs.push(Tlv::P2pThreeWay {
+                adj_state,
+                ext_local_circuit_id: u32::from(port.circuit_id),
+                neighbor: port
+                    .nbr
+                    .as_ref()
+                    .and_then(|n| n.ext_id.map(|e| (n.system_id.0, e))),
+            });
+            let bytes = self.encode(Pdu {
+                max_area_addresses: 0,
+                body: PduBody::P2pHello(P2pHello {
+                    circuit_type: IsLevel::L1,
+                    source_id: self.me,
+                    holding_time: self.holding,
+                    local_circuit_id: port.circuit_id,
+                    tlvs,
+                }),
+            });
+            self.send_on(idx, &bytes).await;
+        }
+    }
+
+    /// The port → neighbour map of the up adjacencies.
+    pub(super) fn up_ports(&self) -> BTreeMap<String, SystemId> {
+        self.ports
+            .iter()
+            .filter_map(|p| {
+                let n = p.nbr.as_ref().filter(|n| n.adj.is_up())?;
+                Some((p.name.clone(), n.system_id))
+            })
+            .collect()
+    }
+
+    pub(super) fn adj_infos(&self) -> Vec<AdjInfo> {
+        self.ports
+            .iter()
+            .map(|p| AdjInfo {
+                port: p.name.clone(),
+                port_id: p.port_id,
+                metric: p.metric,
+                open: p.link.is_some(),
+                neighbor: p.nbr.as_ref().map(|n| {
+                    let left =
+                        u64::from(n.holding).saturating_sub(self.now.saturating_sub(n.last_seen));
+                    (n.system_id, n.snpa, n.adj.state, left)
+                }),
+                refused: p.refused.clone(),
+            })
+            .collect()
+    }
+}

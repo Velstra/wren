@@ -40,6 +40,60 @@ follows [Semantic Versioning](https://semver.org/).
   frames hop by hop through every bridge's own state to check symmetry, the
   ingress check and one copy per multicast receiver. Computation only: no
   runner, configuration or data plane uses it yet.
+- **Shortest Path Bridging in the daemon (`[spb]`, SPBM and SPBV).** A new
+  `[spb]` section runs SPB as its own level-1 IS-IS instance on the listed NNI
+  ports, beside and independent of `[isis]`: point-to-point adjacencies with
+  the RFC 5303 three-way handshake only, NLPID `0xC1`, the nodal B-MAC as
+  System ID. Hellos carry the MT-Port-Cap TLV with the bridge's ECT-VID
+  tuples, and an adjacency forms only with a bridge that lists `0xC1`, shares
+  the area and advertises the same (ECT-ALGORITHM, VID, mode) set. LSPs carry
+  SPB-Inst, SPBM-SI, SPBV-ADDR and one SPB-Metric per adjacency, split over
+  sub-TLVs, TLVs and up to 256 fragments, never cut. Every change is
+  recomputed with `wren-spb` at most once a second. `show spb`,
+  `show spb adjacency`, `show spb database`, `show spb fdb
+  [unicast|multicast|spbv]` and `show spb path <system-id> [ect <n>]` show the
+  instance; `monitor spb` streams the forwarding database (ports resolved) as a
+  snapshot and then changes, for a data plane to program. Nothing is
+  programmed into the kernel. The configuration is validated up front
+  (duplicate VIDs and I-SIDs, ECT range, SPVID and VID ranges, the reserved
+  I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). The MCID
+  and Agreement Digest in Hellos are placeholders until the agreement protocol
+  exists. `scripts/spb-smoke.sh` runs four bridges in a square, rootless:
+  every FDB must equal the expectation computed offline from the same
+  configuration files, the two B-VIDs must take different equal-cost paths,
+  `monitor spb` must follow two link flaps, and Wireshark must dissect the
+  captured Hellos and LSPs as configured. Cargo feature `spb`, on by default.
+  The instance authenticates its PDUs like `[isis]` (`auth-type`, `auth-key`,
+  `auth-key-id`), bounds its database (`max-lsps`, default 4096; its own
+  fragments always fit), never wraps an LSP sequence number (a fragment at
+  `0xFFFFFFFF` is purged and withdrawn for MaxAge + ZeroAgeLifetime, ISO 10589
+  §7.3.16.1), computes off the protocol task within fixed limits, answers
+  CSNP and PSNP requests at a bounded rate, and opens a port that is missing at
+  start once it appears. `monitor spb` queues one computation's changes as a
+  single item, so a large recompute cannot disconnect a client that keeps
+  reading; the line format is unchanged. At most 262 144 events may wait for
+  one client before it is disconnected to resynchronise. Only bridges with a
+  two-way path count towards the computation limits, a refused snapshot still
+  withdraws entries through ports that went down, a failed computation is
+  retried with a backoff, and a port whose interface is replaced is reopened.
+
+### Fixed
+
+- **IS-IS kept receiving after a link went down.** When an interface goes
+  down, the kernel reports `ENETDOWN` once on the `AF_PACKET` socket bound to
+  it. If the receive side saw it first, the receiver task ended and the
+  interface stayed deaf after the link came back, so its adjacency never
+  returned. The receiver now keeps listening. It also ends with its IS-IS
+  instance (on disable or reload) instead of lingering, and gives up after 100
+  consecutive errors instead of spinning; a link going down never counts
+  towards those.
+- **`[isis]` and `[spb]` keys no longer appear in Debug output.** The
+  password and `auth-key` are `wren_config::Secret` values, printed as
+  `"<redacted>"`; a changed key still restarts the protocol on reload.
+- **IS-IS no longer requests purged LSPs it does not hold.** A CSNP entry for
+  an unknown LSP with zero lifetime, checksum or sequence number was answered
+  with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
+  purge back into the database.
 
 ## [0.6.0] — 2026-12-17
 

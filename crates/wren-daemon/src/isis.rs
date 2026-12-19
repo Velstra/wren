@@ -279,11 +279,12 @@ struct Isis {
     bfd_registered: HashSet<(IpAddr, u32)>,
 }
 
-/// A frame received on one interface, handed to the central task.
-struct RxFrame {
-    idx: usize,
-    src: [u8; 6],
-    data: Vec<u8>,
+/// A frame received on one interface, handed to the central task. Shared
+/// with the SPB runner, which uses the same socket plumbing.
+pub(crate) struct RxFrame {
+    pub(crate) idx: usize,
+    pub(crate) src: [u8; 6],
+    pub(crate) data: Vec<u8>,
 }
 
 /// A `show isis …` query, answered by the IS-IS task itself out of the state it
@@ -387,7 +388,10 @@ fn lsp_id_max() -> LspId {
 /// fragment's end is the next fragment's start), so a neighbour can still detect,
 /// in any range, an LSP it holds that we no longer advertise. An empty database
 /// yields a single empty fragment covering the whole space.
-fn csnp_fragments(entries: Vec<LspEntry>, max_per: usize) -> Vec<(LspId, LspId, Vec<LspEntry>)> {
+pub(crate) fn csnp_fragments(
+    entries: Vec<LspEntry>,
+    max_per: usize,
+) -> Vec<(LspId, LspId, Vec<LspEntry>)> {
     if entries.is_empty() {
         return vec![(lsp_id_min(), lsp_id_max(), Vec::new())];
     }
@@ -1948,7 +1952,7 @@ impl Drop for RawSock {
 }
 
 /// A non-blocking AF_PACKET socket registered with tokio's reactor.
-struct PacketSock {
+pub(crate) struct PacketSock {
     fd: AsyncFd<RawSock>,
 }
 
@@ -1968,7 +1972,7 @@ impl PacketSock {
     /// Send one IS-IS PDU to `dst` out of `ifindex`, framed in an 802.2 LLC header
     /// (DSAP = SSAP = `0xFE`, control = `0x03` UI). The kernel prepends the 802.3
     /// MAC header; the receiver strips this LLC header with [`strip_llc`].
-    async fn send(&self, pdu: &[u8], dst: [u8; 6], ifindex: u32) -> io::Result<()> {
+    pub(crate) async fn send(&self, pdu: &[u8], dst: [u8; 6], ifindex: u32) -> io::Result<()> {
         let mut frame = Vec::with_capacity(3 + pdu.len());
         frame.extend_from_slice(&[LLC_SAP, LLC_SAP, LLC_CONTROL]);
         frame.extend_from_slice(pdu);
@@ -1983,29 +1987,91 @@ impl PacketSock {
     }
 }
 
-/// Spawn a receiver task funnelling frames from one interface into `tx`.
-fn spawn_receiver(idx: usize, sock: Arc<PacketSock>, tx: mpsc::Sender<RxFrame>) {
-    tokio::spawn(async move {
-        loop {
-            match sock.recv().await {
-                Ok((data, src)) => {
-                    if tx.send(RxFrame { idx, src, data }).await.is_err() {
-                        break; // central task gone
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "IS-IS receive failed");
-                    break;
+/// Transient receive errors in a row after which a receiver gives up on its
+/// interface (a socket that keeps failing would otherwise spin).
+const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 100;
+/// The pause after a transient receive error other than `ENETDOWN`.
+const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Spawn a receiver task funnelling frames from one interface into `tx`. The
+/// handle tells a caller that reopens interfaces when the receiver has ended.
+pub(crate) fn spawn_receiver(
+    idx: usize,
+    sock: Arc<PacketSock>,
+    tx: mpsc::Sender<RxFrame>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(receive_loop(
+        idx,
+        move || {
+            let sock = sock.clone();
+            async move { sock.recv().await }
+        },
+        tx,
+    ))
+}
+
+/// The receiver's loop over `recv`. Ends when the task `tx` feeds is gone,
+/// whether or not a frame arrives (so a quiet interface does not keep its socket
+/// open past its runner), on an error that leaves the socket unusable, and
+/// after [`MAX_CONSECUTIVE_RECV_ERRORS`] transient errors in a row. A link
+/// going down is not an error of the socket and never counts towards that.
+async fn receive_loop<F, Fut>(idx: usize, mut recv: F, tx: mpsc::Sender<RxFrame>)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<(Vec<u8>, [u8; 6])>>,
+{
+    let mut errors = 0u32;
+    loop {
+        let received = tokio::select! {
+            received = recv() => received,
+            () = tx.closed() => return,
+        };
+        match received {
+            Ok((data, src)) => {
+                errors = 0;
+                if tx.send(RxFrame { idx, src, data }).await.is_err() {
+                    return; // central task gone
                 }
             }
+            Err(e) if e.raw_os_error() == Some(libc::ENETDOWN) => {
+                // Reported once per link going down: however often the link
+                // flaps, the socket is fine.
+                errors = 0;
+                info!(error = %e, "IS-IS receive: the interface went down; still listening");
+            }
+            Err(e) if receive_error_is_transient(&e) => {
+                errors += 1;
+                if errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                    warn!(error = %e, errors, "IS-IS receive keeps failing; giving up on the interface");
+                    return;
+                }
+                debug!(error = %e, "IS-IS receive failed; retrying");
+                tokio::time::sleep(RECV_ERROR_BACKOFF).await;
+            }
+            Err(e) => {
+                warn!(error = %e, "IS-IS receive failed");
+                return;
+            }
         }
-    });
+    }
+}
+
+/// Whether a receive error leaves the socket usable. When its interface goes
+/// down the kernel reports `ENETDOWN` once on an `AF_PACKET` socket bound to
+/// it (to whichever of `recvfrom` and `sendto` comes first) and resumes
+/// delivery when the interface comes back up; ending the receiver on it would
+/// leave the interface deaf after every link flap.
+fn receive_error_is_transient(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENETDOWN | libc::EINTR | libc::ENOBUFS)
+    )
 }
 
 /// Open an AF_PACKET/SOCK_DGRAM socket for IS-IS on `ifname`: 802.2 LLC, bound to
 /// the interface and joined to both IS-IS multicast MACs. Returns its kernel
 /// index, its MAC (our SNPA) and the registered socket.
-fn open_isis_socket(ifname: &str) -> Result<(u32, [u8; 6], PacketSock)> {
+pub(crate) fn open_isis_socket(ifname: &str) -> Result<(u32, [u8; 6], PacketSock)> {
     let cname = CString::new(ifname).context("interface name has an interior NUL")?;
     // SAFETY: `cname` is a valid NUL-terminated string for the call's duration.
     let ifindex = unsafe { libc::if_nametoindex(cname.as_ptr()) };
@@ -2156,7 +2222,7 @@ fn read_mac(ifname: &str) -> Result<[u8; 6]> {
 }
 
 /// Render a MAC address for logging.
-fn mac_str(mac: &[u8; 6]) -> String {
+pub(crate) fn mac_str(mac: &[u8; 6]) -> String {
     mac.iter()
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
@@ -2211,7 +2277,7 @@ fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
 
 /// Strip the IS-IS 802.2 LLC header (DSAP = SSAP = `0xFE`, control = `0x03`),
 /// returning the IS-IS PDU bytes, or `None` if it is not an IS-IS LLC frame.
-fn strip_llc(payload: &[u8]) -> Option<&[u8]> {
+pub(crate) fn strip_llc(payload: &[u8]) -> Option<&[u8]> {
     if payload.len() < 3
         || payload[0] != LLC_SAP
         || payload[1] != LLC_SAP
@@ -2225,7 +2291,7 @@ fn strip_llc(payload: &[u8]) -> Option<&[u8]> {
 /// The Authentication TLV an outgoing PDU carries under `auth`, as it goes on the
 /// wire before sealing. Shared by the runner and its tests so both build the TLV
 /// the same way.
-fn auth_tlv(auth: &IsisAuth) -> Tlv {
+pub(crate) fn auth_tlv(auth: &IsisAuth) -> Tlv {
     Tlv::Authentication {
         auth_type: auth.auth_type(),
         data: auth.placeholder(),
@@ -2237,7 +2303,7 @@ fn auth_tlv(auth: &IsisAuth) -> Tlv {
 /// configured password (ISO 10589 §9.8) or a digest over these very bytes (RFC
 /// 5310). Pulled out of the runner so the accept/reject logic is unit-testable
 /// without a live IS-IS instance.
-fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
+pub(crate) fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
     match auth {
         None => true,
         Some(auth) => auth.verify(bytes),
@@ -2247,6 +2313,84 @@ fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What one call of a scripted receive source returns.
+    type RecvFuture =
+        std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<(Vec<u8>, [u8; 6])>> + Send>>;
+
+    /// A receive source that yields `script` in order and then never returns.
+    fn scripted(script: Vec<io::Result<(Vec<u8>, [u8; 6])>>) -> impl FnMut() -> RecvFuture {
+        let mut script = script.into_iter();
+        move || match script.next() {
+            Some(r) => Box::pin(async move { r }),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_receiver_survives_a_link_going_down_and_ends_with_its_runner() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let down = || Err(io::Error::from_raw_os_error(libc::ENETDOWN));
+        let task = tokio::spawn(receive_loop(
+            3,
+            scripted(vec![down(), down(), Ok((vec![1, 2], [9; 6]))]),
+            tx,
+        ));
+        let frame = rx.recv().await.expect("the frame after the link came back");
+        assert_eq!((frame.idx, frame.data, frame.src), (3, vec![1, 2], [9; 6]));
+        // The source now stays quiet; dropping the runner's end must still end
+        // the receiver, and with it the socket it holds.
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the receiver ends with its runner")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn any_number_of_link_flaps_never_makes_the_receiver_give_up() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut script: Vec<_> = (0..MAX_CONSECUTIVE_RECV_ERRORS * 3)
+            .map(|_| Err(io::Error::from_raw_os_error(libc::ENETDOWN)))
+            .collect();
+        // Interleaved with other transient errors, short of the cap each time.
+        script.insert(10, Err(io::Error::from_raw_os_error(libc::ENOBUFS)));
+        script.push(Ok((vec![7], [1; 6])));
+        tokio::spawn(receive_loop(0, scripted(script), tx));
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("still receiving")
+            .expect("a frame");
+        assert_eq!(frame.data, vec![7]);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_gives_up_after_persistent_errors_instead_of_spinning() {
+        let (tx, _rx) = mpsc::channel(4);
+        let script = (0..MAX_CONSECUTIVE_RECV_ERRORS + 50)
+            .map(|_| Err(io::Error::from_raw_os_error(libc::ENOBUFS)))
+            .collect();
+        let task = tokio::spawn(receive_loop(0, scripted(script), tx));
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the receiver gives up")
+            .unwrap();
+        // An unusable socket ends it at once.
+        let (tx, _rx) = mpsc::channel(4);
+        let bad = vec![Err(io::Error::from_raw_os_error(libc::EBADF))];
+        tokio::time::timeout(Duration::from_secs(1), receive_loop(0, scripted(bad), tx))
+            .await
+            .expect("EBADF ends the receiver");
+    }
+
+    #[test]
+    fn a_link_going_down_does_not_end_the_receiver() {
+        let err = |n| io::Error::from_raw_os_error(n);
+        assert!(receive_error_is_transient(&err(libc::ENETDOWN)));
+        assert!(receive_error_is_transient(&err(libc::EINTR)));
+        assert!(!receive_error_is_transient(&err(libc::EBADF)));
+        assert!(!receive_error_is_transient(&io::Error::other("closed")));
+    }
 
     fn lsp_entry(sys: u8) -> LspEntry {
         LspEntry {
