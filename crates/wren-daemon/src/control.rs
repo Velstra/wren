@@ -39,6 +39,8 @@ use crate::query::OwnedQuery;
 #[cfg(feature = "rip")]
 use crate::rip::{RipQuery, RipQueryRequest};
 use crate::router::{Query, QueryRequest, RouteEvent, RouteSubscribe};
+#[cfg(feature = "spb")]
+use crate::spb::{SpbQueryRequest, SpbSubscribe};
 #[cfg(feature = "vrrp")]
 use crate::vrrp::VrrpQueryRequest;
 
@@ -92,6 +94,14 @@ pub struct Channels {
     /// To the PIM-SM task (`show pim`), if PIM is running.
     #[cfg(feature = "pim")]
     pub pim: Option<mpsc::Sender<PimQueryRequest>>,
+    /// To the SPB engine (`show spb`), through the broker that answers "not
+    /// enabled" while SPB is stopped.
+    #[cfg(feature = "spb")]
+    pub spb: Option<mpsc::Sender<SpbQueryRequest>>,
+    /// To the SPB engine to open a forwarding feed (`monitor spb`): the SPBM /
+    /// SPBV FDB a data plane programs.
+    #[cfg(feature = "spb")]
+    pub spb_subscribe: Option<mpsc::Sender<SpbSubscribe>>,
 }
 
 /// Serve the control socket at `path`, forwarding queries to the owning tasks.
@@ -184,6 +194,10 @@ async fn handle_conn(stream: UnixStream, channels: Channels) -> Result<()> {
     if is_vpnv4_subscribe_command(line) {
         return stream_vpnv4(reader, &channels.vpn_subscribe).await;
     }
+    #[cfg(feature = "spb")]
+    if is_spb_subscribe_command(line) {
+        return stream_spb(reader, &channels.spb_subscribe).await;
+    }
     if is_subscribe_command(line) {
         return stream_routes(reader, &channels.subscribe).await;
     }
@@ -257,6 +271,12 @@ async fn handle_conn(stream: UnixStream, channels: Channels) -> Result<()> {
             response = Some(ask_opt(&channels.pim, query, "pim").await);
         }
     }
+    #[cfg(feature = "spb")]
+    if response.is_none() {
+        if let Some(query) = crate::spb::parse_spb_query(line) {
+            response = Some(ask_opt(&channels.spb, query, "spb").await);
+        }
+    }
     if response.is_none() {
         if let Some(query) = parse_query(line) {
             response = Some(ask(&channels.router, query, "router").await);
@@ -270,7 +290,8 @@ async fn handle_conn(stream: UnixStream, channels: Channels) -> Result<()> {
              show ospf [neighbors|interfaces|database] | show ospf3 [neighbors|interfaces] | \
              show isis [neighbors|interfaces|database] | show babel [neighbors|routes] | \
              show bfd | show rip | show ripng | show vrrp | show pim [neighbors|mroute] | show vrf | \
-             show metrics | monitor routes | monitor evpn | monitor flowspec | monitor vpnv4\n"
+             show spb [adjacency|fdb [unicast|multicast|spbv]|path <system-id> [ect <n>]|database] | \
+             show metrics | monitor routes | monitor evpn | monitor flowspec | monitor vpnv4 | monitor spb\n"
         )
     });
 
@@ -353,6 +374,19 @@ pub fn is_flowspec_subscribe_command(line: &str) -> bool {
     match tokens.next() {
         Some("monitor") | Some("subscribe") => {
             tokens.next() == Some("flowspec") && tokens.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `line` opens the SPB forwarding feed (`monitor spb`): the SPBM and
+/// SPBV FDB, snapshot then changes, that the fabric data plane programs.
+#[cfg(feature = "spb")]
+pub fn is_spb_subscribe_command(line: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    match tokens.next() {
+        Some("monitor") | Some("subscribe") => {
+            tokens.next() == Some("spb") && tokens.next().is_none()
         }
         _ => false,
     }
@@ -1187,6 +1221,36 @@ async fn stream_evpn(
     }
     let stream = reader.get_mut();
     stream_monitor(stream, &mut rx, format_evpn_event).await
+}
+
+/// Serve an SPB forwarding feed (`wren monitor spb`): register with the SPB
+/// engine through its broker, then stream each [`crate::spb::SpbEvent`] as a
+/// line ([`crate::spb::format_spb_event`]). A subscription while SPB is
+/// stopped gets one `error: spb is not enabled` line.
+#[cfg(feature = "spb")]
+async fn stream_spb(
+    mut reader: BufReader<UnixStream>,
+    subscribe: &Option<mpsc::Sender<SpbSubscribe>>,
+) -> Result<()> {
+    let Some(subscribe) = subscribe else {
+        reader
+            .get_mut()
+            .write_all(b"spb is not enabled\n")
+            .await
+            .ok();
+        return Ok(());
+    };
+    let (tx, mut rx) = mpsc::channel(crate::spb::SPB_SUBSCRIBER_CAP);
+    if subscribe.send(SpbSubscribe { events: tx }).await.is_err() {
+        reader
+            .get_mut()
+            .write_all(b"error: spb unavailable\n")
+            .await
+            .ok();
+        return Ok(());
+    }
+    let stream = reader.get_mut();
+    stream_monitor(stream, &mut rx, crate::spb::format_spb_event).await
 }
 
 /// Check full closure/errors, not POLLRDHUP: a monitor may legitimately close
@@ -2207,6 +2271,18 @@ mod tests {
             format_route_event(&RouteEvent::EndOfDump),
             "% end-of-dump\n"
         );
+    }
+
+    #[cfg(feature = "spb")]
+    #[test]
+    fn is_spb_subscribe_command_matches_monitor_spb_only() {
+        assert!(is_spb_subscribe_command("monitor spb"));
+        assert!(is_spb_subscribe_command("subscribe spb"));
+        assert!(!is_spb_subscribe_command("monitor spb extra"));
+        assert!(!is_spb_subscribe_command("monitor evpn"));
+        assert!(!is_spb_subscribe_command("show spb"));
+        assert!(!is_evpn_subscribe_command("monitor spb"));
+        assert!(!is_subscribe_command("monitor spb"));
     }
 
     #[test]

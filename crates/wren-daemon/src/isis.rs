@@ -279,11 +279,12 @@ struct Isis {
     bfd_registered: HashSet<(IpAddr, u32)>,
 }
 
-/// A frame received on one interface, handed to the central task.
-struct RxFrame {
-    idx: usize,
-    src: [u8; 6],
-    data: Vec<u8>,
+/// A frame received on one interface, handed to the central task. Shared
+/// with the SPB runner, which uses the same socket plumbing.
+pub(crate) struct RxFrame {
+    pub(crate) idx: usize,
+    pub(crate) src: [u8; 6],
+    pub(crate) data: Vec<u8>,
 }
 
 /// A `show isis …` query, answered by the IS-IS task itself out of the state it
@@ -387,7 +388,10 @@ fn lsp_id_max() -> LspId {
 /// fragment's end is the next fragment's start), so a neighbour can still detect,
 /// in any range, an LSP it holds that we no longer advertise. An empty database
 /// yields a single empty fragment covering the whole space.
-fn csnp_fragments(entries: Vec<LspEntry>, max_per: usize) -> Vec<(LspId, LspId, Vec<LspEntry>)> {
+pub(crate) fn csnp_fragments(
+    entries: Vec<LspEntry>,
+    max_per: usize,
+) -> Vec<(LspId, LspId, Vec<LspEntry>)> {
     if entries.is_empty() {
         return vec![(lsp_id_min(), lsp_id_max(), Vec::new())];
     }
@@ -1948,7 +1952,7 @@ impl Drop for RawSock {
 }
 
 /// A non-blocking AF_PACKET socket registered with tokio's reactor.
-struct PacketSock {
+pub(crate) struct PacketSock {
     fd: AsyncFd<RawSock>,
 }
 
@@ -1968,7 +1972,7 @@ impl PacketSock {
     /// Send one IS-IS PDU to `dst` out of `ifindex`, framed in an 802.2 LLC header
     /// (DSAP = SSAP = `0xFE`, control = `0x03` UI). The kernel prepends the 802.3
     /// MAC header; the receiver strips this LLC header with [`strip_llc`].
-    async fn send(&self, pdu: &[u8], dst: [u8; 6], ifindex: u32) -> io::Result<()> {
+    pub(crate) async fn send(&self, pdu: &[u8], dst: [u8; 6], ifindex: u32) -> io::Result<()> {
         let mut frame = Vec::with_capacity(3 + pdu.len());
         frame.extend_from_slice(&[LLC_SAP, LLC_SAP, LLC_CONTROL]);
         frame.extend_from_slice(pdu);
@@ -1984,7 +1988,7 @@ impl PacketSock {
 }
 
 /// Spawn a receiver task funnelling frames from one interface into `tx`.
-fn spawn_receiver(idx: usize, sock: Arc<PacketSock>, tx: mpsc::Sender<RxFrame>) {
+pub(crate) fn spawn_receiver(idx: usize, sock: Arc<PacketSock>, tx: mpsc::Sender<RxFrame>) {
     tokio::spawn(async move {
         loop {
             match sock.recv().await {
@@ -2020,7 +2024,7 @@ fn receive_error_is_transient(e: &io::Error) -> bool {
 /// Open an AF_PACKET/SOCK_DGRAM socket for IS-IS on `ifname`: 802.2 LLC, bound to
 /// the interface and joined to both IS-IS multicast MACs. Returns its kernel
 /// index, its MAC (our SNPA) and the registered socket.
-fn open_isis_socket(ifname: &str) -> Result<(u32, [u8; 6], PacketSock)> {
+pub(crate) fn open_isis_socket(ifname: &str) -> Result<(u32, [u8; 6], PacketSock)> {
     let cname = CString::new(ifname).context("interface name has an interior NUL")?;
     // SAFETY: `cname` is a valid NUL-terminated string for the call's duration.
     let ifindex = unsafe { libc::if_nametoindex(cname.as_ptr()) };
@@ -2171,7 +2175,7 @@ fn read_mac(ifname: &str) -> Result<[u8; 6]> {
 }
 
 /// Render a MAC address for logging.
-fn mac_str(mac: &[u8; 6]) -> String {
+pub(crate) fn mac_str(mac: &[u8; 6]) -> String {
     mac.iter()
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
@@ -2226,7 +2230,7 @@ fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
 
 /// Strip the IS-IS 802.2 LLC header (DSAP = SSAP = `0xFE`, control = `0x03`),
 /// returning the IS-IS PDU bytes, or `None` if it is not an IS-IS LLC frame.
-fn strip_llc(payload: &[u8]) -> Option<&[u8]> {
+pub(crate) fn strip_llc(payload: &[u8]) -> Option<&[u8]> {
     if payload.len() < 3
         || payload[0] != LLC_SAP
         || payload[1] != LLC_SAP

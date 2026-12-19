@@ -1,0 +1,433 @@
+//! `show spb …`: the query grammar and the (pure) renderers.
+
+use std::fmt::Write as _;
+
+use wren_config::spb::{SpbBvidSettings, SpbMode};
+use wren_isis::adjacency::AdjState;
+use wren_isis::SystemId;
+use wren_spb::{EctAlgorithm, Issue, SpbTopology, Spt};
+
+use super::feed::{entry_line, mac, snapshot, FeedState, LocalInfo, SpbEvent};
+
+/// Which forwarding tables `show spb fdb` prints.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FdbTable {
+    All,
+    /// SPBM unicast (B-VID, B-MAC).
+    Unicast,
+    /// SPBM (B-VID, I-SID, source) trees.
+    Multicast,
+    /// SPBV: SPVID trees, group and unicast MACs.
+    Spbv,
+}
+
+/// A `show spb …` query.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpbQuery {
+    /// The instance summary and the computation's issues.
+    Summary,
+    /// The NNI ports and their adjacencies.
+    Adjacency,
+    /// The forwarding tables, ports resolved.
+    Fdb(FdbTable),
+    /// The shortest path to a bridge, per configured VID or under one ECT
+    /// algorithm.
+    Path { to: SystemId, ect: Option<u8> },
+    /// The SPB IS-IS database.
+    Database,
+}
+
+/// Parse `show spb [adjacency|fdb [unicast|multicast|spbv]|path <system-id>
+/// [ect <n>]|database]`. `None` for anything else.
+pub fn parse_spb_query(line: &str) -> Option<SpbQuery> {
+    let mut t = line.split_whitespace();
+    if t.next()? != "show" || t.next()? != "spb" {
+        return None;
+    }
+    let q = match t.next() {
+        None | Some("summary") => SpbQuery::Summary,
+        Some("adjacency" | "adjacencies" | "neighbors" | "neighbours") => SpbQuery::Adjacency,
+        Some("database" | "db" | "lsdb") => SpbQuery::Database,
+        Some("fdb") => SpbQuery::Fdb(match t.next() {
+            None => FdbTable::All,
+            Some("unicast") => FdbTable::Unicast,
+            Some("multicast" | "mcast") => FdbTable::Multicast,
+            Some("spbv") => FdbTable::Spbv,
+            Some(_) => return None,
+        }),
+        Some("path") => {
+            let to = wren_config::spb::parse_mac(t.next()?).map(SystemId)?;
+            let ect = match t.next() {
+                None => None,
+                Some("ect") => Some(t.next()?.parse::<u8>().ok()?),
+                Some(_) => return None,
+            };
+            SpbQuery::Path { to, ect }
+        }
+        Some(_) => return None,
+    };
+    if t.next().is_some() {
+        return None;
+    }
+    Some(q)
+}
+
+/// One NNI port, for `show spb adjacency`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct AdjInfo {
+    pub port: String,
+    pub port_id: u16,
+    pub metric: u32,
+    /// The neighbour heard on the port, its SNPA, the adjacency state and the
+    /// seconds of holding time left.
+    pub neighbor: Option<(SystemId, [u8; 6], AdjState, u64)>,
+    /// Why the last Hello on the port was refused, if it was.
+    pub refused: Option<String>,
+}
+
+/// Everything `show spb` prints.
+pub(crate) struct Summary<'a> {
+    pub local: LocalInfo,
+    pub bridge_priority: u16,
+    pub bvids: &'a [SpbBvidSettings],
+    pub services: usize,
+    pub spbv_macs: usize,
+    pub ports: usize,
+    pub adjacencies_up: usize,
+    pub lsps: usize,
+    pub bridges: usize,
+    pub computations: u64,
+    pub last_change_secs: Option<u64>,
+    pub feed: &'a FeedState,
+    pub issues: &'a [Issue],
+}
+
+fn state_name(s: AdjState) -> &'static str {
+    match s {
+        AdjState::Down => "Down",
+        AdjState::Initializing => "Init",
+        AdjState::Up => "Up",
+    }
+}
+
+fn mode_name(m: SpbMode) -> &'static str {
+    match m {
+        SpbMode::Spbm => "spbm",
+        SpbMode::Spbv => "spbv",
+    }
+}
+
+pub(crate) fn render_summary(s: &Summary<'_>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "SPB instance mt {}: system-id {} ({}) bridge-priority {:#06x} sp-source-id {:#07x}",
+        s.local.mt_id,
+        s.local.system_id,
+        mac(&s.local.system_id.0),
+        s.bridge_priority,
+        s.local.sp_source_id
+    );
+    for b in s.bvids {
+        let _ = write!(
+            out,
+            "  vid {} {} ect 00-80-c2-{:02x}",
+            b.vid,
+            mode_name(b.mode),
+            b.ect
+        );
+        if let Some(spvid) = b.spvid {
+            let _ = write!(out, " spvid {spvid}");
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "  services {} spbv-macs {} ports {} adjacencies-up {} lsps {} bridges {}",
+        s.services, s.spbv_macs, s.ports, s.adjacencies_up, s.lsps, s.bridges
+    );
+    let _ = writeln!(
+        out,
+        "  fdb unicast {} multicast {} spvid {} spbv-multicast {} spbv-unicast {}",
+        s.feed.spbm_unicast.len(),
+        s.feed.spbm_multicast.len(),
+        s.feed.spbv_spvid.len(),
+        s.feed.spbv_multicast.len(),
+        s.feed.spbv_unicast.len()
+    );
+    let last = match s.last_change_secs {
+        Some(secs) => format!("{secs}s ago"),
+        None => "never".into(),
+    };
+    let _ = writeln!(
+        out,
+        "  computations {} last-fdb-change {last}",
+        s.computations
+    );
+    if s.issues.is_empty() {
+        out.push_str("  issues none\n");
+    } else {
+        for i in s.issues {
+            let _ = writeln!(out, "  issue {}", render_issue(i));
+        }
+    }
+    out
+}
+
+fn render_issue(i: &Issue) -> String {
+    match i {
+        Issue::UnsupportedEct { vid, ect_algorithm } => {
+            format!("vid {vid}: unsupported ECT-ALGORITHM {ect_algorithm:#010x}")
+        }
+        Issue::DuplicateVid { vid } => format!("vid {vid} listed twice in SPB-Inst"),
+        Issue::MacConflict {
+            vid,
+            mac: m,
+            kept,
+            dropped,
+        } => format!(
+            "vid {vid}: MAC {} advertised by {kept} and {dropped}",
+            mac(m)
+        ),
+        Issue::SpSourceIdConflict {
+            sp_source_id,
+            bridges,
+        } => format!(
+            "SPSourceID {sp_source_id:#07x} used by {}",
+            bridges
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Issue::SpSourceIdUnassigned { bridge } => {
+            format!("{bridge} has no SPSourceID yet")
+        }
+        Issue::SpbvAddrUnplaced { bridge, spvid } => {
+            format!("{bridge}: SPBV-ADDR with SPVID {spvid} it does not own")
+        }
+        Issue::SpvidConflict {
+            spvid,
+            kept,
+            dropped,
+        } => format!("SPVID {spvid} advertised by {kept} (kept) and {dropped}"),
+    }
+}
+
+pub(crate) fn render_adjacencies(adjs: &[AdjInfo]) -> String {
+    let mut out = String::new();
+    for a in adjs {
+        let _ = write!(
+            out,
+            "{} port-id {:#06x} metric {}",
+            a.port, a.port_id, a.metric
+        );
+        match &a.neighbor {
+            Some((sys, snpa, state, hold)) => {
+                let _ = write!(
+                    out,
+                    " neighbor {sys} snpa {} state {} hold {hold}s",
+                    mac(snpa),
+                    state_name(*state)
+                );
+            }
+            None => out.push_str(" neighbor - state Down"),
+        }
+        if let Some(r) = &a.refused {
+            let _ = write!(out, " refused \"{r}\"");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `show spb fdb`: the same lines `monitor spb` installs, without the `+ spb`.
+pub(crate) fn render_fdb(local: &LocalInfo, feed: &FeedState, table: FdbTable) -> String {
+    let mut out = String::new();
+    for e in snapshot(local, feed) {
+        let wanted = match (&e, table) {
+            (SpbEvent::Local(_) | SpbEvent::Port(_) | SpbEvent::EndOfDump, _) => false,
+            (_, FdbTable::All) => true,
+            (SpbEvent::Unicast(_), FdbTable::Unicast) => true,
+            (SpbEvent::SpbmMcast(_), FdbTable::Multicast) => true,
+            (
+                SpbEvent::Spvid(_) | SpbEvent::SpbvMcast(_) | SpbEvent::SpbvUnicast(_),
+                FdbTable::Spbv,
+            ) => true,
+            _ => false,
+        };
+        if let (true, Some(line)) = (wanted, entry_line(&e)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(no entries)\n");
+    }
+    out
+}
+
+/// `show spb path`: the path from `me` to `to` per configured VID (over the
+/// bridges that carry the VID, as the computation does), or under ECT index
+/// `ect` over every bridge.
+pub(crate) fn render_path(
+    topo: &SpbTopology,
+    me: SystemId,
+    to: SystemId,
+    ect: Option<u8>,
+    bvids: &[SpbBvidSettings],
+) -> String {
+    let (Some(src), Some(dst)) = (topo.index_of(me), topo.index_of(to)) else {
+        return format!("{to}: not an SPB bridge in the database\n");
+    };
+    let mut runs: Vec<(String, EctAlgorithm, Vec<bool>)> = Vec::new();
+    match ect {
+        Some(n) => {
+            let Some(alg) = EctAlgorithm::from_index(n) else {
+                return format!("error: ect {n} is not 1..=16\n");
+            };
+            runs.push((format!("ect {n}"), alg, vec![true; topo.len()]));
+        }
+        None => {
+            for b in bvids {
+                let Some(alg) = EctAlgorithm::from_index(b.ect) else {
+                    continue;
+                };
+                let spbm = b.mode == SpbMode::Spbm;
+                let active = topo
+                    .nodes()
+                    .iter()
+                    .map(|n| {
+                        n.instance.trees.iter().any(|t| {
+                            t.base_vid == b.vid && t.spbm == spbm && t.ect_algorithm == alg.to_u32()
+                        })
+                    })
+                    .collect();
+                runs.push((
+                    format!("vid {} {} ect {}", b.vid, mode_name(b.mode), b.ect),
+                    alg,
+                    active,
+                ));
+            }
+        }
+    }
+    let mut out = String::new();
+    for (label, alg, active) in runs {
+        let tree = Spt::compute(topo, &active, src, alg);
+        match tree.path(dst) {
+            Some(path) => {
+                let hops: Vec<String> = path
+                    .iter()
+                    .map(|&i| topo.node(i).system_id.to_string())
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{label}: cost {} hops {} path {}",
+                    tree.cost(dst).unwrap_or(0),
+                    tree.hops(dst).unwrap_or(0),
+                    hops.join(" > ")
+                );
+            }
+            None => {
+                let _ = writeln!(out, "{label}: unreachable");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_show_spb_form() {
+        assert_eq!(parse_spb_query("show spb"), Some(SpbQuery::Summary));
+        assert_eq!(
+            parse_spb_query("show spb adjacency"),
+            Some(SpbQuery::Adjacency)
+        );
+        assert_eq!(
+            parse_spb_query("show spb neighbors"),
+            Some(SpbQuery::Adjacency)
+        );
+        assert_eq!(
+            parse_spb_query("show spb database"),
+            Some(SpbQuery::Database)
+        );
+        assert_eq!(
+            parse_spb_query("show spb fdb"),
+            Some(SpbQuery::Fdb(FdbTable::All))
+        );
+        assert_eq!(
+            parse_spb_query("show spb fdb unicast"),
+            Some(SpbQuery::Fdb(FdbTable::Unicast))
+        );
+        assert_eq!(
+            parse_spb_query("show spb fdb multicast"),
+            Some(SpbQuery::Fdb(FdbTable::Multicast))
+        );
+        assert_eq!(
+            parse_spb_query("show spb fdb spbv"),
+            Some(SpbQuery::Fdb(FdbTable::Spbv))
+        );
+        let to = SystemId([2, 0, 0x5e, 0, 0, 3]);
+        assert_eq!(
+            parse_spb_query("show spb path 0200.5e00.0003"),
+            Some(SpbQuery::Path { to, ect: None })
+        );
+        assert_eq!(
+            parse_spb_query("show spb path 02:00:5e:00:00:03 ect 2"),
+            Some(SpbQuery::Path { to, ect: Some(2) })
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_show_spb() {
+        for bad in [
+            "show isis",
+            "show spb nonsense",
+            "show spb fdb bogus",
+            "show spb fdb unicast extra",
+            "show spb path",
+            "show spb path nothex",
+            "show spb path 0200.5e00.0003 ect",
+            "show spb path 0200.5e00.0003 ect x",
+            "show spb path 0200.5e00.0003 metric 2",
+            "show spb adjacency extra",
+            "",
+        ] {
+            assert_eq!(parse_spb_query(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn adjacency_lines_name_state_and_refusal() {
+        let s = render_adjacencies(&[
+            AdjInfo {
+                port: "ab".into(),
+                port_id: 0x8001,
+                metric: 10,
+                neighbor: Some((
+                    SystemId([2, 0, 0x5e, 0, 0, 2]),
+                    [0xaa, 0, 0, 0, 0, 2],
+                    AdjState::Up,
+                    3,
+                )),
+                refused: None,
+            },
+            AdjInfo {
+                port: "ad".into(),
+                port_id: 0x8002,
+                metric: 20,
+                neighbor: None,
+                refused: Some("no NLPID 0xC1 (not an SPB bridge)".into()),
+            },
+        ]);
+        assert_eq!(
+            s,
+            "ab port-id 0x8001 metric 10 neighbor 0200.5e00.0002 snpa aa:00:00:00:00:02 state Up hold 3s\n\
+             ad port-id 0x8002 metric 20 neighbor - state Down refused \"no NLPID 0xC1 (not an SPB bridge)\"\n"
+        );
+    }
+}

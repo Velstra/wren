@@ -255,6 +255,15 @@ async fn main() -> Result<()> {
             None => println!("  bgp             disabled"),
         }
         println!("  vrrp            {}", cfg.cfg.vrrp.len());
+        match cfg.cfg.spb_settings()? {
+            Some(s) => println!(
+                "  spb             {} ports, {} vids, {} services",
+                s.interfaces.len(),
+                s.bvids.len(),
+                s.services.len()
+            ),
+            None => println!("  spb             disabled"),
+        }
         return Ok(());
     }
     // `mcast-join` is a leaf helper: join the group and park (the kernel emits IGMP
@@ -538,6 +547,18 @@ async fn main() -> Result<()> {
         query::broker::<rip::RipQuery>(QUERY_QUEUE, query::Unrouted::protocol("ripng"));
     #[cfg(feature = "vrrp")]
     let (vrrp_queries, vrrp_query_route) = vrrp::query_broker(QUERY_QUEUE);
+    // SPB (`show spb …`, `monitor spb`): supervised like the IGPs, so both the
+    // queries and the forwarding-feed subscriptions go through brokers that reach
+    // the generation running now.
+    #[cfg(feature = "spb")]
+    let (spb_queries, spb_query_route) =
+        query::broker::<spb::SpbQuery>(QUERY_QUEUE, query::Unrouted::protocol("spb"));
+    #[cfg(feature = "spb")]
+    let (spb_subscribe, spb_subscribe_route) = spb::subscribe_broker(QUERY_QUEUE);
+    #[cfg(not(feature = "spb"))]
+    if cfg.spb.as_ref().is_some_and(|s| s.enabled) {
+        warn!("[spb] is enabled but this wren was built without the `spb` feature; ignoring it");
+    }
     #[cfg(feature = "vrrp")]
     let vrrp_enabled = !cfg.vrrp.is_empty();
     // PIM-SM (`show pim …`) query channel, and the IGMP→PIM membership feed. Both
@@ -587,6 +608,10 @@ async fn main() -> Result<()> {
             vrrp: Some(vrrp_queries.clone()),
             #[cfg(feature = "pim")]
             pim: pim_enabled.then(|| pim_queries_tx.clone()),
+            #[cfg(feature = "spb")]
+            spb: Some(spb_queries.clone()),
+            #[cfg(feature = "spb")]
+            spb_subscribe: Some(spb_subscribe.clone()),
         };
         tokio::spawn(async move {
             if let Err(e) = control::serve(socket, channels).await {
@@ -1115,6 +1140,25 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Spawn the SPB engine (IEEE 802.1aq) if `[spb]` is enabled. Its own IS-IS
+    // instance on the NNI ports; it installs nothing (no RIB routes, no kernel
+    // state) and only feeds `show spb` and `monitor spb`.
+    #[cfg(feature = "spb")]
+    match cfg.spb_settings() {
+        Ok(Some(settings)) => {
+            let (qrx, qroute) = query::open(&spb_query_route, QUERY_QUEUE);
+            let (srx, sroute) = spb::open_subscribe(&spb_subscribe_route, QUERY_QUEUE);
+            let sd = supervisor.mark_started("spb", spb_sig(&cfg), vec![qroute, sroute]);
+            proto_handles.push(tokio::spawn(async move {
+                if let Err(e) = spb::run(settings, qrx, srx, sd).await {
+                    error!(error = format_args!("{e:#}"), "SPB engine stopped");
+                }
+            }));
+        }
+        Ok(None) => {}
+        Err(e) => error!(error = %e, "SPB not started"),
+    }
+
     // Register each dynamic protocol's hot-reload behaviour with the supervisor: how to
     // read its reload signature and how to (re)spawn its engine task from a freshly-read
     // config. A protocol that is *off* at startup is registered too, so a later SIGHUP
@@ -1396,6 +1440,37 @@ async fn main() -> Result<()> {
                 Some(reload::SpawnOut {
                     join,
                     parked: vec![qroute],
+                })
+            }),
+        );
+    }
+
+    #[cfg(feature = "spb")]
+    {
+        let query_route = spb_query_route.clone();
+        let subscribe_route = spb_subscribe_route.clone();
+        supervisor.register(
+            "spb",
+            Box::new(spb_sig),
+            Box::new(move |cfg, stop| {
+                let settings = match cfg.spb_settings() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        error!(error = %e, "SPB hot-reload config invalid; not started");
+                        return None;
+                    }
+                };
+                let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
+                let (srx, sroute) = spb::open_subscribe(&subscribe_route, QUERY_QUEUE);
+                let join = tokio::spawn(async move {
+                    if let Err(e) = spb::run(settings, qrx, srx, stop).await {
+                        error!(error = format_args!("{e:#}"), "SPB engine stopped");
+                    }
+                });
+                Some(reload::SpawnOut {
+                    join,
+                    parked: vec![qroute, sroute],
                 })
             }),
         );
@@ -2161,6 +2236,14 @@ fn isis_sig(cfg: &wren_config::Config) -> reload::Sig {
         ..SharedInputs::default()
     };
     engine_sig(cfg, i.enabled, i, shared)
+}
+
+/// The SPB engine's reload signature: its whole `[spb]` section (it reads
+/// nothing else).
+#[cfg(feature = "spb")]
+fn spb_sig(cfg: &wren_config::Config) -> reload::Sig {
+    let enabled = cfg.spb.as_ref().is_some_and(|s| s.enabled);
+    reload::Sig::new(enabled, [format!("section={:?}", cfg.spb)])
 }
 
 #[cfg(feature = "vrrp")]
