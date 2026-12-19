@@ -834,6 +834,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wren-spb"
+version = "0.6.0"
+dependencies = [
+ "wren-isis",
+]
+
+[[package]]
 name = "wren-vrrp"
 version = "0.6.0"
 
