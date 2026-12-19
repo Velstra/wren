@@ -135,7 +135,7 @@ pub struct Spb {
     pub auth_type: Option<String>,
     /// The password or HMAC key. Required with any `auth-type` but `"none"`.
     #[serde(rename = "auth-key")]
-    pub auth_key: Option<String>,
+    pub auth_key: Option<crate::Secret>,
     /// The Key ID sent with `"hmac-sha256"` (RFC 5310 §3.1). Defaults to 1.
     #[serde(rename = "auth-key-id")]
     pub auth_key_id: Option<u16>,

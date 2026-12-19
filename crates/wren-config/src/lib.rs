@@ -30,7 +30,9 @@ use std::path::Path;
 use serde::Deserialize;
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
+mod secret;
 pub mod spb;
+pub use secret::Secret;
 pub use spb::Spb;
 
 /// The whole appliance configuration.

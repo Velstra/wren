@@ -2239,11 +2239,20 @@ fn isis_sig(cfg: &wren_config::Config) -> reload::Sig {
 }
 
 /// The SPB engine's reload signature: its whole `[spb]` section (it reads
-/// nothing else).
+/// nothing else). The section's `Debug` hides the key, so the key is added on
+/// its own: a new key restarts the engine. A signature never prints its
+/// settings.
 #[cfg(feature = "spb")]
 fn spb_sig(cfg: &wren_config::Config) -> reload::Sig {
     let enabled = cfg.spb.as_ref().is_some_and(|s| s.enabled);
-    reload::Sig::new(enabled, [format!("section={:?}", cfg.spb)])
+    let key = cfg.spb.as_ref().and_then(|s| s.auth_key.as_deref());
+    reload::Sig::new(
+        enabled,
+        [
+            format!("section={:?}", cfg.spb),
+            format!("auth-key={key:?}"),
+        ],
+    )
 }
 
 #[cfg(feature = "vrrp")]
@@ -4118,6 +4127,25 @@ fn build_vrrp_instances(cfg: &wren_config::Config) -> Result<Vec<vrrp::InstanceC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "spb")]
+    #[test]
+    fn a_new_spb_key_restarts_spb_and_the_section_never_shows_it() {
+        let cfg = |key: &str| {
+            wren_config::Config::from_toml(&format!(
+                "[spb]\nenabled = true\nsystem-id = \"0200.5e00.0001\"\n\
+                 auth-type = \"hmac-sha256\"\nauth-key = \"{key}\"\n\
+                 [[spb.interface]]\nname = \"eth1\"\n\
+                 [[spb.bvid]]\nvid = 4051\nmode = \"spbm\"\nect = 1\n"
+            ))
+            .expect("valid toml")
+        };
+        let (a, b) = (cfg("first-key"), cfg("second-key"));
+        assert!(spb_sig(&a) != spb_sig(&b), "a key change must restart SPB");
+        assert!(spb_sig(&a) == spb_sig(&cfg("first-key")));
+        let shown = format!("{:?} {:?}", a.spb, spb_sig(&a));
+        assert!(!shown.contains("first-key"), "{shown}");
+    }
 
     #[tokio::test]
     async fn busy_reload_rejects_before_reading_candidate_or_queueing_a_new_generation() {
