@@ -47,6 +47,8 @@ mod rip;
 mod ripng;
 mod router;
 mod rtr;
+#[cfg(feature = "spb")]
+mod spb;
 #[cfg(feature = "vrrp")]
 mod vrrp;
 // Always compiled: BFD (always-on) uses `setsockopt_int` for IPv6 hop limit /

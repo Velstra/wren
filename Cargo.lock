@@ -765,6 +765,7 @@ dependencies = [
  "wren-ospfv3",
  "wren-pim",
  "wren-rip",
+ "wren-spb",
  "wren-vrrp",
 ]
 
