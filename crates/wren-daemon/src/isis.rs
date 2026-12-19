@@ -2306,12 +2306,12 @@ fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// What one call of a scripted receive source returns.
+    type RecvFuture =
+        std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<(Vec<u8>, [u8; 6])>> + Send>>;
+
     /// A receive source that yields `script` in order and then never returns.
-    fn scripted(
-        script: Vec<io::Result<(Vec<u8>, [u8; 6])>>,
-    ) -> impl FnMut() -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = io::Result<(Vec<u8>, [u8; 6])>> + Send>,
-    > {
+    fn scripted(script: Vec<io::Result<(Vec<u8>, [u8; 6])>>) -> impl FnMut() -> RecvFuture {
         let mut script = script.into_iter();
         move || match script.next() {
             Some(r) => Box::pin(async move { r }),
