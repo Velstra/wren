@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Shortest Path Bridging (IEEE 802.1aq, RFC 6329) end to end: four wren bridges
+# in a square, SPBM on two B-VIDs with different ECT algorithms, SPBV on one
+# Base VID.
+#
+#        ab   ba
+#    a ---------- b          system-ids 0200.5e00.000{1,2,3,4}
+#  ad |          | bc        every link metric 10
+#  da |          | cb
+#    d ---------- c          B-VID 4051  SPBM  ECT 1 (00-80-C2-01, low PATH ID)
+#        dc   cd             B-VID 4052  SPBM  ECT 2 (00-80-C2-02, high PATH ID)
+#                            VID 100     SPBV  ECT 1, SPVIDs 101..104
+#
+# The configurations are scripts/spb-smoke/{a,b,c,d}.toml (I-SID 10000 on 4051:
+# a T/R, c T/R, d R; I-SID 20000 on 4052: a T/R, b T, d R; an SPBV group a→c
+# and a unicast MAC behind c). What the script proves:
+#
+#  1. All eight point-to-point SPB adjacencies come up (three-way handshake,
+#     NLPID 0xC1, matching B-VID/ECT sets).
+#  2. Each bridge's `show spb fdb` equals scripts/spb-smoke/expected-fdb.txt,
+#     which `cargo test -p wren-daemon spb::smoke` derives offline from the
+#     same configuration files with wren-spb. Opposite corners have two
+#     equal-cost paths: a→c takes b on B-VID 4051 and d on 4052, b→d takes a
+#     on 4051 and c on 4052.
+#  3. `monitor spb` on a sends the snapshot (equal to the expectation), then,
+#     when link b-c goes down, moves a→c on B-VID 4051 to port ad, and moves it
+#     back to ab when the link returns (twice); afterwards every FDB is the
+#     expected one again and no port stopped receiving.
+#  4. Wireshark's dissector reads the Hellos and LSPs captured on a's port ab
+#     as configured (NLPID 0xC1, B-VIDs and ECT algorithms, SPSourceID,
+#     I-SIDs with T/R, SPB-Metric and port IDs, SPVIDs) with no expert-info or
+#     malformed item. Skipped (not passed) without tshark and tcpdump.
+#
+# Rootless: everything runs inside throwaway user+network namespaces
+# (`smoke_ns`); the host's interfaces are never touched.
+#
+# Usage:  bash scripts/spb-smoke.sh
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/smoke.sh
+source "$REPO/scripts/lib/smoke.sh"
+WREN="$REPO/target/debug/wren"
+FIX="$REPO/scripts/spb-smoke"
+
+if [[ ! -x "$WREN" ]]; then
+  echo "building wren (debug) ..."
+  (cd "$REPO" && cargo build -p wren-daemon)
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+TSHARK=0
+if command -v tshark >/dev/null && command -v tcpdump >/dev/null; then
+  TSHARK=1
+fi
+
+export WREN WORK FIX TSHARK
+smoke_ns --timeout 300 bash -c '
+  set -euo pipefail
+  ip link set lo up
+  declare -A PID
+  for n in b c d; do
+    setsid unshare -n -- sleep 600 &
+    PID[$n]=$!
+  done
+  sleep 0.3
+  # on NODE CMD... — run CMD in NODE`s network namespace (a is this one).
+  on() {
+    local n="$1"; shift
+    if [[ "$n" == a ]]; then "$@"; else nsenter -t "${PID[$n]}" -n "$@"; fi
+  }
+  # link X Y — a veth "xy" in X and "yx" in Y.
+  link() {
+    # "dev"/"name" spelled out: a bare "ad" is read as the "address" keyword.
+    ip link add name "$1$2" type veth peer name "$2$1"
+    [[ "$1" == a ]] || ip link set dev "$1$2" netns "${PID[$1]}"
+    [[ "$2" == a ]] || ip link set dev "$2$1" netns "${PID[$2]}"
+    on "$1" ip link set dev "$1$2" up
+    on "$2" ip link set dev "$2$1" up
+  }
+  for n in b c d; do on $n ip link set lo up; done
+  link a b; link b c; link c d; link d a
+
+  if [[ $TSHARK == 1 ]]; then
+    tcpdump -i ab -U -Z root -w "$WORK/ab.pcap" >"$WORK/tcpdump.log" 2>&1 &
+    sleep 1
+  fi
+  for n in a b c d; do
+    on $n "$WREN" --config "$FIX/$n.toml" --socket "$WORK/$n.sock" >"$WORK/$n.log" 2>&1 &
+  done
+
+  ok=1
+  fail() { echo "FAIL: $*"; ok=0; }
+  show() { on "$1" "$WREN" --socket "$WORK/$1.sock" show spb "${@:2}" 2>&1; }
+  expected() { sed -n "/^## $1\$/,/^## /p" "$FIX/expected-fdb.txt" | grep -v "^## "; }
+  # wait_for SECONDS CMD... — poll CMD once a second until it succeeds.
+  wait_for() {
+    local limit="$1"; shift
+    for _ in $(seq "$limit"); do "$@" && return 0; sleep 1; done
+    return 1
+  }
+  all_up() {
+    for n in a b c d; do
+      [[ "$(show $n adjacency | grep -c " state Up ")" == 2 ]] || return 1
+    done
+  }
+  fdb_is_expected() { [[ "$(show "$1" fdb)" == "$(expected "$1")" ]]; }
+  all_expected() { for n in a b c d; do fdb_is_expected $n || return 1; done; }
+
+  # 1. Adjacencies.
+  wait_for 30 all_up || fail "not every SPB adjacency came up"
+  for n in a b c d; do echo "=== $n: show spb adjacency ==="; show $n adjacency; done
+
+  # 2. FDB against the offline computation.
+  wait_for 20 all_expected || true
+  for n in a b c d; do
+    if fdb_is_expected $n; then
+      echo "ok    $n: show spb fdb equals the offline expectation ($(expected $n | wc -l) entries)"
+    else
+      fail "$n: show spb fdb differs from the offline expectation"
+      diff <(expected $n) <(show $n fdb) || true
+    fi
+  done
+  # The equal-cost split, spelled out.
+  port_to() { show "$1" fdb unicast | awk -v v="$2" -v m="$3" "\$3==v && \$5==m {print \$7}"; }
+  for want in "a 4051 02:00:5e:00:00:03 ab" "a 4052 02:00:5e:00:00:03 ad" \
+              "b 4051 02:00:5e:00:00:04 ba" "b 4052 02:00:5e:00:00:04 bc"; do
+    set -- $want
+    got="$(port_to $1 $2 $3)"
+    if [[ "$got" == "$4" ]]; then
+      echo "ok    $1: B-VID $2 reaches $3 through port $got"
+    else
+      fail "$1: B-VID $2 reaches $3 through port \"$got\", want $4"
+    fi
+  done
+  echo "=== a: show spb ==="; show a
+  echo "=== a: show spb path 0200.5e00.0003 ==="; show a path 0200.5e00.0003
+
+  # 3. monitor spb: snapshot, then the diffs of a link failure and repair.
+  on a "$WREN" --socket "$WORK/a.sock" monitor spb >"$WORK/mon.out" 2>&1 &
+  MON=$!
+  wait_for 10 grep -q "^% end-of-dump" "$WORK/mon.out" || fail "monitor spb sent no end-of-dump"
+  snap_entries="$(sed -n "/^+ spb local /,/^% end-of-dump/p" "$WORK/mon.out" \
+    | grep -Ev "^(\+ spb (local|port) |% end-of-dump)" | sed "s/^+ spb //")"
+  if [[ "$snap_entries" == "$(expected a)" ]]; then
+    echo "ok    a: monitor spb snapshot equals the expectation"
+  else
+    fail "a: monitor spb snapshot differs"; diff <(expected a) <(echo "$snap_entries") || true
+  fi
+  grep -q "^+ spb local system-id 02:00:5e:00:00:01 sp-source-id 0x00001 mt 0$" "$WORK/mon.out" \
+    || fail "snapshot does not start with the local bridge"
+  DUMP_LINES="$(wc -l <"$WORK/mon.out")"
+  since_dump() { tail -n +"$((DUMP_LINES + 1))" "$WORK/mon.out"; }
+
+  via_d="+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:03"
+  via_b="+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:03"
+  # Twice: a link going down reports ENETDOWN once on the port`s socket, to
+  # the send or the receive side, whichever asks first; a receiver that died
+  # on it would leave the port deaf after the first flap.
+  for flap in 1 2; do
+    MARK="$(wc -l <"$WORK/mon.out")"
+    on b ip link set dev bc down
+    if wait_for 20 bash -c "tail -n +$((MARK + 1)) \"$WORK/mon.out\" | grep -qxF \"$via_d\""; then
+      echo "ok    a: flap $flap: link b-c down moved B-VID 4051 a→c to port ad (monitor spb)"
+    else
+      fail "a: flap $flap: monitor spb did not move a→c on B-VID 4051 to port ad"
+    fi
+    MARK="$(wc -l <"$WORK/mon.out")"
+    on b ip link set dev bc up
+    if wait_for 30 bash -c "tail -n +$((MARK + 1)) \"$WORK/mon.out\" | grep -qxF \"$via_b\""; then
+      echo "ok    a: flap $flap: link b-c back moved B-VID 4051 a→c back to port ab (monitor spb)"
+    else
+      fail "a: flap $flap: monitor spb did not move a→c on B-VID 4051 back to port ab"
+    fi
+  done
+  echo "=== a: monitor spb after the snapshot ==="; since_dump
+  wait_for 30 all_expected && echo "ok    every FDB is the expected one again" \
+    || fail "the FDBs did not return to the expectation after the link came back"
+  kill $MON 2>/dev/null || true
+  if grep -l "receive failed" "$WORK"/?.log; then fail "a receiver stopped (see the logs above)"; fi
+
+  # 4. Wireshark reads what wren sent.
+  if [[ $TSHARK == 1 ]]; then
+    sleep 2
+    pkill -INT tcpdump || true
+    sleep 1
+    cp "$WORK/ab.pcap" "$WORK/ab.copy.pcap"
+    tf() { tshark -r "$WORK/ab.copy.pcap" -Y "$1" -T fields -E occurrence=a -E aggregator=, -e "$2" 2>/dev/null; }
+    # tcheck FILTER FIELD WANT — FIELD of the LAST frame matching FILTER.
+    tcheck() {
+      local got; got="$(tf "$1" "$2" | tail -1)"
+      if [[ "$got" == "$3" ]]; then printf "ok    %-44s %s\n" "$2" "$got"
+      else fail "tshark $2 (frames: $1): got \"$got\", want \"$3\""; fi
+    }
+    # /sys is the host`s here: read the MAC from the namespace itself.
+    AMAC="$(ip -br link show dev ab | awk "{print \$3}")"
+    A_IIH="isis.hello && eth.src == $AMAC"
+    B_IIH="isis.hello && eth.src != $AMAC"
+    A_LSP="isis.lsp.lsp_id == 0200.5e00.0001.00-00"
+    B_LSP="isis.lsp.lsp_id == 0200.5e00.0002.00-00"
+    frames="$(tf isis frame.number | wc -l)"
+    echo "=== tshark $(tshark --version | head -1 | awk "{print \$NF}"): $frames IS-IS frames on ab ==="
+    [[ $frames -gt 0 ]] || fail "no IS-IS frame captured"
+    tcheck "$A_IIH" isis.hello.clv_nlpid.nlpid 0xc1
+    tcheck "$A_IIH" isis.hello.ect "00-80-c2-01,00-80-c2-01,00-80-c2-02"
+    tcheck "$A_IIH" isis.hello.bvid "0x0064,0x0fd3,0x0fd4"
+    tcheck "$B_IIH" isis.hello.bvid "0x0064,0x0fd3,0x0fd4"
+    tcheck "$A_LSP" isis.lsp.checksum.status 1
+    tcheck "$A_LSP" isis.lsp.clv_nlpid.nlpid 0xc1
+    tcheck "$A_LSP" isis.lsp.mt_cap.spsourceid 0x00000001
+    tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.basevid "100,4051,4052"
+    tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.spvid "101,0,0"
+    tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.ect "8438273,8438273,8438274"
+    tcheck "$A_LSP" isis.lsp.mt_cap_spbm_service_identifier.i_sid "0x002710,0x004e20"
+    tcheck "$A_LSP" isis.lsp.mt_cap_spbm_service_identifier.t "True,True"
+    tcheck "$A_LSP" isis.lsp.mt_cap_spbm_service_identifier.r "True,True"
+    tcheck "$A_LSP" isis.lsp.spb.link_metric "0x00000a,0x00000a"
+    tcheck "$A_LSP" isis.lsp.spb.port_id "0x8001,0x8002"
+    tcheck "$A_LSP" isis.lsp.spb.mac_address 01:00:5e:00:00:01
+    tcheck "$A_LSP" isis.lsp.spb.mac_address.t True
+    tcheck "$A_LSP" isis.lsp.spb.mac_address.r False
+    tcheck "$B_LSP" isis.lsp.mt_cap_spbm_service_identifier.i_sid 0x004e20
+    tcheck "$B_LSP" isis.lsp.mt_cap_spbm_service_identifier.t True
+    tcheck "$B_LSP" isis.lsp.mt_cap_spbm_service_identifier.r False
+    bad="$(tf "isis && (_ws.expert || _ws.malformed)" frame.number | wc -l)"
+    if [[ $bad == 0 ]]; then
+      echo "ok    no expert-info or malformed item in $frames IS-IS frames"
+    else
+      fail "$bad IS-IS frame(s) with expert-info or malformed items"
+      tshark -r "$WORK/ab.copy.pcap" -Y "isis && (_ws.expert || _ws.malformed)" -V 2>/dev/null | grep -E "Expert|Malformed" | sort | uniq -c | head
+    fi
+  else
+    echo "SKIP: Wireshark check (tshark or tcpdump not installed)"
+  fi
+
+  if [[ $ok -ne 1 ]]; then
+    for n in a b c d; do echo "--- $n log ---"; tail -40 "$WORK/$n.log"; done
+  fi
+  exit $(( ok == 1 ? 0 : 1 ))
+'
+echo "spb smoke test: OK"

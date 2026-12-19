@@ -40,6 +40,37 @@ follows [Semantic Versioning](https://semver.org/).
   frames hop by hop through every bridge's own state to check symmetry, the
   ingress check and one copy per multicast receiver. Computation only: no
   runner, configuration or data plane uses it yet.
+- **Shortest Path Bridging in the daemon (`[spb]`, SPBM and SPBV).** A new
+  `[spb]` section runs SPB as its own level-1 IS-IS instance on the listed NNI
+  ports, beside and independent of `[isis]`: point-to-point adjacencies with
+  the RFC 5303 three-way handshake only, NLPID `0xC1`, the nodal B-MAC as
+  System ID. Hellos carry the MT-Port-Cap TLV with the bridge's ECT-VID
+  tuples, and an adjacency forms only with a bridge that lists `0xC1`, shares
+  the area and advertises the same (ECT-ALGORITHM, VID, mode) set. LSPs carry
+  SPB-Inst, SPBM-SI, SPBV-ADDR and one SPB-Metric per adjacency, split over
+  sub-TLVs, TLVs and up to 256 fragments, never cut. Every change is
+  recomputed with `wren-spb` at most once a second. `show spb`,
+  `show spb adjacency`, `show spb database`, `show spb fdb
+  [unicast|multicast|spbv]` and `show spb path <system-id> [ect <n>]` show the
+  instance; `monitor spb` streams the forwarding database (ports resolved) as a
+  snapshot and then changes, for a data plane to program. Nothing is
+  programmed into the kernel. The configuration is validated up front
+  (duplicate VIDs and I-SIDs, ECT range, SPVID and VID ranges, the reserved
+  I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). The MCID
+  and Agreement Digest in Hellos are placeholders until the agreement protocol
+  exists. `scripts/spb-smoke.sh` runs four bridges in a square, rootless:
+  every FDB must equal the expectation computed offline from the same
+  configuration files, the two B-VIDs must take different equal-cost paths,
+  `monitor spb` must follow two link flaps, and Wireshark must dissect the
+  captured Hellos and LSPs as configured. Cargo feature `spb`, on by default.
+
+### Fixed
+
+- **IS-IS kept receiving after a link went down.** When an interface goes
+  down, the kernel reports `ENETDOWN` once on the `AF_PACKET` socket bound to
+  it. If the receive side saw it first, the receiver task ended and the
+  interface stayed deaf after the link came back, so its adjacency never
+  returned. The receiver now keeps listening.
 
 ## [0.6.0] — 2026-12-17
 

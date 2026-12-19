@@ -35,6 +35,8 @@ mod hello;
 mod lsdb;
 mod originate;
 mod show;
+#[cfg(test)]
+mod smoke_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
