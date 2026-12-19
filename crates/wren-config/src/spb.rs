@@ -1,0 +1,615 @@
+//! The `[spb]` section: Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM
+//! and SPBV.
+//!
+//! SPB runs its own level-1 IS-IS instance on the bridge's network-to-network
+//! ports, separate from the IP IS-IS of `[isis]`: point-to-point adjacencies
+//! only (RFC 6329 §7), NLPID `0xC1` only, its own System ID (the bridge's nodal
+//! B-MAC, §9). The section is off unless `enabled = true`.
+//!
+//! ```toml
+//! [spb]
+//! enabled = true
+//! system-id = "0200.5e00.0001"   # the nodal B-MAC; required
+//! bridge-priority = 32768
+//! sp-source-id = 1               # 20 bits; default: the low 20 bits of system-id
+//! mt-id = 0
+//!
+//! [[spb.interface]]
+//! name = "eth1"
+//! metric = 10                    # SPB-LINK-METRIC
+//! port-id = 0x8001
+//!
+//! [[spb.bvid]]                   # an SPBM B-VID
+//! vid = 4051
+//! mode = "spbm"
+//! ect = 1                        # ECT-ALGORITHM 00-80-C2-01
+//!
+//! [[spb.bvid]]                   # an SPBV Base VID with this bridge's SPVID
+//! vid = 100
+//! mode = "spbv"
+//! ect = 2
+//! spvid = 101
+//!
+//! [[spb.service]]                # an SPBM I-SID on a B-VID
+//! isid = 10000
+//! bvid = 4051
+//! transmit = true
+//! receive = true
+//!
+//! [[spb.spbv-mac]]               # an SPBV group (or unicast) MAC
+//! vid = 100
+//! mac = "01:00:5e:00:00:01"
+//! ```
+//!
+//! [`Spb::resolve`] validates the section and returns it with every default
+//! filled in and every string parsed; [`crate::Config::from_toml`] runs it, so a
+//! bad `[spb]` fails at load with the offending field named.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+
+use crate::ConfigError;
+
+/// The largest SPB-LINK-METRIC an operator may configure: `2^24 - 1` itself
+/// means "do not carry SPB traffic" (RFC 6329 §15.1) and is reserved for that.
+pub const SPB_MAX_CONFIG_METRIC: u32 = 0x00ff_fffe;
+/// The default SPB-LINK-METRIC of an NNI port.
+pub const SPB_DEFAULT_METRIC: u32 = 10;
+/// The default Bridge Priority (RFC 6329 §11; IEEE 802.1Q default 32768).
+pub const SPB_DEFAULT_BRIDGE_PRIORITY: u16 = 0x8000;
+/// The default area address: one byte of zero, the area a stand-alone SPB
+/// implementation (NLPID `0xC1` only) MUST use (RFC 6329 §9).
+pub const SPB_DEFAULT_AREA: &str = "00";
+/// The default Hello interval in seconds.
+pub const SPB_DEFAULT_HELLO_INTERVAL: u16 = 10;
+/// The default Holding Time multiplier.
+pub const SPB_DEFAULT_HELLO_MULTIPLIER: u16 = 3;
+/// The most VLAN-ID tuples one SPB-Inst sub-TLV can carry (19 fixed bytes plus
+/// 8 per tuple in a 255-byte value). RFC 6329 §14.1 puts SPB-Inst, once, in
+/// fragment zero, so it cannot be split: more B-VIDs need a second SPB instance.
+pub const SPB_MAX_BVIDS: usize = 29;
+/// The highest ECT-ALGORITHM index with a shortest-path tie-breaker
+/// (`00-80-C2-01` to `00-80-C2-10`, RFC 6329 §12).
+pub const SPB_MAX_ECT_INDEX: u8 = 0x10;
+/// The I-SID reserved for SPBM control traffic: `0x0000ff` (RFC 6329 §4.4 as
+/// corrected by erratum 3503; the published text says `0xfff`).
+pub const SPB_RESERVED_ISID: u32 = 0x0000_00ff;
+/// The largest I-SID (24 bits).
+pub const SPB_MAX_ISID: u32 = 0x00ff_ffff;
+/// The largest SPSourceID (20 bits).
+pub const SPB_MAX_SP_SOURCE_ID: u32 = 0x000f_ffff;
+/// The most NNI ports: the circuit ID of a port is one byte, and zero is not used.
+pub const SPB_MAX_INTERFACES: usize = 254;
+
+/// The `[spb]` section as written.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Spb {
+    /// Whether the SPB instance runs. Defaults to false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The bridge's System ID, which is also its nodal B-MAC (RFC 6329 §9):
+    /// `"0200.5e00.0001"` or `"02:00:5e:00:00:01"`. Required; must be a unicast,
+    /// non-zero MAC.
+    #[serde(rename = "system-id")]
+    pub system_id: Option<String>,
+    /// The Bridge Priority that, with the System ID, forms the Bridge
+    /// Identifier the ECT tie-breakers work on. Defaults to 32768.
+    #[serde(rename = "bridge-priority")]
+    pub bridge_priority: Option<u16>,
+    /// The 20-bit SPSourceID that forms this bridge's SPBM multicast DAs
+    /// (RFC 6329 §4.4). Must be unique in the SPT Region. Defaults to the low
+    /// 20 bits of the System ID. Auto-allocation is not implemented.
+    #[serde(rename = "sp-source-id")]
+    pub sp_source_id: Option<u32>,
+    /// The multi-topology ID of the SPB instance. Defaults to 0.
+    #[serde(rename = "mt-id")]
+    pub mt_id: Option<u16>,
+    /// The IS-IS area address, as hex (dots ignored). Defaults to `"00"` (RFC
+    /// 6329 §9: a stand-alone SPB implementation uses area 0).
+    pub area: Option<String>,
+    /// The Hello interval in seconds. Defaults to 10.
+    #[serde(rename = "hello-interval")]
+    pub hello_interval: Option<u16>,
+    /// Holding Time = hello-interval × this. Defaults to 3.
+    #[serde(rename = "hello-multiplier")]
+    pub hello_multiplier: Option<u16>,
+    /// The network-to-network ports SPB runs on.
+    #[serde(default, rename = "interface")]
+    pub interfaces: Vec<SpbInterface>,
+    /// The B-VIDs (SPBM) and Base VIDs (SPBV) of the instance.
+    #[serde(default, rename = "bvid")]
+    pub bvids: Vec<SpbBvid>,
+    /// SPBM services: I-SIDs on B-VIDs.
+    #[serde(default, rename = "service")]
+    pub services: Vec<SpbService>,
+    /// SPBV MAC addresses advertised on a Base VID.
+    #[serde(default, rename = "spbv-mac")]
+    pub spbv_macs: Vec<SpbvMacDef>,
+}
+
+/// One `[[spb.interface]]`: an NNI port.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpbInterface {
+    /// The interface name.
+    pub name: String,
+    /// The SPB-LINK-METRIC advertised for the port's adjacency, `1..=16777214`.
+    /// Defaults to 10.
+    pub metric: Option<u32>,
+    /// The IEEE port identifier carried in the SPB-Metric sub-TLV (four bits of
+    /// port priority, twelve of port number). Defaults to `0x8000` plus the
+    /// port's position in this list, counting from 1.
+    #[serde(rename = "port-id")]
+    pub port_id: Option<u16>,
+}
+
+/// Whether a VID runs SPBM or SPBV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpbMode {
+    /// SPB-MAC: a B-VID carrying 802.1ah-encapsulated frames.
+    Spbm,
+    /// SPB-VID: a Base VID whose frames use per-bridge SPVIDs.
+    Spbv,
+}
+
+/// One `[[spb.bvid]]`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpbBvid {
+    /// The B-VID (SPBM) or Base VID (SPBV), `1..=4094`.
+    pub vid: u16,
+    /// `"spbm"` or `"spbv"`.
+    pub mode: SpbMode,
+    /// The ECT-ALGORITHM index `1..=16` (`00-80-C2-01` .. `00-80-C2-10`).
+    /// Defaults to 1.
+    pub ect: Option<u8>,
+    /// SPBV only, and required there: this bridge's SPVID for the Base VID,
+    /// `1..=4094`, distinct from every Base VID and every other SPVID.
+    pub spvid: Option<u16>,
+}
+
+/// One `[[spb.service]]`: membership of an SPBM I-SID on a B-VID.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpbService {
+    /// The 24-bit I-SID. 0 and `0x0000ff` (SPBM control) are reserved.
+    pub isid: u32,
+    /// The SPBM B-VID the I-SID is carried on.
+    pub bvid: u16,
+    /// T: this bridge transmits on the I-SID. Defaults to true.
+    pub transmit: Option<bool>,
+    /// R: this bridge receives on the I-SID. Defaults to true.
+    pub receive: Option<bool>,
+}
+
+/// One `[[spb.spbv-mac]]`: a MAC address advertised in SPBV-ADDR.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpbvMacDef {
+    /// The SPBV Base VID the MAC belongs to.
+    pub vid: u16,
+    /// The MAC, `"aa:bb:cc:dd:ee:ff"`. A group MAC builds a pruned tree; a
+    /// unicast one gets a unicast FDB entry at the other bridges.
+    pub mac: String,
+    /// T: transmit allowed. Defaults to true.
+    pub transmit: Option<bool>,
+    /// R: receive allowed. Defaults to true.
+    pub receive: Option<bool>,
+}
+
+/// A validated `[spb]` section: defaults filled in, strings parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpbSettings {
+    /// The System ID (nodal B-MAC).
+    pub system_id: [u8; 6],
+    pub bridge_priority: u16,
+    pub sp_source_id: u32,
+    pub mt_id: u16,
+    /// The area address bytes.
+    pub area: Vec<u8>,
+    pub hello_interval: u16,
+    pub hello_multiplier: u16,
+    pub interfaces: Vec<SpbPortSettings>,
+    /// Sorted by VID.
+    pub bvids: Vec<SpbBvidSettings>,
+    /// Sorted by (B-VID, I-SID).
+    pub services: Vec<SpbServiceSettings>,
+    /// Sorted by (Base VID, MAC).
+    pub spbv_macs: Vec<SpbvMacSettings>,
+}
+
+/// A validated NNI port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpbPortSettings {
+    pub name: String,
+    pub metric: u32,
+    pub port_id: u16,
+}
+
+/// A validated B-VID / Base VID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpbBvidSettings {
+    pub vid: u16,
+    pub mode: SpbMode,
+    /// The ECT-ALGORITHM index, `1..=16`.
+    pub ect: u8,
+    /// The SPVID (SPBV only).
+    pub spvid: Option<u16>,
+}
+
+/// A validated SPBM service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpbServiceSettings {
+    pub isid: u32,
+    pub bvid: u16,
+    pub transmit: bool,
+    pub receive: bool,
+}
+
+/// A validated SPBV MAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpbvMacSettings {
+    pub vid: u16,
+    pub mac: [u8; 6],
+    pub transmit: bool,
+    pub receive: bool,
+}
+
+fn invalid(msg: String) -> ConfigError {
+    ConfigError::Invalid(format!("[spb] {msg}"))
+}
+
+/// Parse a MAC written as `aa:bb:cc:dd:ee:ff`, `aa-bb-…` or `aabb.ccdd.eeff`.
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let hex: String = s
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | '.'))
+        .collect();
+    if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, b) in mac.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(mac)
+}
+
+fn parse_area(s: &str) -> Option<Vec<u8>> {
+    let hex: String = s.chars().filter(|c| *c != '.').collect();
+    if hex.is_empty() || hex.len() > 26 || hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok())
+        .collect()
+}
+
+fn check_vid(vid: u16, what: &str) -> Result<(), ConfigError> {
+    if (1..=4094).contains(&vid) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{what} {vid} is not a usable VID (1..=4094)"
+        )))
+    }
+}
+
+impl Spb {
+    /// Validate the section and resolve every default. Errors name the field.
+    pub fn resolve(&self) -> Result<SpbSettings, ConfigError> {
+        let system_id = self.resolve_system_id()?;
+        let sp_source_id = self.resolve_sp_source_id(system_id)?;
+        let mt_id = self.mt_id.unwrap_or(0);
+        if mt_id > 0x0fff {
+            return Err(invalid(format!("mt-id {mt_id} is out of range (0..=4095)")));
+        }
+        let area_text = self.area.as_deref().unwrap_or(SPB_DEFAULT_AREA);
+        let area = parse_area(area_text).ok_or_else(|| {
+            invalid(format!(
+                "area {area_text:?} must be 1 to 13 bytes of hex, e.g. \"00\" or \"49.0001\""
+            ))
+        })?;
+        let hello_interval = self.hello_interval.unwrap_or(SPB_DEFAULT_HELLO_INTERVAL);
+        let hello_multiplier = self
+            .hello_multiplier
+            .unwrap_or(SPB_DEFAULT_HELLO_MULTIPLIER);
+        if hello_interval == 0 {
+            return Err(invalid("hello-interval must be at least 1".into()));
+        }
+        if !(2..=100).contains(&hello_multiplier) {
+            return Err(invalid(format!(
+                "hello-multiplier {hello_multiplier} is out of range (2..=100)"
+            )));
+        }
+        if u32::from(hello_interval) * u32::from(hello_multiplier) > u32::from(u16::MAX) {
+            return Err(invalid(format!(
+                "hello-interval {hello_interval} × hello-multiplier {hello_multiplier} \
+                 exceeds the 16-bit Holding Time"
+            )));
+        }
+        let interfaces = self.resolve_interfaces()?;
+        let bvids = self.resolve_bvids()?;
+        if bvids.iter().any(|b| b.mode == SpbMode::Spbm) && sp_source_id == 0 {
+            return Err(invalid(
+                "an SPBM B-VID needs a non-zero sp-source-id (the low 20 bits of \
+                 system-id are zero, so set sp-source-id)"
+                    .into(),
+            ));
+        }
+        let services = self.resolve_services(&bvids)?;
+        let spbv_macs = self.resolve_spbv_macs(&bvids)?;
+        Ok(SpbSettings {
+            system_id,
+            bridge_priority: self.bridge_priority.unwrap_or(SPB_DEFAULT_BRIDGE_PRIORITY),
+            sp_source_id,
+            mt_id,
+            area,
+            hello_interval,
+            hello_multiplier,
+            interfaces,
+            bvids,
+            services,
+            spbv_macs,
+        })
+    }
+
+    fn resolve_system_id(&self) -> Result<[u8; 6], ConfigError> {
+        let text = self.system_id.as_deref().ok_or_else(|| {
+            invalid(
+                "system-id is required (the bridge's nodal B-MAC, e.g. \"0200.5e00.0001\")".into(),
+            )
+        })?;
+        let mac = parse_mac(text).ok_or_else(|| {
+            invalid(format!(
+                "system-id {text:?} must be 12 hex digits, e.g. \"0200.5e00.0001\""
+            ))
+        })?;
+        if mac == [0; 6] {
+            return Err(invalid("system-id must not be zero".into()));
+        }
+        if mac[0] & 0x01 != 0 {
+            return Err(invalid(format!(
+                "system-id {text:?} is a group MAC; the nodal B-MAC must be unicast"
+            )));
+        }
+        Ok(mac)
+    }
+
+    fn resolve_sp_source_id(&self, system_id: [u8; 6]) -> Result<u32, ConfigError> {
+        match self.sp_source_id {
+            Some(0) => Err(invalid(
+                "sp-source-id 0 means \"not yet allocated\" (RFC 6329 §4.4); configure 1..=0xfffff"
+                    .into(),
+            )),
+            Some(id) if id > SPB_MAX_SP_SOURCE_ID => Err(invalid(format!(
+                "sp-source-id {id:#x} does not fit 20 bits (1..=0xfffff)"
+            ))),
+            Some(id) => Ok(id),
+            None => Ok((u32::from(system_id[3] & 0x0f) << 16)
+                | (u32::from(system_id[4]) << 8)
+                | u32::from(system_id[5])),
+        }
+    }
+
+    fn resolve_interfaces(&self) -> Result<Vec<SpbPortSettings>, ConfigError> {
+        if self.interfaces.is_empty() {
+            return Err(invalid("needs at least one [[spb.interface]]".into()));
+        }
+        if self.interfaces.len() > SPB_MAX_INTERFACES {
+            return Err(invalid(format!(
+                "{} interfaces; at most {SPB_MAX_INTERFACES} are supported",
+                self.interfaces.len()
+            )));
+        }
+        let mut names = BTreeSet::new();
+        let mut port_ids = BTreeMap::new();
+        let mut out = Vec::with_capacity(self.interfaces.len());
+        for (i, ifc) in self.interfaces.iter().enumerate() {
+            if ifc.name.is_empty() {
+                return Err(invalid("an interface has an empty name".into()));
+            }
+            if !names.insert(ifc.name.as_str()) {
+                return Err(invalid(format!("interface {:?} is listed twice", ifc.name)));
+            }
+            let metric = ifc.metric.unwrap_or(SPB_DEFAULT_METRIC);
+            if !(1..=SPB_MAX_CONFIG_METRIC).contains(&metric) {
+                return Err(invalid(format!(
+                    "interface {:?}: metric {metric} is out of range (1..={SPB_MAX_CONFIG_METRIC}; \
+                     2^24-1 is reserved for \"do not use\")",
+                    ifc.name
+                )));
+            }
+            let port_id = ifc.port_id.unwrap_or(0x8000 | (i as u16 + 1));
+            if port_id & 0x0fff == 0 {
+                return Err(invalid(format!(
+                    "interface {:?}: port-id {port_id:#06x} has port number 0",
+                    ifc.name
+                )));
+            }
+            if let Some(other) = port_ids.insert(port_id & 0x0fff, ifc.name.as_str()) {
+                return Err(invalid(format!(
+                    "interfaces {other:?} and {:?} share port number {}",
+                    ifc.name,
+                    port_id & 0x0fff
+                )));
+            }
+            out.push(SpbPortSettings {
+                name: ifc.name.clone(),
+                metric,
+                port_id,
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_bvids(&self) -> Result<Vec<SpbBvidSettings>, ConfigError> {
+        if self.bvids.is_empty() {
+            return Err(invalid("needs at least one [[spb.bvid]]".into()));
+        }
+        if self.bvids.len() > SPB_MAX_BVIDS {
+            return Err(invalid(format!(
+                "{} B-VIDs; one SPB instance carries at most {SPB_MAX_BVIDS} \
+                 (its SPB-Inst sub-TLV cannot be split, RFC 6329 §14.1)",
+                self.bvids.len()
+            )));
+        }
+        // Every VID on the wire, base and SPVID alike, must be distinct.
+        let mut used: BTreeMap<u16, String> = BTreeMap::new();
+        let mut claim = |vid: u16, what: String| match used.insert(vid, what.clone()) {
+            Some(prev) => Err(invalid(format!(
+                "VID {vid} is used twice: {prev} and {what}"
+            ))),
+            None => Ok(()),
+        };
+        let mut out = Vec::with_capacity(self.bvids.len());
+        for b in &self.bvids {
+            check_vid(b.vid, "bvid vid")?;
+            claim(b.vid, format!("bvid {}", b.vid))?;
+            let ect = b.ect.unwrap_or(1);
+            if !(1..=SPB_MAX_ECT_INDEX).contains(&ect) {
+                return Err(invalid(format!(
+                    "bvid {}: ect {ect} is out of range (1..=16, ECT-ALGORITHM 00-80-C2-01..10)",
+                    b.vid
+                )));
+            }
+            let spvid = match (b.mode, b.spvid) {
+                (SpbMode::Spbm, Some(_)) => {
+                    return Err(invalid(format!(
+                        "bvid {}: spvid is only for mode = \"spbv\"",
+                        b.vid
+                    )))
+                }
+                (SpbMode::Spbm, None) => None,
+                (SpbMode::Spbv, None) => {
+                    return Err(invalid(format!(
+                    "bvid {}: mode = \"spbv\" needs an spvid (auto-allocation is not implemented)",
+                    b.vid
+                )))
+                }
+                (SpbMode::Spbv, Some(s)) => {
+                    if s == 0 || s >= 4095 {
+                        return Err(invalid(format!(
+                            "bvid {}: spvid {s} is not a usable VID (1..=4094)",
+                            b.vid
+                        )));
+                    }
+                    claim(s, format!("the spvid of bvid {}", b.vid))?;
+                    Some(s)
+                }
+            };
+            out.push(SpbBvidSettings {
+                vid: b.vid,
+                mode: b.mode,
+                ect,
+                spvid,
+            });
+        }
+        out.sort_by_key(|b| b.vid);
+        Ok(out)
+    }
+
+    fn resolve_services(
+        &self,
+        bvids: &[SpbBvidSettings],
+    ) -> Result<Vec<SpbServiceSettings>, ConfigError> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(self.services.len());
+        for s in &self.services {
+            if s.isid == 0 || s.isid > SPB_MAX_ISID {
+                return Err(invalid(format!(
+                    "service isid {} is out of range (1..=16777215)",
+                    s.isid
+                )));
+            }
+            if s.isid == SPB_RESERVED_ISID {
+                return Err(invalid(format!(
+                    "service isid {} (0x0000ff) is reserved for SPBM control traffic \
+                     (RFC 6329 §4.4, erratum 3503)",
+                    s.isid
+                )));
+            }
+            match bvids.iter().find(|b| b.vid == s.bvid) {
+                Some(b) if b.mode == SpbMode::Spbm => {}
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "service isid {}: bvid {} is an SPBV Base VID, not an SPBM B-VID",
+                        s.isid, s.bvid
+                    )))
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "service isid {}: bvid {} is not a configured [[spb.bvid]]",
+                        s.isid, s.bvid
+                    )))
+                }
+            }
+            if !seen.insert((s.bvid, s.isid)) {
+                return Err(invalid(format!(
+                    "service isid {} on bvid {} is listed twice",
+                    s.isid, s.bvid
+                )));
+            }
+            out.push(SpbServiceSettings {
+                isid: s.isid,
+                bvid: s.bvid,
+                transmit: s.transmit.unwrap_or(true),
+                receive: s.receive.unwrap_or(true),
+            });
+        }
+        out.sort_by_key(|s| (s.bvid, s.isid));
+        Ok(out)
+    }
+
+    fn resolve_spbv_macs(
+        &self,
+        bvids: &[SpbBvidSettings],
+    ) -> Result<Vec<SpbvMacSettings>, ConfigError> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(self.spbv_macs.len());
+        for m in &self.spbv_macs {
+            let mac = parse_mac(&m.mac).ok_or_else(|| {
+                invalid(format!(
+                    "spbv-mac {:?} must be a MAC, e.g. \"01:00:5e:00:00:01\"",
+                    m.mac
+                ))
+            })?;
+            match bvids.iter().find(|b| b.vid == m.vid) {
+                Some(b) if b.mode == SpbMode::Spbv => {}
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "spbv-mac {}: vid {} is an SPBM B-VID, not an SPBV Base VID",
+                        m.mac, m.vid
+                    )))
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "spbv-mac {}: vid {} is not a configured [[spb.bvid]]",
+                        m.mac, m.vid
+                    )))
+                }
+            }
+            if !seen.insert((m.vid, mac)) {
+                return Err(invalid(format!(
+                    "spbv-mac {} on vid {} is listed twice",
+                    m.mac, m.vid
+                )));
+            }
+            out.push(SpbvMacSettings {
+                vid: m.vid,
+                mac,
+                transmit: m.transmit.unwrap_or(true),
+                receive: m.receive.unwrap_or(true),
+            });
+        }
+        out.sort_by_key(|m| (m.vid, m.mac));
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+#[path = "spb_tests.rs"]
+mod tests;

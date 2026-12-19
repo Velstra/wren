@@ -30,6 +30,9 @@ use std::path::Path;
 use serde::Deserialize;
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
+pub mod spb;
+pub use spb::Spb;
+
 /// The whole appliance configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +70,10 @@ pub struct Config {
     /// IS-IS configuration, if the protocol is used.
     #[serde(default)]
     pub isis: Option<Isis>,
+    /// Shortest Path Bridging (IEEE 802.1aq, RFC 6329): an IS-IS instance of
+    /// its own on the network-to-network ports. See [`spb`].
+    #[serde(default)]
+    pub spb: Option<Spb>,
     /// Named route filters (BIRD-style import/export policy).
     #[serde(default, rename = "filter")]
     pub filters: Vec<FilterDef>,
@@ -1529,7 +1536,34 @@ impl Config {
         let cfg: Config = toml::from_str(text).map_err(|e| ConfigError::Toml(e.to_string()))?;
         // Surface obvious errors early rather than at install time.
         let _ = cfg.static_routes()?;
+        let _ = cfg.spb_settings()?;
         Ok(cfg)
+    }
+
+    /// The validated `[spb]` section, or `None` when SPB is absent or disabled.
+    ///
+    /// Besides [`Spb::resolve`], this checks what involves other sections: an
+    /// NNI port cannot also be an `[isis]` interface. Both instances would open
+    /// an IS-IS socket on it and each would read the other's PDUs (the IP
+    /// instance does not look at NLPIDs).
+    pub fn spb_settings(&self) -> Result<Option<spb::SpbSettings>, ConfigError> {
+        let Some(s) = self.spb.as_ref().filter(|s| s.enabled) else {
+            return Ok(None);
+        };
+        let settings = s.resolve()?;
+        if let Some(isis) = self.isis.as_ref().filter(|i| i.enabled) {
+            if let Some(port) = settings
+                .interfaces
+                .iter()
+                .find(|p| isis.interfaces.contains(&p.name))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "[spb] interface {:?} is also an [isis] interface; SPB needs its own ports",
+                    port.name
+                )));
+            }
+        }
+        Ok(Some(settings))
     }
 
     /// Read and parse a config file.
