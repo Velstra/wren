@@ -1993,6 +1993,9 @@ fn spawn_receiver(idx: usize, sock: Arc<PacketSock>, tx: mpsc::Sender<RxFrame>) 
                         break; // central task gone
                     }
                 }
+                Err(e) if receive_error_is_transient(&e) => {
+                    debug!(error = %e, "IS-IS receive: link went down; still listening");
+                }
                 Err(e) => {
                     warn!(error = %e, "IS-IS receive failed");
                     break;
@@ -2000,6 +2003,18 @@ fn spawn_receiver(idx: usize, sock: Arc<PacketSock>, tx: mpsc::Sender<RxFrame>) 
             }
         }
     });
+}
+
+/// Whether a receive error leaves the socket usable. When its interface goes
+/// down the kernel reports `ENETDOWN` once on an `AF_PACKET` socket bound to
+/// it (to whichever of `recvfrom` and `sendto` comes first) and resumes
+/// delivery when the interface comes back up; ending the receiver on it would
+/// leave the interface deaf after every link flap.
+fn receive_error_is_transient(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENETDOWN | libc::EINTR | libc::ENOBUFS)
+    )
 }
 
 /// Open an AF_PACKET/SOCK_DGRAM socket for IS-IS on `ifname`: 802.2 LLC, bound to
@@ -2247,6 +2262,15 @@ fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_going_down_does_not_end_the_receiver() {
+        let err = |n| io::Error::from_raw_os_error(n);
+        assert!(receive_error_is_transient(&err(libc::ENETDOWN)));
+        assert!(receive_error_is_transient(&err(libc::EINTR)));
+        assert!(!receive_error_is_transient(&err(libc::EBADF)));
+        assert!(!receive_error_is_transient(&io::Error::other("closed")));
+    }
 
     fn lsp_entry(sys: u8) -> LspEntry {
         LspEntry {
