@@ -6,6 +6,25 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **IS-IS codec for Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM and
+  SPBV.** `wren-isis` reads and writes NLPID `0xC1`, the Multi-Topology TLV
+  (229) and MT IS Reachability TLV (222) of RFC 5120, the MT-Port-Cap TLV (143)
+  of RFC 6165 with the SPB-MCID, SPB-Digest and SPB-B-VID sub-TLVs, and the
+  MT-Capability TLV (144) with the SPB-Inst (CIST root, bridge priority,
+  SPSourceID, ECT-ALGORITHM/Base VID/SPVID tuples), SPB-I-OALG, SPBM-SI (B-MAC,
+  Base VID, I-SIDs with T/R bits) and SPBV-ADDR sub-TLVs. The SPB-Metric and
+  SPB-A-OALG sub-TLVs are read from, and built for, the sub-TLV block of TLV 22
+  and 222 entries. Unknown and malformed sub-TLVs are kept verbatim, and every
+  typed TLV re-encodes byte for byte, so LSPs wren floods on are unchanged.
+  TLVs 222 and 229, which other routers send for multi-topology IS-IS, were
+  passed through raw before and never make a PDU fail now either. Codec only:
+  nothing computes SPB paths or forwards frames yet. A new fuzz target
+  (`isis_spb`) asserts the byte-exact re-encode, and
+  `scripts/isis-spb-wireshark-check.sh` has Wireshark dissect an SPB IIH and
+  LSP written by wren and checks 48 decoded fields.
+
 ## [0.6.0] — 2026-12-17
 
 ### Added

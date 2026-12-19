@@ -77,6 +77,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "isis_spb"
+path = "fuzz_targets/isis_spb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bfd_control"
 path = "fuzz_targets/bfd_control.rs"
 test = false
