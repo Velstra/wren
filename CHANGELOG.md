@@ -45,8 +45,8 @@ follows [Semantic Versioning](https://semver.org/).
   ports, beside and independent of `[isis]`: point-to-point adjacencies with
   the RFC 5303 three-way handshake only, NLPID `0xC1`, the nodal B-MAC as
   System ID. Hellos carry the MT-Port-Cap TLV with the bridge's ECT-VID
-  tuples, and an adjacency forms only with a bridge that lists `0xC1`, shares
-  the area and advertises the same (ECT-ALGORITHM, VID, mode) set. LSPs carry
+  tuples (see the SPT Region entry below for when a link carries SPB
+  traffic). LSPs carry
   SPB-Inst, SPBM-SI, SPBV-ADDR and one SPB-Metric per adjacency, split over
   sub-TLVs, TLVs and up to 256 fragments, never cut. Every change is
   recomputed with `wren-spb` at most once a second. `show spb`,
@@ -57,8 +57,8 @@ follows [Semantic Versioning](https://semver.org/).
   programmed into the kernel. The configuration is validated up front
   (duplicate VIDs and I-SIDs, ECT range, SPVID and VID ranges, the reserved
   I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). Until the
-  agreement protocol exists, Hellos carry an all-zero MCID that is not
-  compared and no SPB-Digest: RFC 6329 §13.2 turns digest loop prevention off
+  agreement protocol exists, Hellos carry no SPB-Digest: RFC 6329 §13.2 turns
+  digest loop prevention off
   on both ends when one side does not send it, where a placeholder digest
   could make a digest-capable neighbour block the link indefinitely.
   `scripts/spb-smoke.sh` runs four bridges in a square, rootless:
@@ -79,6 +79,27 @@ follows [Semantic Versioning](https://semver.org/).
   two-way path count towards the computation limits, a refused snapshot still
   withdraws entries through ports that went down, a failed computation is
   retried with a backoff, and a port whose interface is replaced is reopened.
+- **SPB: the SPT Region (MCID) and SPB use of a link (IEEE 802.1Q-2022
+  §13.8, §27.4, §28.2).** Hellos carry the bridge's real MCID, computed from
+  the B-VIDs (`0xFFC`), SPBV Base VIDs (`0xFFD`) and a region-wide SPVID pool
+  (`0xFFF`), as MCID and as Aux MCID, in the MT-Port-Cap TLV of MTID 0 whatever
+  the instance's `mt-id`. New `[spb]` keys: `mcid-name` (default
+  `"IEEE802.1 SPB Default"`), `mcid-revision` (default 0), `spvid-pool`
+  (default `"3600-3999"` when SPBV is configured, else empty; it must contain
+  every configured `spvid`, and an existing configuration whose `spvid` lies
+  outside the default still loads, with a warning) and `mcid-check`
+  (`"strict"`, the default, or `"ignore"`, which is not conformant). The IS-IS
+  adjacency now forms by the IS-IS rules alone. A link whose neighbour has
+  another MCID, or assigns a Base VID in use to another ECT algorithm or mode,
+  or changes one while in use, stays "SPB operationally down": it is
+  advertised with SPB-Metric 2^24-1, so no bridge's computation uses it, where
+  before the adjacency was refused. The Hello Use-Flag is the OR of the U bits
+  in the database instead of always set. `show spb adjacency` shows
+  `spb-oper up` or `spb-oper down "<reason>"`; `show spb` shows the MCID, the
+  pool and how many links are in SPB use. The golden vectors of IEEE 802.1Q
+  Table 13-2 and the §13.8 SPB default configuration are unit tests, and the
+  smoke runs a bridge with a mismatched ECT algorithm whose link must be
+  adjacency-up but unused, visible as SPB-Metric `0xffffff` in Wireshark.
 
 ### Fixed
 

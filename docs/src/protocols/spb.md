@@ -14,7 +14,7 @@ SPB is its own IS-IS instance, separate from `[isis]`:
 - Level 1 only, point-to-point adjacencies only, with the RFC 5303 three-way handshake (RFC 6329 §7). A LAN Hello is refused.
 - Hellos and LSPs list NLPID `0xC1` only. The System ID is the bridge's nodal B-MAC (§9).
 - A port is either an SPB port or an `[isis]` interface, never both.
-- An adjacency forms only with a bridge that lists NLPID `0xC1`, shares an area and advertises the same set of (ECT-ALGORITHM, Base VID, SPBM/SPBV) tuples in its Hello. A refused Hello is shown with its reason in `show spb adjacency`.
+- An adjacency forms with any bridge that lists NLPID `0xC1` and shares an area (and lists the MT ID, if it is not 0). A refused Hello is shown with its reason in `show spb adjacency`. Whether the link then carries SPB traffic is decided separately; see [SPT Region and SPB use of a link](#region).
 - LSPs are split over sub-TLVs, TLVs and up to 256 fragments as needed. Content that does not fit is refused at startup, never cut.
 - A change to the database is recomputed at most once a second, the cadence of the IP IS-IS SPF. The computation runs off the protocol task. Only bridges with a two-way path to this one count towards its limits: beyond 1000 such bridges, or 200 000 I-SID memberships and SPBV MACs on them, a snapshot is not computed. The last computed state is then kept, but only through ports that are still up, and `show spb` says why. At most 64 issues are kept per computation; new ones are logged at most once a minute. A computation that fails is logged as an error and retried with a backoff of up to a minute; `show spb` counts the failures.
 - The database holds at most `max-lsps` LSPs of other bridges. A new LSP ID beyond that is dropped and logged once a minute. The bridge's own fragments always fit.
@@ -35,6 +35,7 @@ This bridge has two NNI ports, two SPBM B-VIDs with different ECT algorithms, on
 enabled = true
 system-id = "0200.5e00.0001"
 hello-interval = 1
+spvid-pool = "101-199"    # the same on every bridge of the region
 
 [[spb.interface]]
 name = "ab"
@@ -83,7 +84,11 @@ Equal-cost paths are split between B-VIDs by their ECT algorithms. In a square, 
 | `system-id` | required | The nodal B-MAC, as `xxxx.xxxx.xxxx` or `xx:xx:xx:xx:xx:xx`. Must be a unicast MAC and not all zero. |
 | `bridge-priority` | `0x8000` | The 16-bit bridge priority: the high half of the Bridge ID that ECT tie-breaking uses. A multiple of 4096 (`0x1000`): IEEE 802.1Q keeps the low 12 bits for the system ID extension. |
 | `sp-source-id` | low 20 bits of `system-id` | The SPSourceID used in SPBM group addresses, `1`–`0xfffff`. Must be unique in the region; a clash is reported in `show spb`. |
-| `mt-id` | `0` | The IS-IS topology of the instance: `0` or `5`–`4094`. `1`–`4` are the IP topologies of RFC 5120 and `4095` is reserved. A non-zero MT ID adds the Multi-Topology TLV and uses TLV 222 for adjacencies. |
+| `mt-id` | `0` | The IS-IS topology of the instance: `0` or `5`–`4094`. `1`–`4` are the IP topologies of RFC 5120 and `4095` is reserved. A non-zero MT ID adds the Multi-Topology TLV and uses TLV 222 for adjacencies. The SPB-MCID sub-TLV is still sent in the MT-Port-Cap TLV of MTID 0, as IEEE 802.1Q §28.12.2 requires. |
+| `mcid-name` | `"IEEE802.1 SPB Default"` | The Configuration Name of the MCID (IEEE 802.1Q §13.8), at most 32 bytes. Identical on every bridge of the region. |
+| `mcid-revision` | `0` | The Revision Level of the MCID, `0`–`65535`. Identical on every bridge of the region. |
+| `spvid-pool` | `"3600-3999"` with SPBV, else empty | The region's SPVID pool: comma-separated VIDs and ranges (`"101-199"`, `"101-105,3600-3999"`; `""` is empty). Identical on every bridge of the region. It must not contain a `[[spb.bvid]]` VID and must contain every configured `spvid`. Unset, it is the 400 VIDs of the 802.1Q §13.8 SPB default, less any configured `vid` among them, when an SPBV `vid` is configured, and empty otherwise. |
+| `mcid-check` | `"strict"` | `"strict"` keeps a link whose neighbour advertises another MCID SPB operationally down (IEEE 802.1Q §28.2 c). `"ignore"` skips the MCID comparison; see [the MCID check](#mcid-check). |
 | `area` | `"00"` | The area address. A stand-alone SPB bridge uses area 0 (RFC 6329 §9). |
 | `hello-interval` | `10` | Seconds between Hellos. |
 | `hello-multiplier` | `3` | Hellos missed before an adjacency is dropped, `2`–`100`. |
@@ -107,7 +112,7 @@ Equal-cost paths are split between B-VIDs by their ECT algorithms. In a square, 
 | `vid` | required | A B-VID (SPBM) or Base VID (SPBV), `1`–`4094`, each listed once. At most 29, the limit of the SPB-Inst sub-TLV. |
 | `mode` | required | `"spbm"` or `"spbv"`. |
 | `ect` | `1` | ECT algorithm index `1`–`16`, meaning `00-80-C2-01` to `00-80-C2-10`. |
-| `spvid` | — | SPBV only, and required there: this bridge's SPVID for the Base VID, `1`–`4094`, distinct from every configured VID. |
+| `spvid` | — | SPBV only, and required there: this bridge's SPVID for the Base VID, `1`–`4094`, distinct from every configured VID, and one of the `spvid-pool` VIDs (IEEE 802.1Q §12.25.4.1.2). An SPVID outside the default pool is still accepted, with a warning at start, so configurations written before the pool existed keep loading; set `spvid-pool` to include it. |
 
 ### `[[spb.service]]` — SPBM I-SIDs
 
@@ -127,6 +132,39 @@ Equal-cost paths are split between B-VIDs by their ECT algorithms. In a square, 
 | `transmit`, `receive` | `true` | As for services. |
 
 `wren check` reports every violation of these rules with the key that causes it.
+
+## SPT Region and SPB use of a link {#region}
+
+The bridges of an SPT Region must allocate VIDs to the same control regimes. Each bridge summarises its allocation in an MST Configuration Identifier, the MCID (IEEE 802.1Q §13.8): the `mcid-name`, the `mcid-revision`, and an HMAC-MD5 digest of a 4096-entry table that maps every VID to an MSTID. SPB uses reserved MSTIDs (§27.4): SPBM B-VIDs map to `0xFFC`, SPBV Base VIDs to `0xFFD`, and every VID of `spvid-pool` to `0xFFF`; every other VID maps to 0. The SPVIDs the bridges actually use are not in the table, so that the MCID is the same on every bridge although each has its own SPVIDs. The pool is what they share.
+
+So the three keys, `mcid-name`, `mcid-revision` and `spvid-pool`, and the set of `[[spb.bvid]]` VIDs with their modes must be the same on every bridge of a region. ECT algorithms are not part of the MCID.
+
+Every Hello carries the MCID, and the same value again as the Aux MCID. The IS-IS adjacency forms by the IS-IS rules alone (§27.4.1), so LSPs flood across a region boundary too. The link carries SPB traffic only while it is **SPB operationally up** (§28.2), which is decided on every Hello:
+
+1. **MCID.** The neighbour's MCID or Aux MCID must equal this bridge's (§28.2 c). Otherwise the link is a region boundary, and nothing else is checked.
+2. **Base VIDs.** For every Base VID either end lists, if either end's Use-Flag for it is set, both ends must list it with the same ECT algorithm and mode (§28.2 d, §28.9). With both Use-Flags clear, a VID may differ, so an unused VID can be moved to another ECT algorithm one bridge at a time.
+3. **No change in use.** A neighbour that changes the ECT algorithm or mode of a Base VID while a Use-Flag for it is set keeps the link down (§28.2 f), even after it changes back. The standard names no way back. Wren releases the link once both Use-Flags of that VID are clear, or when the adjacency restarts.
+
+A link that fails is advertised with SPB-Metric `16777215` (2^24 - 1, §28.2 b). Every bridge's computation leaves such a link out, so no SPB traffic crosses it, and the port is left out of `monitor spb`. When the link passes again, its configured metric returns.
+
+The **Use-Flag** of a Base VID in the Hello says that some bridge of the region uses it (§28.12.4 e). It is the OR of the U bits that every bridge in the database advertises for that Base VID and ECT algorithm in its SPB-Inst sub-TLV, this bridge's own included. A bridge sets U on an SPBM B-VID with a local `[[spb.service]]` and on every SPBV Base VID. The flags are recomputed whenever the database changes; a change re-checks every link and sends Hellos at once. The database can hold bridges of a neighbouring region, whose U bits then count too. That can only set more flags, which only makes check 2 stricter.
+
+`show spb adjacency` adds `spb-oper up`, or `spb-oper down "<reason>"`, to every up adjacency:
+
+```
+cf port-id 0x8003 metric 10 neighbor 0200.5e00.0006 snpa … state Up hold 2s spb-oper down "Base VID 4052 differs with a Use-Flag set: ours 4052/02/m U, theirs 4052/03/m" (metric 16777215 advertised)
+```
+
+`show spb` prints the MCID that is sent, the MCID check, the SPVID pool (marked `(default)` when not configured) and how many adjacencies are in SPB use:
+
+```
+  mcid name "IEEE802.1 SPB Default" revision 0 digest 0060a6c59a9396d70bf88bfd7a2963f4 aux-mcid same check strict
+  spvid-pool 101-110 spb-oper-up 2 of 3 adjacencies
+```
+
+### The MCID check {#mcid-check}
+
+`mcid-check = "ignore"` skips check 1. The Base VID checks still apply. Some deployed bridges send an all-zero MCID and Aux MCID; with `"strict"` a link to such a bridge stays SPB operationally down, as the standard requires. `"ignore"` is not conformant: a neighbour with another VID allocation can then share SPB traffic with this bridge, with the duplicated or lost frames the MCID exists to prevent (§13.8). Use it only on links to such bridges, after checking their VID allocation by hand.
 
 ## Observe the result {#inspecting-it}
 
@@ -168,7 +206,7 @@ A new port is announced before any entry names it, and a removed port after the 
 bash scripts/spb-smoke.sh
 ```
 
-Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key, rootless in throwaway namespaces. The lab checks that all adjacencies come up, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item.
+Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key and a sixth that runs one B-VID under another ECT algorithm, rootless in throwaway namespaces. The lab checks that all adjacencies of the square come up and are in SPB use, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. The sixth bridge's adjacency comes up, but its link is SPB operationally down on both ends and advertised with SPB-Metric `0xffffff`. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item, including the MCID, byte for byte against a digest computed offline.
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/spb-smoke.sh).
 
@@ -183,6 +221,9 @@ With authentication, the HMAC schemes of RFC 5304 and RFC 5310 do not cover an L
 
 ## Not yet implemented {#not-yet-implemented}
 
-- **Agreement protocol.** Hellos carry no SPB-Digest sub-TLV, and a received one is ignored. RFC 6329 §13.2 says that "when one peer supports this TLV and the other does not, loop prevention by Agreement Digest Must Not be done by either side". A placeholder digest would make a digest-capable neighbour treat wren as taking part, and since the digests would never agree, that neighbour could block forwarding on the link indefinitely. Leaving the sub-TLV out turns digest loop prevention off on both ends. The SPB-MCID is sent with an all-zero MCID and Aux MCID and is not compared. A neighbour whose B-VID/ECT set differs is refused outright, where RFC 6329 §15.1 lets the adjacency form and advertises the link at the maximum SPB metric (2^24 - 1) for incompatible SPB configuration.
+- **Agreement protocol.** Hellos carry no SPB-Digest sub-TLV, and a received one is ignored. RFC 6329 §13.2 says that "when one peer supports this TLV and the other does not, loop prevention by Agreement Digest Must Not be done by either side". A placeholder digest would make a digest-capable neighbour treat wren as taking part, and since the digests would never agree, that neighbour could block forwarding on the link indefinitely. Leaving the sub-TLV out turns digest loop prevention off on both ends.
+- **Hitless MCID migration.** The Aux MCID is always the MCID. A configuration change that changes the MCID makes every link to a bridge not yet changed a region boundary until that bridge is changed too. IEEE 802.1Q §27.4.1 lets a bridge keep advertising its previous MCID as the Aux MCID during such a change; wren does not.
+- **CST at region boundaries.** Wren has no CIST and sends no spanning-tree BPDUs. A link at a region boundary is simply not used for SPB traffic.
+- **MSTP and PBB-TE VIDs in the MCID.** The table maps only B-VIDs, Base VIDs and the SPVID pool. Every other VID maps to the CIST (0); MSTIs and the TE-MSTID (`0xFFE`) are never assigned.
 - **Automatic SPSourceID and SPVID allocation.** Both are configured; the A bit is never set.
 - **Data plane.** Wren streams the FDB; programming 802.1ah or SPVID forwarding is the consumer's job.
