@@ -295,6 +295,16 @@ follows [Semantic Versioning](https://semver.org/).
   - The end of a learned route no longer withdraws a route wren originates for the
     same prefix.
   - Withdrawals of many prefixes are split to the 4096-octet message size.
+- **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
+  UPDATE replaces what the peer announced for the same prefix. When the new version
+  failed a loop check (AS_PATH, confederation, ORIGINATOR_ID / CLUSTER_LIST) or was
+  a route leak by RFC 9234, wren ignored it and kept forwarding along the old one,
+  which the peer no longer offered. The same went for an EVPN or VPN-IPv4 route
+  whose new next hop cannot be used.
+- **BGP: IPv4 routes with an IPv6 next hop (RFC 8950) can be withdrawn in
+  MP_UNREACH_NLRI.** wren ignored such a withdrawal and kept the route. After a
+  graceful restart it also flushed these routes at End-of-RIB although the peer had
+  announced them again, and they did not count towards `max-prefix`.
 - **BGP: a session that ended on its own is no longer logged as "command queue
   full".** The warning now means what it says.
 - **RPKI-RTR: a refresh that falls into a half-received PDU no longer breaks the

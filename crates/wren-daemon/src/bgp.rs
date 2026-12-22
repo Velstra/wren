@@ -3205,29 +3205,33 @@ pub async fn run(
                     from_confed,
                     from_client,
                 };
+                // Reachability we must not use takes the peer's earlier version of the
+                // same routes with it: an UPDATE replaces what the peer announced for a
+                // prefix (RFC 4271 §3.1), so the old route is no longer on offer.
+                let remote_role = local
+                    .peers
+                    .get(&peer)
+                    .and_then(|pp| pp.role)
+                    .map(BgpRole::complement);
+                let (update, otc_add) = usable_update(update, &local, remote_role, facts.as_);
                 // Graceful restart (RFC 4724 §4.2): a prefix the restarting peer
                 // re-advertises is no longer stale, so drop it from the retained set
                 // (the rib.update below refreshes its path in place).
                 if let Some(s) = stale.get_mut(&peer) {
-                    for prefix in &update.nlri {
+                    for prefix in reachable_unicast(&update) {
                         s.prefixes.remove(prefix);
-                    }
-                    if let Some((_, nlri, _)) = mp_reach_v6(&update) {
-                        for prefix in nlri {
-                            s.prefixes.remove(prefix);
-                        }
                     }
                 }
                 // Withdrawals: base-NLRI IPv4 (the Withdrawn Routes field, carrying a
-                // per-route ADD-PATH Path Identifier when negotiated) and IPv6
-                // (MP_UNREACH_NLRI, RFC 4760 §4, never ADD-PATH here → path-id 0).
+                // per-route ADD-PATH Path Identifier when negotiated) and MP_UNREACH_NLRI
+                // (RFC 4760 §4, never ADD-PATH here → path-id 0).
                 for (i, w) in update.withdrawn.iter().enumerate() {
                     let path_id = update.withdrawn_path_ids.get(i).copied().unwrap_or(0);
                     if let Some(ev) = rib.withdraw_with_id(peer, path_id, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
-                for w in mp_unreach_v6(&update) {
+                for w in mp_unreach_unicast(&update) {
                     if let Some(ev) = rib.withdraw(peer, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
@@ -3244,28 +3248,6 @@ pub async fn run(
                         }
                     }
                 }
-                // AS_PATH loop avoidance (RFC 4271 §9.1.2): drop reachability whose
-                // AS_PATH already names us. Withdrawals above are still honoured —
-                // a peer taking back a route we should never have had is a message
-                // worth acting on.
-                if is_as_path_loop(&update, local.local_as) {
-                    debug!(peer = %peer, "BGP UPDATE carries our own AS in AS_PATH; reachability ignored");
-                    continue;
-                }
-                // Confederation loop avoidance (RFC 5065 §5.4): drop reachability
-                // whose AS_CONFED_SEQUENCE / AS_CONFED_SET already names our
-                // Member-AS — withdrawals above are still honoured.
-                if is_confed_loop(&update, local.local_as) {
-                    debug!(peer = %peer, "BGP UPDATE failed confederation loop check; reachability ignored");
-                    continue;
-                }
-                // Route-reflection loop avoidance (RFC 4456 §8): drop reachability
-                // whose ORIGINATOR_ID is ours, or whose CLUSTER_LIST already names
-                // our cluster — withdrawals above are still honoured.
-                if is_reflection_loop(&update, local.router_id, local.cluster_id) {
-                    debug!(peer = %peer, "BGP UPDATE failed reflection loop check; reachability ignored");
-                    continue;
-                }
                 // Max-prefix enforcement (RFC 4486 §4), checked BEFORE installing this
                 // update's reachability: if accepting it would push the peer over its
                 // limit, withdraw whatever it already had, tear the session down with a
@@ -3275,10 +3257,7 @@ pub async fn run(
                 if let Some(limit) = local.peers.get(&peer).and_then(|pp| pp.max_prefix) {
                     let mut prospective: HashSet<Prefix> =
                         rib.prefixes_from(peer).into_iter().collect();
-                    prospective.extend(update.nlri.iter().copied());
-                    if let Some((_, nlri, _)) = mp_reach_v6(&update) {
-                        prospective.extend(nlri.iter().copied());
-                    }
+                    prospective.extend(reachable_unicast(&update).copied());
                     if prospective.len() as u32 > limit {
                         warn!(peer = %peer, count = prospective.len(), limit, "BGP peer exceeded max-prefix; tearing down");
                         let taught = rib.prefixes_from(peer);
@@ -3324,8 +3303,7 @@ pub async fn run(
                 let import_deny =
                     rfc8212_deny(peer_require_policy, facts.from_ebgp, import.is_some());
                 if import_deny {
-                    let dropped = update.nlri.len()
-                        + mp_reach_v6(&update).map_or(0, |(_, nlri, _)| nlri.len());
+                    let dropped = reachable_unicast(&update).count();
                     if dropped > 0 {
                         if let Some(n) = neighbors.get_mut(&peer) {
                             n.policy_denied_in += dropped as u64;
@@ -3337,24 +3315,8 @@ pub async fn run(
                         );
                     }
                 }
-                // RFC 9234 Only-To-Customer ingress: reject a leaked route, and compute
-                // the OTC value to stamp on an accepted one. The peer's (remote) role is
-                // the complement of our configured role toward it.
-                let remote_role = local
-                    .peers
-                    .get(&peer)
-                    .and_then(|pp| pp.role)
-                    .map(BgpRole::complement);
-                let (otc_reject, otc_add) =
-                    otc_ingress(remote_role, otc_from_update(&update), facts.as_);
-                if otc_reject {
-                    debug!(peer = %peer, "RFC 9234 OTC route leak; reachability rejected");
-                }
-                // Whether to drop this UPDATE's unicast reachability entirely (either the
-                // RFC 8212 default-deny or an RFC 9234 OTC leak).
-                let reject_reach = import_deny || otc_reject;
                 // IPv4 reachability: base NLRI with the IPv4 NEXT_HOP attribute.
-                if !reject_reach && !update.nlri.is_empty() {
+                if !import_deny && !update.nlri.is_empty() {
                     match base_next_hop(&update) {
                         Some(nh) => {
                             let mut path = build_path(&update, IpAddr::V4(nh), None, facts);
@@ -3384,7 +3346,7 @@ pub async fn run(
                 // IPv6 reachability: MP_REACH_NLRI carries its own next hop (RFC 4760).
                 // A link-local next hop (RFC 2545) is pinned to the ingress interface.
                 if let Some((nh6, nlri, is_link_local)) =
-                    mp_reach_v6(&update).filter(|_| !reject_reach)
+                    mp_reach_v6(&update).filter(|_| !import_deny)
                 {
                     let iface = if is_link_local {
                         ingress_iface.clone()
@@ -3416,7 +3378,7 @@ pub async fn run(
                 // gateway (the kernel uses RTA_VIA). A link-local next hop is pinned to
                 // the ingress interface, like the IPv6-unicast case.
                 if let Some((nh6, nlri, is_link_local)) =
-                    mp_reach_v4_over_v6(&update).filter(|_| !reject_reach)
+                    mp_reach_v4_over_v6(&update).filter(|_| !import_deny)
                 {
                     let iface = if is_link_local {
                         ingress_iface.clone()
@@ -3444,7 +3406,7 @@ pub async fn run(
                     }
                 }
                 // EVPN withdrawals (MP_UNREACH_NLRI, AFI 25 / SAFI 70, RFC 7432).
-                for nlri in mp_unreach_evpn(&update).to_vec() {
+                for nlri in mp_unreach_evpn(&update).cloned() {
                     if let Some(ev) = evpn_rib.withdraw(peer, nlri) {
                         handle_evpn_event(
                             ev,
@@ -3487,6 +3449,24 @@ pub async fn run(
                             }
                         }
                         None => {
+                            // What was announced under these keys before is replaced
+                            // all the same.
+                            for nlri in nlris.iter().cloned() {
+                                if let Some(ev) = evpn_rib.withdraw(peer, nlri) {
+                                    handle_evpn_event(
+                                        ev,
+                                        &mut evis,
+                                        &mut ip_vrfs,
+                                        &mut mh,
+                                        &mut evpn_from,
+                                        &mut evpn_subscribers,
+                                        &local,
+                                        &sessions,
+                                        &teardown,
+                                    )
+                                    .await;
+                                }
+                            }
                             warn!(peer = %peer, len = nh_octets.len(), "EVPN MP_REACH next hop is neither 4 nor 16 octets; ignored")
                         }
                     }
@@ -3564,7 +3544,7 @@ pub async fn run(
                 // / OTC gate as unicast applies; per-neighbour import filters do not
                 // (VRF membership is decided by Route Targets).
                 if let Some((nh_octets, nlris)) =
-                    mp_reach_vpn(&update).filter(|_| vpn_peer && !reject_reach)
+                    mp_reach_vpn(&update).filter(|_| vpn_peer && !import_deny)
                 {
                     match decode_vpn_next_hop(nh_octets) {
                         Some(nh @ IpAddr::V4(_)) => {
@@ -3582,6 +3562,11 @@ pub async fn run(
                             }
                         }
                         _ => {
+                            for n in nlris {
+                                for u in vpn.withdrawn(peer, n.key()) {
+                                    let _ = updates.send(u).await;
+                                }
+                            }
                             warn!(peer = %peer, len = nh_octets.len(), "VPNv4 route with an IPv6 next hop is not supported; ignored")
                         }
                     }
@@ -3591,10 +3576,9 @@ pub async fn run(
                 // non-best path appearing or leaving does not move the Loc-RIB best,
                 // so the single-best propagation above would not carry it.
                 if !addpath_send.is_empty() {
-                    let mut touched: Vec<Prefix> = update
-                        .nlri
-                        .iter()
-                        .chain(update.withdrawn.iter())
+                    let mut touched: Vec<Prefix> = reachable_unicast(&update)
+                        .chain(&update.withdrawn)
+                        .chain(mp_unreach_unicast(&update))
                         .copied()
                         .filter(|p| p.is_ipv4())
                         .collect();
@@ -4475,6 +4459,115 @@ fn is_reflection_loop(update: &Update, router_id: Ipv4Addr, cluster_id: Ipv4Addr
     false
 }
 
+/// What of a received UPDATE may be used, and the OTC value to stamp on its routes
+/// (RFC 9234 §5). Reachability that must not be used comes back as withdrawals of the
+/// same routes, so the peer's earlier version of them goes too; the UPDATE's own
+/// withdrawals stand in any case.
+///
+/// - An AS_PATH that names us (RFC 4271 §9.1.2), or our Member-AS (RFC 5065 §5.4), and
+///   an ORIGINATOR_ID or CLUSTER_LIST that names us (RFC 4456 §8) is a loop. It rules
+///   out every address family.
+/// - A route leak by the Only-To-Customer rules rules out unicast and VPN routes.
+fn usable_update(
+    update: Update,
+    local: &Local,
+    remote_role: Option<BgpRole>,
+    peer_as: u32,
+) -> (Update, Option<u32>) {
+    let is_loop = is_as_path_loop(&update, local.local_as)
+        || is_confed_loop(&update, local.local_as)
+        || is_reflection_loop(&update, local.router_id, local.cluster_id);
+    if is_loop {
+        debug!(
+            peer_as,
+            "BGP UPDATE failed a loop check; reachability not used"
+        );
+        return (reachability_to_withdrawals(update, |_| true), None);
+    }
+    let (leak, otc_add) = otc_ingress(remote_role, otc_from_update(&update), peer_as);
+    if leak {
+        debug!(peer_as, "RFC 9234 OTC route leak; reachability not used");
+        let unicast_or_vpn = |a: &PathAttribute| {
+            matches!(
+                a,
+                PathAttribute::MpReachNlri { .. } | PathAttribute::MpReachVpn { .. }
+            )
+        };
+        return (reachability_to_withdrawals(update, unicast_or_vpn), None);
+    }
+    (update, otc_add)
+}
+
+/// Turn the IPv4 NLRI of `update`, and the routes of every MP_REACH_NLRI `affected`
+/// selects, into withdrawals.
+fn reachability_to_withdrawals(
+    update: Update,
+    affected: impl Fn(&PathAttribute) -> bool,
+) -> Update {
+    let Update {
+        mut withdrawn,
+        attributes,
+        nlri,
+        nlri_path_ids,
+        mut withdrawn_path_ids,
+    } = update;
+    withdrawn_path_ids.resize(withdrawn.len(), 0);
+    withdrawn_path_ids.extend(nlri_path_ids);
+    withdrawn.extend(nlri);
+    withdrawn_path_ids.resize(withdrawn.len(), 0);
+    let attributes = attributes
+        .into_iter()
+        .map(|a| {
+            if affected(&a) {
+                mp_reach_to_unreach(a)
+            } else {
+                a
+            }
+        })
+        .collect();
+    Update {
+        withdrawn,
+        attributes,
+        withdrawn_path_ids,
+        ..Default::default()
+    }
+}
+
+/// The MP_UNREACH_NLRI for the routes of an MP_REACH_NLRI; any other attribute as is.
+fn mp_reach_to_unreach(attribute: PathAttribute) -> PathAttribute {
+    use PathAttribute as A;
+    match attribute {
+        A::MpReachNlri {
+            afi, safi, nlri, ..
+        } => A::MpUnreachNlri {
+            afi,
+            safi,
+            withdrawn: nlri,
+        },
+        A::MpReachEvpn { nlri, .. } => A::MpUnreachEvpn { withdrawn: nlri },
+        A::MpReachFlowSpec { afi, nlri, .. } => A::MpUnreachFlowSpec {
+            afi,
+            withdrawn: nlri,
+        },
+        A::MpReachSrPolicy { afi, nlri, .. } => A::MpUnreachSrPolicy {
+            afi,
+            withdrawn: nlri,
+        },
+        A::MpReachLinkState { nlri, .. } => A::MpUnreachLinkState { withdrawn: nlri },
+        A::MpReachVpn { nlri, .. } => A::MpUnreachVpn { withdrawn: nlri },
+        other => other,
+    }
+}
+
+/// Every unicast prefix an UPDATE announces: IPv4 NLRI, IPv6, and IPv4 with an IPv6
+/// next hop (RFC 8950).
+fn reachable_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
+    let mp = mp_reach_v6(update)
+        .into_iter()
+        .chain(mp_reach_v4_over_v6(update));
+    update.nlri.iter().chain(mp.flat_map(|(_, nlri, _)| nlri))
+}
+
 /// Whether a received UPDATE's reachability must be ignored for confederation loop
 /// avoidance (RFC 5065 §5.4): one of its AS_CONFED_SEQUENCE / AS_CONFED_SET segments
 /// already contains our Member-AS, so the route has looped back into our sub-AS.
@@ -4560,18 +4653,21 @@ fn mp_reach_v4_over_v6(update: &Update) -> Option<(Ipv6Addr, &[Prefix], bool)> {
     })
 }
 
-/// The MP_UNREACH_NLRI (IPv6 unicast) withdrawals of an UPDATE (RFC 4760 §4).
-fn mp_unreach_v6(update: &Update) -> &[Prefix] {
+/// The MP_UNREACH_NLRI unicast withdrawals of an UPDATE (RFC 4760 §4): IPv6, and IPv4
+/// from a peer that announces it with an IPv6 next hop (RFC 8950).
+fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
-            PathAttribute::MpUnreachNlri { afi, withdrawn, .. } if *afi == AFI_IPV6 => {
-                Some(withdrawn.as_slice())
-            }
+        .filter_map(|a| match a {
+            PathAttribute::MpUnreachNlri {
+                afi,
+                safi,
+                withdrawn,
+            } if *afi == AFI_IPV6 || (*afi == AFI_IPV4 && *safi == SAFI_UNICAST) => Some(withdrawn),
             _ => None,
         })
-        .unwrap_or(&[])
+        .flatten()
 }
 
 /// The MP_REACH_NLRI carrying EVPN routes (AFI 25 / SAFI 70, RFC 7432 §7): the raw
@@ -4584,15 +4680,15 @@ fn mp_reach_evpn(update: &Update) -> Option<(Vec<u8>, &[EvpnNlri])> {
 }
 
 /// The MP_UNREACH_NLRI EVPN withdrawals of an UPDATE (AFI 25 / SAFI 70, RFC 7432).
-fn mp_unreach_evpn(update: &Update) -> &[EvpnNlri] {
+fn mp_unreach_evpn(update: &Update) -> impl Iterator<Item = &EvpnNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
-            PathAttribute::MpUnreachEvpn { withdrawn } => Some(withdrawn.as_slice()),
+        .filter_map(|a| match a {
+            PathAttribute::MpUnreachEvpn { withdrawn } => Some(withdrawn),
             _ => None,
         })
-        .unwrap_or(&[])
+        .flatten()
 }
 
 /// The MP_REACH_NLRI carrying FlowSpec rules (SAFI 133, RFC 8955 §4): the AFI and
@@ -4611,7 +4707,7 @@ fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
+        .filter_map(|a| match a {
             PathAttribute::MpUnreachFlowSpec { afi, withdrawn } => Some(
                 withdrawn
                     .iter()
@@ -4619,11 +4715,12 @@ fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
                         afi: *afi,
                         spec: spec.clone(),
                     })
-                    .collect(),
+                    .collect::<Vec<_>>(),
             ),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .collect()
 }
 
 /// The MP_REACH_NLRI carrying SR Policy candidate paths (SAFI 73, RFC 9256): the
@@ -4641,11 +4738,12 @@ fn mp_unreach_srpolicy(update: &Update) -> Vec<SrPolicyNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
+        .filter_map(|a| match a {
             PathAttribute::MpUnreachSrPolicy { withdrawn, .. } => Some(withdrawn.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .collect()
 }
 
 /// The SR Policy contents carried in an UPDATE's Tunnel Encapsulation attribute
@@ -4752,11 +4850,12 @@ fn mp_unreach_linkstate(update: &Update) -> Vec<LinkStateNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
+        .filter_map(|a| match a {
             PathAttribute::MpUnreachLinkState { withdrawn } => Some(withdrawn.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .collect()
 }
 
 /// The BGP-LS Attribute (type 29, RFC 7752 §3.3) carried in an UPDATE — a Link-State
