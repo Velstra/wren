@@ -1,0 +1,32 @@
+# SPB smoke fixture: bridge f, attached to c (scripts/spb-smoke.sh). Same
+# region (same MCID: the ECT algorithm is not part of it), but B-VID 4052 runs
+# ECT 3 here and ECT 2 everywhere else, and the region uses 4052 (I-SID
+# 20000). IEEE 802.1Q §28.2 d: the adjacency forms, the link carries no SPB
+# traffic. The offline expectation leaves f out: nothing reaches it.
+[spb]
+enabled = true
+system-id = "0200.5e00.0006"
+hello-interval = 1
+auth-type = "hmac-sha256"
+auth-key = "spb-smoke-key"
+auth-key-id = 1
+spvid-pool = "101-110"
+
+[[spb.interface]]
+name = "fc"
+
+[[spb.bvid]]
+vid = 4051
+mode = "spbm"
+ect = 1
+
+[[spb.bvid]]
+vid = 4052
+mode = "spbm"
+ect = 3
+
+[[spb.bvid]]
+vid = 100
+mode = "spbv"
+ect = 1
+spvid = 106

@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
 # Shortest Path Bridging (IEEE 802.1aq, RFC 6329) end to end: four wren bridges
 # in a square, SPBM on two B-VIDs with different ECT algorithms, SPBV on one
-# Base VID. A fifth bridge e hangs off a.
+# Base VID. A fifth bridge e hangs off a, a sixth bridge f off c.
 #
 #   e
 #   | ea
 #   | ae     ab   ba
-#   +---- a ---------- b     system-ids 0200.5e00.000{1,2,3,4,5}
+#   +---- a ---------- b     system-ids 0200.5e00.000{1,2,3,4,5,6}
 #      ad |            | bc  every link metric 10
 #      da |            | cb
 #         d ---------- c     B-VID 4051  SPBM  ECT 1 (00-80-C2-01, low PATH ID)
-#             dc   cd        B-VID 4052  SPBM  ECT 2 (00-80-C2-02, high PATH ID)
-#                            VID 100     SPBV  ECT 1, SPVIDs 101..105
+#             dc   cd |      B-VID 4052  SPBM  ECT 2 (00-80-C2-02, high PATH ID)
+#                  cf |      VID 100     SPBV  ECT 1, SPVIDs 101..106
+#                  fc |      spvid-pool 101-110, MCID name/revision default
+#                     f
 #
 # Every PDU carries HMAC-SHA-256 authentication (RFC 5310). Bridge e
-# (scripts/spb-smoke/e.toml) has the wrong key.
+# (scripts/spb-smoke/e.toml) has the wrong key. Bridge f
+# (scripts/spb-smoke/f.toml) runs B-VID 4052 under ECT 3, which the region
+# uses under ECT 2.
 #
 # The configurations are scripts/spb-smoke/{a,b,c,d}.toml (I-SID 10000 on 4051:
 # a T/R, c T/R, d R; I-SID 20000 on 4052: a T/R, b T, d R; an SPBV group a→c
 # and a unicast MAC behind c). What the script proves:
 #
-#  1. All eight point-to-point SPB adjacencies come up (three-way handshake,
-#     NLPID 0xC1, matching B-VID/ECT sets).
+#  1. All eight point-to-point SPB adjacencies of the square come up
+#     (three-way handshake, NLPID 0xC1) and are SPB operationally up (same
+#     MCID, Base VIDs in use assigned alike; IEEE 802.1Q §28.2).
+#  1b. The adjacency c-f comes up too, but the link is SPB operationally down
+#     on both ends (§28.2 d: B-VID 4052 is in use and the ECT algorithms
+#     differ): c and f advertise it with SPB-Metric 2^24-1 and every FDB below
+#     is the one computed without f.
 #  2. Port ae is missing when a starts; a runs on without it and opens it once
 #     the link exists. Bridge e there, with the wrong key, never gets an
 #     adjacency: both ends refuse its PDUs as failing authentication. When the
@@ -36,10 +45,13 @@
 #     back to ab when the link returns (twice); afterwards every FDB is the
 #     expected one again and no port stopped receiving.
 #  5. Wireshark's dissector reads the Hellos and LSPs captured on a's port ab
-#     as configured (NLPID 0xC1, B-VIDs and ECT algorithms, SPSourceID,
-#     I-SIDs with T/R, SPB-Metric and port IDs, SPVIDs) with no expert-info or
-#     malformed item, and that the Hellos carry an all-zero MCID and no
-#     SPB-Digest. Skipped (not passed) without tshark and tcpdump.
+#     as configured (NLPID 0xC1, B-VIDs and ECT algorithms with their
+#     Use-Flags, SPSourceID, I-SIDs with T/R, SPB-Metric and port IDs,
+#     SPVIDs) with no expert-info or malformed item; the Hellos carry the MCID
+#     of the fixtures' VID allocation (IEEE 802.1Q §13.8, the digest computed
+#     offline) as MCID and Aux MCID, and no SPB-Digest; c's LSP, flooded to a,
+#     advertises the link to f with SPB-Metric 0xffffff. Skipped (not passed)
+#     without tshark and tcpdump.
 #
 # Rootless: everything runs inside throwaway user+network namespaces
 # (`smoke_ns`); the host's interfaces are never touched.
@@ -71,7 +83,7 @@ smoke_ns --timeout 300 bash -c '
   set -euo pipefail
   ip link set lo up
   declare -A PID
-  for n in b c d e; do
+  for n in b c d e f; do
     setsid unshare -n -- sleep 600 &
     PID[$n]=$!
   done
@@ -90,14 +102,14 @@ smoke_ns --timeout 300 bash -c '
     on "$1" ip link set dev "$1$2" up
     on "$2" ip link set dev "$2$1" up
   }
-  for n in b c d e; do on $n ip link set lo up; done
-  link a b; link b c; link c d; link d a
+  for n in b c d e f; do on $n ip link set lo up; done
+  link a b; link b c; link c d; link d a; link c f
 
   if [[ $TSHARK == 1 ]]; then
     tcpdump -i ab -U -Z root -w "$WORK/ab.pcap" >"$WORK/tcpdump.log" 2>&1 &
     sleep 1
   fi
-  for n in a b c d; do
+  for n in a b c d f; do
     on $n "$WREN" --config "$FIX/$n.toml" --socket "$WORK/$n.sock" >"$WORK/$n.log" 2>&1 &
   done
 
@@ -111,9 +123,13 @@ smoke_ns --timeout 300 bash -c '
     for _ in $(seq "$limit"); do "$@" && return 0; sleep 1; done
     return 1
   }
+  # The two ports of each bridge in the square: adjacency up, link in SPB use.
+  SQUARE="a:ab a:ad b:ba b:bc c:cb c:cd d:dc d:da"
   all_up() {
-    for n in a b c d; do
-      [[ "$(show $n adjacency | grep -c " state Up ")" == 2 ]] || return 1
+    local np
+    for np in $SQUARE; do
+      show "${np%%:*}" adjacency | grep "^${np#*:} " | grep " state Up " | grep -q " spb-oper up" \
+        || return 1
     done
   }
   fdb_is_expected() { [[ "$(show "$1" fdb)" == "$(expected "$1")" ]]; }
@@ -121,7 +137,24 @@ smoke_ns --timeout 300 bash -c '
 
   # 1. Adjacencies.
   wait_for 30 all_up || fail "not every SPB adjacency came up"
-  for n in a b c d; do echo "=== $n: show spb adjacency ==="; show $n adjacency; done
+  for n in a b c d f; do echo "=== $n: show spb adjacency ==="; show $n adjacency; done
+
+  # 1b. f: adjacency up, link SPB operationally down on both ends.
+  cf_down() {
+    show c adjacency | grep "^cf " | grep " state Up " \
+      | grep -q "spb-oper down \"Base VID 4052 differs with a Use-Flag set: ours 4052/02/m U, theirs 4052/03/m\"" \
+      && show f adjacency | grep "^fc " | grep " state Up " \
+      | grep -q "spb-oper down \"Base VID 4052 differs with a Use-Flag set: ours 4052/03/m, theirs 4052/02/m U\""
+  }
+  if wait_for 30 cf_down; then
+    echo "ok    c-f: adjacency up, link SPB operationally down on both ends (ECT of B-VID 4052)"
+  else
+    fail "c-f: not adjacency-up with the link SPB operationally down"
+    show c adjacency; show f adjacency
+  fi
+  show c | grep -q "spb-oper-up 2 of 3 adjacencies" \
+    && echo "ok    c: show spb counts 2 of 3 adjacencies in SPB use" \
+    || fail "c: show spb does not count 2 of 3 adjacencies in SPB use"
 
   # 2. The missing port, and a neighbour with the wrong key.
   grep "SPB port not available; retrying" "$WORK/a.log" | sed "s/\x1b\[[0-9;]*m//g" \
@@ -255,12 +288,19 @@ smoke_ns --timeout 300 bash -c '
     tcheck "$A_IIH" isis.hello.ect "00-80-c2-01,00-80-c2-01,00-80-c2-02"
     tcheck "$A_IIH" isis.hello.bvid "0x0064,0x0fd3,0x0fd4"
     tcheck "$B_IIH" isis.hello.bvid "0x0064,0x0fd3,0x0fd4"
-    # An all-zero MCID (51 bytes) and Aux MCID, and no SPB-Digest sub-TLV in
-    # any Hello (RFC 6329 §13.2: no digest loop prevention with a bridge that
-    # does not send one).
-    ZERO_MCID="$(printf "00%.0s" {1..51})"
-    tcheck "$A_IIH" isis.hello.mcid "$ZERO_MCID"
-    tcheck "$A_IIH" isis.hello.aux_mcid "$ZERO_MCID"
+    # Every VID is in use somewhere in the region: every Use-Flag is set.
+    tcheck "$A_IIH" isis.hello.bvid.u "0x0001,0x0001,0x0001"
+    # The MCID (IEEE 802.1Q §13.8): format 0, "IEEE802.1 SPB Default" NUL
+    # padded to 32 bytes, revision 0, and the HMAC-MD5 digest of the table
+    # 4051,4052 -> 0xFFC, 100 -> 0xFFD, 101-110 -> 0xFFF (computed offline,
+    # crates/wren-spb/src/mcid.rs); the same as Aux MCID. No SPB-Digest
+    # sub-TLV in any Hello (RFC 6329 §13.2: no digest loop prevention with a
+    # bridge that does not send one).
+    MCID="00494545453830322e31205350422044656661756c74$(printf "00%.0s" {1..11})0000"
+    MCID="${MCID}0060a6c59a9396d70bf88bfd7a2963f4"
+    tcheck "$A_IIH" isis.hello.mcid "$MCID"
+    tcheck "$A_IIH" isis.hello.aux_mcid "$MCID"
+    tcheck "$B_IIH" isis.hello.mcid "$MCID"
     digests="$(tf "isis.hello && isis.hello.digest" frame.number | wc -l)"
     if [[ $digests == 0 ]]; then echo "ok    no SPB-Digest in any Hello"
     else fail "$digests Hello(s) carry an SPB-Digest"; fi
@@ -281,6 +321,11 @@ smoke_ns --timeout 300 bash -c '
     tcheck "$B_LSP" isis.lsp.mt_cap_spbm_service_identifier.i_sid 0x004e20
     tcheck "$B_LSP" isis.lsp.mt_cap_spbm_service_identifier.t True
     tcheck "$B_LSP" isis.lsp.mt_cap_spbm_service_identifier.r False
+    # c`s links to b and d in use, the one to f SPB operationally down.
+    C_LSP="isis.lsp.lsp_id == 0200.5e00.0003.00-00"
+    F_LSP="isis.lsp.lsp_id == 0200.5e00.0006.00-00"
+    tcheck "$C_LSP" isis.lsp.spb.link_metric "0x00000a,0x00000a,0xffffff"
+    tcheck "$F_LSP" isis.lsp.spb.link_metric 0xffffff
     bad="$(tf "isis && (_ws.expert || _ws.malformed)" frame.number | wc -l)"
     if [[ $bad == 0 ]]; then
       echo "ok    no expert-info or malformed item in $frames IS-IS frames"
@@ -293,7 +338,7 @@ smoke_ns --timeout 300 bash -c '
   fi
 
   if [[ $ok -ne 1 ]]; then
-    for n in a b c d e; do echo "--- $n log ---"; tail -40 "$WORK/$n.log"; done
+    for n in a b c d e f; do echo "--- $n log ---"; tail -40 "$WORK/$n.log"; done
   fi
   exit $(( ok == 1 ? 0 : 1 ))
 '

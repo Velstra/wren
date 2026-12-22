@@ -256,9 +256,11 @@ mod tests {
         for v in [0, 1, 99, 106, 3599, 3602, 4050, 4094, 4095] {
             assert_eq!(t.get(v), 0, "vid {v}");
         }
-        // The smoke fixtures' table (scripts/spb-smoke): derived the same way.
-        let smoke = VidTable::spb([(4051, true), (4052, true), (100, false)], &[(101, 105)]);
-        assert_eq!(hex(&smoke.digest()), "1f4d141e89e8aec185296eab0846264e");
+        // The table of the scripts/spb-smoke fixtures (B-VIDs 4051 and 4052,
+        // Base VID 100, spvid-pool 101-110); the smoke compares the MCID
+        // Wireshark reads off the wire with this digest.
+        let smoke = VidTable::spb([(4051, true), (4052, true), (100, false)], &[(101, 110)]);
+        assert_eq!(hex(&smoke.digest()), "0060a6c59a9396d70bf88bfd7a2963f4");
     }
 
     #[test]
