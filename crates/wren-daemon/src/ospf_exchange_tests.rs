@@ -15,6 +15,7 @@ thread_local! {
     pub(super) static SENT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
+const REQUEST: u8 = 3;
 const UPDATE: u8 = 4;
 
 /// The packet type, which both versions carry in the second byte.
@@ -442,6 +443,58 @@ async fn an_update_before_the_exchange_is_dropped() {
         assert_eq!(databases(&speaker).len(), installed, "{state:?}");
         assert_eq!(sent().len(), installed, "{state:?}");
     }
+}
+
+/// At most one Link State Request is outstanding (§10.9), and the SPF is not run for
+/// every packet of the answers.
+#[tokio::test]
+async fn one_request_at_a_time_loads_the_database() {
+    let mut link = Link::new(1500, [0, 2000]).await;
+    let mut requests = 0;
+    while !link.wire.is_empty() {
+        let (to, packet) = link.wire.front().unwrap();
+        if *to == 1 && kind(packet) == REQUEST {
+            requests += 1;
+            // The one before is answered in full.
+            let n = neighbor(&link.sides[0]);
+            let open = n
+                .requested
+                .iter()
+                .filter(|k| n.request_list.contains_key(*k));
+            assert_eq!(open.count(), n.requested.len());
+        }
+        link.step(1).await;
+        let sent = link
+            .wire
+            .iter()
+            .filter(|(to, p)| *to == 1 && kind(p) == REQUEST);
+        assert!(sent.count() <= 1);
+    }
+    assert!(link.converged(), "{}", link.describe());
+    let fits = LinkStateRequest::max_entries(link.sides[0].max_body(&link.sides[0].ifaces[0]));
+    assert!(requests >= 2000 / fits, "{requests} requests");
+    assert!(link.sides[0].spf_due.is_some(), "left to the run loop");
+}
+
+/// The neighbour asks for an LSA that is gone: without a new exchange it would ask
+/// for ever and stay in Loading (§10.7).
+#[tokio::test]
+async fn a_request_for_an_unknown_lsa_starts_the_exchange_over() {
+    let mut link = Link::new(1500, [0, 200]).await;
+    let gone = lsdbs(&link.sides[1])
+        .into_iter()
+        .find_map(|db| db.iter().next())
+        .unwrap()
+        .key();
+    // The master has described everything by its second DD.
+    while state(&link.sides[1]) != NeighborState::Exchange {
+        link.step(1).await;
+    }
+    let area = link.sides[1].areas.get_mut(&BACKBONE).unwrap();
+    area.lsdb.remove(&gone).unwrap();
+    assert!(link.run(12, |_| 1).await, "{}", link.describe());
+    assert!(link.restarts() > 0);
+    assert!(link.sides[0].areas[&BACKBONE].lsdb.get(&gone).is_none());
 }
 
 /// An answer completes a request also when its checksum is not the described one, as

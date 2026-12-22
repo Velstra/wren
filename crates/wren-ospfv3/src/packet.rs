@@ -299,12 +299,9 @@ impl DatabaseDescription {
 }
 
 impl LinkStateRequest {
-    /// The requests for `entries`, none with a body larger than `max_body` bytes.
-    pub fn split(entries: Vec<LsRequest>, max_body: usize) -> Vec<LinkStateRequest> {
-        split_to_fit(entries, max_body, |_| LS_REQUEST_LEN)
-            .into_iter()
-            .map(|entries| LinkStateRequest { entries })
-            .collect()
+    /// How many requests fit in one packet body of `max_body` bytes; at least one.
+    pub fn max_entries(max_body: usize) -> usize {
+        (max_body / LS_REQUEST_LEN).max(1)
     }
 }
 
@@ -960,7 +957,9 @@ mod tests {
                 };
                 let updates = LinkStateUpdate::split(lsas.clone(), max_body);
                 let acks = LinkStateAck::split(headers.clone(), max_body);
-                let asks = LinkStateRequest::split(requests.clone(), max_body);
+                let asked = LinkStateRequest {
+                    entries: requests[..LinkStateRequest::max_entries(max_body)].to_vec(),
+                };
 
                 // Nothing lost, nothing reordered.
                 let sent: Vec<Lsa> = updates.iter().flat_map(|u| u.lsas.clone()).collect();
@@ -968,15 +967,13 @@ mod tests {
                 let acked: Vec<LsaHeader> =
                     acks.iter().flat_map(|a| a.lsa_headers.clone()).collect();
                 assert_eq!(acked, headers);
-                let asked: Vec<LsRequest> = asks.iter().flat_map(|r| r.entries.clone()).collect();
-                assert_eq!(asked, requests);
 
                 // Every full packet is within one item (at most 32 bytes) of the MTU.
                 let full = [
                     Body::DatabaseDescription(dd),
                     Body::LinkStateUpdate(updates[0].clone()),
                     Body::LinkStateAck(acks[0].clone()),
-                    Body::LinkStateRequest(asks[0].clone()),
+                    Body::LinkStateRequest(asked),
                 ];
                 for body in full {
                     let len = datagram_len(body, auth);

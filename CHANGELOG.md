@@ -309,6 +309,12 @@ follows [Semantic Versioning](https://semver.org/).
   Full. Such LSAs are now sent and retransmitted from Exchange on, and an update
   from a neighbour that is not in Exchange yet is dropped. A neighbour whose last
   missing LSA arrived from another router no longer stays in Loading.
+- **OSPFv2 and OSPFv3 load a large database step by step.** All Link State Requests
+  went out at once, and every packet of the answers started an SPF run. One request
+  is now outstanding at a time (RFC 2328 §10.9), and SPF runs for received changes
+  are at least 50 ms apart; the first one still starts at once. A request for an
+  LSA that wren no longer has restarts the exchange (§10.7) instead of leaving the
+  neighbour in Loading.
 
 ## [0.6.0] — 2026-12-17
 
