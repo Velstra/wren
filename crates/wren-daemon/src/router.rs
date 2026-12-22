@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use wren_core::{FibChange, FibErrorKind, Prefix, Protocol, Rib, Route};
+use wren_core::{FibChange, FibError, FibErrorKind, Prefix, Protocol, Rib, Route};
 use wren_filter::{Decision, Filter};
 use wren_netlink::KernelEvent;
 
@@ -97,48 +97,69 @@ impl ReloadStatus {
         }
     }
 
-    /// This generation after a pass. One that completed with only learned routes
-    /// refused is `degraded`, which ends the reload; a refused static route is the
-    /// generation's own configuration missing from the kernel and keeps it `pending`
-    /// (retried, as an unknown pass is). Either way the status names the refused
-    /// routes.
-    fn after(&self, failed: &BTreeSet<(u32, Prefix)>, pass: &Pass) -> Self {
-        let (state, detail, failed_routes): (_, Option<&str>, _) = match pass {
+    /// This generation after a pass. A static route the kernel refuses keeps it
+    /// `pending` (retried, as an unknown pass is) if this configuration brought the
+    /// route: it may be a mistake. Any other refused route leaves it `degraded`, which
+    /// ends the reload. Either way the status names the routes, static ones first.
+    fn after(&self, failed: &BTreeSet<(u32, Prefix)>, pass: &Pass, statics: &Statics) -> Self {
+        let is_static = |route: &FailedRoute| route.protocol == Protocol::Static;
+        let is_new = |route: &FailedRoute| {
+            is_static(route) && statics.is_changed(&(route.table, route.prefix))
+        };
+        let statics_first = |routes: &Vec<FailedRoute>| {
+            let (mut first, others): (Vec<_>, Vec<_>) = routes.iter().partition(|r| is_static(r));
+            first.extend(others);
+            first
+        };
+        let (state, detail, failed_routes) = match pass {
             Pass::Converged => ("converged", None, Vec::new()),
             Pass::Unknown => (
                 "pending",
-                Some("forwarding-plane reconciliation incomplete; retry scheduled"),
+                Some("forwarding-plane reconciliation incomplete; retry scheduled".into()),
                 Vec::new(),
             ),
-            Pass::Refused(routes) if routes.iter().any(|r| r.protocol == Protocol::Static) => (
+            Pass::Refused(routes) if routes.iter().any(is_new) => (
                 "pending",
-                Some("the kernel refused a configured route; retry scheduled"),
-                routes.clone(),
+                Some("the kernel refused a new or changed static route; retry scheduled".into()),
+                statics_first(routes),
             ),
             Pass::Refused(routes) => (
                 "degraded",
-                Some("the kernel refused learned routes; retry scheduled"),
-                routes.clone(),
+                Some(match failed.len() {
+                    1 => "applied; 1 route pending".into(),
+                    n => format!("applied; {n} routes pending"),
+                }),
+                statics_first(routes),
             ),
         };
         Self {
             generation: self.generation,
             state,
             pending_prefixes: failed.len(),
-            detail: detail.map(Into::into),
+            detail,
             failed_routes,
             in_flight: false,
         }
     }
 
     /// Whether this generation's reconciliation has finished: `converged`, or
-    /// `degraded` — every configured route is in the kernel and only learned
-    /// routes were refused (they stay queued for retry and are named in the
-    /// receipt). A refused learned route must not hold a reload open: it is
-    /// not the operator's change, and a peer could otherwise keep every
-    /// commit from completing.
+    /// `degraded` — everything is applied except for routes the kernel does not
+    /// take (they stay queued for retry and are named in the receipt). Such a route
+    /// must not hold a reload open unless it is part of what the reload changed: a
+    /// peer that announces an impossible one could otherwise keep every commit from
+    /// completing, and so could an unplugged uplink.
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         matches!(self.state, "converged" | "degraded")
+    }
+
+    /// Whether the router follows this generation and knows what the kernel took of
+    /// it, so that the protocols can follow it too. A refused route is no reason for
+    /// them to wait, not even one that makes the reload fail.
+    pub fn is_adopted(&self) -> bool {
+        // Only a pass that could not be completed names no route.
+        let known = self.state != "pending" || !self.failed_routes.is_empty();
+        known && self.state != "rejected" && !self.in_flight
     }
 
     pub fn render(&self) -> String {
@@ -170,6 +191,36 @@ impl ReloadStatus {
     }
 }
 
+/// The static routes by VRF table and prefix, before export policy.
+#[derive(Debug, Default)]
+struct Statics {
+    /// Those of the running configuration.
+    current: BTreeMap<(u32, Prefix), Route>,
+    /// Those of the last configuration that was applied completely, or that the daemon
+    /// started with. A reload that failed does not count, so repeating it fails again.
+    applied: BTreeMap<(u32, Prefix), Route>,
+}
+
+impl Statics {
+    fn at_startup(routes: &[Route]) -> Self {
+        let current = by_key(routes.iter().cloned());
+        Self {
+            applied: current.clone(),
+            current,
+        }
+    }
+
+    /// Whether a reload that is not complete yet added, changed or removed this one.
+    fn is_changed(&self, key: &(u32, Prefix)) -> bool {
+        self.current.get(key) != self.applied.get(key)
+    }
+}
+
+fn by_key(routes: impl IntoIterator<Item = Route>) -> BTreeMap<(u32, Prefix), Route> {
+    let keyed = |route: Route| ((route.table, route.prefix), route);
+    routes.into_iter().map(keyed).collect()
+}
+
 /// One admitted generation: policy and statics must never arrive independently.
 #[derive(Debug)]
 pub struct RouterReload {
@@ -189,6 +240,7 @@ pub struct StartupRoutes {
     failed: BTreeSet<(u32, Prefix)>,
     pass: Pass,
     log: PassLog,
+    statics: Statics,
 }
 
 impl StartupRoutes {
@@ -200,9 +252,11 @@ impl StartupRoutes {
         self.failed.len()
     }
 
-    /// The status of the configuration the daemon started with.
+    /// The status of the configuration the daemon started with. There is no earlier one
+    /// its routes could be compared with, so refused ones leave it `degraded`, and
+    /// they do not make the first reload fail either.
     pub fn status(&self) -> ReloadStatus {
-        ReloadStatus::startup().after(&self.failed, &self.pass)
+        ReloadStatus::startup().after(&self.failed, &self.pass, &self.statics)
     }
 }
 
@@ -223,12 +277,16 @@ pub async fn seed_startup_routes(
     for route in statics {
         rib.update(route.clone());
     }
-    let mut startup = StartupRoutes::default();
+    let mut startup = StartupRoutes {
+        statics: Statics::at_startup(statics),
+        ..Default::default()
+    };
     let StartupRoutes {
         exported,
         failed,
         pass,
         log,
+        ..
     } = &mut startup;
     *pass = reconcile_desired_checked(
         rib,
@@ -517,7 +575,6 @@ pub async fn run(
     vrfs: &[VrfInfo],
     mut queries: mpsc::Receiver<QueryRequest>,
     mut subscribes: mpsc::Receiver<RouteSubscribe>,
-    statics: &[Route],
     startup: StartupRoutes,
     mut reloads: mpsc::Receiver<RouterReload>,
     status: watch::Sender<ReloadStatus>,
@@ -535,18 +592,10 @@ pub async fn run(
         mut exported,
         mut failed,
         mut log,
+        mut statics,
         ..
     } = startup;
     let mut managed: BTreeSet<(u32, Prefix)> = exported.keys().chain(&failed).copied().collect();
-    // The static routes the running configuration defines, keyed by (vrf, prefix) —
-    // the pre-export baseline a SIGHUP reload diffs against. Keep it separate from
-    // the exact successful startup writes passed in `exported`: an export-denied
-    // static is still configured, but must never enter snapshots or FIB repair.
-    let mut current_statics: BTreeMap<(u32, Prefix), Route> = BTreeMap::new();
-    for route in statics {
-        let key = (route.table, route.prefix);
-        current_statics.insert(key, route.clone());
-    }
     // Open route-export subscriptions (`wren monitor routes`); each receives live
     // RouteEvents. Closed ones are pruned lazily on the next fan-out.
     let mut subscribers: Vec<Subscriber<RouteEvent>> = Vec::new();
@@ -603,7 +652,7 @@ pub async fn run(
                     for change in coalesced.values() {
                         targets.redistribute(&redist_event(change));
                     }
-                    publish_completion(&status, generation, &failed, &pass);
+                    publish_completion(&status, generation, &failed, &pass, &mut statics);
                     trigger.finish(Instant::now(), log.settled(&pass));
                     managed.retain(|key| failed.contains(key) || exported.contains_key(key));
                 }
@@ -616,7 +665,11 @@ pub async fn run(
                         return None;
                     }
                     let want = exported_form(route, &vrf_exports, fib_export.as_ref())?;
-                    missing_from_kernel(&want, exported.get(&key))
+                    let missing = missing_from_kernel(&want, exported.get(&key))?;
+                    Some(match log.errors.get(&key) {
+                        Some(error) => format!("{missing} ({})", error.message),
+                        None => missing,
+                    })
                 }));
             }
             Ok(()) = redist.changed() => {
@@ -635,12 +688,11 @@ pub async fn run(
                 // candidates remain intact; admission already rejected import
                 // changes which would require replaying their raw inputs.
                 let mut staged = rib.clone();
-                let next: BTreeMap<_, _> = reload.statics.into_iter()
-                    .map(|route| ((route.table, route.prefix), route)).collect();
-                managed.extend(current_statics.keys().copied());
+                let next = by_key(reload.statics);
+                managed.extend(statics.current.keys().copied());
                 managed.extend(next.keys().copied());
                 let mut changes = BTreeMap::new();
-                for (key, old) in &current_statics {
+                for (key, old) in &statics.current {
                     if next.get(key) != Some(old) {
                         if let Some(change) = staged.withdraw(key.0, key.1, Protocol::Static, old.source) {
                             changes.insert(*key, change);
@@ -648,14 +700,14 @@ pub async fn run(
                     }
                 }
                 for (key, route) in &next {
-                    if current_statics.get(key) != Some(route) {
+                    if statics.current.get(key) != Some(route) {
                         if let Some(change) = staged.update(route.clone()) {
                             changes.insert(*key, change);
                         }
                     }
                 }
                 *rib = staged;
-                current_statics = next;
+                statics.current = next;
                 imports = reload.imports;
                 fib_export = reload.fib_export;
                 vrf_exports = reload.vrf_exports;
@@ -665,7 +717,7 @@ pub async fn run(
                 for change in changes.values() {
                     targets.redistribute(&redist_event(change));
                 }
-                publish_completion(&status, generation, &failed, &pass);
+                publish_completion(&status, generation, &failed, &pass, &mut statics);
                 trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
             }
@@ -698,7 +750,7 @@ pub async fn run(
                 begin_attempt(&status, generation);
                 let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
                     &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid, &mut log).await;
-                publish_completion(&status, generation, &failed, &pass);
+                publish_completion(&status, generation, &failed, &pass, &mut statics);
                 trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
             }
@@ -724,7 +776,7 @@ async fn next_pass(tick: &mut tokio::time::Interval, due: Option<Instant>) {
 #[derive(Debug, Default)]
 struct PassLog {
     /// The routes whose writes failed in this pass, and how.
-    errors: BTreeMap<(u32, Prefix), FibErrorKind>,
+    errors: BTreeMap<(u32, Prefix), FibError>,
     refused: Throttle<(u32, Prefix)>,
     restored: Throttle<(u32, Prefix)>,
     problems: Throttle<&'static str>,
@@ -751,7 +803,7 @@ impl PassLog {
     /// The kernel refused to install or remove one route.
     fn refused(&mut self, what: &'static str, route: &Route, error: &wren_core::FibError) {
         let (table, prefix) = (route.table, route.prefix);
-        self.errors.insert((table, prefix), error.kind);
+        self.errors.insert((table, prefix), error.clone());
         if self.refused.admit((table, prefix), Instant::now()) {
             warn!(%error, %prefix, table, "{what}");
         } else {
@@ -781,8 +833,8 @@ impl PassLog {
     /// is of no use until something changes. A route that is out of place without an
     /// error was changed by someone else during the pass.
     fn turned_down(&self, key: &(u32, Prefix)) -> bool {
-        let kind = self.errors.get(key);
-        kind.is_some_and(|kind| *kind != FibErrorKind::Failed)
+        let error = self.errors.get(key);
+        error.is_some_and(|error| error.kind != FibErrorKind::Failed)
     }
 
     /// Whether the pass leaves nothing to look at again soon.
@@ -826,19 +878,26 @@ fn begin_attempt(status: &watch::Sender<ReloadStatus>, generation: u64) {
     });
 }
 
-/// Publish what a pass established (see [`ReloadStatus::after`]).
+/// Publish what a pass established (see [`ReloadStatus::after`]). If that completes the
+/// running configuration, the next reload is compared with it.
 fn publish_completion(
     status: &watch::Sender<ReloadStatus>,
     generation: u64,
     failed: &BTreeSet<(u32, Prefix)>,
     pass: &Pass,
+    statics: &mut Statics,
 ) {
+    let mut complete = false;
     status.send_modify(|current| {
         // An older in-flight generation must not overwrite a newer admission.
         if current.generation == generation && current.state != "rejected" {
-            *current = current.after(failed, pass);
+            *current = current.after(failed, pass, statics);
+            complete = current.state != "pending";
         }
     });
+    if complete {
+        statics.applied.clone_from(&statics.current);
+    }
 }
 
 /// Kernel dumps canonicalize inferred interface, IPv6 metric and single-path weight. Do not
@@ -2124,7 +2183,7 @@ mod tests {
         assert_eq!(fib.owned_routes().await.unwrap(), vec![accepted]);
         assert_eq!(rib.iter_best().count(), 2);
         let status = startup.status();
-        assert_eq!((status.generation, status.state), (0, "pending"));
+        assert_eq!((status.generation, status.state), (0, "degraded"));
         assert!(!status.in_flight, "a reload must be admitted meanwhile");
         assert_eq!(status.failed_routes.len(), 1);
         assert_eq!(status.failed_routes[0].prefix, refused.prefix);
@@ -2209,7 +2268,6 @@ mod tests {
             &[],
             qrx,
             srx,
-            &statics,
             exported,
             rrx,
             status,
@@ -2583,7 +2641,6 @@ mod tests {
                 &[],
                 qrx,
                 srx,
-                &[],
                 StartupRoutes::default(),
                 rrx,
                 status,
@@ -3329,11 +3386,29 @@ mod tests {
             failed_routes: Vec::new(),
             in_flight: false,
         });
-        publish_completion(&status, 1, &BTreeSet::new(), &Pass::Converged);
+        publish_completion(
+            &status,
+            1,
+            &BTreeSet::new(),
+            &Pass::Converged,
+            &mut Statics::default(),
+        );
         assert_eq!(status.borrow().state, "pending");
-        publish_completion(&status, 2, &BTreeSet::new(), &Pass::Unknown);
+        publish_completion(
+            &status,
+            2,
+            &BTreeSet::new(),
+            &Pass::Unknown,
+            &mut Statics::default(),
+        );
         assert_eq!(status.borrow().state, "pending");
-        publish_completion(&status, 2, &BTreeSet::new(), &Pass::Converged);
+        publish_completion(
+            &status,
+            2,
+            &BTreeSet::new(),
+            &Pass::Converged,
+            &mut Statics::default(),
+        );
         assert_eq!(status.borrow().state, "converged");
         assert_eq!(
             ReloadStatus::startup().render(),
@@ -3366,7 +3441,6 @@ mod tests {
                 &[],
                 queries_rx,
                 subscribe_rx,
-                &[],
                 StartupRoutes::default(),
                 reload_rx,
                 status.clone(),
@@ -3529,7 +3603,6 @@ mod tests {
             &[],
             queries_rx,
             subscribe_rx,
-            &[],
             StartupRoutes::default(),
             reload_rx,
             status.clone(),
@@ -3770,7 +3843,6 @@ mod tests {
                 &[],
                 qrx,
                 srx,
-                &[],
                 StartupRoutes::default(),
                 rrx,
                 status,
@@ -3941,7 +4013,6 @@ mod tests {
                 &[],
                 qrx,
                 srx,
-                &[],
                 StartupRoutes::default(),
                 rrx,
                 status,
@@ -4192,10 +4263,40 @@ mod tests {
         kernel: SharedKernel,
         events: mpsc::Sender<Vec<KernelEvent>>,
         queries: mpsc::Sender<QueryRequest>,
+        reloads: mpsc::Sender<RouterReload>,
+        admission: watch::Sender<ReloadStatus>,
         status: watch::Receiver<ReloadStatus>,
     }
 
     impl Driver {
+        /// Reload with `statics` configured, up to the state after the first pass.
+        async fn reload(&mut self, statics: &[Route]) -> ReloadStatus {
+            let mut receipt = self.status.borrow().clone();
+            receipt.generation += 1;
+            (receipt.state, receipt.in_flight) = ("pending", true);
+            let reload = RouterReload {
+                generation: receipt.generation,
+                statics: statics.to_vec(),
+                imports: ImportFilters::new(),
+                fib_export: None,
+                vrf_exports: HashMap::new(),
+            };
+            self.reloads.try_send(reload).unwrap();
+            self.admission.send_replace(receipt);
+            let done = self.status.wait_for(|status| !status.in_flight);
+            let done = tokio::time::timeout(PROMPT, done).await;
+            done.unwrap().unwrap().clone()
+        }
+
+        /// The interface goes, and Linux takes the routes over it along.
+        fn lose_link(&self, link: &'static str) {
+            self.kernel.with(|kernel| {
+                kernel.missing_links.push(link);
+                let over = |route: &Route| route.nexthops[0].iface.as_deref() == Some(link);
+                kernel.inner.installed.retain(|_, route| !over(route));
+            });
+        }
+
         async fn show_routes(&self) -> String {
             let (respond, answer) = tokio::sync::oneshot::channel();
             let query = Query::Routes { protocol: None };
@@ -4227,7 +4328,7 @@ mod tests {
         let (updates, updates_rx) = mpsc::channel(4);
         let (queries, queries_rx) = mpsc::channel(4);
         let (_subscribe, subscribe_rx) = mpsc::channel(4);
-        let (_reloads, reload_rx) = mpsc::channel(4);
+        let (reloads, reload_rx) = mpsc::channel(4);
         let (status, progress) = watch::channel(startup.status());
         let (events, events_rx) = mpsc::channel(4);
         let (imports, vrf_exports) = (ImportFilters::new(), HashMap::new());
@@ -4241,10 +4342,9 @@ mod tests {
             &[],
             queries_rx,
             subscribe_rx,
-            &[],
             startup,
             reload_rx,
-            status,
+            status.clone(),
             &vrf_exports,
             events_rx,
         );
@@ -4253,6 +4353,8 @@ mod tests {
                 kernel,
                 events,
                 queries,
+                reloads,
+                admission: status.clone(),
                 status: progress,
             })
             .await;
@@ -4280,14 +4382,120 @@ mod tests {
         with_router(kernel, &installed_routes(), |mut ends| async move {
             let shown = ends.show_routes().await;
             assert_eq!(shown.lines().count(), installed_routes().len());
-            assert!(shown.lines().all(|line| line.ends_with(" pending")));
-            assert_eq!(ends.status.borrow().state, "pending");
+            assert!(shown
+                .lines()
+                .all(|line| line.ends_with(" pending (Network is unreachable)")));
+            assert_eq!(ends.status.borrow().state, "degraded");
 
             ends.kernel.with(|kernel| kernel.link_down = false);
             ends.events.send(vec![KernelEvent::Address]).await.unwrap();
             assert!(ends.kernel.holds(&installed_routes(), PROMPT).await);
             assert!(ends.reaches("converged").await);
             assert!(!ends.show_routes().await.contains("pending"));
+        })
+        .await;
+    }
+
+    /// Static routes over the LAN, over the WAN, and with a gateway nobody has.
+    fn lan_wan_and_mistake() -> [Route; 3] {
+        ["lan", "wan", "typo"].map(|link| {
+            let prefix = match link {
+                "lan" => "10.1.0.0/16",
+                "wan" => "0.0.0.0/0",
+                _ => "10.3.0.0/16",
+            };
+            let hop = NextHop::via_dev("192.0.2.1".parse().unwrap(), link);
+            Route::new(prefix.parse().unwrap(), Protocol::Static, vec![hop], 0)
+        })
+    }
+
+    fn without(links: &[&'static str]) -> SharedKernel {
+        let kernel = SharedKernel::default();
+        kernel.with(|kernel| kernel.missing_links = links.to_vec());
+        kernel
+    }
+
+    fn refused(status: &ReloadStatus) -> Vec<Prefix> {
+        status.failed_routes.iter().map(|r| r.prefix).collect()
+    }
+
+    #[tokio::test]
+    async fn an_unplugged_uplink_does_not_make_a_reload_fail() {
+        let [lan, wan, _] = lan_wan_and_mistake();
+        let statics = [lan.clone(), wan.clone()];
+        with_router(without(&["wan"]), &statics, |mut ends| async move {
+            // Nothing changes but a protocol, then another static route.
+            for statics in [vec![wan.clone()], vec![lan, wan.clone()]] {
+                let status = ends.reload(&statics).await;
+                assert_eq!(status.state, "degraded");
+                assert_eq!(status.detail.as_deref(), Some("applied; 1 route pending"));
+                assert_eq!(refused(&status), [wan.prefix]);
+                assert!(status.is_adopted());
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_or_changed_static_route_that_is_refused_makes_the_reload_fail() {
+        let [lan, wan, typo] = lan_wan_and_mistake();
+        let missing = ["wan", "typo"];
+        let statics = [lan.clone(), wan.clone()];
+        with_router(without(&missing), &statics, |mut ends| async move {
+            let changed = Route {
+                nexthops: typo.nexthops.clone(),
+                ..lan.clone()
+            };
+            let mistakes = [
+                (vec![lan.clone(), wan.clone(), typo.clone()], typo.prefix),
+                (vec![changed, wan.clone()], lan.prefix),
+            ];
+            for (statics, mistake) in mistakes {
+                // The same mistake again is still a mistake.
+                for _ in 0..2 {
+                    let status = ends.reload(&statics).await;
+                    assert_eq!(status.state, "pending");
+                    let mut expected = vec![mistake, wan.prefix];
+                    expected.sort();
+                    assert_eq!(refused(&status), expected);
+                    assert!(status.is_adopted(), "the protocols follow regardless");
+                }
+                // Back to what was applied last.
+                let status = ends.reload(&[lan.clone(), wan.clone()]).await;
+                assert_eq!(status.state, "degraded");
+                assert_eq!(refused(&status), [wan.prefix]);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_counts_as_applied_once_its_routes_are_installed() {
+        let [lan, _, typo] = lan_wan_and_mistake();
+        let start = [lan.clone()];
+        with_router(without(&["typo"]), &start, |mut ends| async move {
+            let statics = [lan, typo];
+            assert_eq!(ends.reload(&statics).await.state, "pending");
+            ends.kernel.with(|kernel| kernel.missing_links.clear());
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert!(ends.reaches("converged").await);
+            ends.lose_link("typo");
+            assert_eq!(ends.reload(&statics).await.state, "degraded");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_route_lost_between_two_reloads_does_not_make_the_second_one_fail() {
+        let [lan, wan, _] = lan_wan_and_mistake();
+        let statics = [lan.clone()];
+        with_router(without(&[]), &statics, |mut ends| async move {
+            let statics = [lan, wan.clone()];
+            assert_eq!(ends.reload(&statics).await.state, "converged");
+            ends.lose_link("wan");
+            let status = ends.reload(&statics).await;
+            assert_eq!(status.state, "degraded");
+            assert_eq!(refused(&status), [wan.prefix]);
         })
         .await;
     }
@@ -4337,7 +4545,7 @@ mod tests {
             assert!(ends.reaches("degraded").await);
             assert_eq!(ends.kernel.with(|kernel| kernel.removals), 0);
             let shown = ends.show_routes().await;
-            assert!(shown.lines().all(|line| line.ends_with(" installed 2/3")));
+            assert!(shown.lines().all(|line| line.contains(" installed 2/3 (")));
 
             // Another one follows, and the first returns.
             ends.kernel.with(|kernel| kernel.missing_links = vec!["v0"]);
@@ -4390,7 +4598,7 @@ mod tests {
         with_router(kernel, &multipath_routes(), |ends| async move {
             assert!(ends.kernel.holds(&over(&["v2"]), PROMPT).await);
             let shown = ends.show_routes().await;
-            assert!(shown.lines().all(|line| line.ends_with(" installed 1/3")));
+            assert!(shown.lines().all(|line| line.contains(" installed 1/3 (")));
         })
         .await;
     }

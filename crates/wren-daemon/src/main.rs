@@ -1538,7 +1538,6 @@ async fn main() -> Result<()> {
         &vrfs,
         queries_rx,
         subscribe_rx,
-        &seeded_statics,
         startup,
         reload_rx,
         reload_status.clone(),
@@ -1581,7 +1580,7 @@ async fn main() -> Result<()> {
             }
             Ok(()) = reload_progress.changed() => {
                 let progress = reload_progress.borrow_and_update().clone();
-                if progress.is_complete()
+                if progress.is_adopted()
                     && deferred_reload.as_ref().is_some_and(|(generation, _)| *generation == progress.generation) {
                     let (_, reloaded) = deferred_reload.take().expect("checked pending generation");
                     apply_protocol_reload(reloaded, &bgp_reload_tx, bgp_reconfig_enabled,
@@ -4306,7 +4305,6 @@ mod tests {
                 &[],
                 queries_rx,
                 subscribe_rx,
-                &[],
                 Default::default(),
                 reload_rx,
                 status.clone(),
@@ -4662,7 +4660,6 @@ default = "reject"
                 &[],
                 qrx,
                 srx,
-                &[],
                 router::StartupRoutes::default(),
                 rrx,
                 status,

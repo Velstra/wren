@@ -135,7 +135,7 @@ sleep 0.5
 kill "$gap" "$mon"
 if [[ -s "$WORK/gap6" ]]; then fail "the IPv6 route was gone for a moment"; cat "$WORK/mon6"
 else pass "the IPv6 route was never gone"; fi
-shown "metric [0-9]* installed 2/3"
+shown "metric [0-9]* installed 2/3 (.*)"
 wren show reload | grep -qx "state degraded" || fail "the state is not degraded"
 sleep 1.5
 p0=$(passes); sleep 5; p1=$(passes)
@@ -147,7 +147,7 @@ else fail "$((p1 - p0)) passes in 5 s with nothing changing"; fi
 echo "=== the interface to A follows ==="
 t0=$(smoke_now_ms); ip link del v1
 paths "A gone" "$t0" 3
-shown "metric [0-9]* installed 1/3"
+shown "metric [0-9]* installed 1/3 (.*)"
 
 echo "=== B returns, then A ==="
 link 2; t0=$(smoke_now_ms)

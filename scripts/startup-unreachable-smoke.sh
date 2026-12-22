@@ -14,6 +14,8 @@
 #   * `show routes` and `show reload` name exactly the routes that are missing;
 #   * each one is in the kernel within 1 s of the moment the kernel can take it, and
 #     is no longer reported as missing;
+#   * a reload succeeds while routes are missing, and starts the protocol it adds;
+#   * one that adds a route the kernel refuses does not, also when it is repeated;
 #   * a file with an error is still refused, by `wren check` and by the daemon; so is
 #     a start without the right to write routes.
 #
@@ -67,6 +69,11 @@ EOF
 sed 's/192\.0\.2\.1"/192.0.2.300"/' "$WORK/a.toml" >"$WORK/bad-gateway.toml"
 sed 's/vrf    = "blue"/vrf    = "red"/' "$WORK/a.toml" >"$WORK/bad-vrf.toml"
 
+# The same file with a protocol added.
+{ cat "$WORK/a.toml"; printf '\n[ospf]\nenabled = true\n[[ospf.interface]]\nname = "lan0"\narea = "0.0.0.0"\n'; } >"$WORK/ospf.toml"
+# And with a new static route whose gateway nobody has.
+printf '[[static]]\nprefix = "10.50.0.0/16"\nvia = "203.0.113.1"\n' | cat "$WORK/ospf.toml" - >"$WORK/mistake.toml"
+
 cat >"$WORK/inner.sh" <<'EOF'
 set -euo pipefail
 LIMIT_MS=1000
@@ -97,7 +104,7 @@ missing() {
   want=$(printf '%s\n' "$@" | sort)
   # The report follows the readback of the kernel, a moment after the route itself.
   for _ in $(seq 1 100); do
-    shown=$(wren show routes | awk '/ pending$/ {t = 254; for (i = 2; i < NF; i++) if ($i == "table") t = $(i + 1); print t, $1}' | sort)
+    shown=$(wren show routes | awk '/ pending \(.*\)$/ {t = 254; for (i = 2; i < NF; i++) if ($i == "table") t = $(i + 1); print t, $1}' | sort)
     named=$(wren show reload | awk '$1 == "failed-route" {print $2, $3}' | sort)
     if [[ "$shown" == "$want" && "$named" == "$want" ]]; then
       pass "reported as missing: ${*:-nothing}"
@@ -147,9 +154,36 @@ wren show vrf >/dev/null || fail "the daemon does not answer"
 have -4 main 10.20.0.0/16 || fail "the reachable route is not installed"
 ip route show type blackhole | grep -q 10.30.0.0/16 || fail "the blackhole route is not installed"
 missing "254 0.0.0.0/0" "254 ::/0" "254 10.40.0.0/16" "254 2001:db8:40::/48" "100 0.0.0.0/0"
-wren show reload | grep -qx "state pending" || fail "the state is not pending"
+wren show reload | grep -qx "state degraded" || fail "the state is not degraded"
+wren show reload | grep -qx "detail applied; 5 routes pending" || fail "the number of missing routes is not reported"
 n=$(grep -c "WARN.*installation pending" "$WORK/a.log" || true)
 if ((n == 5)); then pass "one warning per missing route"; else fail "$n warnings for 5 missing routes"; fi
+
+echo "=== a reload while routes are missing ==="
+cp "$WORK/ospf.toml" "$WORK/a.toml"
+t0=$(smoke_now_ms)
+if wren reload >"$WORK/reload.log" 2>&1; then pass "reload succeeds after $(($(smoke_now_ms) - t0)) ms"
+else fail "reload fails after $(($(smoke_now_ms) - t0)) ms"; cat "$WORK/reload.log"; fi
+for _ in $(seq 1 100); do grep -q "OSPF up.*interface=lan0" "$WORK/a.log" && break; sleep 0.02; done
+if grep -q "OSPF up.*interface=lan0" "$WORK/a.log"; then pass "the added protocol runs"
+else fail "the added protocol does not run"; fi
+missing "254 0.0.0.0/0" "254 ::/0" "254 10.40.0.0/16" "254 2001:db8:40::/48" "100 0.0.0.0/0"
+
+echo "=== a reload that adds a mistake ==="
+all=("254 0.0.0.0/0" "254 ::/0" "254 10.40.0.0/16" "254 2001:db8:40::/48" "100 0.0.0.0/0")
+for turn in first second; do
+  cp "$WORK/mistake.toml" "$WORK/a.toml"
+  wren reload >"$WORK/reload.log" 2>&1 & client=$!
+  missing "${all[@]}" "254 10.50.0.0/16"
+  if wren show reload | grep -qx "state pending"; then pass "the $turn attempt is not complete"
+  else fail "the $turn attempt is reported as complete"; fi
+done
+if kill -0 "$client" 2>/dev/null; then pass "its reload waits"; else fail "its reload has ended"; cat "$WORK/reload.log"; fi
+cp "$WORK/ospf.toml" "$WORK/a.toml"
+if wren reload >"$WORK/reload.log" 2>&1; then pass "the previous file is accepted"
+else fail "the previous file is refused"; cat "$WORK/reload.log"; fi
+if wait "$client"; then fail "the reload with the mistake succeeded"; else pass "the reload with the mistake failed"; fi
+missing "${all[@]}"
 
 echo "=== the uplink gets its address ==="
 ip link set wan0 up; ip addr add 2001:db8:1::2/64 dev wan0 nodad; ip addr add 192.0.2.2/24 dev wan0

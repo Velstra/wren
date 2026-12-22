@@ -46,11 +46,22 @@ Linux accepts a multipath route only if all of its paths are possible. If it ref
 
 | Where | A route that is missing | A route with some of its paths |
 | --- | --- | --- |
-| `wren show routes` | line ends with `pending` | line ends with `installed 2/3` |
+| `wren show routes` | line ends with `pending` and the reason | line ends with `installed 2/3` and the reason |
 | `wren show reload` | `failed-route <table> <prefix> <protocol>` | the same |
 | Log | `route installation pending` | `route installed without all of its paths` |
 
-`show reload` reports `state pending` while a static route is affected and `state degraded` while only learned ones are. A service manager sees a running daemon in either case, so check these states if something depends on a particular route. A reload waits for its static routes: while one is pending, `wren reload` fails after 30 s, and changed protocol settings take effect only once the route is installed. [Startup test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh), [multipath test](https://github.com/Velstra/wren/blob/main/scripts/ecmp-partial-smoke.sh)
+What `show reload` reports, and whether `wren reload` succeeds, depends on what the reload changed:
+
+| Refused route | State | `wren reload` |
+| --- | --- | --- |
+| Learned, or static and unchanged | `degraded`, `detail applied; 2 routes pending` | succeeds |
+| Static, and added or changed by this reload | `pending` | fails after 30 s |
+
+A new static route Linux refuses may be a mistake; an old one has usually lost its link. The comparison is with the last configuration that was applied completely, so repeating a failed reload fails again until the route is installed or Wren restarts. In both cases the rest of the file takes effect, changed protocol settings included; put the previous file back and reload to undo it.
+
+At startup there is nothing to compare with. Refused routes leave the state `degraded`, and a later reload that does not change them succeeds. A service manager sees a running daemon, so check `wren show reload` after a start if something depends on a particular route. It names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
+
+[Startup and reload test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh), [multipath test](https://github.com/Velstra/wren/blob/main/scripts/ecmp-partial-smoke.sh)
 
 ## Compare competing sources {#best-path-selection}
 

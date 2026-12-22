@@ -269,8 +269,8 @@ follows [Semantic Versioning](https://semver.org/).
   no address yet or an interface did not exist, the daemon exited, and with it
   every protocol. It now starts, installs what is possible, and adds the rest
   about 0.1 s after the kernel accepts it. Until then `show routes` marks the
-  route `pending`, and `show reload` reports `state pending` with a
-  `failed-route` line. Routes that change while wren reads them, as they do
+  route `pending` with the reason, and `show reload` reports `state degraded`, `detail applied;
+  1 route pending` and a `failed-route` line. Routes that change while wren reads them, as they do
   during boot, no longer end the start either. Errors in the configuration, a
   kernel table that stays unreadable and a missing `CAP_NET_ADMIN` still do.
   `scripts/startup-unreachable-smoke.sh` checks this.
@@ -284,6 +284,13 @@ follows [Semantic Versioning](https://semver.org/).
   route as it is. A dead next hop is found out once per comparison, not once
   per route. A route that gains a path is extended in place instead of being
   withdrawn first. `scripts/ecmp-partial-smoke.sh` checks IPv4 and IPv6.
+- **A static route that has lost its link no longer makes reloads fail.** While
+  the kernel refused any static route, `wren reload` waited 30 s and failed,
+  and changed protocol settings did not apply. This is now so only for a static
+  route which the reload adds or changes, compared with the last configuration
+  that was applied completely. Other refused routes leave `state degraded` with
+  their number, and the reload succeeds. Changed protocol settings apply in
+  either case.
 - **IPv6 multipath routes are no longer logged as refused although the kernel
   took them.** Linux changes two flags in the request while it adds the paths,
   and wren rejected the acknowledgement because it no longer matched what was

@@ -1836,7 +1836,6 @@ mod tests {
                 &[],
                 queries_rx,
                 subscribe_rx,
-                &[],
                 Default::default(),
                 reload_rx,
                 status,
