@@ -43,7 +43,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-nssa` | An NSSA: external routes of either side as type-7 LSAs, and their translation for the backbone. | XFAIL | XFAIL |
 | `ospf-forward-addr`, `ospf3-forward-addr` | An AS-external LSA whose forwarding address is not zero. | XFAIL | XFAIL |
 | `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | PASS | PASS |
-| `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | XFAIL | XFAIL |
+| `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | PASS | PASS |
 | `ospf-lan` | OSPFv2 with three routers on one LAN. The designated router crashes, its backup takes over and keeps the role when the old one returns. Then the new one is cut off without losing its link, so for a while there are two. | PASS | PASS |
 | `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops. Then the link that carries the traffic fails: down at Wren, down at the peer, and silently. The other one has to take over; a ping every 100 ms measures the outage (`timing.txt`). | XFAIL | XFAIL |
 | `ospf-quick-restart`, `ospf3-quick-restart` | The peer, then Wren, crashes, is back within a second and announces another external prefix than before. The old one has to go. | PASS | PASS |
@@ -172,7 +172,6 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 | IS-IS: the next hop comes from the neighbour's LSP, where FRR puts its loopback address and no IPv6 address at all, and not from its Hellos. | `isis`, `isis-v6`, `isis-lan`, `isis-parallel`, `isis-attached`, `isis-auth` |
 | IS-IS: on a LAN, Wren can keep an all-zero LAN ID, and then has no path. | `isis-lan`, `isis-parallel` |
 | IS-IS: the attached bit does not follow whether level 2 reaches another area. | `isis-attached` |
-| Wren announces `lo` as 127.0.0.0/8 in OSPFv2, and leaves it out of OSPFv3. | `ospf-loopback`, `ospf3-loopback` |
 | IS-IS: Hellos list global IPv6 addresses. RFC 5308 section 3 allows only link-local ones there, and FRR installs no route through Wren. It shows once the next hop is right. | `isis`, `isis-v6`, `isis-parallel` |
 | Babel: IPv4 updates carry no Next Hop TLV, and a received one is applied to IPv6 routes too. | `babel-dual` |
 | Babel: a route that was lost once is not accepted again with the same sequence number, and Wren does not request a new one. | `babel`, `babel-flap` |

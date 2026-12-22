@@ -316,13 +316,6 @@ ospf_loopback_case() {
   igp_peer_start
   pcap_start
   wren_start
-  if [[ $f == 6 ]]; then
-    interop_known_fail "lo-peer lo-fwd" "Wren skips lo in OSPFv3, because it has no link-local address there, and announces no route for it" \
-      grep -q 'no link-local IPv6 address' "$CASE_DIR/wren.log"
-  else
-    interop_known_fail "lo-peer lo-fwd lo-no-127" "Wren announces lo as its first address, 127.0.0.0/8, and not as the host route 10.255.0.1/32" \
-      in_peer_lsdb_127
-  fi
   require_within 60 adj "adjacency complete on both sides" adjacent
   check_within 20 lo-wren "Wren: ${theirs[$f]}/$len in the FIB" in_wren_fib "$f" "${theirs[$f]}"
   check_within 20 lo-peer "peer: ${mine[$f]}/$len in RIB and FIB" in_peer_all "$f" "${mine[$f]}/$len"
