@@ -211,6 +211,21 @@ follows [Semantic Versioning](https://semver.org/).
   outstanding lease has expired. Update the witness and both members: an older
   member that lost a data interface does not report the state it holds, so the
   extra wait does not apply to it.
+- **Routes return as soon as the link does, not up to 15 s later.** Linux
+  removes gateway routes when a link or an address goes away. Wren noticed only
+  at its next periodic pass, so every flap of an uplink cost up to 15 s of
+  connectivity beyond the outage itself. It now follows the kernel's link,
+  address and route changes and restores its routes about 0.1 s after they
+  become possible again: all protocols, IPv4 and IPv6, and VRF tables. A route
+  deleted or replaced by hand is put back as promptly; before, that also took
+  up to 15 s. Bursts are answered once, a flapping link costs at most one
+  comparison per second after the first ten, lost notifications cause a full
+  comparison, and the 15 s pass stays as a safety net.
+  `scripts/fib-reinstall-smoke.sh` checks this against the kernel.
+- **`route installation pending` no longer floods the log.** It is logged at
+  most once a minute per route (it was every 15 s) and for ten routes per pass
+  with a count of the rest, names the table, and `pending route installed`
+  marks the return.
 - **A link without carrier no longer stops all route repair.** When a cable is
   pulled, Linux keeps the routes of that link and marks them `linkdown`. Wren
   took the mark for an unsupported route and discarded the whole readback, so

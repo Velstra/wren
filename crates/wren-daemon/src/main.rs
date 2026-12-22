@@ -21,6 +21,7 @@ mod bmp_feed;
 mod connected;
 mod control;
 mod fib;
+mod fibwatch;
 #[cfg(feature = "igmp")]
 mod igmp;
 #[cfg(feature = "isis")]
@@ -331,6 +332,13 @@ async fn main() -> Result<()> {
     // netlink syscalls then never run on — and never stall — the async runtime.
     // Everything below talks to it through this async handle.
     let fib = fib::spawn(fib_backend);
+    // What the kernel says changes, for the router to restore routes promptly.
+    // Subscribed before the first route is written: a link that goes down during
+    // startup is then seen, not missed. The in-memory backend loses nothing.
+    let kernel_events = match backend {
+        Backend::Kernel => fibwatch::watch_kernel(),
+        Backend::Memory => mpsc::channel(1).1,
+    };
 
     // Resolve configured statics before reconciling previous owned FIB state.
     let statics = cfg.static_routes().context("resolving static routes")?;
@@ -1542,6 +1550,7 @@ async fn main() -> Result<()> {
         reload_rx,
         reload_status.clone(),
         &vrf_exports,
+        kernel_events,
     );
     tokio::pin!(router_fut);
     loop {
@@ -4307,6 +4316,7 @@ mod tests {
                 reload_rx,
                 status.clone(),
                 &Default::default(),
+                mpsc::channel(1).1,
             )
             .await;
         };
@@ -4662,6 +4672,7 @@ default = "reject"
                 rrx,
                 status,
                 &std::collections::HashMap::new(),
+                mpsc::channel(1).1,
             )
             .await;
         };
