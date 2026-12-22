@@ -240,12 +240,14 @@ follows [Semantic Versioning](https://semver.org/).
   digest. To keep routing in the meantime, remove `auth-type` and `auth-key` from
   `[ospf3]` on every router of the link first and set them again after the upgrade.
   Links without OSPFv3 authentication and OSPFv2 are not affected.
-- **Upgrade all wren routers of an OSPFv2 NSSA together, and those outside it
-  first.** The type-7 LSAs of this release name a forwarding address (see *Fixed*).
-  Wren 0.6 and older ignores an external route that does, also after its translation
-  to type 5. The other way round, a border router with this release does not
-  translate the type-7 LSAs of an older router, which name none. OSPF without an
-  NSSA is not affected.
+- **Upgrade all wren routers of an OSPFv2 NSSA together, its area border routers
+  included, and those with no interface in it first.** The type-7 LSAs of this release
+  name a forwarding address (see *Fixed*). Wren 0.6 and older ignores an external
+  route that does, also after its translation to type 5. The other way round, a border
+  router with this release does not translate the type-7 LSAs of an older router,
+  which name none: if it is upgraded before the ASBRs of the NSSA, their external
+  routes are missing in the whole AS until the ASBRs follow. OSPF without an NSSA is
+  not affected.
 - **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
   `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
   address up in, a source change for code embedding the crates.

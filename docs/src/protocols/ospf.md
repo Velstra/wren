@@ -125,7 +125,12 @@ A type-7 LSA names a forwarding address, the router in the NSSA that traffic is 
 
 ### Upgrade an NSSA from Wren 0.6 or older {#nssa-upgrade}
 
-Wren 0.6 and older ignores external routes with a forwarding address, and its own type-7 LSAs have none, so a new border router does not translate them. Upgrade the Wren routers outside the NSSA first, then all routers of the NSSA together. Until then, external routes from the NSSA are missing on some routers. OSPF without an NSSA is not affected.
+Wren 0.6 and older ignores external routes with a forwarding address, and its own type-7 LSAs have none, so a new border router does not translate them. Upgrade in this order:
+
+1. The Wren routers that have no interface in the NSSA.
+2. All Wren routers of the NSSA together. Its area border routers belong to this step.
+
+Do not upgrade an area border router in the first step. It would stop translating the type-7 LSAs of the older ASBRs, and their external routes would be missing in the whole AS until the ASBRs are upgraded too. Between the two steps nothing is missing. OSPF without an NSSA is not affected.
 
 <a id="authentication-rfc-2328-d"></a>
 
