@@ -152,8 +152,9 @@ pub enum Issue {
         dropped: SystemId,
         dropped_auto: bool,
     },
-    /// A transmitting bridge still advertises SPSourceID 0 (allocation not
-    /// complete, RFC 6329 §4.4): its trees get no state yet.
+    /// A bridge advertises SPSourceID 0: it is still acquiring the database
+    /// or has no SPSourceID (§27.10, §28.12.5 g). It is left out of the
+    /// computation altogether, transit included, until it advertises one.
     SpSourceIdUnassigned { bridge: SystemId },
     /// An SPBV-ADDR sub-TLV whose SPVID is 0 or not one its advertiser owns:
     /// it cannot be tied to a Base VID, so its MACs are skipped.

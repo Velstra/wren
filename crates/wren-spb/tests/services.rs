@@ -141,6 +141,38 @@ fn a_clashing_sp_source_id_belongs_to_the_least_bridge_id() {
 }
 
 #[test]
+fn a_bridge_advertising_sp_source_id_0_is_left_out_of_spf() {
+    // §27.10: a bridge still acquiring the database advertises SPSourceID 0
+    // "to indicate to other Bridges that it shall not be included in Shortest
+    // Path First (SPF) calculations" (also §28.12.5 g). In the square
+    // :1-:2-:3-:4-:1, :2 does: :1 reaches :3 through :4 only, and nobody has
+    // state for :2's B-MAC or trees.
+    let mut b: Vec<Bridge> = (1..=4)
+        .map(|n| Bridge::new(sid(n)).spbm(100, 1).isid(100, 7, true, true))
+        .collect();
+    b[1].sp_source_id = 0;
+    b[1].auto_sp_source_id = true;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    connect(&mut b, 2, 3, 1);
+    connect(&mut b, 3, 0, 1);
+    let topo = topology(&b);
+    assert_eq!(topo.index_of(sid(2)), None);
+    assert_eq!(topo.left_out(), [sid(2)]);
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert_eq!(s1.spbm_unicast[&ukey(100, sid(3).0)].next_hop, sid(4));
+    assert!(!s1.spbm_unicast.contains_key(&ukey(100, sid(2).0)));
+    assert!(s1.spbm_multicast.keys().all(|k| k.source != sid(2)));
+    assert!(s1
+        .issues
+        .contains(&Issue::SpSourceIdUnassigned { bridge: sid(2) }));
+    // :2 itself computes nothing until it has an SPSourceID.
+    let s2 = wren_spb::compute(&topo, sid(2));
+    assert!(s2.spbm_unicast.is_empty() && s2.spbm_multicast.is_empty());
+    assert_eq!(s2.issues, [Issue::SpSourceIdUnassigned { bridge: sid(2) }]);
+}
+
+#[test]
 fn an_spvid_claimed_twice_belongs_to_the_least_bridge_id() {
     // §27.10 (not RFC 6329 §14.1, which says the highest): :1 and :3 both
     // claim SPVID 301; :1 has the lesser Bridge ID, so the SPVID 301 tree is
