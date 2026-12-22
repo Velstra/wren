@@ -45,7 +45,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | PASS | PASS |
 | `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | XFAIL | XFAIL |
 | `ospf-lan` | OSPFv2 with three routers on one LAN. The designated router crashes, its backup takes over and keeps the role when the old one returns. Then the new one is cut off without losing its link, so for a while there are two. | PASS | PASS |
-| `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops, and either link goes down once. | XFAIL | XFAIL |
+| `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops. Then the link that carries the traffic fails: down at Wren, down at the peer, and silently. The other one has to take over; a ping every 100 ms measures the outage (`timing.txt`). | XFAIL | XFAIL |
 | `ospf-quick-restart`, `ospf3-quick-restart` | The peer, then Wren, crashes, is back within a second and announces another external prefix than before. The old one has to go. | PASS | PASS |
 | `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | XFAIL | XFAIL |
 | `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
@@ -178,6 +178,7 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 | Babel: a route that was lost once is not accepted again with the same sequence number, and Wren does not request a new one. | `babel`, `babel-flap` |
 | Babel: a retraction without a Router-ID is ignored, and routes never expire. | `babel-withdraw`, `babel-quick-restart` |
 | OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
+| OSPFv2 and OSPFv3: when an interface goes down, its neighbours stay Full until the dead interval ends (RFC 2328 sections 9.2 and 10.2). OSPFv3 sends no traffic over a second link for up to 40 s. OSPFv2 is fast only if the peer notices as well. | `ospf-parallel`, `ospf3-parallel` |
 | OSPFv2: two networks with the same address and different masks get the same Link State ID, so only one is announced. | `ospf-same-address` |
 
 ## Defects the matrix found {#found}

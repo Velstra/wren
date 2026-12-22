@@ -23,6 +23,7 @@ peer_conf
 igp_peer_start
 pcap_start
 wren_start
-interop_known_fail both "$OSPF_ONE_LINK" ospf_one_link
-parallel_case 40
+interop_known_fail "both down-wren-adj down-peer-adj" \
+  "$OSPF_ONE_LINK" ospf_one_link
+parallel_case 40 20
 interop_finish

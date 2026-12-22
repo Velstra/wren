@@ -345,12 +345,13 @@ in_peer_lsdb_127() {
   fi
 }
 
-# Known: of two parallel links to the same neighbour Wren uses only one.
-OSPF_ONE_LINK="Wren is fully adjacent on both links and installs only one next hop: for a point-to-point neighbour the route calculation takes the first link for each of them"
-ospf_one_link() {
-  local f
-  [[ "$(wren_cli show "$IGP" neighbors | grep -c 'state Full')" == 2 ]] || return 1
-  for f in $FAMS; do
-    [[ "$(ip -"$f" route show "${PEER_NET[$f]}" | grep -o 'dev wren[01]' | wc -l)" == 1 ]] || return 1
-  done
+# Known: of two parallel links to the same neighbour Wren uses only one, and it does not
+# notice that an interface is down (RFC 2328 sections 9.2 and 10.2).
+OSPF_ONE_LINK="Wren is fully adjacent on both links and installs only one next hop; and when the interface goes down, the neighbour stays Full until the dead interval ends (OSPFv3: 40 s without traffic)"
+ospf_one_link() {  # as it was when the check failed
+  local d="$CASE_DIR/snap-both" t=ip6
+  if [[ "$IGP" == ospf ]]; then t=ip; fi
+  [[ "$(grep -c 'state Full' "$d/wren-show-$IGP-neighbors.txt")" == 2 ]] \
+    && [[ "$(awk -v net="${PEER_NET[$FAMS]}" '/^[^\t ]/ { mine = $1 == net } mine' "$d/wren-$t-route.txt" \
+      | grep -o 'dev wren[01]' | wc -l)" == 1 ]]
 }

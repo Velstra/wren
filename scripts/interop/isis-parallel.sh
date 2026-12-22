@@ -24,6 +24,6 @@ peer_conf
 igp_peer_start
 pcap_start
 wren_start
-interop_known_fail both "$ISIS_NEXTHOP" isis_no_nexthop
-parallel_case 40
+interop_known_fail up "$ISIS_NEXTHOP" isis_no_nexthop
+parallel_case 40 20
 interop_finish
