@@ -25,6 +25,10 @@
 //! 4. [`ForwardingDiff::between`] turns two states into ordered add / replace /
 //!    remove updates for the data plane ([`diff`]).
 //!
+//! [`mcid`] computes the MST Configuration Identifier that names a bridge's SPT
+//! Region (IEEE 802.1Q-2022 §13.8): the VID-to-MSTID table of the configured
+//! B-VIDs, Base VIDs and SPVID pool, and its HMAC-MD5 digest.
+//!
 //! The daemon runner (the SPB IS-IS instance on the network-to-network ports,
 //! configuration, show commands) and the data plane (802.1ah encapsulation,
 //! SPVID translation) build on this; the agreement protocol of IEEE 802.1Q
@@ -35,6 +39,7 @@
 pub mod compute;
 pub mod diff;
 pub mod ect;
+pub mod mcid;
 pub mod spt;
 pub mod state;
 pub mod topology;

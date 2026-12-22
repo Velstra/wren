@@ -838,6 +838,7 @@ dependencies = [
 name = "wren-spb"
 version = "0.6.0"
 dependencies = [
+ "wren-core",
  "wren-isis",
 ]
 
