@@ -57,7 +57,9 @@ Several links with the same neighbour, or several neighbours at the same distanc
 
 On a broadcast network the router with the highest `priority`, then with the highest MAC address, is the designated router (DIS). `wren show isis interfaces` shows it. A better router takes the role over as soon as it is up.
 
-The other routers keep reaching each other while the role moves. The DIS sends a Hello every third of `hello-interval`, at most once per second, and announces a holding time that is just as much shorter. With the default of 10 seconds its failure is noticed after 9 seconds instead of 30.
+The other routers keep reaching each other while the role moves. The DIS sends a Hello every third of `hello-interval`, at most once per second, and announces a holding time that is just as much shorter. With the default of 10 seconds its failure is noticed after 9 seconds instead of 30. While the role moves, for one holding time at most, routes to the failed DIS itself can still point at the LAN although another path to it exists.
+
+Hellos and LSPs that a neighbour's changes set off are at least one second apart on each interface.
 
 This holds between Wren routers. Traffic to and from an FRR router on the LAN can stop for up to its `lsp-gen-interval`, 30 seconds by default, when it becomes the DIS or loses the role: FRR removes the old LAN at once, but goes on listing it in its own LSP until that interval is over. With `lsp-gen-interval 1` in FRR the interruption took 3 seconds at most in our tests.
 

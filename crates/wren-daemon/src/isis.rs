@@ -78,6 +78,10 @@ const LSP_REFRESH_BELOW: u16 = 300;
 /// The DIS sends its Hellos this many times as often as the others, with a holding time
 /// that is as much shorter, so that its failure is noticed soon (ISO 10589 §8.4.3).
 const DIS_HELLO_FACTOR: u64 = 3;
+/// The least time between two Hellos, or two changes of the LAN ID, that a neighbour
+/// sets off on one interface. Without it one that keeps changing its mind has us send a
+/// Hello and an LSP for each of its frames.
+const MIN_CHANGE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often (seconds) the housekeeping timer ages the database and the holding
 /// timers, and re-runs the SPF.
 const HOUSEKEEPING_SECS: u64 = 1;
@@ -291,13 +295,21 @@ struct Iface {
     is_dis: [bool; 2],
     /// The LAN ID before the last change of DIS, per level, until all have moved.
     old_lan: [Option<OldLan>; 2],
+    /// When the current LAN ID ends, per level, if its DIS is gone and the next one has
+    /// not named the LAN.
+    lan_ends: [Option<Instant>; 2],
+    /// When the LAN ID may change again, per level, and whether it is to.
+    lan_settled: [Instant; 2],
+    lan_pending: [bool; 2],
     /// The pseudonode LSP sequence number we have originated, per level.
     pn_seq: [u32; 2],
     /// When our next Hello is due, per level. A point-to-point link has one for all
     /// levels, under the first.
     next_hello: [Instant; 2],
-    /// Whether our last Hello is out of date and the next must not wait, per level.
+    /// Whether our last Hello is out of date and the next must not wait, per level, and
+    /// the earliest time to send that one.
     hello_changed: [bool; 2],
+    hello_settled: [Instant; 2],
 }
 
 /// The outcome of a DIS election.
@@ -700,9 +712,13 @@ pub async fn run(
             dis: [None, None],
             is_dis: [false, false],
             old_lan: [None, None],
+            lan_ends: [None, None],
+            lan_settled: [Instant::now(); 2],
+            lan_pending: [false, false],
             pn_seq: [0, 0],
             next_hello: [Instant::now(); 2],
             hello_changed: [false, false],
+            hello_settled: [Instant::now(); 2],
         });
     }
     if ifaces.is_empty() {
@@ -1223,30 +1239,57 @@ impl Isis {
             return false;
         }
         let li = lidx(level);
-        let before: Vec<LanId> = self.ifaces[idx].lans(li).collect();
-        match self.elect_lan(idx, li) {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(self.holding_time(false).into());
+        let elected = self.elect_lan(idx, li);
+        let iface = &mut self.ifaces[idx];
+        let before: Vec<LanId> = iface.lans(li).collect();
+        let ends = iface.lan_ends[li].take();
+        iface.lan_pending[li] = false;
+        match elected {
             Election::Alone => {
-                self.ifaces[idx].old_lan[li] = None;
+                iface.old_lan[li] = None;
                 self.set_lan(idx, li, None);
             }
             // Its Hellos name the LAN only once it has elected itself. Until then
             // there is no new pseudonode to point at, and the old one goes on: if it
-            // is ours, we stay the DIS.
-            Election::Unnamed => {}
-            Election::Lan(id) if self.ifaces[idx].dis[li] != Some(id) => {
-                let until = Instant::now() + Duration::from_secs(self.holding_time(false).into());
-                self.ifaces[idx].old_lan[li] =
-                    self.ifaces[idx].dis[li].map(|id| OldLan { id, until });
-                self.set_lan(idx, li, Some(id));
+            // is ours, we stay the DIS. That of a router that is gone has an end.
+            Election::Unnamed => {
+                let gone = |(sys, _): &LanId| {
+                    *sys != self.cfg.system_id
+                        && !iface.neighbors.get(sys).is_some_and(|n| n.up(li))
+                };
+                if iface.dis[li].as_ref().is_some_and(gone) {
+                    let ends = ends.unwrap_or(until);
+                    if ends <= now {
+                        self.set_lan(idx, li, None);
+                    } else {
+                        iface.lan_ends[li] = Some(ends);
+                    }
+                }
+            }
+            Election::Lan(id) if iface.dis[li] != Some(id) => {
+                if now < iface.lan_settled[li] {
+                    iface.lan_ends[li] = ends;
+                    iface.lan_pending[li] = true;
+                } else {
+                    if iface.dis[li].is_some() {
+                        iface.lan_settled[li] = now + MIN_CHANGE_INTERVAL;
+                    }
+                    let until = ends.unwrap_or(until);
+                    iface.old_lan[li] = iface.dis[li].map(|id| OldLan { id, until });
+                    self.set_lan(idx, li, Some(id));
+                }
             }
             Election::Lan(_) => {}
         }
         self.drop_old_lan(idx, li);
         // Our pseudonode LSP lists our up neighbours, and run_dis runs on every
         // adjacency up/down: a stale list would misrepresent the LAN in every SPF
-        // until the next refresh. (A no-op flood-wise when nothing actually changed is
-        // acceptable; adjacency transitions are rare.)
-        self.reoriginate_pseudonode(idx, level).await;
+        // until the next refresh.
+        if self.pseudonode_outdated(idx, li) {
+            self.reoriginate_pseudonode(idx, level).await;
+        }
         before != self.ifaces[idx].lans(li).collect::<Vec<_>>()
     }
 
@@ -1297,13 +1340,17 @@ impl Isis {
         }
     }
 
-    /// The LANs with an old LAN ID whose time is up.
-    fn outlived_lans(&self) -> Vec<(usize, IsLevel)> {
+    /// The LANs with a LAN ID whose time is up, or a change of it that had to wait.
+    fn due_lans(&self) -> Vec<(usize, IsLevel)> {
         let now = Instant::now();
         let mut out = Vec::new();
         for (idx, iface) in self.ifaces.iter().enumerate() {
             for level in self.active_levels() {
-                if iface.old_lan[lidx(level)].is_some_and(|old| old.until <= now) {
+                let li = lidx(level);
+                if iface.old_lan[li].is_some_and(|old| old.until <= now)
+                    || iface.lan_ends[li].is_some_and(|ends| ends <= now)
+                    || (iface.lan_pending[li] && iface.lan_settled[li] <= now)
+                {
                     out.push((idx, level));
                 }
             }
@@ -1364,20 +1411,7 @@ impl Isis {
         let pn = self.ifaces[idx].local_circuit_id;
         let pn_id = LspId::new(self.cfg.system_id, pn, 0);
         if self.originates_pseudonode(idx, li) {
-            let mut reach = vec![ExtIsReach {
-                neighbor_id: node_id(self.cfg.system_id, 0),
-                metric: 0,
-                sub_tlvs: vec![],
-            }];
-            for (sys, nbr) in &self.ifaces[idx].neighbors {
-                if nbr.up(li) {
-                    reach.push(ExtIsReach {
-                        neighbor_id: node_id(*sys, 0),
-                        metric: 0,
-                        sub_tlvs: vec![],
-                    });
-                }
-            }
+            let reach = self.lan_members(idx, li);
             self.ifaces[idx].pn_seq[li] += 1;
             let lsp = Lsp {
                 level,
@@ -1400,6 +1434,38 @@ impl Isis {
             // The purge takes a sequence number that the next instance has to beat.
             self.ifaces[idx].pn_seq[li] += 1;
             self.flush_lsp(level, pn_id).await;
+        }
+    }
+
+    /// The routers on a LAN, as its pseudonode LSP lists them.
+    fn lan_members(&self, idx: usize, li: usize) -> Vec<ExtIsReach> {
+        let up = self.ifaces[idx].neighbors.iter().filter(|(_, n)| n.up(li));
+        let mut members: Vec<SystemId> = up.map(|(sys, _)| *sys).collect();
+        members.sort_by_key(|sys| sys.0);
+        members.insert(0, self.cfg.system_id);
+        let entry = |sys: SystemId| ExtIsReach {
+            neighbor_id: node_id(sys, 0),
+            metric: 0,
+            sub_tlvs: vec![],
+        };
+        members.into_iter().map(entry).collect()
+    }
+
+    /// Whether our pseudonode LSP is missing, superfluous or lists other routers than
+    /// are there.
+    fn pseudonode_outdated(&self, idx: usize, li: usize) -> bool {
+        let pn_id = LspId::new(self.cfg.system_id, self.ifaces[idx].local_circuit_id, 0);
+        let listed = self.dbs[li].get(&pn_id).map(|lsp| {
+            lsp.tlvs.iter().find_map(|t| match t {
+                Tlv::ExtendedIsReachability(reach) => Some(reach),
+                _ => None,
+            })
+        });
+        match listed {
+            None => self.originates_pseudonode(idx, li),
+            Some(listed) => {
+                !self.originates_pseudonode(idx, li) || listed != Some(&self.lan_members(idx, li))
+            }
         }
     }
 
@@ -1654,23 +1720,27 @@ impl Isis {
         self.ifaces
             .iter()
             .flat_map(|f| {
-                self.hello_levels(f)
-                    .into_iter()
-                    .map(|l| f.next_hello[lidx(l)])
+                self.hello_levels(f).into_iter().map(|l| {
+                    let li = lidx(l);
+                    let changed = f.hello_changed[li].then_some(f.hello_settled[li]);
+                    changed.map_or(f.next_hello[li], |at| at.min(f.next_hello[li]))
+                })
             })
             .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(self.hello_interval(false)))
     }
 
     /// Send the Hellos whose time has come at `now` or whose contents have changed. The
-    /// latter do not move the next regular one (ISO 10589 §8.4.3).
+    /// latter do not move the next regular one (ISO 10589 §8.4.3), and are at least
+    /// [`MIN_CHANGE_INTERVAL`] apart; the last of them has the final contents.
     async fn send_due_hellos(&mut self, now: Instant) {
         for idx in 0..self.ifaces.len() {
             for level in self.hello_levels(&self.ifaces[idx]) {
                 let li = lidx(level);
                 let iface = &self.ifaces[idx];
                 let due = iface.next_hello[li] <= now;
-                if !due && !iface.hello_changed[li] {
+                let changed = iface.hello_changed[li];
+                if !due && !(changed && iface.hello_settled[li] <= now) {
                     continue;
                 }
                 let (mac, bytes) = match iface.iface_type {
@@ -1679,7 +1749,10 @@ impl Isis {
                 };
                 let interval = Duration::from_secs(self.hello_interval(iface.is_dis[li]));
                 let iface = &mut self.ifaces[idx];
-                iface.hello_changed[li] = false;
+                if changed {
+                    iface.hello_changed[li] = false;
+                    iface.hello_settled[li] = now + MIN_CHANGE_INTERVAL;
+                }
                 if due {
                     iface.next_hello[li] = now + interval;
                 }
@@ -1870,7 +1943,7 @@ impl Isis {
         for (idx, level) in redo_dis {
             self.run_dis(idx, level).await;
         }
-        for (idx, level) in self.outlived_lans() {
+        for (idx, level) in self.due_lans() {
             if self.run_dis(idx, level).await && !dead_levels.contains(&level) {
                 dead_levels.push(level);
             }
@@ -2680,9 +2753,13 @@ mod tests {
             dis: [None, None],
             is_dis: [false, true],
             old_lan: [None, None],
+            lan_ends: [None, None],
+            lan_settled: [Instant::now(); 2],
+            lan_pending: [false, false],
             pn_seq: [0, 0],
             next_hello: [Instant::now() + Duration::from_secs(3600); 2],
             hello_changed: [false, false],
+            hello_settled: [Instant::now(); 2],
         };
         Isis {
             cfg,
@@ -2987,8 +3064,21 @@ mod tests {
         SystemId::new([2, 0, 0, 0, 0, n])
     }
 
-    /// Router `n` says Hello to router 1, at `level`, and names the LAN of `lan`.
+    /// [`hears_now`], long after the last change.
     async fn hears(isis: &mut Isis, level: IsLevel, n: u8, priority: u8, lan: Option<(u8, u8)>) {
+        isis.ifaces[0].lan_settled = [Instant::now(); 2];
+        isis.ifaces[0].hello_settled = [Instant::now(); 2];
+        hears_now(isis, level, n, priority, lan).await;
+    }
+
+    /// Router `n` says Hello to router 1, at `level`, and names the LAN of `lan`.
+    async fn hears_now(
+        isis: &mut Isis,
+        level: IsLevel,
+        n: u8,
+        priority: u8,
+        lan: Option<(u8, u8)>,
+    ) {
         let hello = LanHello {
             level,
             circuit_type: level,
@@ -3109,6 +3199,73 @@ mod tests {
             assert!(!has_our_pseudonode(&isis, level));
             assert_eq!(isis.ifaces[0].pn_seq[li], seq + 1, "the purge took one");
         }
+    }
+
+    /// One Hello and one LSP a second at most, however often a neighbour changes its
+    /// mind, and the last word counts.
+    #[tokio::test]
+    async fn a_neighbour_that_keeps_changing_the_lan_id_is_not_followed_at_once() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        isis.cfg.hello_interval = 10;
+        hears(&mut isis, level, 3, 100, Some((3, 1))).await;
+        hears(&mut isis, level, 3, 100, Some((3, 2))).await;
+        isis.send_due_hellos(Instant::now()).await;
+        let seq = isis.own_seq[1];
+        for pn in 3..=99 {
+            hears_now(&mut isis, level, 3, 100, Some((3, pn))).await;
+            isis.send_due_hellos(Instant::now()).await;
+        }
+        assert_eq!(isis.own_seq[1], seq);
+        assert!(!isis.ifaces[0].lans(1).any(|(_, pn)| pn == 99));
+        isis.housekeeping(1).await;
+        assert_eq!(isis.own_seq[1], seq, "not yet");
+        isis.ifaces[0].lan_settled[1] = Instant::now();
+        isis.housekeeping(1).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(3, 99)]);
+        // The Hello with it waits for its time too, and is not forgotten.
+        assert!(isis.ifaces[0].hello_changed[1]);
+        let at = isis.ifaces[0].hello_settled[1];
+        assert!(at > Instant::now() && isis.next_hello() <= at);
+        isis.send_due_hellos(at).await;
+        assert!(!isis.ifaces[0].hello_changed[1]);
+        assert!(isis.ifaces[0].hello_settled[1] > at);
+
+        // We are the DIS, and one that is not changes the LAN ID.
+        let mut isis = lan_instance(level);
+        hears(&mut isis, level, 2, 10, Some((1, 1))).await;
+        let seq = isis.ifaces[0].pn_seq[1];
+        for pn in 1..=99 {
+            hears_now(&mut isis, level, 2, 10, Some((2, pn))).await;
+        }
+        assert_eq!(isis.ifaces[0].pn_seq[1], seq);
+    }
+
+    /// The DIS dies, and the next one never names the LAN.
+    #[tokio::test]
+    async fn the_lan_of_a_dead_dis_ends_without_a_successor() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        hears(&mut isis, level, 2, 200, Some((2, 4))).await;
+        hears(&mut isis, level, 3, 100, None).await;
+        assert!(isis.ifaces[0].lan_ends[1].is_none());
+        dies(&mut isis, 2).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(2, 4)]);
+        let ends = isis.ifaces[0].lan_ends[1].unwrap();
+        // Its Hellos do not put that off.
+        hears(&mut isis, level, 3, 101, None).await;
+        assert_eq!(isis.ifaces[0].lan_ends[1], Some(ends));
+        isis.ifaces[0].lan_ends[1] = Some(Instant::now());
+        isis.housekeeping(1).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), []);
+        hears(&mut isis, level, 3, 101, Some((3, 7))).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(3, 7)]);
+
+        // If the LAN is ours, it goes on: we are still there.
+        let mut isis = lan_instance(level);
+        hears(&mut isis, level, 2, 10, Some((1, 1))).await;
+        hears(&mut isis, level, 3, 100, None).await;
+        assert!(isis.ifaces[0].is_dis[1] && isis.ifaces[0].lan_ends[1].is_none());
     }
 
     /// A neighbour that never names the new LAN does not keep the old one for ever.
