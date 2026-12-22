@@ -53,6 +53,8 @@ sequenceDiagram
 
 The fixture waits for BFD `Up` and BGP `Established`, then checks that loss of BFD tears down BGP before its 180-second hold timer. Detection depends on the negotiated intervals and multiplier.
 
+A neighbor that takes BFD **administratively** down (`shutdown` on its BFD session) says nothing about the path. Wren shows the session `Down` with the reason `neighbor-down`, keeps the routing adjacency, and leaves failure detection to the protocol's own timers until BFD is back (RFC 5882 §4.2).
+
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/bgp-bfd-smoke.sh).
 
 <a id="per-neighbour-keys"></a>

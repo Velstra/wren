@@ -1,9 +1,10 @@
 //! The per-session BFD state machine (RFC 5880 §6.8.6), pure and timekeeping-free.
 //!
 //! A [`Session`] holds one peering's local and learned-remote parameters and the
-//! current [`State`]. The daemon runner drives it with three pure operations and
+//! current [`State`]. The daemon runner drives it with a few pure operations and
 //! does all the I/O and timing itself:
 //!
+//! * [`Session::accepts`] — whether a received Control packet belongs to this session;
 //! * [`Session::on_packet`] — fold a received Control packet into the FSM, returning
 //!   the [`Transition`] if the state changed;
 //! * [`Session::on_detect_timeout`] — the runner's detection timer fired (no packet
@@ -12,7 +13,8 @@
 //!
 //! The runner asks [`Session::transmit_interval_us`] how long to wait before the
 //! next transmit and [`Session::detection_time_us`] how long to wait before
-//! declaring the neighbour gone.
+//! declaring the neighbour gone. When [`Session::owes_final`] says so, the next packet
+//! answers a Poll and goes out at once, whatever the transmit timer says.
 
 use crate::packet::{ControlPacket, Diag, State};
 
@@ -60,6 +62,9 @@ pub struct Session {
     /// Whether our next transmitted packet must set the Final (`F`) bit because we
     /// received a Poll (`P`) (RFC 5880 §6.8.7).
     send_final: bool,
+    /// Whether a Poll Sequence of ours is running (RFC 5880 §6.5): our Desired Min TX
+    /// Interval changed as the session came Up, and no Final has confirmed it yet.
+    polling: bool,
 }
 
 impl Session {
@@ -80,6 +85,7 @@ impl Session {
             remote_desired_tx_us: 1,
             remote_detect_mult: 1,
             send_final: false,
+            polling: false,
         }
     }
 
@@ -98,6 +104,24 @@ impl Session {
         self.remote_discr
     }
 
+    /// Whether a received packet belongs to this session (RFC 5880 §6.8.6): a non-zero
+    /// Your Discriminator must be ours. One that names a session we no longer have —
+    /// the neighbour still holds the previous session with us — must be discarded, or
+    /// it would drive this session with a state that was never about it. Zero means the
+    /// neighbour does not know our discriminator yet; the caller then selects the
+    /// session by address.
+    pub fn accepts(&self, pkt: &ControlPacket) -> bool {
+        pkt.your_discr == 0 || pkt.your_discr == self.local_discr
+    }
+
+    /// Whether a received Poll still has to be answered. The answer must be sent as
+    /// soon as practicable, without respect to the transmit timer (RFC 5880 §6.8.7):
+    /// until it arrives the neighbour may transmit at its old, slow rate although the
+    /// Detection Time already follows from the fast one it announced.
+    pub fn owes_final(&self) -> bool {
+        self.send_final
+    }
+
     /// Fold a received Control packet into the FSM (RFC 5880 §6.8.6). The
     /// packet-level reception checks (version, discriminators, …) are done by
     /// [`ControlPacket::decode`]; this applies the state transitions. Returns the
@@ -112,6 +136,10 @@ impl Session {
         // A received Poll obliges us to answer with the Final bit set, promptly.
         if pkt.poll {
             self.send_final = true;
+        }
+        // A Final ends our own Poll Sequence.
+        if pkt.final_ {
+            self.polling = false;
         }
 
         // An administratively-down session ignores incoming packets for transitions.
@@ -159,7 +187,11 @@ impl Session {
                     // The neighbour is gone for forwarding purposes; forget its id.
                     self.remote_discr = 0;
                 }
+                let old_tx = self.effective_desired_tx_us();
                 self.state = to;
+                // Coming Up lifts the one-second floor from our Desired Min TX Interval;
+                // a change of it is announced with a Poll Sequence (§6.8.3).
+                self.polling = to == State::Up && self.effective_desired_tx_us() != old_tx;
                 Some(Transition { from, to })
             }
             None => None,
@@ -168,15 +200,17 @@ impl Session {
 
     /// The runner's detection timer expired — no valid packet was received within
     /// the Detection Time (RFC 5880 §6.8.4). A session that was Up or Init fails
-    /// with diagnostic Control Detection Time Expired; an already-Down session is
-    /// unaffected. Returns the [`Transition`] when the state changed.
+    /// with diagnostic Control Detection Time Expired; an already-Down session only
+    /// forgets the neighbour's discriminator (§6.8.1). Returns the [`Transition`] when
+    /// the state changed.
     pub fn on_detect_timeout(&mut self) -> Option<Transition> {
+        self.remote_discr = 0;
+        self.polling = false;
         if matches!(self.state, State::Up | State::Init) {
             let from = self.state;
             self.local_diag = Diag::ControlDetectionTimeExpired;
             self.state = State::Down;
             self.remote_state = State::Down;
-            self.remote_discr = 0;
             Some(Transition {
                 from,
                 to: State::Down,
@@ -194,6 +228,7 @@ impl Session {
         if matches!(self.state, State::Up | State::Init) {
             let from = self.state;
             self.local_diag = Diag::EchoFunctionFailed;
+            self.polling = false;
             self.state = State::Down;
             self.remote_state = State::Down;
             self.remote_discr = 0;
@@ -213,14 +248,15 @@ impl Session {
 
     /// Build the next Control packet to transmit, reflecting the current state and
     /// our (possibly floored) Desired Min TX Interval. Consumes any pending Final
-    /// obligation from a received Poll.
+    /// obligation from a received Poll. While our own Poll Sequence runs the packet
+    /// carries the Poll bit, except on a Final: the two are never set together (§6.5).
     pub fn build_control(&mut self) -> ControlPacket {
         let final_ = self.send_final;
         self.send_final = false;
         ControlPacket {
             diag: self.local_diag,
             state: self.state,
-            poll: false,
+            poll: self.polling && !final_,
             final_,
             cpi: false,
             demand: false,
@@ -384,6 +420,68 @@ mod tests {
             "first packet after a poll sets Final"
         );
         assert!(!a.build_control().final_, "and only that one packet");
+    }
+
+    #[test]
+    fn going_up_polls_until_the_final_arrives() {
+        // §6.8.3: Desired Min TX drops from the 1 s floor to 300 ms, so a Poll
+        // Sequence tells the neighbour, and its Final ends it.
+        let mut a = Session::new(1, cfg());
+        assert!(!a.build_control().poll, "nothing to negotiate while Down");
+        let mut init = Session::new(2, cfg()).build_control();
+        init.state = State::Init;
+        init.your_discr = 1;
+        a.on_packet(&init).expect("Down to Up");
+        assert!(a.build_control().poll);
+        assert!(a.build_control().poll, "repeated until answered");
+
+        // A Final we owe never carries the Poll bit as well (§6.5).
+        let mut up = init;
+        up.state = State::Up;
+        up.poll = true;
+        a.on_packet(&up);
+        assert!(a.owes_final());
+        let answer = a.build_control();
+        assert!(answer.final_ && !answer.poll);
+        assert!(a.build_control().poll, "our own sequence goes on");
+
+        up.poll = false;
+        up.final_ = true;
+        a.on_packet(&up);
+        assert!(!a.build_control().poll);
+    }
+
+    #[test]
+    fn a_session_at_the_slow_rate_or_down_again_does_not_poll() {
+        let slow = SessionConfig {
+            desired_min_tx_us: 1_000_000,
+            ..cfg()
+        };
+        let mut init = Session::new(2, cfg()).build_control();
+        init.state = State::Init;
+        init.your_discr = 1;
+        let mut a = Session::new(1, slow);
+        a.on_packet(&init).expect("Down to Up");
+        assert!(!a.build_control().poll, "the interval did not change");
+
+        let mut b = Session::new(1, cfg());
+        b.on_packet(&init).expect("Down to Up");
+        b.on_detect_timeout().expect("Up to Down");
+        assert!(!b.build_control().poll);
+    }
+
+    #[test]
+    fn only_packets_for_this_session_or_for_none_are_accepted() {
+        let a = Session::new(7, cfg());
+        let mut pkt = Session::new(2, cfg()).build_control();
+        assert!(
+            a.accepts(&pkt),
+            "Your Discriminator zero: matched by address"
+        );
+        pkt.your_discr = 7;
+        assert!(a.accepts(&pkt));
+        pkt.your_discr = 6;
+        assert!(!a.accepts(&pkt));
     }
 
     #[test]
