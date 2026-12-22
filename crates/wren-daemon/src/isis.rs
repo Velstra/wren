@@ -54,7 +54,7 @@ use wren_isis::adjacency::AdjEvent;
 use wren_isis::adjacency::{AdjState, Adjacency};
 use wren_isis::auth::IsisAuth;
 use wren_isis::dis::{elect_dis, DisCandidate};
-use wren_isis::lsdb::{CsnpSync, Lsdb};
+use wren_isis::lsdb::{must_outrun, CsnpSync, Lsdb};
 use wren_isis::pdu::{Csnp, LanHello, Lsp, P2pHello, Pdu, PduBody, Psnp};
 use wren_isis::spf;
 use wren_isis::tlv::{ExtIpReach, ExtIsReach, Ipv6Reach, LspEntry, Tlv};
@@ -937,19 +937,34 @@ impl Isis {
             return;
         }
         let li = lidx(level);
-        // ISO 10589 §7.3.16.1: reclaim our own LSP rather than let a more-recent
-        // foreign instance displace it. A stale pre-restart copy, or a forged
+        // ISO 10589 §7.3.16.1: reclaim our own LSP rather than let a foreign
+        // instance displace it. A stale pre-restart copy, or a forged
         // high-sequence purge of our own LSP-ID, would otherwise erase us from the
         // topology — our next refresh at `own_seq + 1` could not beat it. Adopt the
         // higher sequence and re-originate so our real LSP (a fresh, full-lifetime
-        // instance) supersedes the foreign one. The pseudonode LSP is refreshed by
-        // the DIS housekeeping path.
-        if lsp.lsp_id == LspId::new(self.cfg.system_id, 0, 0)
-            && lsp.sequence_number > self.own_seq[li]
-        {
-            self.own_seq[li] = lsp.sequence_number;
-            self.reoriginate(level).await;
-            return;
+        // instance) supersedes the foreign one. The same holds for the pseudonode
+        // LSP of every LAN on which we are the DIS.
+        if lsp.lsp_id.system_id == self.cfg.system_id && lsp.lsp_id.fragment == 0 {
+            let pn = lsp.lsp_id.pseudonode;
+            let ours = self.dbs[li].get(&lsp.lsp_id);
+            let outrun = |own_seq| ours.is_some_and(|current| must_outrun(&lsp, own_seq, current));
+            if pn == 0 {
+                if outrun(self.own_seq[li]) {
+                    self.own_seq[li] = lsp.sequence_number;
+                    self.reoriginate(level).await;
+                    return;
+                }
+            } else if let Some(lan) = self
+                .ifaces
+                .iter()
+                .position(|i| i.local_circuit_id == pn && i.is_dis[li])
+            {
+                if outrun(self.ifaces[lan].pn_seq[li]) {
+                    self.ifaces[lan].pn_seq[li] = lsp.sequence_number;
+                    self.reoriginate_pseudonode(lan, level).await;
+                    return;
+                }
+            }
         }
         if self.dbs[li].install(lsp).changed() {
             // Flood the new LSP out of every other interface running this level.
@@ -1972,6 +1987,18 @@ pub(crate) struct PacketSock {
 }
 
 impl PacketSock {
+    /// A datagram socket that is not a packet socket: every send fails.
+    #[cfg(test)]
+    fn for_tests() -> Self {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a local socket");
+        socket.set_nonblocking(true).expect("non-blocking");
+        let raw = RawSock(std::os::fd::IntoRawFd::into_raw_fd(socket));
+        Self {
+            // SAFETY: as in `open_isis_socket`: RawSock owns the open descriptor.
+            fd: unsafe { AsyncFd::register(raw) }.expect("a reactor"),
+        }
+    }
+
     /// Receive one LLC frame, returning its payload (LLC header onward) and the
     /// source MAC (the neighbour's SNPA).
     async fn recv(&self) -> io::Result<(Vec<u8>, [u8; 6])> {
@@ -2328,6 +2355,102 @@ pub(crate) fn verify_pdu_auth(auth: Option<&IsisAuth>, bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An L2 instance that is the DIS on its only interface, which sends into
+    /// a closed socket.
+    fn dis_instance() -> Isis {
+        let cfg = IsisConfig {
+            system_id: SystemId::new([2, 0, 0, 0, 0, 1]),
+            area: AreaAddress(vec![0x49]),
+            level: IsLevel::L2,
+            priority: 64,
+            metric: 10,
+            redistribute_metric: 10,
+            hello_interval: 1,
+            holding_multiplier: 3,
+            interfaces: vec![],
+            leak_l2_to_l1: false,
+            bfd: false,
+            vrf_table: wren_core::RT_TABLE_MAIN,
+            auth: None,
+        };
+        let iface = Iface {
+            name: "isist-absent0".into(),
+            ifindex: 0,
+            snpa: [2, 0, 0, 0, 0, 1],
+            iface_type: IfaceType::Broadcast,
+            local_circuit_id: 1,
+            sock: Arc::new(PacketSock::for_tests()),
+            v4: vec![],
+            v6: vec![],
+            neighbors: HashMap::new(),
+            dis: [None, None],
+            is_dis: [false, true],
+            pn_seq: [0, 0],
+        };
+        Isis {
+            cfg,
+            ifaces: vec![iface],
+            dbs: [Lsdb::new(), Lsdb::new()],
+            own_seq: [0, 0],
+            v4_reach: vec![],
+            v6_reach: vec![],
+            ext_v4: BTreeMap::new(),
+            ext_v6: BTreeMap::new(),
+            leaked_into_l2: BTreeMap::new(),
+            leaked_into_l1: BTreeMap::new(),
+            announced: HashSet::new(),
+            updates: mpsc::channel(1).0,
+            bfd_register: mpsc::channel(1).0,
+            bfd_notify: mpsc::channel(1).0,
+            bfd_registered: HashSet::new(),
+        }
+    }
+
+    /// An LSP of ours that a neighbour still holds from before a restart.
+    fn pre_restart(ours: &Lsp, seq: u32, checksum: u16) -> Lsp {
+        let mut old = ours.clone();
+        old.sequence_number = seq;
+        old.checksum = checksum;
+        old.tlvs = vec![];
+        old
+    }
+
+    #[tokio::test]
+    async fn pre_restart_copies_of_our_lsps_are_outrun() {
+        for pseudonode in [0, 1] {
+            let mut isis = dis_instance();
+            isis.reoriginate(IsLevel::L2).await;
+            isis.reoriginate_pseudonode(0, IsLevel::L2).await;
+            let id = LspId::new(isis.cfg.system_id, pseudonode, 0);
+            let ours = isis.dbs[1].get(&id).unwrap().clone();
+            assert_eq!(ours.sequence_number, 1);
+
+            // Our own copy coming back changes nothing.
+            isis.process_lsp(0, ours.clone(), &[]).await;
+            assert_eq!(isis.dbs[1].get(&id), Some(&ours));
+
+            // At our sequence number, whichever checksum is larger.
+            for (seq, flip) in [(1, 0x0001), (2, 0x8000)] {
+                let old = pre_restart(&ours, seq, ours.checksum ^ flip);
+                isis.process_lsp(0, old, &[]).await;
+                let now = isis.dbs[1].get(&id).unwrap();
+                assert_eq!(now.sequence_number, seq + 1, "pseudonode {pseudonode}");
+                assert_eq!(now.tlvs, ours.tlvs);
+            }
+
+            // Above it, and a purge at it.
+            isis.process_lsp(0, pre_restart(&ours, 40, 7), &[]).await;
+            assert_eq!(isis.dbs[1].get(&id).unwrap().sequence_number, 41);
+            let mut purge = pre_restart(&ours, 41, 0);
+            purge.remaining_lifetime = 0;
+            isis.process_lsp(0, purge, &[]).await;
+            let now = isis.dbs[1].get(&id).unwrap();
+            assert_eq!(now.sequence_number, 42);
+            assert_ne!(now.remaining_lifetime, 0);
+            assert_eq!(now.tlvs, ours.tlvs);
+        }
+    }
 
     /// What one call of a scripted receive source returns.
     type RecvFuture =

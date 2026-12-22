@@ -186,6 +186,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **IS-IS and SPB: neighbours no longer keep an LSP from before a restart.**
+  After a restart the sequence numbers begin again and soon meet the ones the
+  neighbours still hold. At an equal number they keep the copy with the larger
+  checksum, and the restarted router ignored that copy when it came back, so
+  its old content could stay in the domain until the next refresh (up to 15
+  minutes). It now originates a newer LSP. `[isis]` does the same for the
+  pseudonode LSP of a LAN on which it is the designated router, which it never
+  reclaimed before.
 - **`monitor spb` says when the SPSourceID changes.** The `+ spb local` line
   was sent in the snapshot only. With `sp-source-id = "auto"`, a subscriber
   from before the allocation kept `0x00000`, and a data plane that builds the
