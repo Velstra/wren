@@ -211,6 +211,12 @@ follows [Semantic Versioning](https://semver.org/).
   outstanding lease has expired. Update the witness and both members: an older
   member that lost a data interface does not report the state it holds, so the
   extra wait does not apply to it.
+- **A link without carrier no longer stops all route repair.** When a cable is
+  pulled, Linux keeps the routes of that link and marks them `linkdown`. Wren
+  took the mark for an unsupported route and discarded the whole readback, so
+  until the carrier returned it restored no route on any link, and reloads
+  stayed pending. The mark is now ignored, as it already was for multipath
+  routes.
 - **`monitor spb` says when the SPSourceID changes.** The `+ spb local` line
   was sent in the snapshot only. With `sp-source-id = "auto"`, a subscriber
   from before the allocation kept `0x00000`, and a data plane that builds the

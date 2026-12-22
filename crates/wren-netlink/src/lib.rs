@@ -871,10 +871,12 @@ fn parse_owned_route_with(
     {
         return Err(invalid("unrepresentable owned route family/source/type"));
     }
-    // Only informational hardware-offload/trap state may be discarded. In
-    // particular, do not treat an ONLINK route as an ordinary gateway route.
+    // Only informational hardware-offload/trap state and the state of the link
+    // (DEAD, LINKDOWN: a route stays installed when its link loses the carrier) may
+    // be discarded. In particular, do not treat an ONLINK route as an ordinary
+    // gateway route.
     let flags = u32::from_ne_bytes(message[24..28].try_into().unwrap());
-    if flags & !(0x4000 | 0x8000 | 0x2000_0000) != 0 {
+    if flags & !(0x01 | 0x10 | 0x4000 | 0x8000 | 0x2000_0000) != 0 {
         return Err(invalid("unsupported owned route flags"));
     }
     let mut destination = None;
@@ -1824,6 +1826,16 @@ mod tests {
                 let mut unsupported = good.clone();
                 unsupported[24..28].copy_from_slice(&flags.to_ne_bytes());
                 assert!(parse_owned_route(&unsupported).is_err());
+            }
+            // A link without carrier marks its routes. They are still ours, and
+            // one of them must not make the whole inventory unreadable.
+            for flags in [0x10u32, 0x11] {
+                let mut marked = good.clone();
+                marked[24..28].copy_from_slice(&flags.to_ne_bytes());
+                assert_eq!(
+                    parse_owned_route(&marked).unwrap(),
+                    parse_owned_route(&good).unwrap()
+                );
             }
         }
         let mut hop = build_multipath(
