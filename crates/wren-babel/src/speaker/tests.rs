@@ -53,7 +53,9 @@ const IFACE: u32 = 1;
 struct Bench {
     s: Speaker,
     now: u64,
-    hello: u16,
+    /// The sequence number of the last Hello of each neighbour.
+    hellos: BTreeMap<(u32, u16), u16>,
+    hellos_due: u64,
 }
 
 impl Bench {
@@ -67,7 +69,8 @@ impl Bench {
         let mut b = Bench {
             s,
             now: 0,
-            hello: 0,
+            hellos: BTreeMap::new(),
+            hellos_due: 60_000,
         };
         b.link_up(IFACE, PEER);
         b.run(2000);
@@ -81,11 +84,12 @@ impl Bench {
     }
 
     fn hello(&mut self, iface: u32, peer: u16) {
-        self.hello += 1;
+        let last = self.hellos.entry((iface, peer)).or_default();
+        *last += 1;
         let hello = Tlv::Hello {
             flags: 0,
-            seqno: self.hello,
-            interval: 60_000,
+            seqno: *last,
+            interval: 6000,
         };
         let ihu = Tlv::Ihu {
             rxcost: 96,
@@ -107,11 +111,18 @@ impl Bench {
         self.s.receive(iface, ll(peer), data, self.now).unwrap();
     }
 
-    /// Let `ms` pass, returning everything the speaker wanted done in that time.
+    /// Let `ms` pass, returning everything the speaker wanted done in that time. The
+    /// neighbours keep their links up.
     fn run(&mut self, ms: u64) -> Vec<Output> {
         let end = self.now + ms;
         while self.s.next_wakeup() <= end {
             self.now = self.now.max(self.s.next_wakeup());
+            if self.hellos_due <= self.now {
+                self.hellos_due += 60_000;
+                for (iface, peer) in self.hellos.keys().copied().collect::<Vec<_>>() {
+                    self.hello(iface, peer);
+                }
+            }
             self.s.tick(self.now);
         }
         self.now = end;

@@ -234,7 +234,8 @@ pub async fn run(
         SEQNO.store(speaker.seqno(), Ordering::Relaxed);
         if cfg.bfd {
             let neighbours = speaker.neighbours();
-            if bfd_seen.replace(neighbours.heard_changes()) != Some(neighbours.heard_changes()) {
+            if bfd_seen.replace(neighbours.two_way_changes()) != Some(neighbours.two_way_changes())
+            {
                 let table = cfg.vrf_table;
                 reconcile_bfd(
                     &mut bfd_registered,
@@ -455,7 +456,7 @@ async fn reconcile_bfd(
     bfd_notify: &mpsc::Sender<IpAddr>,
 ) {
     let active: std::collections::HashSet<(IpAddr, u32)> = neighbours
-        .heard()
+        .two_way()
         .map(|n| (IpAddr::V6(n.addr), n.iface))
         .collect();
     for (addr, scope) in active.difference(registered).copied().collect::<Vec<_>>() {

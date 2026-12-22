@@ -16,7 +16,7 @@ use wren_core::Prefix;
 
 use crate::hold::Holds;
 use crate::limits::{Limit, Limits};
-use crate::neighbor::{cs_to_ms, NeighbourId, NeighbourTable};
+use crate::neighbor::{cs_to_ms, Admission, NeighbourId, NeighbourTable};
 use crate::table::{seqno_newer, Learned, Offer, RouteTable, RouterId, Selected, RETRACTED_MS};
 use crate::tlv::{router_id_from_prefix, Tlv, HELLO_FLAG_UNICAST, UPDATE_FLAG_ROUTER_ID};
 use crate::writer::{Context, PacketWriter};
@@ -329,9 +329,17 @@ impl Speaker {
         let from = NeighbourId { iface, addr: src };
         let cost_before = self.neighbours.cost(&from);
         let rxcost_before = self.neighbours.rxcost(&from);
-        if !self.neighbours.on_packet(from, now) {
-            self.report_limit(Limit::Neighbours, now);
-            return Ok(());
+        match self.neighbours.on_packet(from, now) {
+            Admission::Admitted => {}
+            Admission::InPlaceOf(other) => {
+                self.report_limit(Limit::Neighbours, now);
+                // None of them can have been selected.
+                self.table.drop_neighbour(other);
+            }
+            Admission::Refused => {
+                self.report_limit(Limit::Neighbours, now);
+                return Ok(());
+            }
         }
 
         // The parser state (§4.5). An IPv4 next hop has no default, as the packet

@@ -27,12 +27,18 @@ use crate::METRIC_INFINITY;
 /// The nominal cost of one perfect wired hop (§3.4.3 / Appendix A.2.1).
 pub const NOMINAL_RXCOST: u16 = 256;
 
+/// The longest Hello interval we go by, in milliseconds. A neighbour that announces a
+/// longer one is lost when it misses this. Otherwise a single Hello could keep its
+/// place in the table for hours.
+const MAX_HELLO_INTERVAL_MS: u64 = 60_000;
+/// The same for IHUs, which are sent with every third Hello or more often.
+const MAX_IHU_INTERVAL_MS: u64 = 3 * MAX_HELLO_INTERVAL_MS;
 /// How long a Hello without a promise about the next one counts (milliseconds).
 const UNSCHEDULED_HELLO_MS: u64 = 60_000;
 /// The IHU interval assumed if a neighbour sends 0, which it must not (§4.6.6).
 const DEFAULT_IHU_INTERVAL_CS: u16 = 1200;
-/// Forget a neighbour without a Hello in its history once it has been silent this
-/// long (milliseconds).
+/// Forget a neighbour that has been silent this long (milliseconds), or for 3.5 of its
+/// Hello intervals if that is longer.
 const SILENT_NEIGHBOUR_MS: u64 = 60_000;
 
 /// A neighbour: a link-local address on one of our interfaces (§3.2.4). The same
@@ -77,7 +83,7 @@ impl HelloHistory {
         self.bits = self.bits << 1 | 1;
         self.expected = seqno.wrapping_add(1);
         if interval_cs != 0 {
-            self.interval = cs_to_ms(interval_cs);
+            self.interval = cs_to_ms(interval_cs).min(MAX_HELLO_INTERVAL_MS);
             self.deadline = Some(now + self.interval * 3 / 2);
         } else if self.deadline.is_none() {
             self.interval = UNSCHEDULED_HELLO_MS;
@@ -111,6 +117,8 @@ struct Neighbour {
     ihu_deadline: u64,
     /// When anything last arrived from it.
     last_heard: u64,
+    /// Whether the link has ever been usable in both directions.
+    two_way: bool,
 }
 
 impl Neighbour {
@@ -121,6 +129,7 @@ impl Neighbour {
             txcost: METRIC_INFINITY,
             ihu_deadline: now,
             last_heard: now,
+            two_way: false,
         }
     }
 
@@ -142,9 +151,26 @@ impl Neighbour {
         }
     }
 
+    /// When to forget it if it stays silent.
+    fn silent_at(&self) -> u64 {
+        let interval = self.multicast.interval.max(self.unicast.interval);
+        self.last_heard + SILENT_NEIGHBOUR_MS.max(interval * 7 / 2)
+    }
+
     fn has_hello(&self) -> bool {
         self.multicast.bits != 0 || self.unicast.bits != 0
     }
+}
+
+/// What becomes of a packet from a neighbour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Admission {
+    /// The neighbour is in the table.
+    Admitted,
+    /// It is in the table now, in place of another one, whose routes have to go.
+    InPlaceOf(NeighbourId),
+    /// There is no room for it, so the packet should be ignored.
+    Refused,
 }
 
 /// The neighbour table (§3.2.4).
@@ -152,7 +178,7 @@ impl Neighbour {
 pub struct NeighbourTable {
     neighbours: BTreeMap<NeighbourId, Neighbour>,
     limit: usize,
-    heard_changes: u64,
+    two_way_changes: u64,
 }
 
 impl NeighbourTable {
@@ -164,17 +190,35 @@ impl NeighbourTable {
         }
     }
 
-    /// Note that a packet arrived from `id`, creating its entry if there is none.
-    /// `false` if there is no room for one; then the packet should be ignored.
-    pub fn on_packet(&mut self, id: NeighbourId, now: u64) -> bool {
+    /// Note that a packet arrived from `id`, creating its entry if there is none. If the
+    /// table is full, that takes the place of the neighbour we have not heard from for
+    /// the longest time among those the link was never usable to.
+    pub fn on_packet(&mut self, id: NeighbourId, now: u64) -> Admission {
         if let Some(n) = self.neighbours.get_mut(&id) {
             n.last_heard = now;
-        } else if self.neighbours.len() < self.limit {
-            self.neighbours.insert(id, Neighbour::new(now));
-        } else {
-            return false;
+            return Admission::Admitted;
         }
-        true
+        let mut admission = Admission::Admitted;
+        if self.neighbours.len() >= self.limit {
+            let one_way = self.neighbours.iter().filter(|(_, n)| !n.two_way);
+            let Some((oldest, _)) = one_way.min_by_key(|(_, n)| n.last_heard) else {
+                return Admission::Refused;
+            };
+            let oldest = *oldest;
+            self.neighbours.remove(&oldest);
+            admission = Admission::InPlaceOf(oldest);
+        }
+        self.neighbours.insert(id, Neighbour::new(now));
+        admission
+    }
+
+    fn note_two_way(&mut self, id: &NeighbourId) {
+        if let Some(n) = self.neighbours.get_mut(id) {
+            if !n.two_way && n.cost() != METRIC_INFINITY {
+                n.two_way = true;
+                self.two_way_changes += 1;
+            }
+        }
     }
 
     /// Whether there is a Hello in the history of `id`.
@@ -195,13 +239,13 @@ impl NeighbourTable {
         let Some(n) = self.neighbours.get_mut(&id) else {
             return;
         };
-        self.heard_changes += u64::from(!n.has_hello());
         let history = if unicast {
             &mut n.unicast
         } else {
             &mut n.multicast
         };
         history.on_hello(seqno, interval, now);
+        self.note_two_way(&id);
     }
 
     /// Process an IHU from `id` (§3.4.2) reporting `rxcost`, its receive cost for us,
@@ -216,7 +260,8 @@ impl NeighbourTable {
         } else {
             interval
         };
-        n.ihu_deadline = now + cs_to_ms(interval) * 7 / 2;
+        n.ihu_deadline = now + cs_to_ms(interval).min(MAX_IHU_INTERVAL_MS) * 7 / 2;
+        self.note_two_way(&id);
     }
 
     /// Our receive cost from `id` — the value to advertise in an IHU to it (infinite
@@ -253,15 +298,21 @@ impl NeighbourTable {
             .map(|(id, _)| *id)
     }
 
-    /// A number that is another one whenever [`NeighbourTable::heard`] is.
-    pub fn heard_changes(&self) -> u64 {
-        self.heard_changes
+    /// The neighbours the link has been usable to since they are in the table.
+    pub fn two_way(&self) -> impl Iterator<Item = NeighbourId> + '_ {
+        let two_way = self.neighbours.iter().filter(|(_, n)| n.two_way);
+        two_way.map(|(id, _)| *id)
+    }
+
+    /// A number that is another one whenever [`NeighbourTable::two_way`] is.
+    pub fn two_way_changes(&self) -> u64 {
+        self.two_way_changes
     }
 
     /// Forget a neighbour outright (e.g. a BFD-reported path failure).
     pub fn forget(&mut self, id: &NeighbourId) {
         self.neighbours.remove(id);
-        self.heard_changes += 1;
+        self.two_way_changes += 1;
     }
 
     /// Run the Hello and IHU timers up to `now`: count missed Hellos, and set the
@@ -269,17 +320,16 @@ impl NeighbourTable {
     /// neighbours that are gone altogether, which are removed.
     pub fn expire(&mut self, now: u64) -> Vec<NeighbourId> {
         let mut dead = Vec::new();
-        let heard_changes = &mut self.heard_changes;
+        let two_way_changes = &mut self.two_way_changes;
         self.neighbours.retain(|id, n| {
-            let had_hello = n.has_hello();
             n.multicast.expire(now);
             n.unicast.expire(now);
             if n.ihu_deadline <= now {
                 n.txcost = METRIC_INFINITY;
             }
-            *heard_changes += u64::from(had_hello != n.has_hello());
-            let keep = n.has_hello() || now < n.last_heard + SILENT_NEIGHBOUR_MS;
+            let keep = now < n.silent_at();
             if !keep {
+                *two_way_changes += u64::from(n.two_way);
                 dead.push(*id);
             }
             keep
@@ -411,23 +461,27 @@ mod tests {
         t.forget(&other);
         assert_eq!(t.ids().collect::<Vec<_>>(), vec![N]);
     }
-    /// For the caller that keeps something per neighbour it hears, such as a session.
+
+    /// For the caller that keeps something per usable neighbour, such as a session.
     #[test]
-    fn a_change_of_the_neighbours_heard_can_be_told() {
+    fn a_change_of_the_two_way_neighbours_can_be_told() {
         let mut t = NeighbourTable::new(10);
-        let mut seen = t.heard_changes();
+        let mut seen = t.two_way_changes();
         let mut changed = |t: &NeighbourTable| {
-            std::mem::replace(&mut seen, t.heard_changes()) != t.heard_changes()
+            std::mem::replace(&mut seen, t.two_way_changes()) != t.two_way_changes()
         };
         t.on_packet(N, 0);
-        assert!(!changed(&t), "no Hello yet");
         t.on_hello(N, false, 1, 400, 0);
-        assert!(changed(&t));
         t.on_hello(N, false, 2, 400, 4000);
-        t.expire(5000);
-        assert!(!changed(&t));
+        assert!(!changed(&t), "it does not hear us yet");
+        t.on_ihu(N, 96, 1200, 4000);
+        assert!(changed(&t));
+        assert_eq!(t.two_way().collect::<Vec<_>>(), vec![N]);
+        t.expire(20_000);
+        assert_eq!(t.cost(&N), METRIC_INFINITY);
+        assert!(!changed(&t), "the link may come back");
         t.expire(200_000);
-        assert_eq!(t.heard().count(), 0);
+        assert_eq!(t.two_way().count(), 0);
         assert!(changed(&t));
     }
 }

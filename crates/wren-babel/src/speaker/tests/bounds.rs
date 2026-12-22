@@ -177,3 +177,54 @@ fn flapping_routes_do_not_multiply_into_requests() {
     }
     assert!((1000..=25_000).contains(&sent), "{sent} in a minute");
 }
+
+/// A Hello that announces the longest interval there is.
+fn lone_hello() -> Vec<Tlv> {
+    vec![Tlv::Hello {
+        flags: 0,
+        seqno: 1,
+        interval: u16::MAX,
+    }]
+}
+
+/// One packet from each of a thousand addresses fills the neighbour table. It neither
+/// keeps new neighbours out nor pushes out those we have, and it does not last.
+#[test]
+fn neighbours_that_are_never_usable_make_room() {
+    let mut b = Bench::new();
+    for peer in 1000..3000 {
+        b.recv_from(IFACE, peer, lone_hello());
+        b.recv_all(peer, updates(0..1, rid(9), 60_000, 0));
+    }
+    assert_eq!(b.s.neighbours.ids().count(), 1024);
+    assert_eq!(b.s.table.entry_count(), 1023, "the routes go with them");
+    b.link_up(IFACE, 3);
+    let usable = |b: &Bench| b.s.neighbours.reachable().collect::<Vec<_>>();
+    assert_eq!(usable(&b), [neighbour(PEER), neighbour(3)]);
+    b.run(211_000);
+    assert_eq!(usable(&b), [neighbour(PEER), neighbour(3)]);
+    assert_eq!(b.s.neighbours.ids().count(), 2);
+}
+
+/// A usable neighbour keeps its place, and the BFD sessions, which follow the usable
+/// ones, do not change with every packet of a stranger.
+#[test]
+fn strangers_do_not_disturb_usable_neighbours() {
+    let mut b = Bench::with_limits(Limits {
+        neighbours: 3,
+        ..Limits::default()
+    });
+    b.link_up(IFACE, 3);
+    let changes = b.s.neighbours.two_way_changes();
+    for peer in 1000..3000 {
+        b.recv_from(IFACE, peer, lone_hello());
+    }
+    assert_eq!(b.s.neighbours.two_way_changes(), changes);
+    let two_way: Vec<_> = b.s.neighbours.two_way().collect();
+    assert_eq!(two_way, [neighbour(PEER), neighbour(3)]);
+    // When all are usable there is no room.
+    b.link_up(IFACE, 4);
+    b.link_up(IFACE, 5);
+    assert_eq!(b.s.neighbours.cost(&neighbour(5)), METRIC_INFINITY);
+    assert_eq!(b.s.neighbours.reachable().count(), 3);
+}
