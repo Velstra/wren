@@ -74,6 +74,10 @@ const HOUSEKEEPING_SECS: u64 = 1;
 /// the same one: what flooding adds and rounding.
 const COPY_AGE_SLACK: u16 = 5;
 
+/// How long (seconds) an area's LSA of ours from before a restart may wait for us to
+/// originate it again.
+const LEFTOVER_SECS: u64 = 10;
+
 /// The retransmission interval RxmtInterval (RFC 2328 §C.5): an LSA on a
 /// neighbour's link-state retransmission list, or an unanswered Link State
 /// Request, is resent every this-many seconds until it is acknowledged. 5 s is
@@ -914,6 +918,7 @@ pub async fn run(
                 ospf.age_neighbors(now).await;
                 ospf.fire_wait_timers(now).await;
                 ospf.retransmit_init_dds().await;
+                ospf.flush_leftovers(now).await;
                 // Advance LSDB age by the true elapsed seconds and reap any LSA
                 // that has reached MaxAge (a dead neighbour's LSAs, or ones we
                 // flushed) so the database stays bounded and SPF drops them.
@@ -1796,6 +1801,13 @@ impl Ospf {
                             installed = true;
                             continue;
                         }
+                        if is_area_network(key.0) && !originated && lsa.header.ls_age < MAX_AGE {
+                            // The same for a summary or a type-7 LSA, but we may only
+                            // not know the route again yet: see `flush_leftovers`.
+                            self.areas.get_mut(&area).unwrap().lsdb.install(lsa);
+                            self.lsa_installed_at.insert((scope, key), now);
+                            continue;
+                        }
                         reclaim_self = true;
                         continue;
                     }
@@ -2332,6 +2344,35 @@ impl Ospf {
         if changed {
             self.originate_summaries().await;
             self.run_spf_and_announce().await;
+        }
+    }
+
+    /// Age out the summaries and type-7 LSAs of ours from before a restart that we have
+    /// not originated again within `LEFTOVER_SECS` (RFC 2328 §13.4). The neighbours would
+    /// use them for up to an hour. Right after the restart is too early: the routes from
+    /// other neighbours are not there yet, and an LSA that is aged out and comes back
+    /// within a second is ignored at first (MinLSArrival).
+    async fn flush_leftovers(&mut self, now: u64) {
+        let mut due = Vec::new();
+        for (area, state) in &self.areas {
+            for lsa in state.lsdb.iter() {
+                let key = lsa.key();
+                let is_leftover = is_area_network(key.0)
+                    && key.2 == self.cfg.router_id
+                    && lsa.header.ls_age < MAX_AGE
+                    && !self.originates_network(*area, &key);
+                let since = self.lsa_installed_at.get(&(*area, key));
+                if is_leftover && since.is_none_or(|at| now >= at + LEFTOVER_SECS) {
+                    due.push((*area, lsa.clone()));
+                }
+            }
+        }
+        for (area, mut lsa) in due {
+            info!(id = %lsa.header.link_state_id, ls_type = ?lsa.header.ls_type, "OSPF withdrawing an LSA of ours from before the restart");
+            lsa.header.ls_age = MAX_AGE;
+            if let Some(lsa) = self.install_originated(area, lsa) {
+                self.flood_lsa(area, &lsa).await;
+            }
         }
     }
 
@@ -3673,6 +3714,11 @@ fn shutdown_lsas<'a>(router_id: Ipv4Addr, lsas: impl Iterator<Item = &'a Lsa>) -
             withdrawn
         })
         .collect()
+}
+
+/// Whether LSAs of this type describe a network and are flooded in one area.
+fn is_area_network(ls_type: LsType) -> bool {
+    matches!(ls_type, LsType::SummaryNetwork | LsType::Nssa)
 }
 
 fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Option<Lsa> {

@@ -670,6 +670,10 @@ follows [Semantic Versioning](https://semver.org/).
   bits set, such as 10.0.255.255. A network keeps its ID while others come and go, so
   neighbours never lose its route. An external route that a border router both
   redistributes and translates is announced once, with its own metric.
+- **Summaries from before a restart are withdrawn.** If a border router came back with
+  fewer networks, its neighbours used the old summaries for up to an hour and sent the
+  traffic there. OSPFv2 and OSPFv3 now age out a summary, and OSPFv2 a type-7 LSA, that
+  they have not originated again 10 seconds after a neighbour returned it.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
 

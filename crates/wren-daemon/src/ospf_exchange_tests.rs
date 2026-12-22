@@ -901,3 +901,48 @@ async fn a_new_neighbour_is_sent_our_own_lsas() {
     let updates = sent().iter().filter(|p| kind(p) == UPDATE).count();
     assert!((1..=own.len()).contains(&updates), "{updates}");
 }
+
+/// After a restart with fewer networks the neighbour still has our summaries from before.
+/// Those we no longer originate are aged out (RFC 2328 §13.4), but only after a while: a
+/// network that is slow to return gets its LSA back without a gap.
+#[tokio::test]
+async fn a_summary_from_before_a_restart_is_aged_out() {
+    let mut link = Link::border_routers().await;
+    attach(&mut link.sides[0], AREA_1, 4);
+    attach(&mut link.sides[0], AREA_1, 5);
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.run_spf().await;
+    let summaries = |speaker: &Ospf| {
+        let ours = |l: &&Lsa| l.header.advertising_router == LOW && l.key().0 == SUMMARY;
+        lsdbs(speaker)
+            .into_iter()
+            .flat_map(|db| db.iter().filter(ours))
+            .filter(|l| l.header.ls_age < MAX_AGE)
+            .count()
+    };
+    assert_eq!(summaries(&link.sides[1]), 3);
+
+    // The first network of area 1 is missing at first, the last one for good.
+    link.restart(0).await;
+    attach(&mut link.sides[0], AREA_1, 4);
+    assert!(link.run(5, |_| 1).await, "{}", link.describe());
+    link.run_spf().await;
+    assert_eq!(summaries(&link.sides[1]), 3);
+    link.now += 2; // past MinLSArrival
+    attach(&mut link.sides[0], AREA_1, 1);
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.run_spf().await;
+    assert_eq!(summaries(&link.sides[1]), 3);
+
+    link.sides[0].flush_leftovers(link.now).await;
+    link.collect(0);
+    assert!(link.wire.is_empty(), "too early");
+    link.now += 60;
+    link.sides[0].flush_leftovers(link.now).await;
+    link.collect(0);
+    link.run_spf().await;
+    assert_eq!(summaries(&link.sides[1]), 2);
+    assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+}

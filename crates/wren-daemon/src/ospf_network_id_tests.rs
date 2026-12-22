@@ -1,7 +1,7 @@
 //! Networks with the same address and different masks, which share a Link State ID unless
 //! one of them gets another one (RFC 2328 appendix E).
 
-use super::exchange_tests::Link;
+use super::exchange_tests::{Link, AREA_1};
 use super::tests::*;
 use super::*;
 
@@ -293,5 +293,51 @@ async fn a_network_that_stays_is_never_missing_at_the_neighbour() {
         link.run_spf().await;
         announced.sort();
         assert_eq!(there(&link), announced, "step {step}");
+    }
+}
+
+/// After a restart the networks can come in another order, so that the neighbour's old
+/// copies have the same Link State IDs for other networks. One of them is gone for good.
+#[tokio::test]
+async fn old_copies_from_before_a_restart_are_replaced() {
+    let there = |s: &Ospf| {
+        let backbone = &s.areas[&BACKBONE].lsdb;
+        [
+            networks(&s.external_lsdb, LsType::AsExternal, LOW),
+            networks(backbone, LsType::SummaryNetwork, LOW),
+        ]
+    };
+    for before in ORDERS {
+        for after in ORDERS {
+            let mut link = Link::new(1500, [0, 0]).await;
+            for round in [&before[..], &after[..2]] {
+                if round.len() == 2 {
+                    link.restart(0).await;
+                }
+                // Each of them as an external network and as one of area 1.
+                for network in round {
+                    let speaker = &mut link.sides[0];
+                    announce(speaker, net(network)).await;
+                    attach(speaker, AREA_1, 0);
+                    speaker.ifaces.last_mut().unwrap().mask_len = net(network).len();
+                    speaker.reoriginate_and_flood().await;
+                    link.collect(0);
+                }
+                assert!(link.run(9, |_| 1).await, "{}", link.describe());
+                link.run_spf().await;
+                link.now += 60;
+                link.sides[0].flush_leftovers(link.now).await;
+                link.collect(0);
+                link.run_spf().await;
+                let expected = nets(round);
+                for side in &link.sides {
+                    assert_eq!(
+                        there(side),
+                        [expected.clone(), expected.clone()],
+                        "{before:?}, then {after:?}"
+                    );
+                }
+            }
+        }
     }
 }
