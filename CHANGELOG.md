@@ -79,6 +79,10 @@ follows [Semantic Versioning](https://semver.org/).
 - **An IPv6 `blackhole = true` static route no longer stops wren at startup.** The
   kernel reports such a route with the loopback as its device. Wren took that for
   an unknown route and ended with "incomplete or ambiguous owned route identity".
+- **OSPFv2 chooses the master of a database exchange by Router ID on broadcast
+  links.** Wren compared its Router ID with the neighbour's interface address. If
+  Router IDs and addresses did not sort alike, both routers could take themselves
+  for the slave and restarted the exchange thousands of times per second.
 
 ## [0.5.0] — 2026-11-24
 

@@ -1162,8 +1162,11 @@ impl Ospf {
 
     async fn handle_dd(&mut self, idx: usize, nbr_id: Ipv4Addr, dd: &DatabaseDescription) {
         let self_id = self.cfg.router_id;
-        let state = match self.ifaces[idx].neighbors.get(&nbr_id) {
-            Some(n) => n.fsm.state,
+        // The higher Router ID is the master. Not `nbr_id`: on a broadcast link that is
+        // the neighbour's address, and if both ends compare unlike things each can take
+        // itself for the slave, over and over.
+        let (state, nbr_router_id) = match self.ifaces[idx].neighbors.get(&nbr_id) {
+            Some(n) => (n.fsm.state, n.fsm.router_id),
             None => return,
         };
         // RFC 2328 §10.6: a DD whose advertised Interface MTU is larger than ours is
@@ -1180,12 +1183,12 @@ impl Ospf {
 
         match state {
             NeighborState::ExStart => {
-                if is_init && u32::from(nbr_id) > u32::from(self_id) {
+                if is_init && u32::from(nbr_router_id) > u32::from(self_id) {
                     self.negotiation_done(idx, nbr_id, false, dd.dd_sequence)
                         .await;
                 } else if dd.flags & DD_FLAG_INIT == 0
                     && dd.flags & DD_FLAG_MASTER == 0
-                    && u32::from(nbr_id) < u32::from(self_id)
+                    && u32::from(nbr_router_id) < u32::from(self_id)
                 {
                     let our_seq = self.ifaces[idx].neighbors[&nbr_id].dd_seq;
                     if dd.dd_sequence == our_seq {
@@ -3373,5 +3376,103 @@ mod tests {
         // A fresh ack for B's real instance now clears it.
         clear_acked_lsas(&mut rxmt, &[b.header]);
         assert!(rxmt.is_empty(), "matching ack for B clears the last entry");
+    }
+
+    /// On a broadcast link neighbours are keyed by address, and addresses need not
+    /// sort like Router IDs: the Router IDs alone decide who is master (§10.8).
+    #[tokio::test]
+    async fn the_router_id_and_not_the_address_decides_the_master() {
+        const LOW: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+        const HIGH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+        for (router_id, peer, address, state) in [
+            // The neighbour has the higher Router ID: we follow its sequence.
+            (
+                LOW,
+                HIGH,
+                Ipv4Addr::new(9, 0, 0, 1),
+                NeighborState::Exchange,
+            ),
+            // It has the lower one: it is the slave and has to answer our DD.
+            (
+                HIGH,
+                LOW,
+                Ipv4Addr::new(11, 0, 0, 1),
+                NeighborState::ExStart,
+            ),
+        ] {
+            let mut speaker = speaker(router_id, peer, address).await;
+            let init = DatabaseDescription {
+                interface_mtu: OSPF_IFACE_MTU,
+                options: OPT_E,
+                flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
+                dd_sequence: 7,
+                lsa_headers: vec![],
+            };
+            speaker.handle_dd(0, address, &init).await;
+            assert_eq!(speaker.ifaces[0].neighbors[&address].fsm.state, state);
+        }
+    }
+
+    /// A speaker with one neighbour, `peer` at `address`, in ExStart on a broadcast
+    /// link. What it sends goes nowhere.
+    async fn speaker(router_id: Ipv4Addr, peer: Ipv4Addr, address: Ipv4Addr) -> Ospf {
+        let cfg = OspfConfig {
+            router_id,
+            iface_type: InterfaceType::Broadcast,
+            priority: 1,
+            cost: 10,
+            hello_interval: 10,
+            dead_interval: 40,
+            interfaces: Vec::new(),
+            passive_interfaces: HashSet::new(),
+            redistribute: Vec::new(),
+            redistribute_metric: 20,
+            stub_areas: HashSet::new(),
+            stub_default_cost: 1,
+            nssa_areas: HashSet::new(),
+            totally_stubby_areas: HashSet::new(),
+            totally_nssa_areas: HashSet::new(),
+            nssa_default_areas: HashSet::new(),
+            auth: Auth::Null,
+            auth_replay_protection: true,
+            graceful_restart: false,
+            grace_period: 120,
+            bfd: false,
+            vrf_table: wren_core::RT_TABLE_MAIN,
+        };
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut neighbor = OspfNeighbor::new(peer, Ipv4Addr::LOCALHOST, 0);
+        neighbor.fsm.state = NeighborState::ExStart;
+        let iface = Iface {
+            name: "test0".into(),
+            ifindex: 1,
+            addr: Ipv4Addr::LOCALHOST,
+            mask_len: 24,
+            area: BACKBONE,
+            sock: Arc::new(sock),
+            fsm: Interface::new(router_id, 1, InterfaceType::Broadcast),
+            neighbors: HashMap::from([(address, neighbor)]),
+            wait_deadline: None,
+            passive: false,
+        };
+        Ospf {
+            cfg,
+            ifaces: vec![iface],
+            areas: BTreeMap::from([(BACKBONE, Area::new())]),
+            external_lsdb: Lsdb::new(),
+            externals: BTreeMap::new(),
+            originated_externals: HashSet::new(),
+            originated_translated: HashSet::new(),
+            lsa_seqs: HashMap::new(),
+            lsa_installed_at: HashMap::new(),
+            next_dd_seq: 0,
+            announced: HashSet::new(),
+            updates: mpsc::channel(1).0,
+            bfd_register: mpsc::channel(1).0,
+            bfd_notify: mpsc::channel(1).0,
+            bfd_registered: HashSet::new(),
+            crypto_seqs: HashMap::new(),
+            helping: HashMap::new(),
+        }
     }
 }
