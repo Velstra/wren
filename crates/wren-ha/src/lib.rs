@@ -53,8 +53,8 @@ pub const IO_MS: u64 = 80;
 pub const POLL_MS: u64 = 25;
 /// No configuration can make a lost member keep its authority for longer.
 pub const MAX_LEASE_MS: u64 = 10_000;
-/// How long the witness must have heard nothing from one member before it
-/// lets the other, cold member open a new empty epoch alone.
+/// How long one member must have been silent, or unable to serve, before the
+/// witness lets the other, cold member open a new empty epoch alone.
 pub const PEER_SILENCE_MS: u64 = 10_000;
 /// How long a new owner keeps authority against a preempting member. A
 /// takeover is not finished when the witness grants it: the new owner still
@@ -408,9 +408,13 @@ struct Engine {
     /// When the current owner was granted its authority (or this witness
     /// started): the start of its preemption hold.
     owner_since: u64,
-    /// The last authenticated request from each member, or this witness's own
-    /// start: silence it did not observe is never presumed.
-    heard: [u64; 2],
+    /// When each member last asked for authority it could use, or this
+    /// witness's own start: an absence it did not observe is never presumed.
+    able: [u64; 2],
+    /// When each member last said that it holds state.
+    holding: [u64; 2],
+    /// Since when each member has asked as a cold member without a break.
+    cold_since: [u64; 2],
 }
 impl Engine {
     #[cfg(test)]
@@ -438,7 +442,9 @@ impl Engine {
             lease_ns: lease_ms * 1_000_000,
             silence_ns: silence_ms * 1_000_000,
             owner_since: now,
-            heard: [now, now],
+            able: [now, now],
+            holding: [now, now],
+            cold_since: [now, now],
         }
     }
     /// Pure transition: the caller persists a changed authority before sending
@@ -456,8 +462,19 @@ impl Engine {
         }
         ensure!(now != u64::MAX, "witness clock unavailable");
         let slot = usize::from(request.node - 1);
-        self.heard[slot] = now;
+        if request.eligible {
+            self.able[slot] = now;
+        }
+        if request.ready_term > 0 {
+            self.holding[slot] = now;
+        }
         self.cold[slot] = if request.eligible && request.ready_term == 0 {
+            let unbroken = self.cold[slot].is_some_and(|(boot, _, at)| {
+                boot == request.boot && now.saturating_sub(at) < 2 * self.lease_ns
+            });
+            if !unbroken {
+                self.cold_since[slot] = now;
+            }
             Some((request.boot, request.policy, now))
         } else {
             None
@@ -484,14 +501,21 @@ impl Engine {
             && request.policy == self.authority.policy
             && request.ready_term == self.claim.ready_term
             && request.agent_boot == self.claim.agent_boot;
-        // A lone survivor. The other member has sent nothing this witness could
-        // authenticate for the whole silence interval (counted from this
-        // witness's own start, never from before it), so its warm state is
-        // presumed lost and a cold vote cannot be outvoted. This rule never
-        // decides *whether* authority may move: that is still `!current`
-        // below, the witness's own lease expiry, which the silent member's
-        // kernel deadline (started before it connected) precedes. A member
-        // that is merely slow keeps talking and is never silent; one that
+        // A lone survivor. For the whole silence interval (counted from this
+        // witness's own start, never from before it) the other member has not
+        // asked for authority it could use: it sent nothing this witness could
+        // authenticate, or it talks but its data links or its agent are down.
+        // Waiting longer would fence the healthy member until the other one is
+        // repaired. This rule never decides *whether* authority may move: that
+        // is still `!current` below, the witness's own lease expiry, which the
+        // other member's kernel deadline (started before it connected)
+        // precedes. A member that is merely slow keeps asking.
+        //
+        // A member that cannot serve may still hold the only copy of the
+        // connection state. It then gets the interval once more, counted from
+        // when the healthy member began to ask: after an outage of both (their
+        // common switch restarted), the one that is back first does not throw
+        // that state away. One that
         // returns after this grant holds a superseded generation and must
         // import the survivor's snapshot before it is eligible again. The
         // survivor's policy is taken as is: its table is empty, so nothing is
@@ -505,7 +529,9 @@ impl Engine {
         // by then — so node 2 must not claim a fresh cluster on its own.
         let lone = self.authority.term > 0
             && request.ready_term == 0
-            && now.saturating_sub(self.heard[1 - slot]) >= self.silence_ns;
+            && now.saturating_sub(self.able[1 - slot]) >= self.silence_ns
+            && (now.saturating_sub(self.holding[1 - slot]) >= self.silence_ns
+                || now.saturating_sub(self.cold_since[slot]) >= self.silence_ns);
         let eligible = request.eligible
             && (ready || initial || retry || cold_quorum && request.node == 1 || lone);
         // A preemption waits out the owner's hold (see PREEMPT_HOLD_MS).
@@ -1318,15 +1344,139 @@ mod tests {
                 "a lone cold member displaced a live owner"
             );
         }
-        // An ineligible but talking peer is not silent either.
+        // Once it can no longer serve, its state is waited for, but not forever.
         let mut idle = request(1, term);
         idle.eligible = false;
-        now += TTL_MS * 1_000_000;
-        while now < until + 3 * SILENCE {
+        let failed = now;
+        while now < failed + SILENCE - 50_000_000 {
             now += 50_000_000;
             engine.request(&idle, now).unwrap();
             assert!(!engine.request(&restarted, now + 1).unwrap().granted);
         }
+        now = failed + SILENCE;
+        assert!(!engine.request(&idle, now).unwrap().granted);
+        assert!(engine.request(&restarted, now + 1).unwrap().granted);
+    }
+    #[test]
+    fn state_on_a_member_that_cannot_serve_outlives_an_outage_of_both() {
+        // The switch both members hang on was down for longer than the
+        // interval. The cold member is back first; the one with the state
+        // follows and must get the authority.
+        let previous = Authority {
+            term: 3,
+            owner: 1,
+            boot: [9; 16],
+            policy: [7; 32],
+        };
+        let mut engine = Engine::new("ha-test-cluster-01".into(), previous, 0);
+        let mut warm = request(1, 3);
+        let mut cold = request(2, 0);
+        (warm.eligible, cold.eligible) = (false, false);
+        let mut now = 0;
+        while now < 2 * SILENCE {
+            now += 50_000_000;
+            engine.request(&warm, now).unwrap();
+            engine.request(&cold, now + 1).unwrap();
+        }
+        cold.eligible = true;
+        while now < 2 * SILENCE + SILENCE / 2 {
+            now += 50_000_000;
+            assert!(!engine.request(&warm, now).unwrap().granted);
+            assert!(!engine.request(&cold, now + 1).unwrap().granted);
+        }
+        warm.eligible = true;
+        let reply = engine.request(&warm, now + 2).unwrap();
+        assert!(reply.granted);
+        assert_eq!((reply.authority.owner, reply.claim.ready_term), (1, 3));
+    }
+    #[test]
+    fn a_cold_member_that_stopped_asking_starts_its_wait_again() {
+        let previous = Authority {
+            term: 3,
+            owner: 1,
+            boot: [9; 16],
+            policy: [7; 32],
+        };
+        let mut engine = Engine::new("ha-test-cluster-01".into(), previous, 0);
+        let mut warm = request(1, 3);
+        warm.eligible = false;
+        let cold = request(2, 0);
+        engine.request(&cold, 1).unwrap();
+        let back = 2 * SILENCE;
+        let mut now = back;
+        while now < back + SILENCE {
+            engine.request(&warm, now).unwrap();
+            assert!(!engine.request(&cold, now + 1).unwrap().granted);
+            now += 50_000_000;
+        }
+        assert!(engine.request(&cold, now + 1).unwrap().granted);
+    }
+    #[test]
+    fn a_talking_peer_that_can_neither_serve_nor_hold_state_does_not_block_a_cold_member() {
+        // Node 1 lost its data links, node 2 took over and then rebooted.
+        // Node 1 discarded its replica and keeps talking to the witness; node
+        // 2 is healthy and empty. There is no state left to wait for.
+        for (healthy, unable) in [(2, 1), (1, 2)] {
+            let previous = Authority {
+                term: 3,
+                owner: 2,
+                boot: [9; 16],
+                policy: [7; 32],
+            };
+            let start = 1_000_000_000;
+            let mut engine = Engine::new("ha-test-cluster-01".into(), previous, start);
+            let mut broken = request(unable, 0);
+            broken.eligible = false;
+            let cold = request(healthy, 0);
+            let mut now = start;
+            while now < start + SILENCE - 50_000_000 {
+                now += 50_000_000;
+                assert!(!engine.request(&broken, now).unwrap().granted);
+                assert!(
+                    !engine.request(&cold, now + 1).unwrap().granted,
+                    "granted before the full interval"
+                );
+            }
+            now = start + SILENCE;
+            assert!(!engine.request(&broken, now).unwrap().granted);
+            let reply = engine.request(&cold, now + 1).unwrap();
+            assert!(reply.granted, "node {healthy} must forward again");
+            assert_eq!(reply.authority.owner, healthy);
+            // Repaired, the other member is cold and cannot displace it.
+            let term = reply.authority.term;
+            assert!(
+                !engine
+                    .request(&request(unable, 0), now + 2)
+                    .unwrap()
+                    .granted
+            );
+            assert!(
+                engine
+                    .request(&request(healthy, 0), now + 3)
+                    .unwrap()
+                    .granted
+            );
+            assert_eq!(engine.authority.term, term);
+        }
+    }
+    #[test]
+    fn a_peer_that_was_able_within_the_interval_still_blocks_a_lone_cold_member() {
+        let previous = Authority {
+            term: 3,
+            owner: 1,
+            boot: [9; 16],
+            policy: [7; 32],
+        };
+        let mut engine = Engine::new("ha-test-cluster-01".into(), previous, 0);
+        let mut broken = request(1, 0);
+        broken.eligible = false;
+        // Able once, half an interval in: the interval starts again there.
+        engine.request(&request(1, 2), SILENCE / 2).unwrap();
+        engine.expiry = 0;
+        engine.request(&broken, SILENCE).unwrap();
+        let cold = request(2, 0);
+        assert!(!engine.request(&cold, SILENCE + 1).unwrap().granted);
+        assert!(engine.request(&cold, SILENCE * 3 / 2).unwrap().granted);
     }
     #[test]
     fn both_cold_members_alive_still_use_the_two_vote_rule() {

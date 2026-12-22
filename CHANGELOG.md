@@ -186,6 +186,17 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **HA witness: a healthy member no longer stays fenced because the other one
+  is broken but still talks.** After a double fault (one member without its
+  data links or its agent, the other restarted and therefore empty) nobody
+  forwarded until the broken member was repaired. The witness now lets the
+  healthy member start with an empty connection table once the other has been
+  unable to serve for the peer silence interval (10 s by default). While the
+  broken member still holds connection state, the healthy one must also have
+  asked without a break for that interval. Authority still moves only after the
+  outstanding lease has expired. Update the witness and both members: an older
+  member that lost a data interface does not report the state it holds, so the
+  extra wait does not apply to it.
 - **`monitor spb` says when the SPSourceID changes.** The `+ spb local` line
   was sent in the snapshot only. With `sp-source-id = "auto"`, a subscriber
   from before the allocation kept `0x00000`, and a data plane that builds the
