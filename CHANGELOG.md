@@ -222,6 +222,12 @@ follows [Semantic Versioning](https://semver.org/).
   is now a `/32` or `/128`, also when it is configured with a shorter mask, and in
   OSPF its metric is 0. No protocol packets are sent on a loopback any more; RIPng
   and Babel logged a warning for each one.
+- **Upgrading IS-IS: a level-1 router in a network with a single area loses the
+  default route it used to get from wren.** A level-1-2 router now sets the attached
+  bit only when its level 2 reaches another area (ISO 10589 §7.2.9.2), no longer for
+  every level-2 adjacency. To keep a default route, redistribute one into IS-IS on the
+  router that leads out (a static `0.0.0.0/0` or `::/0` and
+  `redistribute = ["static"]`), or give the backbone routers an `area` of their own.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -351,11 +357,9 @@ follows [Semantic Versioning](https://semver.org/).
   neither had a route for, and passed the default route on into level 2. Only a
   router without a level-2 adjacency follows the bit now, and an advertised default
   route comes before it (ISO 10589 §7.2.9).
-- **IS-IS sets the attached bit when level 2 reaches another area, and takes it
-  back.** It was set for any level-2 adjacency, but the level-1 LSP was not sent
-  again when that changed, so level-1 routers learned of it up to 15 minutes late.
-  If all your routers are in one area, level-1-only routers no longer get a default
-  route from it: give the backbone its own `area`, or redistribute a default route.
+- **IS-IS takes the attached bit back when level 2 no longer reaches another area.**
+  The level-1 LSP was not sent again when that changed, so level-1 routers learned of
+  it up to 15 minutes late. See *Changed* for when it is set.
 - **IS-IS routes reach the kernel when a neighbour has more than one address.**
   Wren took the next hops of a neighbour from the interface addresses in its LSP,
   which are those of the whole router: a loopback address, or the address of
