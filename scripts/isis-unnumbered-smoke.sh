@@ -67,7 +67,7 @@ run_case() {
     case=$1 vrf=$2 dir=$WORK/$1
     NS=("") PID=("")
     for n in 1 2 3; do setsid unshare -n -- sleep 200 & NS+=($!); done
-    sleep 0.3
+    smoke_wait_netns "${NS[@]:1}"
     in_r() { local n=$1; shift; nsenter -t "${NS[$n]}" -n "$@"; }
     in_r 1 ip link add ab type veth peer name ba netns "${NS[2]}"
     in_r 2 ip link add bc type veth peer name cb netns "${NS[3]}"

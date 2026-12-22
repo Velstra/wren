@@ -17,7 +17,9 @@
 #   * it gives the role up: it restarts with the lowest priority.
 # Replies must never be missing for longer than LIMIT_MS.
 #
-# Usage:  [HELLO=seconds] [LIMIT_MS=ms] bash scripts/isis-dis-smoke.sh [l1|l2]...
+# Usage:  [HELLO=seconds] [LIMIT_MS=ms] [DIS_CASES="dies comes resigns"] \
+#           bash scripts/isis-dis-smoke.sh [l1|l2]...
+# DIS_CASES picks from the three above; each builds on the one before.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +35,7 @@ fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-export HELLO="${HELLO:-3}" LIMIT_MS="${LIMIT_MS:-1000}" WREN WORK
+export HELLO="${HELLO:-3}" LIMIT_MS="${LIMIT_MS:-1000}" DIS_CASES="${DIS_CASES:-dies comes resigns}" WREN WORK
 
 # config N LEVEL PRIORITY
 config() {
@@ -60,7 +62,7 @@ run_level() {
     for n in 1 2 3; do
       setsid unshare -n -- sleep 600 & NS+=($!)
     done
-    sleep 0.3
+    smoke_wait_netns "${NS[@]:1}"
     in_r() { local n=$1; shift; nsenter -t "${NS[$n]}" -n "$@"; }
     for n in 1 2 3; do
       ip link add port$n type veth peer name lan netns "${NS[$n]}"
@@ -110,10 +112,14 @@ run_level() {
     within $((HELLO * 4 + 10)) all_see 3 || fail "router 3 does not become the DIS"
     within $((HELLO * 4 + 10)) answered || fail "no answer from router 2"
     sleep $HELLO
-    longest_gap "the DIS dies" 2 $((HELLO * 4 + 6)) die 3
-    longest_gap "a better DIS comes" 3 $((HELLO * 3 + 5)) start 3 100
     resign() { die 3; start 3 1; }
-    longest_gap "the DIS resigns" 2 $((HELLO * 4 + 6)) resign
+    for case in $DIS_CASES; do
+      case $case in
+        dies) longest_gap "the DIS dies" 2 $((HELLO * 2 + 5)) die 3 ;;
+        comes) longest_gap "a better DIS comes" 3 $((HELLO * 3 + 5)) start 3 100 ;;
+        resigns) longest_gap "the DIS resigns" 2 $((HELLO * 4 + 6)) resign ;;
+      esac
+    done
     exit $bad
   ' smoke "$1"
 }
