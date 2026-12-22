@@ -251,6 +251,7 @@ mod tests {
             system_id: [2, 0, 0x5e, 0, 0, 1],
             bridge_priority: 0x8000,
             sp_source_id: 1,
+            sp_source_id_auto: false,
             mt_id: 0,
             area: vec![0],
             hello_interval: 1,
@@ -269,6 +270,7 @@ mod tests {
                     mode,
                     ect,
                     spvid: (mode == SpbMode::Spbv).then_some(vid + 1),
+                    spvid_auto: false,
                 })
                 .collect(),
             services: vec![],

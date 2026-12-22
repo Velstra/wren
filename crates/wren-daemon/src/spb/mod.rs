@@ -24,6 +24,10 @@
 //!   one SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
 //!   never cut. Sequence numbers never wrap (ISO 10589 §7.3.16.1). The database
 //!   holds at most `max-lsps` LSPs of other bridges; ours always fit.
+//! * **Allocation** ([`allocate`]): `sp-source-id = "auto"` and
+//!   `spvid = "auto"` are allocated once the database is acquired (IEEE
+//!   802.1Q-2022 §27.10), advertised as 0 until then, and re-allocated when
+//!   another bridge takes them.
 //! * **Flooding**: a new LSP goes out of every other port with an up
 //!   adjacency at once; LSPs a CSNP or PSNP asks for are queued per port and
 //!   sent at a bounded rate. CSNPs every [`CSNP_SECS`] seconds and as soon as
@@ -37,6 +41,7 @@
 //!   streamed to `monitor spb` subscribers as one batch. Nothing is programmed
 //!   into the kernel, which has no 802.1ah: the data plane is fabric's.
 
+mod allocate;
 mod compute;
 mod feed;
 mod hello;
@@ -241,7 +246,10 @@ impl LogLimit {
 
 /// The SPB IS-IS instance, owned by one task.
 struct Runner {
+    /// The configuration, with the auto-allocated SPSourceID and SPVIDs
+    /// filled in as they are allocated (0 and `None` until then).
     cfg: SpbSettings,
+    alloc: allocate::Allocation,
     me: SystemId,
     /// This bridge's MCID, sent as MCID and as Aux MCID.
     mcid: Mcid,
@@ -318,6 +326,7 @@ impl Runner {
                 .map(|(i, p)| Port::new(p, i as u8 + 1))
                 .collect(),
             cfg,
+            alloc: allocate::Allocation::default(),
             frames,
             db: Lsdb::new(),
             own: BTreeMap::new(),

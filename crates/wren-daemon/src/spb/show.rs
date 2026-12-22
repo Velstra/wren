@@ -95,6 +95,11 @@ pub(crate) struct AdjInfo {
 /// Everything `show spb` prints.
 pub(crate) struct Summary<'a> {
     pub local: LocalInfo,
+    /// `sp-source-id = "auto"`.
+    pub sp_source_id_auto: bool,
+    /// Whether the database counted as acquired at the last allocation pass
+    /// (only meaningful with an auto-allocated value).
+    pub db_acquired: bool,
     pub bridge_priority: u16,
     pub bvids: &'a [SpbBvidSettings],
     pub services: usize,
@@ -146,12 +151,16 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "SPB instance mt {}: system-id {} ({}) bridge-priority {:#06x} sp-source-id {:#07x}",
+        "SPB instance mt {}: system-id {} ({}) bridge-priority {:#06x} sp-source-id {}",
         s.local.mt_id,
         s.local.system_id,
         mac(&s.local.system_id.0),
         s.bridge_priority,
-        s.local.sp_source_id
+        allocated(
+            (s.local.sp_source_id != 0).then(|| format!("{:#07x}", s.local.sp_source_id)),
+            s.sp_source_id_auto,
+            s.db_acquired
+        )
     );
     for b in s.bvids {
         let _ = write!(
@@ -161,7 +170,8 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
             mode_name(b.mode),
             b.ect
         );
-        if let Some(spvid) = b.spvid {
+        if b.mode == SpbMode::Spbv {
+            let spvid = allocated(b.spvid.map(|v| v.to_string()), b.spvid_auto, s.db_acquired);
             let _ = write!(out, " spvid {spvid}");
         }
         out.push('\n');
@@ -264,6 +274,18 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
     out
 }
 
+/// An identifier as `show spb` prints it: the value, `(auto)` when it was
+/// auto-allocated, and why an auto one has no value yet.
+fn allocated(value: Option<String>, auto: bool, acquired: bool) -> String {
+    match (value, auto) {
+        (Some(v), false) => v,
+        (Some(v), true) => format!("{v} (auto)"),
+        (None, true) if !acquired => "- (auto, waiting for the database)".into(),
+        (None, true) => "- (auto, none free)".into(),
+        (None, false) => "-".into(),
+    }
+}
+
 fn render_issue(i: &Issue) -> String {
     match i {
         Issue::UnsupportedEct { vid, ect_algorithm } => {
@@ -290,7 +312,7 @@ fn render_issue(i: &Issue) -> String {
             clash(*kept, *kept_auto, *dropped, *dropped_auto)
         ),
         Issue::SpSourceIdUnassigned { bridge } => {
-            format!("{bridge} has no SPSourceID yet")
+            format!("{bridge} has no SPSourceID yet (left out of the computation)")
         }
         Issue::SpbvAddrUnplaced { bridge, spvid } => {
             format!("{bridge}: SPBV-ADDR with SPVID {spvid} it does not own")
@@ -465,6 +487,8 @@ impl super::Runner {
         match q {
             SpbQuery::Summary => render_summary(&Summary {
                 local: self.local(),
+                sp_source_id_auto: self.cfg.sp_source_id_auto,
+                db_acquired: self.alloc.acquired,
                 bridge_priority: self.cfg.bridge_priority,
                 bvids: &self.cfg.bvids,
                 services: self.cfg.services.len(),
@@ -593,6 +617,17 @@ mod tests {
         ] {
             assert_eq!(parse_spb_query(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn identifiers_say_whether_they_were_auto_allocated() {
+        assert_eq!(allocated(Some("0x005ec".into()), false, true), "0x005ec");
+        assert_eq!(allocated(Some("3665".into()), true, true), "3665 (auto)");
+        assert_eq!(
+            allocated(None, true, false),
+            "- (auto, waiting for the database)"
+        );
+        assert_eq!(allocated(None, true, true), "- (auto, none free)");
     }
 
     #[test]

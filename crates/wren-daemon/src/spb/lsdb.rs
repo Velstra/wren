@@ -112,6 +112,7 @@ impl Runner {
             return;
         }
         let entries = lsp_entries(&csnp.tlvs);
+        self.note_csnp(idx, csnp.start_lsp_id, csnp.end_lsp_id, &entries);
         let sync = self
             .db
             .evaluate_csnp(&entries, csnp.start_lsp_id, csnp.end_lsp_id);
@@ -438,6 +439,7 @@ impl Runner {
         if self.dirty {
             self.refresh_region().await;
         }
+        self.allocate().await;
     }
 
     /// Drop LSPs that have been at zero lifetime for ZeroAgeLifetime. Linear in

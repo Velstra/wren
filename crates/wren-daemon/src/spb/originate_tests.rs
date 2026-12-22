@@ -12,6 +12,7 @@ fn settings(mt_id: u16) -> SpbSettings {
         system_id: ME,
         bridge_priority: 0x1000,
         sp_source_id: 0x12345,
+        sp_source_id_auto: false,
         mt_id,
         area: vec![0],
         hello_interval: 1,
@@ -29,12 +30,14 @@ fn settings(mt_id: u16) -> SpbSettings {
                 mode: SpbMode::Spbv,
                 ect: 2,
                 spvid: Some(101),
+                spvid_auto: false,
             },
             SpbBvidSettings {
                 vid: 4051,
                 mode: SpbMode::Spbm,
                 ect: 1,
                 spvid: None,
+                spvid_auto: false,
             },
         ],
         services: vec![],
@@ -229,6 +232,7 @@ fn twenty_nine_bvids_fill_spb_inst_exactly_and_thousands_of_isids_take_more_frag
             mode: SpbMode::Spbm,
             ect: 1 + (vid % 16) as u8,
             spvid: None,
+            spvid_auto: false,
         })
         .collect();
     // 100 I-SIDs on each of the 29 B-VIDs: 2900 entries, ~12 KB.
