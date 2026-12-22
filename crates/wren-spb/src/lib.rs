@@ -40,6 +40,7 @@ pub mod compute;
 pub mod diff;
 pub mod ect;
 pub mod mcid;
+pub mod region;
 pub mod spt;
 pub mod state;
 pub mod topology;
