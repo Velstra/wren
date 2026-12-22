@@ -167,6 +167,7 @@ smoke_ns --timeout 170 bash -c '
 
   settle up
   wren_a show bfd | tee "$WORK/up.out"
+  wren_a show metrics | grep wren_bfd >"$WORK/metrics.out" || true
 
   forge ttl4 $B 10.255.1.2 10.255.1.1 254 10.255.1.2
   forge ttl6 $B 2001:db8::2 2001:db8::1 254 2001:db8::2
@@ -220,6 +221,7 @@ check() { if eval "$2"; then echo "OK: $1"; else echo "FAIL: $1"; ok=0; fi; }
 has() { grep -qx "$1" "$WORK/result.txt"; }
 check "three multihop sessions and their BGP sessions Up"   "has up=33"
 check "each uses its update-source"                         "[[ \$(grep -cE ' multi +(10.255.0.1|10.255.1.1|2001:db8::1)\$' '$WORK/up.out') == 3 ]]"
+check "the metrics have them"                               "[[ \$(grep -cE '^wren_bfd_session_up.*hops=\"multi\"} 1\$' '$WORK/metrics.out') == 3 ]]"
 check "too low a TTL leaves the IPv4 session alone"         "has ttl4=0"
 check "too low a Hop Limit leaves the IPv6 session alone"   "has ttl6=0"
 check "so does another local address"                       "has dst4=0 && has dst6=0"

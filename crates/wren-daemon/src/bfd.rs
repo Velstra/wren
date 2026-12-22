@@ -54,6 +54,7 @@ use crate::bfd_echo::{self, EchoSock, ECHO_PORT};
 use crate::bfd_net::{Net, Source, SENT_TTL};
 use crate::bfd_path::{is_link_local, Hops, PathOptions, Reach, SessionKey, Target};
 use crate::bfd_rx::Received;
+use crate::metrics;
 
 /// How often at most discarded packets are logged. Whoever can send them must not be able
 /// to fill the log as well; the counts in `show bfd` stay exact.
@@ -189,6 +190,8 @@ pub enum BfdCommand {
 pub enum BfdQuery {
     /// The live sessions and their current state.
     Sessions,
+    /// The same as Prometheus metrics.
+    Metrics,
 }
 
 /// A control-socket query plus the channel to answer it on.
@@ -489,6 +492,7 @@ pub async fn run(
                     BfdQuery::Sessions => {
                         render_bfd_sessions(&snapshot(&sessions)) + &render_discards(&discards)
                     }
+                    BfdQuery::Metrics => render_metrics(&snapshot(&sessions), &discards),
                 };
                 let _ = req.respond.send(resp);
             }
@@ -1512,6 +1516,45 @@ fn render_discards(d: &Discards) -> String {
             "discarded multihop packets: {} below the minimum TTL, {} to another local address",
             d.low_ttl, d.address
         );
+    }
+    out
+}
+
+/// The sessions and discarded packets as Prometheus metrics, for `show metrics`.
+fn render_metrics(rows: &[SessionInfo], d: &Discards) -> String {
+    let mut out = String::new();
+    let name = "wren_bfd_session_up";
+    metrics::family(
+        &mut out,
+        name,
+        "Whether a BFD session is Up (1) or not (0).",
+        "gauge",
+    );
+    for r in rows {
+        let (peer, table) = (r.peer.to_string(), table_label(r.table));
+        let local = r.local.map_or(String::new(), |l| l.to_string());
+        let labels = [
+            ("peer", peer.as_str()),
+            ("local", local.as_str()),
+            ("table", table.as_str()),
+            ("hops", hops_label(r.hops)),
+        ];
+        metrics::sample(&mut out, name, &labels, u8::from(r.state == State::Up));
+    }
+    let name = "wren_bfd_discarded_packets_total";
+    metrics::family(
+        &mut out,
+        name,
+        "BFD packets discarded before they reached a session, by reason.",
+        "counter",
+    );
+    for (reason, count) in [
+        ("ttl", d.ttl),
+        ("interface", d.interface),
+        ("min-ttl", d.low_ttl),
+        ("local-address", d.address),
+    ] {
+        metrics::sample(&mut out, name, &[("reason", reason)], count);
     }
     out
 }
@@ -3091,5 +3134,37 @@ mod tests {
         assert_eq!(discrs.len(), 100);
         assert_ne!(discrs[0], 0);
         assert!(discrs[99] - discrs[0] > 1 << 24, "{discrs:?}");
+    }
+
+    #[test]
+    fn metrics_tell_the_kinds_apart() {
+        let row = |hops, state| SessionInfo {
+            peer: FAR4.parse().unwrap(),
+            state,
+            local_discr: 1,
+            remote_discr: 2,
+            tx_ms: 1000,
+            detect_ms: 3000,
+            diag: Diag::None,
+            echo: false,
+            table: Some(RT_TABLE_MAIN),
+            hops,
+            local: Some("192.0.2.1".parse().unwrap()),
+        };
+        let discards = Discards {
+            low_ttl: 3,
+            ..Discards::default()
+        };
+        let rows = [row(Hops::Multi, State::Up), row(Hops::Single, State::Init)];
+        let out = render_metrics(&rows, &discards);
+        for (hops, up) in [("multi", 1), ("single", 0)] {
+            let line = format!("wren_bfd_session_up{{peer=\"192.0.2.2\",local=\"192.0.2.1\",table=\"main\",hops=\"{hops}\"}} {up}\n");
+            assert!(out.contains(&line), "{out}");
+        }
+        assert!(out.contains("wren_bfd_discarded_packets_total{reason=\"min-ttl\"} 3\n"));
+        assert_eq!(
+            render_discards(&discards),
+            "discarded multihop packets: 3 below the minimum TTL, 0 to another local address\n"
+        );
     }
 }
