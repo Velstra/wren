@@ -55,6 +55,8 @@ ALL_CASES=(
   ospf3-lan ospf3-lan-split ospf3-parallel ospf3-quick-restart
   rip ripng babel babel-dual babel-withdraw babel-flap babel-quick-restart
   isis isis-v6 isis-lan isis-attached isis-auth isis-parallel reinstall
+  link-down-ospf link-down-ospf3 link-down-ospf3-bfd link-down-isis
+  link-down-rip link-down-ripng link-down-babel link-down-bgp
 )
 ALL_PEERS=(frr bird)
 # Two minutes and more: started first, so that a parallel run does not end with them.

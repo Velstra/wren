@@ -14,6 +14,7 @@ OSPF_AREA_KIND=""          # stub | nssa: what the link's area is
 WREN_STUB_AREA=""          # area of dum0, if it is not the link's
 PEER_STUB_AREA=""
 PEER_ASBR=1                # 0: the peer keeps its static route to itself
+PEER_STUB_COST=""          # cost of the peer's dum0
 PEER_STUBNET=""            # BIRD: a prefix to announce without an interface for it
 # OSPFv2 runs with short timers. Wren has no timer options for OSPFv3, which runs
 # with the RFC defaults (10 s and 40 s) on both sides.
@@ -102,6 +103,7 @@ CONF
 interface ${PEER_STUB_IF:-dum0}
  ip ospf area ${PEER_STUB_AREA:-$OSPF_AREA}
  ip ospf passive
+${PEER_STUB_COST:+ ip ospf cost $PEER_STUB_COST}
 exit
 router ospf
  ospf router-id $PEER_RID
@@ -127,6 +129,7 @@ CONF
 interface ${PEER_STUB_IF:-dum0}
  ipv6 ospf6 area ${PEER_STUB_AREA:-$OSPF_AREA}
  ipv6 ospf6 passive
+${PEER_STUB_COST:+ ipv6 ospf6 cost $PEER_STUB_COST}
 exit
 router ospf6
  ospf6 router-id $PEER_RID
@@ -158,7 +161,7 @@ protocol ospf $v dut {
       type $type; $timers priority $PEER_PRIO; $auth
       $( (( OSPF_BFD )) && echo "bfd on;")
     };
-    $( [[ -z "$PEER_STUB_AREA" && -z "$PEER_STUBNET" ]] && echo "interface \"${PEER_STUB_IF:-dum0}\" { stub; };")
+    $( [[ -z "$PEER_STUB_AREA" && -z "$PEER_STUBNET" ]] && echo "interface \"${PEER_STUB_IF:-dum0}\" { stub; ${PEER_STUB_COST:+cost $PEER_STUB_COST;} };")
     $( [[ -n "$PEER_STUBNET" ]] && echo "stubnet $PEER_STUBNET;")
   };
   $( [[ -n "$PEER_STUB_AREA" ]] && echo "area $PEER_STUB_AREA { interface \"${PEER_STUB_IF:-dum0}\" { stub; }; };")

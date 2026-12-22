@@ -47,7 +47,9 @@ as_third() {
   (
     PEER_PID="$THIRD_PID" PEER_RID="$THIRD_RID" PEER_PRIO="$THIRD_PRIO"
     PEER_AREA="${THIRD_AREA:-${PEER_AREA:-}}" PEER_LEVEL="${THIRD_LEVEL:-${PEER_LEVEL:-}}"
+    PEER_NET=([4]="${THIRD_NET[4]}" [6]="${THIRD_NET[6]}")
     PEER_ADDR=([4]="${THIRD_ADDR[4]}" [6]="${THIRD_ADDR[6]}")
+    PEER_STUB_COST="${THIRD_STUB_COST:-}"
     FRR_RUN=/run/frr/third FRR_NAME=(-N third)
     BIRD_CTL=/run/bird-third.ctl BIRD_PIDFILE=/run/bird-third.pid
     CASE_DIR="$CASE_DIR/third"
