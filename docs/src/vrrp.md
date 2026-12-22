@@ -58,6 +58,10 @@ The fixture checks that only A holds `10.0.0.254` initially, then checks that B 
 Use the [uplink tracking lab](https://github.com/Velstra/wren/blob/main/scripts/vrrp-track-smoke.sh) to lower effective priority when a tracked interface fails. With `address-interface`, elections can run on a separate interface from the VIP. The [address ownership test](https://github.com/Velstra/wren/blob/main/scripts/vrrp-ha-smoke.sh) exercises removal and recreation of the serving link.
 
 
+## Routing protocols and the virtual address {#routing-protocols}
+
+RIP, RIPng, Babel, IS-IS and OSPF do not advertise a virtual address of a `[[vrrp]]` section, so no route to the former master is left after a failover. They advertise the subnet through the address that each router has of its own. See [virtual addresses](protocols/static-connected.md#virtual-addresses).
+
 ## Appliance forwarding authority {#appliance-ha-witness-or-explicit-two-node-mode}
 
 VRRP manages address ownership. Sentinel can additionally gate forwarding on a lease from an independent witness. Its explicit two-node mode has different partition guarantees: two isolated members cannot distinguish peer failure from loss of every control path. Use the [Sentinel operator handbook](https://velstra.github.io/sentinel/) for appliance enrollment and failover procedures.

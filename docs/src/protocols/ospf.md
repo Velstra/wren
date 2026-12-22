@@ -63,11 +63,21 @@ network-type = "point-to-point"
 - Every IPv4 address on `lo` is advertised as a host route (`/32`) with metric 0, whatever its configured mask (RFC 2328 §12.4.1). An address in `127.0.0.0/8` is never used or advertised, on any interface.
 - Wren sends no OSPF packets on a loopback. `wren show ospf interfaces` lists each of its addresses in state `Loopback`.
 - On any other interface, a dummy for example, the subnet is advertised with the interface cost.
-- If an interface has addresses in several subnets, Wren forms adjacencies in the subnet of the first one and advertises the others as stub networks. An address inside a subnet that is already advertised, such as a virtual IP address, adds nothing.
+- If an interface has addresses in several subnets, Wren forms adjacencies in the subnet of the first one and advertises the others as stub networks, on passive interfaces too. Set `secondary-subnets = false` in `[ospf]` to advertise only the subnet of the first address, for example to keep a management subnet out of OSPF. The subnet still leaves the router if `redistribute` names `connected` and another protocol runs on the interface.
+- [Virtual addresses](static-connected.md#virtual-addresses) are not advertised.
 
 Wren reads the addresses when OSPF starts.
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/loopback-prefix-smoke.sh), for all protocols.
+
+### Upgrade from Wren 0.6 or older {#subnets-upgrade}
+
+Wren 0.6 and older advertised only the subnet of the first address of an interface, and on `lo` that was `127.0.0.0/8`. After the upgrade:
+
+- The further subnets of every OSPF interface become visible to the other routers. Check the addresses of the interfaces first, and use `secondary-subnets = false` if one of them must stay private.
+- `127.0.0.0/8` disappears, and each other address on `lo` appears as a `/32`.
+
+The other protocols change as well, see [the upgrade notes for connected networks](static-connected.md#connected-upgrade).
 
 ## Use the same MTU on both ends {#mtu}
 

@@ -186,6 +186,23 @@ follows [Semantic Versioning](https://semver.org/).
 
   Links with MTU 1500 are not affected. Two wren routers whose interface MTUs differ
   used to become neighbours and no longer do; give both ends the same MTU.
+- **Upgrading: wren advertises other networks than before.** Compare the routes on a
+  neighbour before and after the upgrade of a router. These change (details below and
+  under *Fixed*):
+  - OSPFv2 advertises every subnet of an interface, also of a passive one, and not
+    only that of its first address. A management subnet on such an interface becomes
+    visible to all routers of the area and beyond. Set `secondary-subnets = false` in
+    `[ospf]` to keep the old behaviour.
+  - `127.0.0.0/8` and `::1` disappear from every protocol.
+  - An address on `lo` with a shorter mask, such as `10.255.1.1/24`, becomes a host
+    route, here `10.255.1.1/32`. Give `lo` the single addresses the other routers
+    need, or add a static route for the network and redistribute it.
+  - A `/32` or `/128` inside another subnet of its interface, and an address that a
+    `[[vrrp]]` section manages, disappear from RIP, RIPng, Babel, IS-IS and OSPFv3.
+  - A filter that matches one of these prefixes exactly, for example for
+    `redistribute = ["connected"]`, may stop matching. Adapt it to the new prefix.
+  - OSPFv3 now uses `lo`. If `lo` is in another area than the other interfaces, the
+    router becomes an area border router; move `lo` to their area if it should not.
 - **Addresses on a loopback are advertised as host routes.** With `lo` among the
   interfaces of OSPFv2, OSPFv3, RIP, RIPng, Babel or IS-IS, each of its addresses
   is now a `/32` or `/128`, also when it is configured with a shorter mask, and in

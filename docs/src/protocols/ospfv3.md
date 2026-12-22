@@ -36,7 +36,9 @@ On the running lab, the neighbor appears as `10.0.0.2 via fe80:… dev veth0 sta
 
 ## Advertise a loopback address {#loopback}
 
-Add `lo` to `interfaces` in `[ospf3]`. Each of its global addresses is advertised as a `/128` host prefix with metric 0 and the LA-bit (RFC 5340 §4.4.3.9). A loopback needs no link-local address for this, and Wren sends no OSPFv3 packets on it. `::1` is never advertised.
+Add `lo` to `interfaces` in `[ospf3]`. Each of its global addresses is advertised as a `/128` host prefix with metric 0 and the LA-bit (RFC 5340 §4.4.3.9). A loopback needs no link-local address for this, and Wren sends no OSPFv3 packets on it.
+
+Wren 0.6 and older ignored `lo` here. After the upgrade, an `lo` in another area than the other interfaces makes the router an area border router; put it in their area if that is not intended. See also [the upgrade notes for connected networks](static-connected.md#connected-upgrade). `::1` is never advertised.
 
 ## Use the same MTU on both ends {#mtu}
 
