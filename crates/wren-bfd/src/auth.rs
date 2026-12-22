@@ -83,8 +83,6 @@ impl AuthConfig {
         AuthState {
             cfg: self.clone(),
             detect_mult: detect_mult.max(1),
-            // RFC 5880 §6.8.1: the transmit sequence number starts at a random value;
-            // any non-zero start works, and we never depend on unpredictability here.
             xmit_seq: 1,
             rx_seq: None,
         }
@@ -102,6 +100,24 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// Start the transmit sequence number at `seq`, which has to be a random value (RFC 5880
+    /// §6.8.1: bfd.XmitAuthSeq). From a fixed one, packets recorded before a restart would
+    /// fit the sequence again after it.
+    pub fn starting_at(self, seq: u32) -> AuthState {
+        AuthState {
+            xmit_seq: seq,
+            ..self
+        }
+    }
+
+    /// Accept any sequence number next (bfd.AuthSeqKnown = 0). The caller has to do this
+    /// once it has accepted no packet for twice the Detection Time (RFC 5880 §6.8.1): the
+    /// neighbour may have restarted with another number, or gone on counting while its
+    /// packets were lost.
+    pub fn forget_sequence(&mut self) {
+        self.rx_seq = None;
+    }
+
     /// Append the Authentication Section to a 24-octet mandatory packet, setting the
     /// `A` bit and the Length field, and (for the digest types) bumping the transmit
     /// sequence number and computing the digest. Returns the full datagram.

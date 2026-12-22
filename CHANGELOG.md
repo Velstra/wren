@@ -70,6 +70,12 @@ follows [Semantic Versioning](https://semver.org/).
   (RFC 5882 §4.2). A peer heard while the session was Down that then fell silent
   left an elapsed detection timer armed, and the BFD task busy-looped until the
   next packet.
+- **An authenticated BFD session came back after an outage only by chance.** wren
+  kept the peer's last sequence number for good. A peer that restarted with another
+  one, as BIRD does, or whose packets were lost for longer than the replay window
+  (3 × `detect-mult` packets) was refused until wren restarted. The number is now
+  forgotten after twice the detection time (RFC 5880 §6.8.1). wren's own numbers start
+  at a random value instead of 1, so packets from before a restart do not fit again.
 
 ## [0.5.0] — 2026-11-24
 

@@ -27,8 +27,10 @@
 //! Scope: single-hop asynchronous mode, **IPv4 and IPv6**, no authentication, no
 //! Echo — the configuration that drives routing-protocol failover.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::{io, mem};
@@ -165,6 +167,9 @@ struct PeerSession {
     /// Per-session authentication state (RFC 5880 §6.7), `None` for an unauthenticated
     /// session. Holds the transmit/receive sequence numbers, so it lives per peer.
     auth: Option<AuthState>,
+    /// Until when the neighbour's last sequence number counts, see
+    /// [`AuthState::forget_sequence`].
+    auth_seq_until: Option<Instant>,
     tx: UdpSocket,
     /// When to transmit the next Control packet.
     next_tx: Instant,
@@ -576,7 +581,8 @@ async fn handle_command(
                 PeerSession {
                     peer,
                     sess: Session::new(discr, session_cfg),
-                    auth: effective_auth.map(|a| a.new_state(session_cfg.detect_mult)),
+                    auth: effective_auth.map(|a| auth_state(&a, session_cfg.detect_mult)),
+                    auth_seq_until: None,
                     tx,
                     next_tx: Instant::now(), // begin the handshake immediately
                     last_tx: None,
@@ -601,6 +607,17 @@ async fn handle_command(
             }
         }
     }
+}
+
+/// The authentication state of a new session. Its sequence numbers start at a random one, or
+/// packets recorded before a restart would fit again after it.
+fn auth_state(auth: &AuthConfig, detect_mult: u8) -> AuthState {
+    let start = match wren_ha::random::<4>() {
+        Ok(bytes) => u32::from_ne_bytes(bytes),
+        // Seeded by the system as well, if at another time.
+        Err(_) => RandomState::new().build_hasher().finish() as u32,
+    };
+    auth.new_state(detect_mult).starting_at(start)
 }
 
 /// Bind the shared IPv6 receive socket on `[::]:3784` with `IPV6_V6ONLY`, so it can
@@ -701,6 +718,11 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
     // packet that carries one.
     match &mut s.auth {
         Some(st) => {
+            if s.auth_seq_until
+                .is_some_and(|until| Instant::now() >= until)
+            {
+                st.forget_sequence();
+            }
             if !pkt.auth_present || !st.verify(buf) {
                 debug!(peer = %s.peer, "BFD packet failed authentication; discarded");
                 return;
@@ -734,8 +756,10 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
     }
     // We have heard the neighbour: (re)arm the detection timer from the freshly
     // negotiated receive interval.
-    let dt = s.sess.detection_time_us();
-    s.detect_deadline = Some(Instant::now() + Duration::from_micros(dt));
+    let detection_time = Duration::from_micros(s.sess.detection_time_us());
+    let now = Instant::now();
+    s.detect_deadline = Some(now + detection_time);
+    s.auth_seq_until = Some(now + 2 * detection_time);
 }
 
 /// Fire any elapsed detection timeout, then send any due Control packet, for every
@@ -928,6 +952,7 @@ mod tests {
             peer,
             sess: Session::new(discr, cfg),
             auth: None,
+            auth_seq_until: None,
             tx: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
             next_tx: Instant::now() + Duration::from_secs(3600),
             last_tx: None,
@@ -1259,5 +1284,60 @@ mod tests {
         bring_up(&mut sessions, key);
         on_receive(&mut sessions, &peer_packet(State::Down, false, 1, 300), key);
         assert_eq!(rx.try_recv().ok(), Some(peer));
+    }
+
+    /// RFC 5880 §6.8.1: the sequence number is forgotten once nothing was accepted for twice
+    /// the Detection Time. A neighbour that has restarted with another one is refused until
+    /// then, however often it tries, and accepted afterwards. Within that time no recorded
+    /// packet is accepted either.
+    #[tokio::test(start_paused = true)]
+    async fn an_authenticated_neighbour_can_restart_but_not_be_replayed() {
+        let auth = AuthConfig {
+            auth_type: wren_bfd::AuthType::MeticulousKeyedSha1,
+            key_id: 1,
+            secret: b"secret".to_vec(),
+        };
+        let packet = |peer: &mut AuthState| {
+            let mandatory = peer_packet(State::Down, false, 0, 300);
+            peer.append(mandatory[..].try_into().unwrap())
+        };
+        let key = (IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let (notify, _rx) = mpsc::channel(1);
+        let mut session = session_for(key.0, 1, notify).await;
+        session.auth = Some(auth_state(&auth, 3));
+        let mut sessions = HashMap::from([(key, session)]);
+        let mut accepted = |packet: &[u8]| {
+            // Only an accepted packet arms the detection timer.
+            sessions.get_mut(&key).unwrap().detect_deadline = None;
+            on_receive(&mut sessions, packet, key);
+            sessions[&key].detect_deadline.is_some()
+        };
+
+        let mut peer = auth.new_state(3).starting_at(5_000_000);
+        let recorded = [packet(&mut peer), packet(&mut peer)];
+        assert!(recorded.iter().all(|p| accepted(p)));
+
+        // The Detection Time is 3 x 300 ms.
+        let mut restarted = auth.new_state(3).starting_at(77);
+        for _ in 0..17 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(!accepted(&packet(&mut restarted)));
+            assert!(!recorded.iter().any(|p| accepted(p)), "a replay");
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(accepted(&packet(&mut restarted)), "after 1800 ms");
+        assert!(!recorded.iter().any(|p| accepted(p)), "a replay");
+    }
+
+    /// RFC 5880 §6.8.1: bfd.XmitAuthSeq starts at a random value.
+    #[test]
+    fn the_transmit_sequence_number_starts_anywhere() {
+        let auth = AuthConfig {
+            auth_type: wren_bfd::AuthType::KeyedSha1,
+            key_id: 1,
+            secret: b"secret".to_vec(),
+        };
+        let first = || auth_state(&auth, 3).append(&[0; 24])[28..32].to_vec();
+        assert_ne!(first(), first());
     }
 }
