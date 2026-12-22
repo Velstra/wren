@@ -34,6 +34,26 @@ The lab finds a link-local neighbor with numeric `rxcost` and `cost` values, the
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/babel-show-smoke.sh).
 
+## Work with other routers {#interoperability}
+
+Wren implements RFC 8966 and is tested against FRR and BIRD, for IPv4 and IPv6. These points matter in a mixed network:
+
+- **IPv4 next hops.** An interface with an IPv4 address announces it as the next hop of IPv4 routes. An interface without one announces them with its IPv6 link-local address (RFC 9229). The neighbor must support that; wren 0.6.0 and earlier do not.
+- **Link cost.** Every working link costs 256, and link quality is not measured. FRR and BIRD use 96 for a wired link by default, so set their receive cost if paths through both must compare.
+- **Lost routes.** A neighbor is given up when it misses its announced Hello or IHU interval, and a route when it is not announced again within 3.5 update intervals. Enable BFD for faster detection.
+- **Restarted neighbors.** A router that starts again with a lower sequence number than before is refused at first, because its routes could form a loop. Its routes return after at most three minutes. FRR picks a random number at each start, so this happens after about half of its restarts.
+
+Babel authentication (RFC 8967) is not supported. Run Babel only on links whose neighbors you trust. Limits keep a faulty or hostile neighbor from filling the memory; wren ignores what goes beyond them and logs a warning:
+
+```toml
+[babel]
+max-neighbors = 1024              # on all interfaces together
+max-routes = 400000               # of all neighbors together, selected or not
+max-routes-per-neighbor = 100000
+```
+
+The values shown are the defaults.
+
 <a id="not-yet-implemented"></a>
 
 ## Redistribute selected routes {#redistribution-from-the-rib}

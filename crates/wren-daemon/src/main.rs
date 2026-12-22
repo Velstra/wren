@@ -3790,7 +3790,23 @@ fn build_babel_config(
             .with_context(|| format!("babel references unknown vrf {name:?}"))?,
         None => wren_core::RT_TABLE_MAIN,
     };
+    let limit = |key: &str, value: Option<u32>, default: usize| match value {
+        Some(0) => anyhow::bail!("babel {key} must be at least 1"),
+        Some(n) => Ok(n as usize),
+        None => Ok(default),
+    };
+    let defaults = wren_babel::Limits::default();
+    let limits = wren_babel::Limits {
+        neighbours: limit("max-neighbors", babel.max_neighbors, defaults.neighbours)?,
+        routes: limit("max-routes", babel.max_routes, defaults.routes)?,
+        routes_per_neighbour: limit(
+            "max-routes-per-neighbor",
+            babel.max_routes_per_neighbor,
+            defaults.routes_per_neighbour,
+        )?,
+    };
     Ok(babel::BabelConfig {
+        limits,
         router_id: babel::router_id_from_ipv4(router_id_v4),
         interfaces: babel.interfaces.clone(),
         originate,
@@ -4206,6 +4222,27 @@ mod tests {
             shown,
             ["eth0 10.0.0.100", "eth0 10.0.0.101", "eth1 2001:db8::100"]
         );
+    }
+
+    #[cfg(feature = "babel")]
+    #[test]
+    fn babel_limits_have_defaults_and_cannot_be_zero() {
+        let limits = |keys: &str| {
+            let toml = format!("router-id = \"10.0.0.1\"\n[babel]\nenabled = true\n{keys}");
+            let cfg = wren_config::Config::from_toml(&toml).unwrap();
+            build_babel_config(&cfg, cfg.babel.as_ref().unwrap()).map(|c| c.limits)
+        };
+        let defaults = wren_babel::Limits::default();
+        assert_eq!(limits("").unwrap(), defaults);
+        let set = wren_babel::Limits {
+            routes_per_neighbour: 7,
+            ..defaults
+        };
+        assert_eq!(limits("max-routes-per-neighbor = 7").unwrap(), set);
+        for key in ["max-neighbors", "max-routes", "max-routes-per-neighbor"] {
+            let error = limits(&format!("{key} = 0")).unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
     }
 
     #[cfg(feature = "isis")]

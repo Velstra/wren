@@ -2,15 +2,19 @@
 //!
 //! Babel is a loop-avoiding distance-vector routing protocol that works well on
 //! both wired and wireless links and carries IPv4 and IPv6 routes over a single
-//! IPv6 transport. This crate is a dependency-free (`std`-only) library with no
-//! sockets, so that it can be unit-tested. The async UDP runner that drives it lives
+//! IPv6 transport. This crate is a dependency-free (`std`-only) library holding the
+//! whole protocol with no sockets and no clock, so that two or more speakers can be
+//! run against each other in a unit test. The async UDP runner that drives it lives
 //! in `wren-daemon`.
 //!
 //! * [`Packet`] and [`tlv`]: the packet framing (§4.2) and the TLV codec (§4.6),
 //!   including prefix decompression (§4.5), sub-TLVs with the mandatory bit (§4.4)
 //!   and the v4-via-v6 address encoding (RFC 9229).
 //! * [`neighbor`]: Hello histories, IHUs and the link cost (§3.4, Appendix A).
-//! * [`table`]: the route table with the feasibility condition (§3.5).
+//! * [`table`]: the source table with the feasibility condition (§3.5.1), the route
+//!   table with its expiry timers (§3.5.3) and route selection (§3.6).
+//! * [`speaker`]: the protocol itself. It takes datagrams and the passing of time
+//!   and returns the packets to send and the routes to install.
 //!
 //! Babel runs over UDP port [`PORT`] (6696), sending to the link-local multicast
 //! group [`MULTICAST`] (`ff02::1:6`) and to unicast neighbours.
@@ -23,19 +27,15 @@ use wren_core::Prefix;
 
 pub mod limits;
 pub mod neighbor;
-pub mod old_neighbor;
-pub mod old_table;
 pub mod speaker;
 pub mod table;
 pub mod tlv;
 mod writer;
 
 pub use limits::{Limit, Limits};
-pub use neighbor::NeighbourId;
-pub use old_neighbor::NeighbourTable;
-pub use old_table::{BabelEvent, RouteTable};
+pub use neighbor::{NeighbourId, NeighbourTable};
 pub use speaker::{Output, Speaker};
-pub use table::RouterId;
+pub use table::{RouteTable, RouterId};
 pub use tlv::Tlv;
 
 // ===========================================================================

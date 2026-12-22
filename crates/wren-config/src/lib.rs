@@ -1367,6 +1367,17 @@ pub struct Babel {
     /// installed into the VRF's kernel table instead of the main table. Unset runs
     /// Babel in the default VRF (main table).
     pub vrf: Option<String>,
+    /// The most neighbours Babel keeps, on all interfaces together. Further ones are
+    /// ignored. Defaults to 1024.
+    #[serde(rename = "max-neighbors")]
+    pub max_neighbors: Option<u32>,
+    /// The most routes Babel keeps, of all neighbours together, whether selected or
+    /// not. Further ones are ignored. Defaults to 400000.
+    #[serde(rename = "max-routes")]
+    pub max_routes: Option<u32>,
+    /// The most routes Babel keeps of one neighbour. Defaults to 100000.
+    #[serde(rename = "max-routes-per-neighbor")]
+    pub max_routes_per_neighbor: Option<u32>,
 }
 
 /// IS-IS protocol configuration (`[isis]`, ISO/IEC 10589 + RFC 1195).
@@ -2865,10 +2876,16 @@ distance = 254
             enabled = true
             interfaces = ["eth1", "eth2"]
             network = ["10.10.0.0/24"]
+            max-neighbors = 20
+            max-routes = 3000
+            max-routes-per-neighbor = 400
             "#,
         )
         .expect("valid config");
         let babel = cfg.babel.expect("babel present");
+        assert_eq!(babel.max_neighbors, Some(20));
+        assert_eq!(babel.max_routes, Some(3000));
+        assert_eq!(babel.max_routes_per_neighbor, Some(400));
         assert!(babel.enabled);
         assert_eq!(babel.interfaces, vec!["eth1", "eth2"]);
         assert_eq!(babel.network, vec!["10.10.0.0/24"]);
