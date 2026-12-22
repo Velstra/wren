@@ -90,48 +90,143 @@ fn a_transmit_only_member_feeds_the_receivers_only() {
 }
 
 #[test]
-fn colliding_or_unassigned_sp_source_ids_build_no_multicast_trees() {
-    // :1 and :3 both claim SPSourceID 0x12345 and transmit: the DAs would be
-    // ambiguous, so neither tree is installed and the conflict is reported.
-    let topo = topology(&line(|n, mut b| {
-        if n != 2 {
-            b.sp_source_id = 0x12345;
-        }
-        b.isid(100, 7, true, true)
-    }));
-    let s2 = wren_spb::compute(&topo, sid(2));
-    let sources: Vec<_> = s2.spbm_multicast.keys().map(|k| k.source).collect();
+fn a_clashing_sp_source_id_belongs_to_the_least_bridge_id() {
+    // IEEE 802.1Q-2022 §27.10: a clash is resolved by granting the value to
+    // the bridge with the numerically least Bridge ID. :1 and :3 both claim
+    // SPSourceID 0x12345 and transmit; :1 (lesser System ID, same priority)
+    // keeps it, so only :3's tree is missing.
+    let clash = |p1: u16, p3: u16, auto1: bool, auto3: bool| {
+        topology(&line(|n, mut b| {
+            if n != 2 {
+                b.sp_source_id = 0x12345;
+            }
+            match n {
+                1 => (b.priority, b.auto_sp_source_id) = (p1, auto1),
+                3 => (b.priority, b.auto_sp_source_id) = (p3, auto3),
+                _ => {}
+            }
+            b.isid(100, 7, true, true)
+        }))
+    };
+    let sources = |s: &wren_spb::ForwardingState| -> Vec<_> {
+        s.spbm_multicast.keys().map(|k| k.source).collect()
+    };
+    let s2 = wren_spb::compute(&clash(0, 0, false, false), sid(2));
+    assert_eq!(sources(&s2), [sid(1), sid(2)], ":3's tree goes, :1's stays");
     assert_eq!(
-        sources,
-        [sid(2)],
-        ":2's own tree stays, the clashing ones go"
+        s2.spbm_multicast.values().next().unwrap().sp_source_id,
+        0x12345
     );
     assert!(s2.issues.contains(&Issue::SpSourceIdConflict {
         sp_source_id: 0x12345,
-        bridges: vec![sid(1), sid(3)],
+        kept: sid(1),
+        kept_auto: false,
+        dropped: sid(3),
+        dropped_auto: false,
     }));
     // Unicast is unaffected.
     assert_eq!(s2.spbm_unicast.len(), 2);
 
-    // SPSourceID 0: allocation not finished.
-    let topo = topology(&line(|n, mut b| {
-        if n == 1 {
-            b.sp_source_id = 0;
-        }
-        b.isid(100, 7, true, true)
+    // The Bridge Priority comes first: with :3 at 0x1000 and :1 at 0x2000,
+    // :3 keeps it. The flags only describe the claims, they do not rank them.
+    let s2 = wren_spb::compute(&clash(0x2000, 0x1000, false, true), sid(2));
+    assert_eq!(sources(&s2), [sid(2), sid(3)]);
+    assert!(s2.issues.contains(&Issue::SpSourceIdConflict {
+        sp_source_id: 0x12345,
+        kept: sid(3),
+        kept_auto: true,
+        dropped: sid(1),
+        dropped_auto: false,
     }));
-    let s2 = wren_spb::compute(&topo, sid(2));
-    assert!(s2.spbm_multicast.keys().all(|k| k.source != sid(1)));
-    assert!(s2
-        .issues
-        .contains(&Issue::SpSourceIdUnassigned { bridge: sid(1) }));
 }
 
 #[test]
-fn an_spvid_claimed_twice_belongs_to_the_highest_bridge_id() {
-    // §14.1: on an SPVID clash "the highest Bridge Identifier is used to select
-    // the winner". :1 and :3 both claim SPVID 301; :3 has the higher Bridge
-    // ID, so the SPVID 301 tree is :3's.
+fn a_bridge_advertising_sp_source_id_0_is_left_out_of_spf() {
+    // §27.10: a bridge still acquiring the database advertises SPSourceID 0
+    // "to indicate to other Bridges that it shall not be included in Shortest
+    // Path First (SPF) calculations" (also §28.12.5 g). In the square
+    // :1-:2-:3-:4-:1, :2 does: :1 reaches :3 through :4 only, and nobody has
+    // state for :2's B-MAC or trees.
+    let mut b: Vec<Bridge> = (1..=4)
+        .map(|n| Bridge::new(sid(n)).spbm(100, 1).isid(100, 7, true, true))
+        .collect();
+    b[1].sp_source_id = 0;
+    b[1].auto_sp_source_id = true;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    connect(&mut b, 2, 3, 1);
+    connect(&mut b, 3, 0, 1);
+    let topo = topology(&b);
+    assert_eq!(topo.index_of(sid(2)), None);
+    assert_eq!(topo.left_out(), [sid(2)]);
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert_eq!(s1.spbm_unicast[&ukey(100, sid(3).0)].next_hop, sid(4));
+    assert!(!s1.spbm_unicast.contains_key(&ukey(100, sid(2).0)));
+    assert!(s1.spbm_multicast.keys().all(|k| k.source != sid(2)));
+    assert!(s1
+        .issues
+        .contains(&Issue::SpSourceIdUnassigned { bridge: sid(2) }));
+    // :2 itself computes nothing until it has an SPSourceID.
+    let s2 = wren_spb::compute(&topo, sid(2));
+    assert!(s2.spbm_unicast.is_empty() && s2.spbm_multicast.is_empty());
+    assert_eq!(s2.issues, [Issue::SpSourceIdUnassigned { bridge: sid(2) }]);
+}
+
+#[test]
+fn sp_source_id_0_leaves_out_an_spbm_bridge_even_without_the_v_bit() {
+    // A configured SPSourceID 0 on a bridge with SPBM VLANs: still unallocated.
+    let mut b: Vec<Bridge> = (1..=3)
+        .map(|n| Bridge::new(sid(n)).spbm(100, 1).isid(100, 7, true, true))
+        .collect();
+    b[1].sp_source_id = 0;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    let topo = topology(&b);
+    assert_eq!(topo.left_out(), [sid(2)]);
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert!(
+        !s1.spbm_unicast.contains_key(&ukey(100, sid(3).0)),
+        "no transit"
+    );
+}
+
+#[test]
+fn an_spbv_only_bridge_with_sp_source_id_0_and_no_v_bit_is_a_normal_bridge() {
+    // §28.12.5 g allows SPSourceID 0 without SPBM: :2 of the line :1-:2-:3 is
+    // transit, roots its SPVID tree, and is reported for nothing.
+    let mut b: Vec<Bridge> = (1..=3)
+        .map(|n| Bridge::new(sid(n)).spbv(300, 1, 300 + u16::from(n)))
+        .collect();
+    b[1].sp_source_id = 0;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    let topo = topology(&b);
+    assert!(topo.left_out().is_empty());
+    assert!(topo.index_of(sid(2)).is_some());
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert_eq!(s1.spbv_spvid[&303].source, sid(3));
+    assert_eq!(s1.spbv_spvid[&303].incoming, Some(sid(2)), "through :2");
+    assert_eq!(s1.spbv_spvid[&302].source, sid(2));
+    assert!(s1.issues.is_empty(), "{:?}", s1.issues);
+    let s2 = wren_spb::compute(&topo, sid(2));
+    assert_eq!(s2.spbv_spvid.len(), 3);
+
+    // The same bridge auto-allocating (V bit set) is still acquiring: out.
+    b[1].auto_sp_source_id = true;
+    let topo = topology(&b);
+    assert_eq!(topo.left_out(), [sid(2)]);
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert!(!s1.spbv_spvid.contains_key(&302));
+    assert!(s1
+        .issues
+        .contains(&Issue::SpSourceIdUnassigned { bridge: sid(2) }));
+}
+
+#[test]
+fn an_spvid_claimed_twice_belongs_to_the_least_bridge_id() {
+    // §27.10 (not RFC 6329 §14.1, which says the highest): :1 and :3 both
+    // claim SPVID 301; :1 has the lesser Bridge ID, so the SPVID 301 tree is
+    // :1's and :3 roots none.
     let mut b: Vec<Bridge> = (1..=3)
         .map(|n| {
             let spvid = if n == 2 { 302 } else { 301 };
@@ -140,16 +235,63 @@ fn an_spvid_claimed_twice_belongs_to_the_highest_bridge_id() {
         .collect();
     connect(&mut b, 0, 1, 1);
     connect(&mut b, 1, 2, 1);
-    let topo = topology(&b);
-    let s2 = wren_spb::compute(&topo, sid(2));
-    assert_eq!(s2.spbv_spvid[&301].source, sid(3));
-    assert_eq!(s2.spbv_spvid[&301].incoming, Some(sid(3)));
+    let s2 = wren_spb::compute(&topology(&b), sid(2));
+    assert_eq!(s2.spbv_spvid[&301].source, sid(1));
+    assert_eq!(s2.spbv_spvid[&301].incoming, Some(sid(1)));
     assert_eq!(s2.spbv_spvid.len(), 2);
     assert!(s2.issues.contains(&Issue::SpvidConflict {
         spvid: 301,
-        kept: sid(3),
-        dropped: sid(1),
+        kept: sid(1),
+        kept_auto: false,
+        dropped: sid(3),
+        dropped_auto: false,
     }));
+
+    // An auto-allocated claim with a lesser Bridge ID still wins (§27.10
+    // ranks by Bridge ID only); the flags are reported.
+    b[0] = Bridge::new(sid(1)).spbv(300, 1, 301);
+    b[2] = Bridge::new(sid(3)).spbv_auto(300, 1, 301);
+    b[2].priority = 0x1000;
+    b[0].priority = 0x2000;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 2, 1, 1);
+    let s2 = wren_spb::compute(&topology(&b), sid(2));
+    assert_eq!(s2.spbv_spvid[&301].source, sid(3));
+    assert!(s2.issues.contains(&Issue::SpvidConflict {
+        spvid: 301,
+        kept: sid(3),
+        kept_auto: true,
+        dropped: sid(1),
+        dropped_auto: false,
+    }));
+}
+
+#[test]
+fn a_bridge_without_an_spvid_roots_no_tree_and_the_others_keep_theirs() {
+    // §28.12.5 h3: no FDB state "for traffic from a Bridge that has an SPVID
+    // of 0" (allocation pending, or the pool is exhausted). The others keep
+    // their trees, and :3 is still on them.
+    let mut b: Vec<Bridge> = (1..=3)
+        .map(|n| match n {
+            3 => Bridge::new(sid(n)).spbv_auto(300, 1, 0),
+            _ => Bridge::new(sid(n)).spbv(300, 1, 300 + u16::from(n)),
+        })
+        .collect();
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    let topo = topology(&b);
+    let s2 = wren_spb::compute(&topo, sid(2));
+    assert_eq!(
+        s2.spbv_spvid.keys().copied().collect::<Vec<_>>(),
+        [301, 302]
+    );
+    assert_eq!(s2.spbv_spvid[&301].outgoing, [sid(3)].into());
+    assert!(s2.issues.contains(&Issue::SpvidUnassigned {
+        bridge: sid(3),
+        base_vid: 300,
+    }));
+    let s3 = wren_spb::compute(&topo, sid(3));
+    assert_eq!(s3.spbv_spvid.len(), 2, ":3 still receives on both trees");
 }
 
 #[test]
@@ -188,6 +330,43 @@ fn spbv_unicast_macs_follow_the_shortest_path_to_their_advertiser() {
             spvid: 999,
         }]
     );
+}
+
+#[test]
+fn an_spbv_addr_under_spvid_0_waits_for_the_allocation() {
+    // §28.12.9 d: until :3 has allocated its SPVID, its SPBV-ADDR carries
+    // SPVID 0. Nobody installs state for it, and it is not an issue of its
+    // own: :3's missing SPVID is.
+    const HOST: [u8; 6] = [0x02, 0xaa, 0, 0, 0, 0x01];
+    const GROUP: [u8; 6] = [0x01, 0x00, 0x5e, 0, 0, 9];
+    let line = |spvid: u16| {
+        let mut b: Vec<Bridge> = (1..=2)
+            .map(|n| Bridge::new(sid(n)).spbv(300, 1, 300 + u16::from(n)))
+            .collect();
+        b.push(
+            Bridge::new(sid(3))
+                .spbv_auto(300, 1, spvid)
+                .spbv_mac(spvid, HOST, false, false)
+                .spbv_mac(spvid, GROUP, true, true),
+        );
+        connect(&mut b, 0, 1, 1);
+        connect(&mut b, 1, 2, 1);
+        wren_spb::compute(&topology(&b), sid(1))
+    };
+    let s1 = line(0);
+    assert!(s1.spbv_unicast.is_empty());
+    assert!(s1.spbv_multicast.keys().all(|k| k.group != GROUP));
+    assert_eq!(
+        s1.issues,
+        [Issue::SpvidUnassigned {
+            bridge: sid(3),
+            base_vid: 300,
+        }]
+    );
+    // Allocated: the same addresses are placed.
+    let s1 = line(303);
+    assert_eq!(s1.spbv_unicast[&ukey(300, HOST)].owner, sid(3));
+    assert!(s1.issues.is_empty(), "{:?}", s1.issues);
 }
 
 #[test]

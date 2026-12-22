@@ -475,6 +475,7 @@ impl Runner {
         if up && !self.ports[idx].spb_up() {
             self.log_oper(idx);
         }
+        self.forget_sync(idx);
         self.dirty = true;
         self.reoriginate().await;
         if up {

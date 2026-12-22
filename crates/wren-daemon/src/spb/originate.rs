@@ -73,8 +73,9 @@ fn mtcap_sub_len(s: &MtCapSubTlv) -> usize {
 }
 
 /// The SPB-Inst sub-TLV: CIST root = this bridge's own Bridge ID and cost 0
-/// (no spanning tree outside the region is imported), the SPSourceID, and one
-/// VLAN-ID tuple per configured VID. U is set on an SPBM B-VID with a local
+/// (no spanning tree outside the region is imported), the SPSourceID with the
+/// V bit when auto-allocated, and one VLAN-ID tuple per configured VID with
+/// the A bit on an auto-allocated SPVID (0 until allocated). U is set on an SPBM B-VID with a local
 /// service and on every SPBV Base VID.
 pub(crate) fn spb_instance(cfg: &SpbSettings) -> SpbInstance {
     let mut cist_root_id = [0u8; 8];
@@ -85,7 +86,7 @@ pub(crate) fn spb_instance(cfg: &SpbSettings) -> SpbInstance {
         cist_external_root_path_cost: 0,
         bridge_priority: cfg.bridge_priority,
         reserved: 0,
-        auto_sp_source_id: false,
+        auto_sp_source_id: cfg.sp_source_id_auto,
         sp_source_id: cfg.sp_source_id,
         trees: cfg
             .bvids
@@ -96,7 +97,7 @@ pub(crate) fn spb_instance(cfg: &SpbSettings) -> SpbInstance {
                     SpbMode::Spbv => true,
                 },
                 spbm: b.mode == SpbMode::Spbm,
-                auto_spvid: false,
+                auto_spvid: b.spvid_auto,
                 reserved: 0,
                 ect_algorithm: ect_algorithm(b.ect),
                 base_vid: b.vid,
@@ -130,6 +131,8 @@ fn service_sub_tlvs(cfg: &SpbSettings) -> Vec<MtCapSubTlv> {
             }));
         }
     }
+    // An auto SPVID not allocated yet is advertised as SPVID 0 (IEEE
+    // 802.1Q-2022 §28.12.9 d); receivers act on the addresses once it is.
     for b in cfg.bvids.iter().filter(|b| b.mode == SpbMode::Spbv) {
         let macs: Vec<SpbvMac> = cfg
             .spbv_macs

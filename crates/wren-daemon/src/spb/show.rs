@@ -95,6 +95,11 @@ pub(crate) struct AdjInfo {
 /// Everything `show spb` prints.
 pub(crate) struct Summary<'a> {
     pub local: LocalInfo,
+    /// `sp-source-id = "auto"`.
+    pub sp_source_id_auto: bool,
+    /// Whether the database counted as acquired at the last allocation pass
+    /// (only meaningful with an auto-allocated value).
+    pub db_acquired: bool,
     pub bridge_priority: u16,
     pub bvids: &'a [SpbBvidSettings],
     pub services: usize,
@@ -146,12 +151,18 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "SPB instance mt {}: system-id {} ({}) bridge-priority {:#06x} sp-source-id {:#07x}",
+        "SPB instance mt {}: system-id {} ({}) bridge-priority {:#06x} sp-source-id {}",
         s.local.mt_id,
         s.local.system_id,
         mac(&s.local.system_id.0),
         s.bridge_priority,
-        s.local.sp_source_id
+        allocated(
+            // A configured 0 (SPBV only) is shown as it is advertised.
+            (s.local.sp_source_id != 0 || !s.sp_source_id_auto)
+                .then(|| format!("{:#07x}", s.local.sp_source_id)),
+            s.sp_source_id_auto,
+            s.db_acquired
+        )
     );
     for b in s.bvids {
         let _ = write!(
@@ -161,7 +172,8 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
             mode_name(b.mode),
             b.ect
         );
-        if let Some(spvid) = b.spvid {
+        if b.mode == SpbMode::Spbv {
+            let spvid = allocated(b.spvid.map(|v| v.to_string()), b.spvid_auto, s.db_acquired);
             let _ = write!(out, " spvid {spvid}");
         }
         out.push('\n');
@@ -264,6 +276,18 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
     out
 }
 
+/// An identifier as `show spb` prints it: the value, `(auto)` when it was
+/// auto-allocated, and why an auto one has no value yet.
+fn allocated(value: Option<String>, auto: bool, acquired: bool) -> String {
+    match (value, auto) {
+        (Some(v), false) => v,
+        (Some(v), true) => format!("{v} (auto)"),
+        (None, true) if !acquired => "- (auto, waiting for the database)".into(),
+        (None, true) => "- (auto, none free)".into(),
+        (None, false) => "-".into(),
+    }
+}
+
 fn render_issue(i: &Issue) -> String {
     match i {
         Issue::UnsupportedEct { vid, ect_algorithm } => {
@@ -281,17 +305,16 @@ fn render_issue(i: &Issue) -> String {
         ),
         Issue::SpSourceIdConflict {
             sp_source_id,
-            bridges,
+            kept,
+            kept_auto,
+            dropped,
+            dropped_auto,
         } => format!(
-            "SPSourceID {sp_source_id:#07x} used by {}",
-            bridges
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            "SPSourceID {sp_source_id:#07x} {}",
+            clash(*kept, *kept_auto, *dropped, *dropped_auto)
         ),
         Issue::SpSourceIdUnassigned { bridge } => {
-            format!("{bridge} has no SPSourceID yet")
+            format!("{bridge} has no SPSourceID yet (left out of the computation)")
         }
         Issue::SpbvAddrUnplaced { bridge, spvid } => {
             format!("{bridge}: SPBV-ADDR with SPVID {spvid} it does not own")
@@ -299,9 +322,33 @@ fn render_issue(i: &Issue) -> String {
         Issue::SpvidConflict {
             spvid,
             kept,
+            kept_auto,
             dropped,
-        } => format!("SPVID {spvid} advertised by {kept} (kept) and {dropped}"),
+            dropped_auto,
+        } => format!(
+            "SPVID {spvid} {}",
+            clash(*kept, *kept_auto, *dropped, *dropped_auto)
+        ),
+        Issue::SpvidUnassigned { bridge, base_vid } => {
+            format!("{bridge} has no SPVID for base VID {base_vid} yet (it roots no tree)")
+        }
     }
+}
+
+/// The rest of an identifier clash line (IEEE 802.1Q-2022 §27.10: the least
+/// Bridge ID keeps the value): who keeps it, who loses it, and who must act.
+fn clash(kept: SystemId, kept_auto: bool, dropped: SystemId, dropped_auto: bool) -> String {
+    let how = |auto: bool| if auto { "auto" } else { "configured" };
+    let next = match (kept_auto, dropped_auto) {
+        (_, true) => "the loser re-allocates",
+        (false, false) => "both configured: operator action required",
+        (true, false) => "the configured value is unused while the auto-allocated holder keeps it",
+    };
+    format!(
+        "advertised by {kept} ({}, kept) and {dropped} ({}): {next}",
+        how(kept_auto),
+        how(dropped_auto)
+    )
 }
 
 pub(crate) fn render_adjacencies(adjs: &[AdjInfo]) -> String {
@@ -442,6 +489,8 @@ impl super::Runner {
         match q {
             SpbQuery::Summary => render_summary(&Summary {
                 local: self.local(),
+                sp_source_id_auto: self.cfg.sp_source_id_auto,
+                db_acquired: self.alloc.acquired,
                 bridge_priority: self.cfg.bridge_priority,
                 bvids: &self.cfg.bvids,
                 services: self.cfg.services.len(),
@@ -570,6 +619,52 @@ mod tests {
         ] {
             assert_eq!(parse_spb_query(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn identifiers_say_whether_they_were_auto_allocated() {
+        assert_eq!(allocated(Some("0x005ec".into()), false, true), "0x005ec");
+        assert_eq!(allocated(Some("3665".into()), true, true), "3665 (auto)");
+        assert_eq!(
+            allocated(None, true, false),
+            "- (auto, waiting for the database)"
+        );
+        assert_eq!(allocated(None, true, true), "- (auto, none free)");
+    }
+
+    #[test]
+    fn clash_lines_say_who_keeps_the_value_and_who_acts() {
+        let (one, two) = (
+            SystemId([2, 0, 0x5e, 0, 0, 1]),
+            SystemId([2, 0, 0x5e, 0, 0, 2]),
+        );
+        let src = |kept_auto, dropped_auto| {
+            render_issue(&Issue::SpSourceIdConflict {
+                sp_source_id: 0x5ec,
+                kept: one,
+                kept_auto,
+                dropped: two,
+                dropped_auto,
+            })
+        };
+        assert_eq!(
+            src(false, false),
+            "SPSourceID 0x005ec advertised by 0200.5e00.0001 (configured, kept) and \
+             0200.5e00.0002 (configured): both configured: operator action required"
+        );
+        assert!(src(true, true).ends_with("(auto): the loser re-allocates"));
+        assert!(src(true, false).contains("unused while the auto-allocated holder keeps it"));
+        assert_eq!(
+            render_issue(&Issue::SpvidConflict {
+                spvid: 3665,
+                kept: one,
+                kept_auto: false,
+                dropped: two,
+                dropped_auto: true,
+            }),
+            "SPVID 3665 advertised by 0200.5e00.0001 (configured, kept) and \
+             0200.5e00.0002 (auto): the loser re-allocates"
+        );
     }
 
     #[test]

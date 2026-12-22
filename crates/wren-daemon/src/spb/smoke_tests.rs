@@ -8,16 +8,21 @@
 //!
 //! `WREN_SPB_BLESS=1 cargo test -p wren-daemon spb::smoke` rewrites the file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wren_config::spb::SpbSettings;
 use wren_isis::lsdb::Lsdb;
 use wren_isis::pdu::{Lsp, Pdu, PduBody};
 use wren_isis::{IsLevel, LspId, SystemId};
+use wren_spb::allocation::{pick, SP_SOURCE_ID_SPACE};
+use wren_spb::BridgeId;
+
+use tokio::sync::{mpsc, watch};
 
 use super::feed::{self, LocalInfo};
 use super::originate::{lsp_fragments, AdjAdvert};
 use super::show::{render_fdb, FdbTable};
+use super::Runner;
 
 const FIXTURES: [(&str, &str); 4] = [
     ("a", include_str!("../../../../scripts/spb-smoke/a.toml")),
@@ -78,44 +83,89 @@ fn flooded(
                 })
             })
             .collect();
-        for (i, tlvs) in lsp_fragments(cfg, &adjs)
-            .expect("fits")
-            .into_iter()
-            .enumerate()
-        {
-            let bytes = Pdu {
-                max_area_addresses: 0,
-                body: PduBody::Lsp(Lsp {
-                    level: IsLevel::L1,
-                    remaining_lifetime: 1200,
-                    lsp_id: LspId::new(SystemId(cfg.system_id), 0, i as u8),
-                    sequence_number: 1,
-                    checksum: 0,
-                    partition: false,
-                    attached: 0,
-                    overload: false,
-                    is_type: IsLevel::L1,
-                    tlvs,
-                }),
-            }
-            .encode();
-            let Ok(Pdu {
-                body: PduBody::Lsp(lsp),
-                ..
-            }) = Pdu::decode(&bytes)
-            else {
-                panic!("fragment {i} of {name} does not decode");
-            };
-            db.install(lsp);
-        }
+        install_fragments(&mut db, name, cfg, &adjs);
     }
     db
 }
 
+/// Install the fragments `cfg` originates with adjacencies `adjs` into `db`,
+/// through the PDU wire round trip.
+fn install_fragments(db: &mut Lsdb, name: &str, cfg: &SpbSettings, adjs: &[AdjAdvert]) {
+    for (i, tlvs) in lsp_fragments(cfg, adjs)
+        .expect("fits")
+        .into_iter()
+        .enumerate()
+    {
+        let bytes = Pdu {
+            max_area_addresses: 0,
+            body: PduBody::Lsp(Lsp {
+                level: IsLevel::L1,
+                remaining_lifetime: 1200,
+                lsp_id: LspId::new(SystemId(cfg.system_id), 0, i as u8),
+                sequence_number: 1,
+                checksum: 0,
+                partition: false,
+                attached: 0,
+                overload: false,
+                is_type: IsLevel::L1,
+                tlvs,
+            }),
+        }
+        .encode();
+        let Ok(Pdu {
+            body: PduBody::Lsp(lsp),
+            ..
+        }) = Pdu::decode(&bytes)
+        else {
+            panic!("fragment {i} of {name} does not decode");
+        };
+        db.install(lsp);
+    }
+}
+
+/// The SPSourceID bridge d allocates in the smoke (`sp-source-id = "auto"`):
+/// the IEEE 802.1Q-2022 §27.10 candidate of Bridge ID 0x8000/0200.5e00.0004
+/// with 1, 2, 3 and 6 (a, b, c and f) taken. `scripts/spb-smoke.sh` expects
+/// the live d to show the same value; change both together.
+const D_SP_SOURCE_ID: u32 = 0x02183;
+
+/// Bridge f of the smoke: its link to c is SPB operationally down, so it is
+/// in no FDB, but its LSP floods to every bridge, and its SPSourceID counts as
+/// taken for d's allocation.
+const F_FIXTURE: &str = include_str!("../../../../scripts/spb-smoke/f.toml");
+
+/// Give every bridge with `sp-source-id = "auto"` the SPSourceID its runner
+/// allocates once it holds the other bridges' LSPs: a real [`Runner`] with
+/// their flooded LSPs in its database, no adjacency up, one holding time after
+/// its start.
+fn allocate(bridges: &mut BTreeMap<&str, SpbSettings>) {
+    let ports = ports(bridges);
+    let mut db = flooded(bridges, &ports);
+    install_fragments(&mut db, "f", &settings(F_FIXTURE), &[]);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    for cfg in bridges.values_mut().filter(|c| c.sp_source_id_auto) {
+        cfg.sp_source_id = rt.block_on(async {
+            let (frames, _) = mpsc::channel(1);
+            let (compute, _) = watch::channel(None);
+            let mut r = Runner::new(cfg.clone(), frames, compute);
+            for lsp in db.iter().filter(|l| l.lsp_id.system_id != r.me) {
+                r.db.install(lsp.clone());
+            }
+            r.now = u64::from(r.holding);
+            r.allocate().await;
+            r.cfg.sp_source_id
+        });
+    }
+}
+
 /// `## <bridge>` then its `show spb fdb`, for every bridge.
 fn expected_fdb() -> String {
-    let bridges: BTreeMap<&str, SpbSettings> =
+    let mut bridges: BTreeMap<&str, SpbSettings> =
         FIXTURES.iter().map(|(n, t)| (*n, settings(t))).collect();
+    allocate(&mut bridges);
     let ports = ports(&bridges);
     let db = flooded(&bridges, &ports);
     let mut out = String::new();
@@ -133,6 +183,24 @@ fn expected_fdb() -> String {
         out.push_str(&render_fdb(&local, &resolved, FdbTable::All));
     }
     out
+}
+
+/// d's SPSourceID is auto-allocated by its runner: the §27.10 candidate
+/// with the configured values of a, b, c and f taken, which the live smoke
+/// checks.
+#[test]
+fn the_auto_bridge_gets_a_free_sp_source_id() {
+    let mut bridges: BTreeMap<&str, SpbSettings> =
+        FIXTURES.iter().map(|(n, t)| (*n, settings(t))).collect();
+    assert!(bridges["d"].sp_source_id_auto && bridges["d"].sp_source_id == 0);
+    allocate(&mut bridges);
+    assert_eq!(["a", "b", "c"].map(|n| bridges[n].sp_source_id), [1, 2, 3]);
+    let d = &bridges["d"];
+    assert_eq!(settings(F_FIXTURE).sp_source_id, 6);
+    let taken = BTreeSet::from([1, 2, 3, 6]);
+    let me = BridgeId::new(d.bridge_priority, SystemId(d.system_id));
+    assert_eq!(pick(me, SP_SOURCE_ID_SPACE, &taken), Some(D_SP_SOURCE_ID));
+    assert_eq!(d.sp_source_id, D_SP_SOURCE_ID);
 }
 
 #[test]

@@ -39,16 +39,21 @@
 #     which `cargo test -p wren-daemon spb::smoke` derives offline from the
 #     same configuration files with wren-spb. Opposite corners have two
 #     equal-cost paths: a→c takes b on B-VID 4051 and d on 4052, b→d takes a
-#     on 4051 and c on 4052.
+#     on 4051 and c on 4052. Bridge d has sp-source-id = "auto": it starts
+#     after a, b, c and f have flooded their LSPs, allocates once it holds them
+#     (IEEE 802.1Q §27.10), and must show the value computed offline; until
+#     then the others leave it out of their SPF, so the expectation is met
+#     only after the allocation.
 #  4. `monitor spb` on a sends the snapshot (equal to the expectation), then,
 #     when link b-c goes down, moves a→c on B-VID 4051 to port ad, and moves it
 #     back to ab when the link returns (twice); afterwards every FDB is the
 #     expected one again and no port stopped receiving.
 #  5. Wireshark's dissector reads the Hellos and LSPs captured on a's port ab
 #     as configured (NLPID 0xC1, B-VIDs and ECT algorithms with their
-#     Use-Flags, SPSourceID, I-SIDs with T/R, SPB-Metric and port IDs,
-#     SPVIDs) with no expert-info or malformed item; the Hellos carry the MCID
-#     of the fixtures' VID allocation (IEEE 802.1Q §13.8, the digest computed
+#     Use-Flags, SPSourceID and its V bit (clear on a, set on d's flooded
+#     LSP), I-SIDs with T/R, SPB-Metric and port IDs, SPVIDs) with no
+#     expert-info or malformed item; the Hellos carry the MCID of the
+#     fixtures' VID allocation (IEEE 802.1Q §13.8, the digest computed
 #     offline) as MCID and Aux MCID, and no SPB-Digest; c's LSP, flooded to a,
 #     advertises the link to f with SPB-Metric 0xffffff. Skipped (not passed)
 #     without tshark and tcpdump.
@@ -109,9 +114,8 @@ smoke_ns --timeout 300 bash -c '
     tcpdump -i ab -U -Z root -w "$WORK/ab.pcap" >"$WORK/tcpdump.log" 2>&1 &
     sleep 1
   fi
-  for n in a b c d f; do
-    on $n "$WREN" --config "$FIX/$n.toml" --socket "$WORK/$n.sock" >"$WORK/$n.log" 2>&1 &
-  done
+  start() { on "$1" "$WREN" --config "$FIX/$1.toml" --socket "$WORK/$1.sock" >"$WORK/$1.log" 2>&1 & }
+  for n in a b c f; do start $n; done
 
   ok=1
   fail() { echo "FAIL: $*"; ok=0; }
@@ -134,6 +138,19 @@ smoke_ns --timeout 300 bash -c '
   }
   fdb_is_expected() { [[ "$(show "$1" fdb)" == "$(expected "$1")" ]]; }
   all_expected() { for n in a b c d; do fdb_is_expected $n || return 1; done; }
+
+  # d starts once a and c, its neighbours, hold the LSPs of a, b, c and f,
+  # so that the SPSourceID it allocates is the one computed offline (with 1,
+  # 2, 3 and 6 taken) rather than depending on which LSPs reached it first.
+  others_flooded() {
+    local db
+    for n in a c; do
+      db="$(show $n database)"
+      for s in 1 2 3 6; do grep -q "0200.5e00.000$s" <<<"$db" || return 1; done
+    done
+  }
+  wait_for 30 others_flooded || fail "a and c did not learn the LSPs of a, b, c and f"
+  start d
 
   # 1. Adjacencies.
   wait_for 30 all_up || fail "not every SPB adjacency came up"
@@ -202,6 +219,14 @@ smoke_ns --timeout 300 bash -c '
       diff <(expected $n) <(show $n fdb) || true
     fi
   done
+  # d allocated its SPSourceID: the §27.10 candidate with 1, 2, 3 and 6
+  # taken, D_SP_SOURCE_ID in crates/wren-daemon/src/spb/smoke_tests.rs.
+  want_d_src="sp-source-id 0x02183 (auto)"
+  if show d | head -1 | grep -qF "$want_d_src"; then
+    echo "ok    d: $want_d_src"
+  else
+    fail "d: want $want_d_src, got: $(show d | head -1)"
+  fi
   # The equal-cost split, spelled out.
   port_to() { show "$1" fdb unicast | awk -v v="$2" -v m="$3" "\$3==v && \$5==m {print \$7}"; }
   for want in "a 4051 02:00:5e:00:00:03 ab" "a 4052 02:00:5e:00:00:03 ad" \
@@ -281,6 +306,7 @@ smoke_ns --timeout 300 bash -c '
     B_IIH="isis.hello && eth.src != $AMAC"
     A_LSP="isis.lsp.lsp_id == 0200.5e00.0001.00-00"
     B_LSP="isis.lsp.lsp_id == 0200.5e00.0002.00-00"
+    D_LSP="isis.lsp.lsp_id == 0200.5e00.0004.00-00"
     frames="$(tf isis frame.number | wc -l)"
     echo "=== tshark $(tshark --version | head -1 | awk "{print \$NF}"): $frames IS-IS frames on ab ==="
     [[ $frames -gt 0 ]] || fail "no IS-IS frame captured"
@@ -307,6 +333,15 @@ smoke_ns --timeout 300 bash -c '
     tcheck "$A_LSP" isis.lsp.checksum.status 1
     tcheck "$A_LSP" isis.lsp.clv_nlpid.nlpid 0xc1
     tcheck "$A_LSP" isis.lsp.mt_cap.spsourceid 0x00000001
+    tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.v False
+    # d (flooded on through a): its auto-allocated SPSourceID carries the V bit.
+    tcheck "$D_LSP" isis.lsp.mt_cap_spb_instance.v True
+    d_src="$(tf "$D_LSP" isis.lsp.mt_cap.spsourceid | tail -1)"
+    if [[ "$d_src" == 0x00002183 ]]; then
+      printf "ok    %-44s %s\n" "d: isis.lsp.mt_cap.spsourceid" "$d_src"
+    else
+      fail "tshark: d advertises SPSourceID \"$d_src\" in its last captured LSP, want 0x00002183"
+    fi
     tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.basevid "100,4051,4052"
     tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.spvid "101,0,0"
     tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.ect "8438273,8438273,8438274"

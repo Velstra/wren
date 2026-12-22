@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use tracing::{error, info, warn};
+use wren_isis::lsdb::Install;
 use wren_isis::pdu::{Csnp, Lsp, Pdu, PduBody, Psnp};
 use wren_isis::spb::SPB_MAX_LINK_METRIC;
 use wren_isis::tlv::{LspEntry, Tlv};
@@ -63,7 +64,13 @@ impl Runner {
             return;
         }
         let id = lsp.lsp_id;
-        if self.db.install(lsp).changed() {
+        let installed = self.db.install(lsp);
+        // Only a new LSP ID shows the neighbour still describing its
+        // database; refreshes arrive all the time (see SYNC_QUIET_SECS).
+        if matches!(installed, Install::New) {
+            self.note_new_lsp(idx);
+        }
+        if installed.changed() {
             self.dirty = true;
             for port in &mut self.ports {
                 port.requested.remove(&id);
@@ -112,6 +119,7 @@ impl Runner {
             return;
         }
         let entries = lsp_entries(&csnp.tlvs);
+        self.note_csnp(idx, csnp.start_lsp_id, csnp.end_lsp_id, &entries);
         let sync = self
             .db
             .evaluate_csnp(&entries, csnp.start_lsp_id, csnp.end_lsp_id);
@@ -438,6 +446,7 @@ impl Runner {
         if self.dirty {
             self.refresh_region().await;
         }
+        self.allocate().await;
     }
 
     /// Drop LSPs that have been at zero lifetime for ZeroAgeLifetime. Linear in

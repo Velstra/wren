@@ -11,7 +11,7 @@
 //! enabled = true
 //! system-id = "0200.5e00.0001"   # the nodal B-MAC; required
 //! bridge-priority = 32768
-//! sp-source-id = 1               # 20 bits; default: the low 20 bits of system-id
+//! sp-source-id = 1               # 20 bits or "auto"; default: the low 20 bits of system-id
 //! mt-id = 0
 //! mcid-name = "IEEE802.1 SPB Default"   # the region: identical on every bridge
 //! mcid-revision = 0
@@ -32,7 +32,7 @@
 //! vid = 100
 //! mode = "spbv"
 //! ect = 2
-//! spvid = 101
+//! spvid = 101                    # or "auto": allocated from the SPVID pool
 //!
 //! [[spb.service]]                # an SPBM I-SID on a B-VID
 //! isid = 10000
@@ -119,10 +119,12 @@ pub struct Spb {
     #[serde(rename = "bridge-priority")]
     pub bridge_priority: Option<u16>,
     /// The 20-bit SPSourceID that forms this bridge's SPBM multicast DAs
-    /// (RFC 6329 §4.4). Must be unique in the SPT Region. Defaults to the low
-    /// 20 bits of the System ID. Auto-allocation is not implemented.
+    /// (RFC 6329 §4.4), or `"auto"` to have it allocated (IEEE 802.1Q-2022
+    /// §27.10). A configured one must be unique in the SPT Region. Defaults to
+    /// the low 20 bits of the System ID (configured); that default may be 0
+    /// only on a bridge without SPBM B-VIDs (§28.12.5 g).
     #[serde(rename = "sp-source-id")]
-    pub sp_source_id: Option<u32>,
+    pub sp_source_id: Option<AutoOr<u32>>,
     /// The multi-topology ID of the SPB instance. Defaults to 0.
     #[serde(rename = "mt-id")]
     pub mt_id: Option<u16>,
@@ -241,8 +243,53 @@ pub struct SpbBvid {
     /// Defaults to 1.
     pub ect: Option<u8>,
     /// SPBV only, and required there: this bridge's SPVID for the Base VID,
-    /// `1..=4094`, distinct from every Base VID and every other SPVID.
-    pub spvid: Option<u16>,
+    /// `1..=4094`, distinct from every Base VID and every other SPVID; or
+    /// `"auto"` to have one allocated from `spvid-pool` (IEEE 802.1Q-2022
+    /// §27.10).
+    pub spvid: Option<AutoOr<u16>>,
+}
+
+/// A value that is either configured or `"auto"` (allocated at run time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoOr<T> {
+    /// `"auto"`.
+    Auto,
+    /// A configured value.
+    Value(T),
+}
+
+impl<'de, T> Deserialize<'de> for AutoOr<T>
+where
+    T: TryFrom<i64>,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit<T>(std::marker::PhantomData<T>);
+        impl<T: TryFrom<i64>> serde::de::Visitor<'_> for Visit<T> {
+            type Value = AutoOr<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a number or \"auto\"")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                T::try_from(v).map(AutoOr::Value).map_err(|_| {
+                    E::invalid_value(serde::de::Unexpected::Signed(v), &"a number in range")
+                })
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let v = i64::try_from(v).map_err(|_| {
+                    E::invalid_value(serde::de::Unexpected::Unsigned(v), &"a number in range")
+                })?;
+                self.visit_i64(v)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v == "auto" {
+                    Ok(AutoOr::Auto)
+                } else {
+                    Err(E::invalid_value(serde::de::Unexpected::Str(v), &self))
+                }
+            }
+        }
+        d.deserialize_any(Visit(std::marker::PhantomData))
+    }
 }
 
 /// One `[[spb.service]]`: membership of an SPBM I-SID on a B-VID.
@@ -280,7 +327,12 @@ pub struct SpbSettings {
     /// The System ID (nodal B-MAC).
     pub system_id: [u8; 6],
     pub bridge_priority: u16,
+    /// The SPSourceID: the configured one, or with
+    /// [`Self::sp_source_id_auto`] the allocated one, 0 until allocated.
     pub sp_source_id: u32,
+    /// `sp-source-id = "auto"`: allocated at run time, advertised with the V
+    /// bit (IEEE 802.1Q-2022 §28.12.5 f).
+    pub sp_source_id_auto: bool,
     pub mt_id: u16,
     /// The area address bytes.
     pub area: Vec<u8>,
@@ -433,8 +485,12 @@ pub struct SpbBvidSettings {
     pub mode: SpbMode,
     /// The ECT-ALGORITHM index, `1..=16`.
     pub ect: u8,
-    /// The SPVID (SPBV only).
+    /// The SPVID (SPBV only): the configured one, or with
+    /// [`Self::spvid_auto`] the allocated one, `None` until allocated.
     pub spvid: Option<u16>,
+    /// `spvid = "auto"`: allocated at run time, advertised with the A bit
+    /// (IEEE 802.1Q-2022 §28.12.5 h3).
+    pub spvid_auto: bool,
 }
 
 /// A validated SPBM service.
@@ -499,7 +555,7 @@ impl Spb {
     /// Validate the section and resolve every default. Errors name the field.
     pub fn resolve(&self) -> Result<SpbSettings, ConfigError> {
         let system_id = self.resolve_system_id()?;
-        let sp_source_id = self.resolve_sp_source_id(system_id)?;
+        let (sp_source_id, sp_source_id_auto) = self.resolve_sp_source_id(system_id)?;
         let mt_id = self.mt_id.unwrap_or(0);
         if mt_id > 0x0fff {
             return Err(invalid(format!("mt-id {mt_id} is out of range (0..=4095)")));
@@ -551,10 +607,14 @@ impl Spb {
         }
         let interfaces = self.resolve_interfaces()?;
         let bvids = self.resolve_bvids()?;
-        if bvids.iter().any(|b| b.mode == SpbMode::Spbm) && sp_source_id == 0 {
+        // SPSourceID 0 marks a bridge with SPBM VLANs as unallocated, which
+        // leaves it out of every SPF (IEEE 802.1Q-2022 §27.10). Without SPBM
+        // it is allowed (§28.12.5 g).
+        if bvids.iter().any(|b| b.mode == SpbMode::Spbm) && sp_source_id == 0 && !sp_source_id_auto
+        {
             return Err(invalid(
-                "an SPBM B-VID needs a non-zero sp-source-id (the low 20 bits of \
-                 system-id are zero, so set sp-source-id)"
+                "an SPBM B-VID needs a non-zero sp-source-id, and the low 20 bits of \
+                 system-id are zero: set sp-source-id to 1..=0xfffff or \"auto\""
                     .into(),
             ));
         }
@@ -565,6 +625,7 @@ impl Spb {
             system_id,
             bridge_priority,
             sp_source_id,
+            sp_source_id_auto,
             mt_id,
             area,
             hello_interval,
@@ -626,6 +687,15 @@ impl Spb {
             }
             None => (Vec::new(), false),
         };
+        if spvid_pool.is_empty() {
+            if let Some(b) = bvids.iter().find(|b| b.spvid_auto) {
+                return Err(invalid(format!(
+                    "bvid {}: spvid = \"auto\" needs a VID to allocate, and spvid-pool \
+                     is empty (IEEE 802.1Q §27.10)",
+                    b.vid
+                )));
+            }
+        }
         Ok(SpbRegionSettings {
             mcid_name,
             mcid_revision: self.mcid_revision.unwrap_or(0),
@@ -696,19 +766,30 @@ impl Spb {
         Ok(mac)
     }
 
-    fn resolve_sp_source_id(&self, system_id: [u8; 6]) -> Result<u32, ConfigError> {
+    /// The SPSourceID and whether it is auto-allocated. Never 0 when
+    /// configured: a bridge advertising 0 is left out of every bridge's SPF
+    /// (IEEE 802.1Q-2022 §27.10), SPBM or not, since every SPT bridge has an
+    /// SPSourceID (§27.10 NOTE 1).
+    fn resolve_sp_source_id(&self, system_id: [u8; 6]) -> Result<(u32, bool), ConfigError> {
         match self.sp_source_id {
-            Some(0) => Err(invalid(
-                "sp-source-id 0 means \"not yet allocated\" (RFC 6329 §4.4); configure 1..=0xfffff"
+            Some(AutoOr::Auto) => Ok((0, true)),
+            Some(AutoOr::Value(0)) => Err(invalid(
+                "sp-source-id 0 means \"not yet allocated\" (IEEE 802.1Q §27.10); configure \
+                 1..=0xfffff or \"auto\""
                     .into(),
             )),
-            Some(id) if id > SPB_MAX_SP_SOURCE_ID => Err(invalid(format!(
+            Some(AutoOr::Value(id)) if id > SPB_MAX_SP_SOURCE_ID => Err(invalid(format!(
                 "sp-source-id {id:#x} does not fit 20 bits (1..=0xfffff)"
             ))),
-            Some(id) => Ok(id),
-            None => Ok((u32::from(system_id[3] & 0x0f) << 16)
-                | (u32::from(system_id[4]) << 8)
-                | u32::from(system_id[5])),
+            Some(AutoOr::Value(id)) => Ok((id, false)),
+            // 0 when the low 20 bits are zero: refused below with SPBM VLANs,
+            // fine without (IEEE 802.1Q-2022 §28.12.5 g).
+            None => Ok((
+                (u32::from(system_id[3] & 0x0f) << 16)
+                    | (u32::from(system_id[4]) << 8)
+                    | u32::from(system_id[5]),
+                false,
+            )),
         }
     }
 
@@ -809,11 +890,12 @@ impl Spb {
                 (SpbMode::Spbm, None) => None,
                 (SpbMode::Spbv, None) => {
                     return Err(invalid(format!(
-                    "bvid {}: mode = \"spbv\" needs an spvid (auto-allocation is not implemented)",
-                    b.vid
-                )))
+                        "bvid {}: mode = \"spbv\" needs an spvid (a VID, or \"auto\")",
+                        b.vid
+                    )))
                 }
-                (SpbMode::Spbv, Some(s)) => {
+                (SpbMode::Spbv, Some(AutoOr::Auto)) => None,
+                (SpbMode::Spbv, Some(AutoOr::Value(s))) => {
                     if s == 0 || s >= 4095 {
                         return Err(invalid(format!(
                             "bvid {}: spvid {s} is not a usable VID (1..=4094)",
@@ -829,6 +911,7 @@ impl Spb {
                 mode: b.mode,
                 ect,
                 spvid,
+                spvid_auto: b.spvid == Some(AutoOr::Auto),
             });
         }
         out.sort_by_key(|b| b.vid);

@@ -154,9 +154,36 @@ fn sp_source_id_must_be_nonzero_and_20_bits() {
     assert!(err(&with("0")).contains("not yet allocated"));
     assert!(err(&with("0x100000")).contains("20 bits"));
     assert_eq!(resolve(&with("0xfffff")).unwrap().sp_source_id, 0xfffff);
-    // A System ID whose low 20 bits are zero needs an explicit SPSourceID once
-    // there is an SPBM B-VID.
+    // A System ID whose low 20 bits are zero needs an explicit SPSourceID
+    // with SPBM VLANs: 0 would leave the bridge out of every SPF (IEEE
+    // 802.1Q-2022 §27.10). Without SPBM, 0 is allowed (§28.12.5 g).
     assert!(err(&base_with("0200.5e00.0001", "0200.5e00.0000")).contains("sp-source-id"));
+    let spbv_only = "[spb]\nenabled = true\nsystem-id = \"0200.5e00.0000\"\n\
+        [[spb.interface]]\nname = \"eth1\"\n\
+        [[spb.bvid]]\nvid = 100\nmode = \"spbv\"\nspvid = 101\n";
+    let s = resolve(spbv_only).unwrap();
+    assert_eq!((s.sp_source_id, s.sp_source_id_auto), (0, false));
+    assert!(err(&with("\"automatic\"")).contains("\"auto\""));
+    assert!(err(&with("-1")).contains("sp-source-id"));
+}
+
+#[test]
+fn sp_source_id_auto_starts_unallocated_with_the_v_bit() {
+    let s = resolve(&base_with(
+        "enabled = true",
+        "enabled = true\nsp-source-id = \"auto\"",
+    ))
+    .unwrap();
+    assert_eq!((s.sp_source_id, s.sp_source_id_auto), (0, true));
+    // Fine with a System ID whose low 20 bits are zero, and with SPBM.
+    let zero = base_with("0200.5e00.0001", "0200.5e00.0000").replacen(
+        "enabled = true",
+        "enabled = true\nsp-source-id = \"auto\"",
+        1,
+    );
+    assert!(resolve(&zero).unwrap().sp_source_id_auto);
+    // Configured values (the default, and an explicit one) are not auto.
+    assert!(!resolve(BASE).unwrap().sp_source_id_auto);
 }
 
 #[test]
@@ -177,6 +204,23 @@ fn spvid_rules() {
     assert!(err(&none).contains("needs an spvid"));
     let on_spbm = base_with("mode = \"spbm\"\n", "mode = \"spbm\"\nspvid = 300\n");
     assert!(err(&on_spbm).contains("only for mode = \"spbv\""));
+    let auto_on_spbm = base_with("mode = \"spbm\"\n", "mode = \"spbm\"\nspvid = \"auto\"\n");
+    assert!(err(&auto_on_spbm).contains("only for mode = \"spbv\""));
+    assert!(err(&base_with("spvid = 101", "spvid = \"any\"")).contains("\"auto\""));
+}
+
+#[test]
+fn spvid_auto_starts_unallocated_with_the_a_bit() {
+    let s = resolve(&base_with("spvid = 101", "spvid = \"auto\"")).unwrap();
+    let spbv = s.bvids.iter().find(|b| b.vid == 100).unwrap();
+    assert_eq!((spbv.spvid, spbv.spvid_auto), (None, true));
+    // The SPBM B-VIDs and configured SPVIDs carry no A bit.
+    assert!(s
+        .bvids
+        .iter()
+        .filter(|b| b.vid != 100)
+        .all(|b| !b.spvid_auto));
+    assert!(resolve(BASE).unwrap().bvids.iter().all(|b| !b.spvid_auto));
 }
 
 #[test]
@@ -473,6 +517,25 @@ fn pool_rules() {
         let e = err(&spb_with(&format!("spvid-pool = {pool}")));
         assert!(e.contains(want), "{pool}: {e}");
     }
+}
+
+#[test]
+fn auto_spvids_need_a_pool() {
+    let auto = base_with("spvid = 101", "spvid = \"auto\"");
+    let e = err(&auto.replacen("enabled = true", "enabled = true\nspvid-pool = \"\"", 1));
+    assert!(e.contains("spvid-pool is empty"), "{e}");
+    let s = resolve(&auto.replacen(
+        "enabled = true",
+        "enabled = true\nspvid-pool = \"201-202\"",
+        1,
+    ))
+    .unwrap();
+    assert_eq!(s.region.spvid_pool, vec![(201, 202)]);
+    // Unset with SPBV: the default pool.
+    assert_eq!(
+        resolve(&auto).unwrap().region.spvid_pool,
+        vec![(3600, 3999)]
+    );
 }
 
 #[test]

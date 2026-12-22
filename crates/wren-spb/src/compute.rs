@@ -18,7 +18,8 @@
 //!   tree if it lies on the tree's path to a receiver (R) or is one: the
 //!   children leading to receivers are replicated to, a local receiver gets a
 //!   copy, and the parent is the expected ingress. The source needs a usable
-//!   SPSourceID to form the DA.
+//!   SPSourceID to form the DA: its own, unless a bridge with a lesser Bridge
+//!   ID claims the same value (IEEE 802.1Q-2022 §27.10).
 //! * **SPBV** (§4.5-4.7, §16.2): every bridge with an SPVID for the Base VID
 //!   roots a tree, which every bridge forwards on in full (frames with an SPVID
 //!   reach the whole VLAN). Group MACs of SPBV-ADDR prune that tree to their
@@ -26,11 +27,20 @@
 //!   precluded") map to the first hop towards the advertiser. An SPBV-ADDR is
 //!   tied to a Base VID through its SPVID, which must be the advertiser's own
 //!   SPVID for that Base VID; one with SPVID 0 cannot be placed and is skipped.
+//!   A clashing SPVID belongs to the least Bridge ID (§27.10; RFC 6329 §14.1
+//!   says the highest, 802.1Q governs). A bridge with SPVID 0 roots no tree
+//!   but stays on the others' (§28.12.5 h3).
+//!
+//! Bridges advertising SPSourceID 0 with the V bit or SPBM VLANs are not in
+//! the topology at all ([`SpbTopology::left_out`]); each is reported as
+//! [`Issue::SpSourceIdUnassigned`], and a computing bridge that is one of them
+//! gets no state.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use wren_isis::SystemId;
 
+use crate::allocation::{self, Claim, Claims};
 use crate::ect::EctAlgorithm;
 use crate::spt::Spt;
 use crate::state::{
@@ -40,12 +50,20 @@ use crate::state::{
 use crate::topology::SpbTopology;
 
 /// Compute the forwarding state of the bridge `me` over `topo`. A bridge that
-/// is not part of the topology (no SPB-Inst) gets an empty state.
+/// is not part of the topology (no SPB-Inst, or no SPSourceID yet, see
+/// [`SpbTopology::left_out`]) gets an empty state.
 pub fn compute(topo: &SpbTopology, me: SystemId) -> ForwardingState {
+    let mut issues: Vec<Issue> = topo
+        .left_out()
+        .iter()
+        .map(|&bridge| Issue::SpSourceIdUnassigned { bridge })
+        .collect();
     let Some(me) = topo.index_of(me) else {
-        return ForwardingState::default();
+        return ForwardingState {
+            issues,
+            ..ForwardingState::default()
+        };
     };
-    let mut issues = Vec::new();
     let sp_source = usable_sp_source_ids(topo, &mut issues);
     let spvid_owner = spvid_owners(topo, &mut issues);
     unplaced_spbv_addrs(topo, &spvid_owner, &mut issues);
@@ -143,8 +161,8 @@ impl<'a> Trees<'a> {
         (0..self.topo.len()).filter(|&i| self.active[i])
     }
 
-    /// The SPVID bridge `i` advertises for this (SPBV) Base VID, if it owns it.
-    fn spvid_of(&self, i: usize, owner: &BTreeMap<u16, usize>) -> Option<u16> {
+    /// The SPVID bridge `i` advertises for this (SPBV) Base VID, 0 included.
+    fn spvid_claim(&self, i: usize) -> Option<u16> {
         self.topo
             .node(i)
             .instance
@@ -156,7 +174,11 @@ impl<'a> Trees<'a> {
                     && t.ect_algorithm == self.ect.to_u32()
             })
             .map(|t| t.spvid)
-            .filter(|s| owner.get(s) == Some(&i))
+    }
+
+    /// The SPVID bridge `i` advertises for this (SPBV) Base VID, if it owns it.
+    fn spvid_of(&self, i: usize, owner: &BTreeMap<u16, usize>) -> Option<u16> {
+        self.spvid_claim(i).filter(|s| owner.get(s) == Some(&i))
     }
 }
 
@@ -263,12 +285,8 @@ fn spbm(
 
     for (isid, (tx, rx)) in &groups {
         for &s in tx {
+            // `None`: another bridge owns its SPSourceID (reported already).
             let Some(sp_source_id) = sp_source[s] else {
-                if topo.node(s).instance.sp_source_id & 0x000f_ffff == 0 {
-                    issues.push(Issue::SpSourceIdUnassigned {
-                        bridge: trees.sys(s),
-                    });
-                }
                 continue;
             };
             let (tree, branch) = trees.get_with_branches(s);
@@ -306,6 +324,14 @@ fn spbv(
     issues: &mut Vec<Issue>,
 ) {
     let (topo, base_vid) = (trees.topo, trees.vid);
+    for i in trees.members().collect::<Vec<_>>() {
+        if trees.spvid_claim(i) == Some(0) {
+            issues.push(Issue::SpvidUnassigned {
+                bridge: topo.node(i).system_id,
+                base_vid,
+            });
+        }
+    }
     let rooted: Vec<(usize, u16)> = trees
         .members()
         .filter_map(|i| trees.spvid_of(i, spvid_owner).map(|s| (i, s)))
@@ -375,37 +401,69 @@ fn spbv(
     }
 }
 
-/// Each bridge's SPSourceID if it can be used to build multicast DAs: an SPBM
-/// bridge (one with an M=1 VLAN-ID tuple) whose SPSourceID is non-zero and
-/// advertised by no other SPBM bridge.
+/// Each bridge's SPSourceID if it owns it: every bridge in the topology has
+/// a non-zero one, and a value claimed by several is the least Bridge ID's
+/// (§27.10). Every SPT bridge allocates one, SPBM or not (§27.10 NOTE 1), so
+/// all of them count.
 fn usable_sp_source_ids(topo: &SpbTopology, issues: &mut Vec<Issue>) -> Vec<Option<u32>> {
-    let mut holders: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, node) in topo.nodes().iter().enumerate() {
-        let id = node.instance.sp_source_id & 0x000f_ffff;
-        if id != 0 && node.instance.trees.iter().any(|t| t.spbm) {
-            holders.entry(id).or_default().push(i);
-        }
-    }
+    let claims = node_claims(topo);
+    let owners = grant(claims.sp_source_ids, |value, kept, lost| {
+        issues.push(Issue::SpSourceIdConflict {
+            sp_source_id: value,
+            kept: kept.bridge,
+            kept_auto: kept.auto,
+            dropped: lost.bridge,
+            dropped_auto: lost.auto,
+        })
+    });
     let mut usable = vec![None; topo.len()];
-    for (id, bridges) in holders {
-        if let [only] = bridges[..] {
-            usable[only] = Some(id);
-        } else {
-            issues.push(Issue::SpSourceIdConflict {
-                sp_source_id: id,
-                bridges: bridges.iter().map(|&i| topo.node(i).system_id).collect(),
-            });
+    for (value, owner) in owners {
+        if let Some(i) = topo.index_of(owner) {
+            usable[i] = Some(value);
         }
     }
     usable
 }
 
-/// Report every SPBV-ADDR that cannot be tied to a Base VID: its SPVID is 0
-/// or is not an SPVID its advertiser owns.
+/// The claims of every bridge in the topology.
+fn node_claims(topo: &SpbTopology) -> Claims {
+    let mut claims = Claims::default();
+    for node in topo.nodes() {
+        claims.add(node.system_id, &node.instance);
+    }
+    claims
+}
+
+/// Grant every claimed value to its owner (§27.10); `conflict(value, kept,
+/// lost)` is called once per losing claim of another bridge.
+fn grant(
+    claims: Vec<Claim>,
+    mut conflict: impl FnMut(u32, &Claim, &Claim),
+) -> BTreeMap<u32, SystemId> {
+    let mut by_value: BTreeMap<u32, Vec<Claim>> = BTreeMap::new();
+    for c in claims {
+        by_value.entry(c.value).or_default().push(c);
+    }
+    let mut owners = BTreeMap::new();
+    for (value, holders) in by_value {
+        let kept = *allocation::owner(&holders).expect("a holder list is never empty");
+        for lost in holders.iter().filter(|c| c.bridge != kept.bridge) {
+            conflict(value, &kept, lost);
+        }
+        owners.insert(value, kept.bridge);
+    }
+    owners
+}
+
+/// Report every SPBV-ADDR that cannot be tied to a Base VID because its SPVID
+/// is not one its advertiser owns. SPVID 0 is not reported: it is what an
+/// SPBV-ADDR carries until the SPVID is allocated (IEEE 802.1Q-2022 §28.12.9
+/// d), and the bridge's [`Issue::SpvidUnassigned`] already says so. Neither is
+/// acted on.
 fn unplaced_spbv_addrs(topo: &SpbTopology, owner: &BTreeMap<u16, usize>, issues: &mut Vec<Issue>) {
     for (i, node) in topo.nodes().iter().enumerate() {
         for addr in &node.spbv_addrs {
-            if owner.get(&addr.spvid) != Some(&i) {
+            if addr.spvid != 0 && owner.get(&addr.spvid) != Some(&i) {
                 issues.push(Issue::SpbvAddrUnplaced {
                     bridge: node.system_id,
                     spvid: addr.spvid,
@@ -416,33 +474,19 @@ fn unplaced_spbv_addrs(topo: &SpbTopology, owner: &BTreeMap<u16, usize>, issues:
 }
 
 /// Which bridge owns each SPVID: among the bridges advertising it in an M=0
-/// VLAN-ID tuple, the one with the highest Bridge ID (RFC 6329 §14.1).
+/// VLAN-ID tuple, the one with the least Bridge ID (§27.10).
 fn spvid_owners(topo: &SpbTopology, issues: &mut Vec<Issue>) -> BTreeMap<u16, usize> {
-    let mut holders: BTreeMap<u16, BTreeSet<usize>> = BTreeMap::new();
-    for (i, node) in topo.nodes().iter().enumerate() {
-        for t in node
-            .instance
-            .trees
-            .iter()
-            .filter(|t| !t.spbm && t.spvid != 0)
-        {
-            holders.entry(t.spvid).or_default().insert(i);
-        }
-    }
-    let mut owner = BTreeMap::new();
-    for (spvid, bridges) in holders {
-        let kept = *bridges
-            .iter()
-            .max_by_key(|&&i| topo.node(i).bridge_id)
-            .expect("a holder set is never empty");
-        for &dropped in bridges.iter().filter(|&&i| i != kept) {
-            issues.push(Issue::SpvidConflict {
-                spvid,
-                kept: topo.node(kept).system_id,
-                dropped: topo.node(dropped).system_id,
-            });
-        }
-        owner.insert(spvid, kept);
-    }
-    owner
+    let claims = node_claims(topo);
+    grant(claims.spvids, |value, kept, lost| {
+        issues.push(Issue::SpvidConflict {
+            spvid: value as u16,
+            kept: kept.bridge,
+            kept_auto: kept.auto,
+            dropped: lost.bridge,
+            dropped_auto: lost.auto,
+        })
+    })
+    .into_iter()
+    .filter_map(|(value, owner)| Some((value as u16, topo.index_of(owner)?)))
+    .collect()
 }

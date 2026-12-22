@@ -18,6 +18,7 @@ fn bridge(n: u16, sp_source_id: u32, isids: u32) -> SpbSettings {
         system_id: sys(n).0,
         bridge_priority: 0x8000,
         sp_source_id,
+        sp_source_id_auto: false,
         mt_id: 0,
         area: vec![0],
         hello_interval: 1,
@@ -30,6 +31,7 @@ fn bridge(n: u16, sp_source_id: u32, isids: u32) -> SpbSettings {
             mode: SpbMode::Spbm,
             ect: 1,
             spvid: None,
+            spvid_auto: false,
         }],
         services: (1..=isids)
             .map(|isid| SpbServiceSettings {
