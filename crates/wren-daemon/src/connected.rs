@@ -163,12 +163,7 @@ impl IfaceAddrs {
 }
 
 /// The addresses of the one interface `ifname`, as [`IfaceAddrs::of`] has them.
-#[cfg(any(
-    feature = "ospf",
-    feature = "ospf3",
-    feature = "isis",
-    all(test, feature = "_ifaddr")
-))]
+#[cfg(any(feature = "ospf3", feature = "isis", all(test, feature = "_ifaddr")))]
 pub fn addresses(ifname: &str) -> io::Result<Vec<IfaceAddr>> {
     Ok(IfaceAddrs::read()?.of(ifname).to_vec())
 }

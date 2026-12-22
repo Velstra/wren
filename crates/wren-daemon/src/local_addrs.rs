@@ -41,25 +41,15 @@ pub(crate) struct State {
 
 impl LocalAddrs {
     /// The addresses in the VRF of the OSPF interfaces `ifaces`, or outside any VRF if they
-    /// are in none. These are all that are configured: some may appear later. Each comes
-    /// with its own addresses: as long as nothing can be read, they are the local ones.
-    pub(crate) fn read(ifaces: impl IntoIterator<Item = (String, Vec<IpAddr>)>) -> Self {
-        let mut local = Self::before_reading(ifaces);
+    /// are in none. These are all that are configured: some may appear later.
+    pub(crate) fn read(ifaces: impl IntoIterator<Item = String>) -> Self {
+        let mut local = LocalAddrs {
+            ifaces: ifaces.into_iter().collect(),
+            ..Self::default()
+        };
         local.refresh();
         local.changed = false;
         local
-    }
-
-    fn before_reading(ifaces: impl IntoIterator<Item = (String, Vec<IpAddr>)>) -> Self {
-        let (ifaces, addrs): (Vec<_>, Vec<_>) = ifaces.into_iter().unzip();
-        LocalAddrs {
-            state: State {
-                addrs: addrs.into_iter().flatten().collect(),
-                up: ifaces.iter().cloned().collect(),
-            },
-            ifaces,
-            ..Self::default()
-        }
     }
 
     /// A known state that [`Self::refresh`] leaves alone, for the runners' tests.
@@ -247,7 +237,7 @@ mod tests {
 
     #[test]
     fn the_loopback_addresses_are_found_and_a_change_is_told_once() {
-        let mut local = LocalAddrs::read([("lo".to_string(), Vec::new())]);
+        let mut local = LocalAddrs::read(["lo".to_string()]);
         assert!(local.contains(Ipv4Addr::LOCALHOST));
         assert!(!local.contains(Ipv4Addr::new(192, 0, 2, 1)));
         assert!(local.is_up("lo") && !local.is_up("no-such-interface"));
@@ -336,25 +326,5 @@ mod tests {
         now.up.insert("vlan1".into(), true);
         local.update(&now, blue);
         assert!(local.take_change() && local.is_up("vlan1"));
-    }
-
-    /// Before the first successful reading the addresses of the interfaces are known.
-    #[test]
-    fn the_interfaces_own_addresses_count_until_a_reading_succeeds() {
-        let own = |ifname: &str, addr: &str| (ifname.to_string(), vec![addr.parse().unwrap()]);
-        let known =
-            LocalAddrs::before_reading([own("vlan1", "10.0.1.1"), own("vlan2", "10.0.2.1")]);
-        assert_eq!(addrs(&known), ["10.0.1.1", "10.0.2.1"]);
-        assert!(known.is_up("vlan2"));
-        // A virtual address that was there at the start and has moved is not kept.
-        let mut local = known;
-        local.update(
-            &Reading {
-                addrs: vec![on("vlan1", "10.0.1.1"), on("vlan2", "10.0.2.2")],
-                ..Reading::default()
-            },
-            |_| None,
-        );
-        assert_eq!(addrs(&local), ["10.0.1.1", "10.0.2.2"]);
     }
 }
