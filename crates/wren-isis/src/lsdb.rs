@@ -244,6 +244,23 @@ impl Lsdb {
         }
         sync
     }
+
+    /// Process a received PSNP's entries against our database (ISO 10589
+    /// §7.3.15.2). Unlike a CSNP, a PSNP covers no range: it only speaks about
+    /// the LSPs it lists. An entry equal to our copy is an acknowledgement and
+    /// yields nothing; an entry older than ours (a request carries sequence
+    /// number 0) yields a send; an entry newer than ours yields a request.
+    pub fn evaluate_psnp(&self, entries: &[LspEntry]) -> CsnpSync {
+        let mut sync = CsnpSync::default();
+        for entry in entries {
+            match self.evaluate_entry(entry) {
+                SyncAction::Request => sync.request.push(entry.lsp_id),
+                SyncAction::Send => sync.send.push(entry.lsp_id),
+                SyncAction::InSync => {}
+            }
+        }
+        sync
+    }
 }
 
 /// Build an LSP Entry (the CSNP/PSNP advertisement) for a stored LSP.
@@ -477,6 +494,37 @@ mod tests {
         assert_eq!(db.evaluate_entry(&entry(9, 1, 1000, 0)), SyncAction::InSync);
         let sync = db.evaluate_csnp(&[entry(9, 7, 0, 0x1234)], id(0), id(0xff));
         assert!(sync.request.is_empty() && sync.send.is_empty());
+    }
+
+    #[test]
+    fn evaluate_psnp_treats_an_equal_entry_as_an_acknowledgement() {
+        let mut db = Lsdb::new();
+        db.install(lsp(1, 5, 1000, 0xaa));
+        db.install(lsp(2, 9, 1000, 0xbb));
+        db.install(lsp(4, 1, 1000, 0xcc));
+        // An acknowledgement: same sequence and checksum, the neighbour's
+        // copy has aged a little. It must not make us resend.
+        let ack = db.evaluate_psnp(&[entry(1, 5, 990, 0xaa)]);
+        assert!(ack.send.is_empty() && ack.request.is_empty());
+        let psnp = vec![
+            entry(1, 5, 1000, 0xaa), // acknowledgement -> nothing
+            entry(2, 0, 0, 0),       // request (sequence 0) -> send
+            entry(3, 7, 1000, 0xdd), // we lack it -> request
+            entry(4, 2, 1000, 0xcc), // newer than ours -> request
+        ];
+        let sync = db.evaluate_psnp(&psnp);
+        assert_eq!(sync.send, vec![id(2)]);
+        assert_eq!(sync.request, vec![id(3), id(4)]);
+    }
+
+    #[test]
+    fn evaluate_psnp_never_fills_gaps_like_a_csnp() {
+        let mut db = Lsdb::new();
+        db.install(lsp(1, 5, 1000, 0xaa));
+        db.install(lsp(2, 9, 1000, 0xbb));
+        // A PSNP covers no range: LSPs it does not list are not sent.
+        let sync = db.evaluate_psnp(&[entry(1, 5, 1000, 0xaa)]);
+        assert!(sync.send.is_empty() && sync.request.is_empty());
     }
 
     #[test]

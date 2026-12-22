@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use wren_config::spb::{SpbAuth, SpbBvidSettings, SpbMode, SpbPortSettings};
 use wren_isis::adjacency::{AdjEvent, Adjacency};
-use wren_isis::pdu::{Csnp, P2pHello};
-use wren_isis::tlv::Tlv;
+use wren_isis::pdu::{Csnp, P2pHello, Psnp};
+use wren_isis::tlv::{LspEntry, Tlv};
 use wren_isis::{IsLevel, LspId, SystemId};
 use wren_spb::diff::Change;
 
@@ -307,6 +307,59 @@ async fn csnps_queue_requested_lsps_and_they_go_out_at_a_bounded_rate() {
     assert_eq!(r.ports[0].requested.len(), 100);
     r.serve_requests().await;
     assert_eq!(r.ports[0].requested.len(), 100 - REQUEST_BURST);
+}
+
+fn psnp(entries: Vec<LspEntry>) -> Psnp {
+    Psnp {
+        level: IsLevel::L1,
+        source_id: (PEER, 0),
+        tlvs: vec![Tlv::LspEntries(entries)],
+    }
+}
+
+fn entry_of(lsp: &Lsp) -> LspEntry {
+    LspEntry {
+        remaining_lifetime: lsp.remaining_lifetime,
+        lsp_id: lsp.lsp_id,
+        sequence_number: lsp.sequence_number,
+        checksum: lsp.checksum,
+    }
+}
+
+#[tokio::test]
+async fn a_psnp_acknowledging_our_copy_sends_nothing_back() {
+    // ISO 10589 §7.3.15.2: a PSNP entry equal to our copy acknowledges it. A
+    // neighbour that acknowledges every LSP on a point-to-point link must not
+    // get the same LSPs again, or both sides loop forever.
+    let mut r = runner(settings());
+    let held = lsp(remote(1), 6, 1200);
+    r.db.install(held.clone());
+    let mut aged = entry_of(&held);
+    aged.remaining_lifetime -= 3;
+    for _ in 0..20 {
+        r.process_psnp(0, psnp(vec![aged])).await;
+    }
+    assert!(r.ports[0].requested.is_empty());
+}
+
+#[tokio::test]
+async fn a_psnp_requesting_or_holding_an_older_copy_gets_ours() {
+    let mut r = runner(settings());
+    let held = lsp(remote(1), 6, 1200);
+    let other = lsp(remote(2), 3, 1200);
+    r.db.install(held.clone());
+    r.db.install(other.clone());
+    let request = LspEntry {
+        remaining_lifetime: 0,
+        lsp_id: held.lsp_id,
+        sequence_number: 0,
+        checksum: 0,
+    };
+    let mut older = entry_of(&other);
+    older.sequence_number = 2;
+    r.process_psnp(0, psnp(vec![request, older])).await;
+    let queued: Vec<LspId> = r.ports[0].requested.iter().copied().collect();
+    assert_eq!(queued, vec![held.lsp_id, other.lsp_id]);
 }
 
 // --- Hellos ---------------------------------------------------------------------

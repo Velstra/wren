@@ -152,6 +152,16 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A PSNP that acknowledges an LSP no longer makes wren resend it.** Both the
+  IS-IS and the SPB runner treated every entry of a received PSNP as a request
+  and sent the listed LSP back, even when the entry was equal to the stored
+  copy. Against a neighbour that acknowledges each received LSP on a
+  point-to-point link (ISO 10589 §7.3.15.1), the two sides resent the same
+  LSPs to each other without end. PSNP entries are now classified as ISO 10589
+  §7.3.15.2 says: an entry equal to the stored copy is an acknowledgement and
+  needs nothing, an older one (a request carries sequence number 0) gets the
+  stored copy, and a newer one is requested with a PSNP. `wren-isis` gains
+  `Lsdb::evaluate_psnp` for this; unlike `evaluate_csnp` it covers no range.
 - **IS-IS CSNP ranges no longer overlap.** A database described in several
   CSNPs had each fragment start at the previous one's last LSP ID, so two
   fragments shared it and the second described an LSP it did not list. Each
