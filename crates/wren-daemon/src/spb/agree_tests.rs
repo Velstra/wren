@@ -274,6 +274,7 @@ fn gating_cost_at_the_limits() {
             .collect::<BTreeMap<_, _>>()
     };
     let job = |gates| GateJob {
+        epochs: BTreeMap::new(),
         computed: Arc::new(f.clone()),
         trees: Arc::new(now.clone()),
         gates,
@@ -311,6 +312,7 @@ async fn the_gating_worker_diffs_each_publication_against_the_last() {
     let mut out = start_gating(Arc::default(), rx);
     let job = |ab: PortGate| {
         Arc::new(GateJob {
+            epochs: BTreeMap::new(),
             computed: f.clone(),
             trees: Arc::new(trees(20, 30)),
             gates: [("ab".to_string(), ab), ("ad".to_string(), PortGate::Open)].into(),

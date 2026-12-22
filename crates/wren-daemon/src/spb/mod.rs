@@ -307,6 +307,8 @@ struct Runner {
     withheld: usize,
     /// The digest of the computation `feed` was gated from.
     published_digest: Option<AgreementDigest>,
+    /// The gate epoch of each port `feed` was gated with.
+    published_epochs: BTreeMap<String, u64>,
     /// Hellos changed what a port may forward since gating was last asked
     /// for.
     gate_dirty: bool,
@@ -375,6 +377,7 @@ impl Runner {
             feed: Arc::default(),
             withheld: 0,
             published_digest: None,
+            published_epochs: BTreeMap::new(),
             gate_dirty: false,
             gate_jobs,
             gate_worker: Some(gate_worker),

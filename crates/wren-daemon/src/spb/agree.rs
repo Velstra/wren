@@ -34,12 +34,17 @@
 //!
 //! Within a batch every multicast change comes before every unicast change
 //! (802.1Q §27.14.1 b; see [`super::feed::events_between`]). Once a batch is
-//! published, every port whose agreement carries the current digest sets V
-//! (AGREE_SPT): this bridge's forwarding now conforms to it. The data plane
-//! does not acknowledge a batch; V is set when the batch reaches the
-//! subscribers.
+//! published, every port whose agreement carries the digest it was computed
+//! for sets V (AGREE_SPT): this bridge's forwarding now conforms to it. That
+//! holds only if the batch was gated with the port's gate as it is now: each
+//! agreement has an epoch, replaced whenever its gate may have narrowed (a
+//! new agreement, the neighbour starting or stopping to send a digest, a new
+//! constraint), and a batch sets V only on ports whose epoch it was gated
+//! with (§13.17 f). The data plane does not acknowledge a batch; V is set
+//! when the batch reaches the subscribers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
@@ -59,9 +64,15 @@ pub(super) type Snapshot = Arc<TreePositions>;
 
 /// The agreement with the neighbour heard on one port. Starts afresh with
 /// every neighbour and whenever its adjacency goes down.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct NbrAgreement {
     pub(super) machine: PortAgreement<Snapshot>,
+    /// Changes whenever what the port may forward may have narrowed (a new
+    /// agreement, the neighbour starting or stopping to send a digest, a
+    /// constraint that binds more): V is set only on a publication gated
+    /// with this epoch (§13.17 f: V says the forwarding conforms). Unique
+    /// for the process, so a reset agreement never takes an old one.
+    pub(super) epoch: u64,
     /// Whether the neighbour's last Hello carried an SPB-Digest sub-TLV.
     pub(super) peer_sends: bool,
     /// Since when (runner seconds) the neighbour's digest has differed from
@@ -69,6 +80,51 @@ pub(super) struct NbrAgreement {
     pub(super) mismatch_since: Option<u64>,
     /// Whether this mismatch was logged already (once per episode).
     pub(super) mismatch_logged: bool,
+}
+
+impl Default for NbrAgreement {
+    fn default() -> Self {
+        NbrAgreement {
+            machine: PortAgreement::default(),
+            epoch: next_epoch(),
+            peer_sends: false,
+            mismatch_since: None,
+            mismatch_logged: false,
+        }
+    }
+}
+
+/// A gate epoch no agreement has had.
+fn next_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What a port's gate is made of, by identity: whether the neighbour sends a
+/// digest, and the snapshots it is checked against.
+type GateInputs = (bool, Option<Vec<Option<usize>>>);
+
+fn gate_inputs(a: &NbrAgreement) -> GateInputs {
+    let ptrs = a.machine.constraints().map(|c| {
+        c.into_iter()
+            .map(|s| s.map(|t| Arc::as_ptr(t) as usize))
+            .collect()
+    });
+    (a.peer_sends, ptrs)
+}
+
+/// Whether going from `before` to `after` may have narrowed what the port
+/// may forward, with `current` the snapshot of the last computation (a
+/// constraint by it binds nothing the computation does not).
+fn narrowed(before: &GateInputs, after: &GateInputs, current: usize) -> bool {
+    if before.0 != after.0 {
+        return true;
+    }
+    match (&before.1, &after.1) {
+        (Some(_), None) => true,
+        (None, _) => false,
+        (Some(b), Some(a)) => a.iter().any(|c| !b.contains(c) && *c != Some(current)),
+    }
 }
 
 /// How many Hello intervals the digests may differ before `show spb
@@ -275,6 +331,8 @@ impl PortGate {
 
 /// One publication for the gating worker to prepare.
 pub(super) struct GateJob {
+    /// Each port's gate epoch at the request.
+    pub(super) epochs: BTreeMap<String, u64>,
     /// The computation, resolved to ports.
     pub(super) computed: Arc<FeedState>,
     /// Where the computation put this bridge.
@@ -295,6 +353,8 @@ pub(super) struct Published {
     /// Entries of the computation held back.
     pub(super) withheld: usize,
     pub(super) digest: Option<AgreementDigest>,
+    /// The gate epochs the publication was gated with.
+    pub(super) epochs: BTreeMap<String, u64>,
 }
 
 /// Where the runner hands the gating worker its next job.
@@ -313,6 +373,7 @@ pub(super) fn prepare(job: &GateJob, last: &FeedState) -> Published {
         withheld: withheld(&job.computed, &new),
         feed: Arc::new(new),
         digest: job.digest,
+        epochs: job.epochs.clone(),
     }
 }
 
@@ -394,7 +455,13 @@ impl Runner {
     /// replaced.
     pub(super) fn request_gating(&mut self) {
         self.gate_dirty = false;
+        let epochs = self
+            .ports
+            .iter()
+            .filter_map(|p| Some((p.name.clone(), p.nbr.as_ref()?.agreement.epoch)))
+            .collect();
         let job = GateJob {
+            epochs,
             computed: self.computed_feed.clone(),
             trees: self.trees.clone(),
             gates: self.gates(),
@@ -406,8 +473,8 @@ impl Runner {
 
     /// The gating worker prepared a publication: stream its changes, then
     /// set V on every port whose agreement carries the digest it was
-    /// computed for (AGREE_SPT), sending a Hello where that changed what the
-    /// port sends.
+    /// computed for and whose gate has not narrowed since it was requested
+    /// (AGREE_SPT), sending a Hello where that changed what the port sends.
     pub(super) fn published(&mut self, p: Published) {
         if !p.events.is_empty() {
             self.last_change = Some(self.now);
@@ -424,11 +491,15 @@ impl Runner {
         drop_off_task(std::mem::replace(&mut self.feed, p.feed));
         self.withheld = p.withheld;
         self.published_digest = p.digest;
+        self.published_epochs = p.epochs;
         let Some(digest) = p.digest else {
             return;
         };
         for port in &mut self.ports {
             let Some(nbr) = &mut port.nbr else { continue };
+            if self.published_epochs.get(&port.name) != Some(&nbr.agreement.epoch) {
+                continue; // gated before the port's gate narrowed
+            }
             let before = nbr.agreement.machine.sent_fields();
             nbr.agreement.machine.agree_spt(&digest);
             if nbr.agreement.machine.sent_fields() != before {
@@ -454,8 +525,10 @@ impl Runner {
             return;
         };
         let trees = self.trees.clone();
+        let current = Arc::as_ptr(&trees) as usize;
         for port in &mut self.ports {
             let Some(nbr) = &mut port.nbr else { continue };
+            let inputs = gate_inputs(&nbr.agreement);
             let m = &mut nbr.agreement.machine;
             let before = m.sent_fields();
             if !nbr.agreement.peer_sends {
@@ -469,6 +542,9 @@ impl Runner {
             }
             if m.sent_fields() != before {
                 port.hello_due = true;
+            }
+            if narrowed(&inputs, &gate_inputs(&nbr.agreement), current) {
+                nbr.agreement.epoch = next_epoch();
             }
         }
         for idx in 0..self.ports.len() {
@@ -548,6 +624,7 @@ impl Runner {
         let port = &mut self.ports[idx];
         let Some(nbr) = &mut port.nbr else { return };
         let a = &mut nbr.agreement;
+        let inputs = gate_inputs(a);
         let before = (a.machine.sent_fields(), a.machine.revision(), a.peer_sends);
         match digest {
             Some(d) => {
@@ -573,19 +650,25 @@ impl Runner {
         if after.0 != before.0 {
             port.hello_due = true;
         }
+        if narrowed(&inputs, &gate_inputs(a), Arc::as_ptr(&trees) as usize) {
+            a.epoch = next_epoch();
+        }
         self.track_mismatch(idx);
         if after.1 != before.1 || after.2 != before.2 {
             // Gated again on the next pace tick, once for all the Hellos
             // heard until then: gating walks the whole computation.
             self.gate_dirty = true;
-        } else if let Some(d) = published {
+        } else if let Some(d) = published.filter(|_| !self.gate_dirty) {
             // AGREE_SPT: a digest taken now may already have its forwarding
-            // published.
-            let m = &mut self.ports[idx]
-                .nbr
-                .as_mut()
-                .expect("checked above")
-                .agreement;
+            // published, if that publication was gated as the port is now.
+            let port = &mut self.ports[idx];
+            let m = &mut port.nbr.as_mut().expect("checked above").agreement;
+            if self.published_epochs.get(&port.name) != Some(&m.epoch) {
+                // Gate again, so that V follows once the port's gate as it
+                // is now has been published.
+                self.gate_dirty = true;
+                return;
+            }
             let was = m.machine.sent_fields();
             m.machine.agree_spt(&d);
             if m.machine.sent_fields() != was {

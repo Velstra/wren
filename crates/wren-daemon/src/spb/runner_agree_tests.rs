@@ -40,15 +40,41 @@ fn compute_now(a: &mut Runner, prev: &mut compute::Previous) {
 /// Run the gating job A asked for, if any, as its worker would, and hand
 /// the publication back.
 fn settle(a: &mut Runner) {
+    if let Some(job) = take_job(a) {
+        finish_job(a, &job);
+    }
+}
+
+/// The gating job A asked for and the worker would start on now, if any.
+fn take_job(a: &mut Runner) -> Option<Arc<crate::spb::agree::GateJob>> {
     let rx = a.gate_worker.as_mut().expect("tests run no gating worker");
     if !rx.has_changed().unwrap_or(false) {
-        return;
+        return None;
     }
     let job = rx.borrow_and_update().clone();
-    if let Some(job) = job {
-        let p = crate::spb::agree::prepare(&job, &a.feed);
-        a.published(p);
-    }
+    job
+}
+
+/// The worker finishes `job`: A gets its publication.
+fn finish_job(a: &mut Runner, job: &crate::spb::agree::GateJob) {
+    let p = crate::spb::agree::prepare(job, &a.feed);
+    a.published(p);
+}
+
+/// One computation on A, without gating it yet.
+fn compute_only(a: &mut Runner, prev: &mut compute::Previous) {
+    let job = compute::ComputeInput {
+        db: a.db.clone(),
+        ports: a.up_ports(),
+        mt_id: a.cfg.mt_id,
+        me: a.me,
+    };
+    a.computed(compute::compute(&job, prev, compute::Limits::default()));
+}
+
+/// Whether A's Hello on its port says V.
+fn v(a: &Runner) -> bool {
+    a.digest_to_send(0).valid
 }
 
 /// B's Hello to A, carrying `digest` (or no SPB-Digest at all).
@@ -107,13 +133,20 @@ impl PeerB {
         PeerB { machine, digest }
     }
 
-    /// One exchange: B hears A's current Hello, then A hears B's.
+    /// One exchange: B hears A's current Hello, then A hears B's, and A's
+    /// next pace tick gates what that changed.
     async fn exchange(&mut self, a: &mut Runner, b: &Runner) {
+        a.handle_frame(self.reply(a, b)).await;
+        a.publish_if_gates_changed();
+        settle(a);
+    }
+
+    /// B hears A's current Hello and answers.
+    fn reply(&mut self, a: &Runner, b: &Runner) -> RxFrame {
         let from_a = received(&a.digest_to_send(0));
         self.machine.receive(&from_a, Some((&self.digest, &0)));
         self.machine.agree_spt(&self.digest);
-        let d = sub_tlv(&self.machine.sent_fields(), a.convention);
-        hear(a, hello_from(b, Some(d))).await;
+        hello_from(b, Some(sub_tlv(&self.machine.sent_fields(), CONV)))
     }
 }
 
@@ -359,4 +392,132 @@ async fn a_lasting_digest_mismatch_is_shown_and_logged_once() {
     assert!(!a_nbr.agreement.mismatch_logged);
     assert!(a_nbr.agreement.machine.topology_matched());
     assert!(!a.answer(SpbQuery::Adjacency).contains("mismatch"));
+}
+
+#[tokio::test]
+async fn v_waits_for_a_gating_of_the_port_as_it_is_after_the_neighbour_starts_a_digest() {
+    // §13.17 f: V says this bridge's forwarding conforms to its digest. A
+    // gating requested while the neighbour sent no digest (port open) must
+    // not set V once the neighbour does (port closed until a match).
+    let (mut a, b) = pair(SpbDigestConvention::LoopFreeBoth).await;
+    let mut prev = compute::Previous::default();
+    compute_only(&mut a, &mut prev);
+    let stale = take_job(&mut a).expect("gating asked for");
+    let begin = PortAgreement::<u32>::new().sent_fields();
+    a.handle_frame(hello_from(&b, Some(sub_tlv(&begin, CONV))))
+        .await;
+    assert!(a.gate_dirty);
+    finish_job(&mut a, &stale);
+    assert!(!v(&a), "gated with the port open: no V");
+    // Another Hello before the next tick sets no V either.
+    a.handle_frame(hello_from(&b, Some(sub_tlv(&begin, CONV))))
+        .await;
+    assert!(!v(&a));
+    // The tick gates the port as it is (closed); its publication sets V.
+    a.publish_if_gates_changed();
+    settle(&mut a);
+    assert!(a.feed.spbm_unicast.is_empty(), "held back");
+    assert!(v(&a));
+}
+
+#[tokio::test]
+async fn v_waits_for_a_gating_after_the_agreement_starts_again() {
+    let (mut a, b) = pair(SpbDigestConvention::LoopFreeBoth).await;
+    let mut prev = compute::Previous::default();
+    compute_now(&mut a, &mut prev);
+    let begin = PortAgreement::<u32>::new().sent_fields();
+    hear(&mut a, hello_from(&b, Some(sub_tlv(&begin, CONV)))).await;
+    assert!(v(&a));
+    // A gating is under way when B restarts: its Hello reports the
+    // adjacency down, and the agreement starts again (and takes the digest
+    // again, with V clear).
+    compute_only(&mut a, &mut prev);
+    let stale = take_job(&mut a).expect("gating asked for");
+    let mut tlvs = b.hello_base.clone();
+    hello::set_digest(&mut tlvs, sub_tlv(&begin, CONV));
+    tlvs.push(Tlv::P2pThreeWay {
+        adj_state: 2,
+        ext_local_circuit_id: 1,
+        neighbor: None,
+    });
+    let pdu = b.encode(Pdu {
+        max_area_addresses: 0,
+        body: PduBody::P2pHello(P2pHello {
+            circuit_type: IsLevel::L1,
+            source_id: b.me,
+            holding_time: 3,
+            local_circuit_id: 1,
+            tlvs,
+        }),
+    });
+    let mut down = two_way_hello(&b);
+    down.data.truncate(3);
+    down.data.extend_from_slice(&pdu);
+    a.handle_frame(down).await;
+    assert!(!a.ports[0]
+        .nbr
+        .as_ref()
+        .unwrap()
+        .agreement
+        .machine
+        .matched_ever());
+    // The restarted B and A exchange Hellos until A has taken the digest
+    // again (no pace tick in between).
+    let mut fresh = PeerB::new(a.agreement_digest().unwrap());
+    for _ in 0..4 {
+        let frame = fresh.reply(&a, &b);
+        a.handle_frame(frame).await;
+    }
+    let m = &a.ports[0].nbr.as_ref().unwrap().agreement.machine;
+    assert_eq!(m.sent_fields().digest, a.agreement_digest());
+    assert!(!v(&a));
+    // The gating requested before the restart finishes: no V for it.
+    finish_job(&mut a, &stale);
+    assert!(!v(&a), "gated before the agreement started again");
+    let frame = fresh.reply(&a, &b);
+    a.handle_frame(frame).await;
+    assert!(!v(&a));
+    // The next tick gates the port as it is now; that sets V.
+    a.publish_if_gates_changed();
+    settle(&mut a);
+    assert!(v(&a));
+}
+
+#[tokio::test]
+async fn a_computation_that_arrives_during_a_gating_waits_for_its_own() {
+    // B sends no digest: A's port is open and takes each digest at once.
+    let (mut a, b) = pair(SpbDigestConvention::LoopFreeBoth).await;
+    let mut prev = compute::Previous::default();
+    hear(&mut a, hello_from(&b, None)).await;
+    compute_only(&mut a, &mut prev);
+    let first = take_job(&mut a).unwrap();
+    let d1 = a.agreement_digest().unwrap();
+    // While the worker gates it, a bridge C appears behind B: a new digest.
+    let mut c_cfg = bridge([2, 0, 0x5e, 0, 0, 3], 1, true);
+    c_cfg.sp_source_id = 3;
+    let adj = super::super::originate::AdjAdvert {
+        neighbor: PEER,
+        metric: 10,
+        port_id: 0x8001,
+    };
+    let mut l = lsp(LspId::new(SystemId(c_cfg.system_id), 0, 0), 1, 1200);
+    l.tlvs = super::super::originate::lsp_fragments(&c_cfg, &[adj])
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    a.db.install(l);
+    compute_only(&mut a, &mut prev);
+    let d2 = a.agreement_digest().unwrap();
+    assert_ne!(d1, d2);
+    assert_eq!(a.digest_to_send(0).digest, d2.0.to_vec());
+    // The first gating finishes: published, but V is not for its digest.
+    finish_job(&mut a, &first);
+    assert_eq!(a.published_digest, Some(d1));
+    assert!(!v(&a));
+    // The second one carries the new computation and sets V.
+    settle(&mut a);
+    assert_eq!(a.published_digest, Some(d2));
+    assert_eq!(a.feed, a.computed_feed);
+    assert!(v(&a));
 }

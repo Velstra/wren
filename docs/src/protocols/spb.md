@@ -223,7 +223,7 @@ While a match is pending, the port's forwarding is held back where the change ma
 - With `loop-free-both`, a unicast entry whose port may not forward on the tree rooted at the destination is withheld (not published); it returns with the match. With `loop-free-mcast-only` unicast entries are not held back; unicast then relies on the data plane's ingress check of §6.5.4.2.
 - With `off`, nothing is held back. The digest is still sent and answered, so a neighbour that does hold back still reaches its match.
 
-The changes of one computation reach `monitor spb` in one batch, multicast before unicast (§27.14.1 b). V is set on the ports once that batch has been queued for every subscriber. Gating walks the whole computation (about 120 ms at the [limits](#how-it-runs), 200 000 I-SID trees), so it runs off the protocol task: after every computation, and after Hellos that change what a port may forward at most once per 100 ms, however many arrive. Until it is done, the previous publication stands.
+The changes of one computation reach `monitor spb` in one batch, multicast before unicast (§27.14.1 b). V is set on the ports once that batch has been queued for every subscriber, but only on a port whose gate has not narrowed since the batch was gated (a new agreement, the neighbour starting or stopping to send a digest, a constraint that binds more); such a port gets V from the next gating. Gating walks the whole computation (about 120 ms at the [limits](#how-it-runs), 200 000 I-SID trees), so it runs off the protocol task: after every computation, and after Hellos that change what a port may forward at most once per 100 ms, however many arrive. Until it is done, the previous publication stands.
 
 `show spb adjacency` adds the agreement of every up adjacency:
 
