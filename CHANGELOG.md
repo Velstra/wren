@@ -141,12 +141,12 @@ follows [Semantic Versioning](https://semver.org/).
   bridge's SPSourceID counts, not only those of SPBM bridges. `show spb` names
   the bridge that keeps the value and says when two configured values need
   the operator.
-- **SPB bridges advertising SPSourceID 0 are left out of SPF.** Per §27.10 and
-  §28.12.5 g, such a bridge is still acquiring the database. wren used to keep
-  it as transit and only skipped its multicast trees; it now leaves it out of
-  the computation entirely. Because of this, a configured SPSourceID can no
-  longer be 0 on an SPBV-only bridge either: a System ID whose low 20 bits are
-  zero needs an explicit `sp-source-id` or `"auto"`.
+- **SPB bridges still allocating their SPSourceID are left out of SPF.** A
+  bridge advertising SPSourceID 0 with the V bit set, or with SPBM VLANs, is
+  still acquiring the database (§27.10, §28.12.5 g). wren used to keep it as
+  transit and only skipped its multicast trees; it now leaves it out of the
+  computation entirely. A bridge with only SPBV VLANs may advertise
+  SPSourceID 0 with the V bit clear (§28.12.5 g) and stays a normal bridge.
 
 ### Fixed
 

@@ -31,8 +31,8 @@
 //!   says the highest, 802.1Q governs). A bridge with SPVID 0 roots no tree
 //!   but stays on the others' (§28.12.5 h3).
 //!
-//! Bridges advertising SPSourceID 0 are not in the topology at all
-//! ([`SpbTopology::left_out`]); each is reported as
+//! Bridges advertising SPSourceID 0 with the V bit or SPBM VLANs are not in
+//! the topology at all ([`SpbTopology::left_out`]); each is reported as
 //! [`Issue::SpSourceIdUnassigned`], and a computing bridge that is one of them
 //! gets no state.
 
@@ -50,8 +50,8 @@ use crate::state::{
 use crate::topology::SpbTopology;
 
 /// Compute the forwarding state of the bridge `me` over `topo`. A bridge that
-/// is not part of the topology (no SPB-Inst, or SPSourceID 0) gets an empty
-/// state.
+/// is not part of the topology (no SPB-Inst, or no SPSourceID yet, see
+/// [`SpbTopology::left_out`]) gets an empty state.
 pub fn compute(topo: &SpbTopology, me: SystemId) -> ForwardingState {
     let mut issues: Vec<Issue> = topo
         .left_out()

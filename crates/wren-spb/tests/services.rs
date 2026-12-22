@@ -173,6 +173,56 @@ fn a_bridge_advertising_sp_source_id_0_is_left_out_of_spf() {
 }
 
 #[test]
+fn sp_source_id_0_leaves_out_an_spbm_bridge_even_without_the_v_bit() {
+    // A configured SPSourceID 0 on a bridge with SPBM VLANs: still unallocated.
+    let mut b: Vec<Bridge> = (1..=3)
+        .map(|n| Bridge::new(sid(n)).spbm(100, 1).isid(100, 7, true, true))
+        .collect();
+    b[1].sp_source_id = 0;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    let topo = topology(&b);
+    assert_eq!(topo.left_out(), [sid(2)]);
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert!(
+        !s1.spbm_unicast.contains_key(&ukey(100, sid(3).0)),
+        "no transit"
+    );
+}
+
+#[test]
+fn an_spbv_only_bridge_with_sp_source_id_0_and_no_v_bit_is_a_normal_bridge() {
+    // §28.12.5 g allows SPSourceID 0 without SPBM: :2 of the line :1-:2-:3 is
+    // transit, roots its SPVID tree, and is reported for nothing.
+    let mut b: Vec<Bridge> = (1..=3)
+        .map(|n| Bridge::new(sid(n)).spbv(300, 1, 300 + u16::from(n)))
+        .collect();
+    b[1].sp_source_id = 0;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    let topo = topology(&b);
+    assert!(topo.left_out().is_empty());
+    assert!(topo.index_of(sid(2)).is_some());
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert_eq!(s1.spbv_spvid[&303].source, sid(3));
+    assert_eq!(s1.spbv_spvid[&303].incoming, Some(sid(2)), "through :2");
+    assert_eq!(s1.spbv_spvid[&302].source, sid(2));
+    assert!(s1.issues.is_empty(), "{:?}", s1.issues);
+    let s2 = wren_spb::compute(&topo, sid(2));
+    assert_eq!(s2.spbv_spvid.len(), 3);
+
+    // The same bridge auto-allocating (V bit set) is still acquiring: out.
+    b[1].auto_sp_source_id = true;
+    let topo = topology(&b);
+    assert_eq!(topo.left_out(), [sid(2)]);
+    let s1 = wren_spb::compute(&topo, sid(1));
+    assert!(!s1.spbv_spvid.contains_key(&302));
+    assert!(s1
+        .issues
+        .contains(&Issue::SpSourceIdUnassigned { bridge: sid(2) }));
+}
+
+#[test]
 fn an_spvid_claimed_twice_belongs_to_the_least_bridge_id() {
     // §27.10 (not RFC 6329 §14.1, which says the highest): :1 and :3 both
     // claim SPVID 301; :1 has the lesser Bridge ID, so the SPVID 301 tree is

@@ -152,8 +152,9 @@ pub enum Issue {
         dropped: SystemId,
         dropped_auto: bool,
     },
-    /// A bridge advertises SPSourceID 0: it is still acquiring the database
-    /// or has no SPSourceID (§27.10, §28.12.5 g). It is left out of the
+    /// A bridge advertises SPSourceID 0 with the V bit set or with SPBM
+    /// VLANs: it is still acquiring the database or has no SPSourceID
+    /// (§27.10, §28.12.5 g). It is left out of the
     /// computation altogether, transit included, until it advertises one.
     SpSourceIdUnassigned { bridge: SystemId },
     /// An SPBV-ADDR sub-TLV whose SPVID is 0 or not one its advertiser owns:

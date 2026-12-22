@@ -157,7 +157,9 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
         mac(&s.local.system_id.0),
         s.bridge_priority,
         allocated(
-            (s.local.sp_source_id != 0).then(|| format!("{:#07x}", s.local.sp_source_id)),
+            // A configured 0 (SPBV only) is shown as it is advertised.
+            (s.local.sp_source_id != 0 || !s.sp_source_id_auto)
+                .then(|| format!("{:#07x}", s.local.sp_source_id)),
             s.sp_source_id_auto,
             s.db_acquired
         )

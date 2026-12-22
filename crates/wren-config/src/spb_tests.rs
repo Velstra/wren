@@ -154,14 +154,15 @@ fn sp_source_id_must_be_nonzero_and_20_bits() {
     assert!(err(&with("0")).contains("not yet allocated"));
     assert!(err(&with("0x100000")).contains("20 bits"));
     assert_eq!(resolve(&with("0xfffff")).unwrap().sp_source_id, 0xfffff);
-    // A System ID whose low 20 bits are zero needs an explicit SPSourceID: 0
-    // would leave the bridge out of every SPF (IEEE 802.1Q-2022 §27.10), SPBM
-    // or not.
+    // A System ID whose low 20 bits are zero needs an explicit SPSourceID
+    // with SPBM VLANs: 0 would leave the bridge out of every SPF (IEEE
+    // 802.1Q-2022 §27.10). Without SPBM, 0 is allowed (§28.12.5 g).
     assert!(err(&base_with("0200.5e00.0001", "0200.5e00.0000")).contains("sp-source-id"));
     let spbv_only = "[spb]\nenabled = true\nsystem-id = \"0200.5e00.0000\"\n\
         [[spb.interface]]\nname = \"eth1\"\n\
         [[spb.bvid]]\nvid = 100\nmode = \"spbv\"\nspvid = 101\n";
-    assert!(err(spbv_only).contains("sp-source-id"));
+    let s = resolve(spbv_only).unwrap();
+    assert_eq!((s.sp_source_id, s.sp_source_id_auto), (0, false));
     assert!(err(&with("\"automatic\"")).contains("\"auto\""));
     assert!(err(&with("-1")).contains("sp-source-id"));
 }

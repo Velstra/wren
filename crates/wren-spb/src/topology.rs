@@ -32,11 +32,16 @@
 //!   that must not be transited. The LSP Database Overload bit of its fragment zero is
 //!   honoured the same way (an assumption: RFC 6329 does not say; an IS-IS
 //!   overloaded database is incomplete, so transit through it is unsafe).
-//! * **SPSourceID 0**: a bridge whose SPB-Inst carries SPSourceID 0 is still
-//!   acquiring the database and "shall not be included in Shortest Path First
-//!   (SPF) calculations" (IEEE 802.1Q-2022 §27.10; §28.12.5 g: its information
-//!   is "distributed but not acted upon"). It is left out entirely, as a node
-//!   and as an end of any link, and listed in [`SpbTopology::left_out`].
+//! * **SPSourceID 0**: a bridge whose SPB-Inst carries SPSourceID 0 and either
+//!   the V bit (an auto-allocated SPSourceID not allocated yet) or any SPBM
+//!   VLAN-ID tuple is still acquiring the database, and IEEE 802.1Q-2022
+//!   §27.10 keeps such a bridge out of SPF; §28.12.5 g has its information
+//!   distributed but not acted upon. It is left out entirely, as a node and
+//!   as an end of any link, and listed in [`SpbTopology::left_out`]. An
+//!   SPBV-only bridge with SPSourceID 0 and the V bit clear is a normal
+//!   bridge: §28.12.5 g allows SPSourceID 0 when no SPBM service is
+//!   configured, so it stays in, as transit and as the root of its SPVID
+//!   trees.
 //! * A purged LSP (Remaining Lifetime 0) is absent.
 
 use std::collections::BTreeMap;
@@ -107,7 +112,7 @@ impl SpbTopology {
     fn from_adverts(mt_id: u16, adverts: Vec<Advert>) -> Self {
         let (adverts, unallocated): (Vec<Advert>, Vec<Advert>) = adverts
             .into_iter()
-            .partition(|a| a.node.instance.sp_source_id & SP_SOURCE_ID_MASK != 0);
+            .partition(|a| !unallocated(&a.node.instance));
         // `adverts` is in System ID order (it came out of a BTreeMap).
         let index: BTreeMap<SystemId, usize> = adverts
             .iter()
@@ -171,7 +176,8 @@ impl SpbTopology {
     }
 
     /// The bridges left out of the topology because they advertise
-    /// SPSourceID 0, ascending by System ID.
+    /// SPSourceID 0 while auto-allocating it or with SPBM VLANs, ascending
+    /// by System ID.
     pub fn left_out(&self) -> &[SystemId] {
         &self.left_out
     }
@@ -263,4 +269,12 @@ fn advert(sys: SystemId, frags: &[&Lsp], mt_id: u16) -> Option<Advert> {
         },
         metrics,
     })
+}
+
+/// Whether a bridge's SPB-Inst says it has no SPSourceID yet, so that it is
+/// left out of SPF: SPSourceID 0 with the V bit set or with any SPBM VLAN-ID
+/// tuple (IEEE 802.1Q-2022 §27.10, §28.12.5 g).
+fn unallocated(inst: &SpbInstance) -> bool {
+    inst.sp_source_id & SP_SOURCE_ID_MASK == 0
+        && (inst.auto_sp_source_id || inst.trees.iter().any(|t| t.spbm))
 }

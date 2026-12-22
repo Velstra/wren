@@ -121,7 +121,8 @@ pub struct Spb {
     /// The 20-bit SPSourceID that forms this bridge's SPBM multicast DAs
     /// (RFC 6329 §4.4), or `"auto"` to have it allocated (IEEE 802.1Q-2022
     /// §27.10). A configured one must be unique in the SPT Region. Defaults to
-    /// the low 20 bits of the System ID (configured).
+    /// the low 20 bits of the System ID (configured); that default may be 0
+    /// only on a bridge without SPBM B-VIDs (§28.12.5 g).
     #[serde(rename = "sp-source-id")]
     pub sp_source_id: Option<AutoOr<u32>>,
     /// The multi-topology ID of the SPB instance. Defaults to 0.
@@ -606,6 +607,17 @@ impl Spb {
         }
         let interfaces = self.resolve_interfaces()?;
         let bvids = self.resolve_bvids()?;
+        // SPSourceID 0 marks a bridge with SPBM VLANs as unallocated, which
+        // leaves it out of every SPF (IEEE 802.1Q-2022 §27.10). Without SPBM
+        // it is allowed (§28.12.5 g).
+        if bvids.iter().any(|b| b.mode == SpbMode::Spbm) && sp_source_id == 0 && !sp_source_id_auto
+        {
+            return Err(invalid(
+                "an SPBM B-VID needs a non-zero sp-source-id, and the low 20 bits of \
+                 system-id are zero: set sp-source-id to 1..=0xfffff or \"auto\""
+                    .into(),
+            ));
+        }
         let services = self.resolve_services(&bvids)?;
         let spbv_macs = self.resolve_spbv_macs(&bvids)?;
         let region = self.resolve_region(&bvids)?;
@@ -761,20 +773,14 @@ impl Spb {
                 "sp-source-id {id:#x} does not fit 20 bits (1..=0xfffff)"
             ))),
             Some(AutoOr::Value(id)) => Ok((id, false)),
-            None => {
-                let id = (u32::from(system_id[3] & 0x0f) << 16)
+            // 0 when the low 20 bits are zero: refused below with SPBM VLANs,
+            // fine without (IEEE 802.1Q-2022 §28.12.5 g).
+            None => Ok((
+                (u32::from(system_id[3] & 0x0f) << 16)
                     | (u32::from(system_id[4]) << 8)
-                    | u32::from(system_id[5]);
-                if id == 0 {
-                    return Err(invalid(
-                        "the low 20 bits of system-id are zero, and SPSourceID 0 means \
-                         \"not allocated\" (IEEE 802.1Q §27.10): set sp-source-id to \
-                         1..=0xfffff or \"auto\""
-                            .into(),
-                    ));
-                }
-                Ok((id, false))
-            }
+                    | u32::from(system_id[5]),
+                false,
+            )),
         }
     }
 
