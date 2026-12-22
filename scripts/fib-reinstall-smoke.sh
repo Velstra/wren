@@ -14,7 +14,8 @@
 #   * an IPv6 address that goes through duplicate address detection: the route is
 #     there at the latest that long after the address became usable;
 #   * someone deletes or replaces a route by hand: it is put back;
-#   * one link has lost its carrier: the routes of the other links still return;
+#   * one link has lost its carrier (the far end is down): routes of the other links,
+#     and routes deleted by hand, still return;
 #   * a flapping link and a route that can never be installed cost a bounded number
 #     of passes and log lines, no passes at all once the link is quiet, and the
 #     routes still return in time afterwards.
@@ -104,6 +105,9 @@ links_up() {
   ip addr add 2001:db8:1::2/64 dev wan0 "$@"
   ip addr add 2001:db8:2::2/64 dev vrf0 "$@"
 }
+# Ten passes may follow each other, then there is one per second. Let that allowance
+# recover, so that a case is not judged by what the ones before it used up.
+rest() { sleep 8; }
 passes() { grep -c "forwarding-plane pass" "$WORK/a.log" || true; }
 
 ip link set lo up
@@ -166,6 +170,7 @@ took=$(($(smoke_now_ms) - t0))
 if ((took <= LIMIT_MS)); then pass "replaced by hand: put back after $took ms"
 else fail "replaced by hand: put back only after $took ms"; fi
 
+rest
 echo "=== carrier lost on one link, the other one flaps ==="
 # The kernel keeps the routes of a link that only lost its carrier and marks them.
 ip link set wan0p down
@@ -178,9 +183,17 @@ t0=$(smoke_now_ms); ip link set vrf0 up; ip addr add 2001:db8:2::2/64 dev vrf0 n
 back "other link back: IPv4 default in VRF" "$t0" -4 100
 back "other link back: IPv6 default in VRF" "$t0" -6 100
 have -4 main || fail "the route of the link without carrier was removed"
+t0=$(smoke_now_ms); ip route del default table 100; ip -6 route del default table 100
+sleep 0.02
+back "deleted by hand meanwhile: IPv4 default in VRF" "$t0" -4 100
+back "deleted by hand meanwhile: IPv6 default in VRF" "$t0" -6 100
+# Even the route of that very link: Linux accepts it without carrier.
+t0=$(smoke_now_ms); ip route del default; sleep 0.02
+back "deleted by hand meanwhile: IPv4 default without carrier" "$t0" -4 main
 ip link set wan0p up
 if grep -q "inventory failed" "$WORK/a.log"; then fail "wren could not read the kernel's routes"; fi
 
+rest
 echo "=== a route that can never be installed, then a flapping link ==="
 ip link del gone0
 sleep 1.5

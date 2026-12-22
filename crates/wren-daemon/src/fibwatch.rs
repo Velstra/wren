@@ -6,7 +6,7 @@
 //! the periodic one:
 //!
 //! * [`watch_kernel`] follows link, address and route changes;
-//! * [`is_relevant`] drops those that cannot have cost or enabled a route, the
+//! * [`calls_for_pass`] drops those that cannot have cost or enabled a route, the
 //!   router's own writes among them;
 //! * [`Trigger`] folds a burst into one pass and bounds how often passes run;
 //! * [`Throttle`] bounds what is logged about routes the kernel keeps refusing.
@@ -109,6 +109,44 @@ async fn forward(
     }
 }
 
+/// Whether what happened, in this order, calls for a pass.
+///
+/// A route that is announced as gone and then again as the router installed it is in
+/// place. That is what the router's own writes look like when a route gains a path.
+pub fn calls_for_pass(
+    events: &[KernelEvent],
+    exported: &ExportedRoutes,
+    failed: &BTreeSet<(u32, Prefix)>,
+) -> bool {
+    let mut displaced = BTreeSet::new();
+    for event in events {
+        let relevant = is_relevant(event, exported, failed);
+        let KernelEvent::Route(change) = event else {
+            if relevant {
+                return true;
+            }
+            continue;
+        };
+        let key = (change.table, change.prefix);
+        if relevant {
+            displaced.insert(key);
+        } else if restores(change, exported.get(&key)) {
+            displaced.remove(&key);
+        }
+    }
+    !displaced.is_empty()
+}
+
+/// Whether `change` announces exactly the route installed for its prefix.
+fn restores(change: &RouteChange, ours: Option<&Route>) -> bool {
+    !change.removed
+        && change
+            .route
+            .as_ref()
+            .zip(ours)
+            .is_some_and(|(new, ours)| same_kernel_route(ours, new))
+}
+
 /// Whether `event` can mean that the kernel no longer has what the router installed
 /// (`exported`), or now accepts one of the routes it refused (`failed`).
 ///
@@ -116,7 +154,7 @@ async fn forward(
 /// or every pass that changes something would cause another. Nor does a route that is
 /// already known not to be as wanted: if the kernel keeps storing it differently, each
 /// pass would rewrite it and be called again by its own writes.
-pub fn is_relevant(
+fn is_relevant(
     event: &KernelEvent,
     exported: &ExportedRoutes,
     failed: &BTreeSet<(u32, Prefix)>,
@@ -517,6 +555,44 @@ mod tests {
             &exported(&[ours]),
             &none
         ));
+    }
+
+    /// {a} becomes {a, b}: the router removes the one and installs the other.
+    #[test]
+    fn a_route_that_gains_a_path_is_the_routers_own_replacement() {
+        let none = BTreeSet::new();
+        for (prefix, first, second) in [
+            ("10.0.0.0/8", "192.0.2.1", "192.0.2.2"),
+            ("2001:db8:1::/48", "2001:db8::1", "2001:db8::2"),
+        ] {
+            let old = route(prefix, first);
+            let mut new = old.clone();
+            new.nexthops.push(NextHop::via(second.parse().unwrap()));
+            let installed = exported(std::slice::from_ref(&new));
+            let (gone, back) = (change(&old, true), change(&new, false));
+            assert!(!calls_for_pass(
+                &[gone.clone(), back.clone()],
+                &installed,
+                &none
+            ));
+            // In the other order the path went away afterwards.
+            assert!(calls_for_pass(
+                &[back.clone(), gone.clone()],
+                &installed,
+                &none
+            ));
+            // Another prefix or a link change is not made good by it.
+            let other = route("203.0.113.0/24", "192.0.2.1");
+            let mut both = installed.clone();
+            both.insert((other.table, other.prefix), other.clone());
+            let events = [change(&other, true), gone.clone(), back.clone()];
+            assert!(calls_for_pass(&events, &both, &none));
+            assert!(calls_for_pass(
+                &[KernelEvent::Link, gone, back],
+                &installed,
+                &none
+            ));
+        }
     }
 
     /// A route the kernel stores differently from what was asked for is rewritten by

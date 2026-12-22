@@ -20,7 +20,7 @@ use wren_filter::{Decision, Filter};
 use wren_netlink::KernelEvent;
 
 use crate::fib::FibHandle;
-use crate::fibwatch::{is_relevant, Throttle, Trigger};
+use crate::fibwatch::{calls_for_pass, Throttle, Trigger};
 use crate::monitor::{fanout, Feed, Subscriber};
 use crate::redist::Relay;
 
@@ -40,6 +40,10 @@ pub(crate) const FIB_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 /// netlink round-trips into one (review finding M7). The bound caps worst-case
 /// latency: anything beyond it is programmed on the next loop iteration.
 const MAX_COALESCE_BATCH: usize = 1024;
+
+/// How many kernel events the router looks at together. A bound for a flood only; a
+/// full update batch announces a few thousand.
+const MAX_QUEUED_EVENTS: usize = 16 * MAX_COALESCE_BATCH;
 
 /// Per-protocol import filters: applied to each route a protocol announces before
 /// it enters the RIB. A protocol with no entry imports everything unchanged.
@@ -527,14 +531,17 @@ pub async fn run(
             Some(mut events) = kernel_events.recv() => {
                 // Take everything queued: a bulk update announces more routes per
                 // iteration than one batch holds, and falling behind loses events.
-                loop {
-                    if events.iter().any(|event| is_relevant(event, &exported, &failed)) {
-                        trigger.request(Instant::now());
-                    }
+                while events.len() < MAX_QUEUED_EVENTS {
                     match kernel_events.try_recv() {
-                        Ok(more) => events = more,
+                        Ok(more) => events.extend(more),
                         Err(_) => break,
                     }
+                }
+                if events.contains(&KernelEvent::Lost) {
+                    debug!("kernel notifications lost");
+                }
+                if calls_for_pass(&events, &exported, &failed) {
+                    trigger.request(Instant::now());
                 }
             }
             _ = next_pass(&mut reconcile, trigger.due()), if status.borrow().generation == generation => {
