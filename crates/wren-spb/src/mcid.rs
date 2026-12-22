@@ -350,6 +350,32 @@ mod tests {
     }
 
     #[test]
+    fn a_non_zero_revision_is_big_endian_on_the_wire() {
+        // §13.8: format selector (1 octet), name (32), revision (2, most
+        // significant octet first), digest (16). Revision 0x0102 must read
+        // 01 02, not 02 01, in both the MCID and the Aux MCID.
+        let m = mcid("region-r", 0x0102, &VidTable::default()).unwrap();
+        let bytes = to_bytes(&m);
+        assert_eq!(bytes[0], 0);
+        assert_eq!(&bytes[1..9], b"region-r");
+        assert_eq!(&bytes[9..33], &[0; 24]);
+        assert_eq!(&bytes[33..35], &[0x01, 0x02]);
+        assert_eq!(&bytes[35..], &m.digest);
+        // Built by hand, not by the codec: MT-Port-Cap (143), MTID 0, one
+        // SPB-MCID sub-TLV (type 4, length 102) holding MCID and Aux MCID.
+        let mut wire = vec![143u8, 2 + 2 + 102, 0, 0, 4, 102];
+        wire.extend_from_slice(&bytes);
+        wire.extend_from_slice(&bytes);
+        assert_eq!(&wire[6 + 33..6 + 35], &[0x01, 0x02]);
+        assert_eq!(&wire[6 + 51 + 33..6 + 51 + 35], &[0x01, 0x02]);
+        // The codec reads it as 0x0102 and writes the same bytes back.
+        let (back, aux) = port_cap_mcids(&wire);
+        assert_eq!(back.revision, 0x0102);
+        assert_eq!(back, m);
+        assert_eq!(aux, m);
+    }
+
+    #[test]
     fn an_all_zero_mcid_round_trips_and_names_no_region_of_ours() {
         // Some deployed bridges send an all-zero MCID and Aux MCID.
         let mut wire = vec![143u8, 2 + 2 + 102, 0, 0, 4, 102];
