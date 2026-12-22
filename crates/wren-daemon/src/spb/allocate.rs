@@ -52,46 +52,106 @@ fn id_key(id: &LspId) -> u64 {
     u64::from_be_bytes(key)
 }
 
+/// The most CSNPs one neighbour's description keeps. A neighbour's database
+/// of `max-lsps` (at most 65 536) LSPs takes at most about a thousand full
+/// CSNPs, and every complete later set drops the earlier one, so only a
+/// neighbour sending ever-shifting partial ranges reaches this; the oldest
+/// are then forgotten.
+const MAX_DESCRIBED_CSNPS: usize = 2048;
+
+/// What one CSNP described: its range of LSP IDs and the entries it listed in
+/// that range.
+#[derive(Debug)]
+struct Described {
+    range: (u64, u64),
+    entries: Vec<LspEntry>,
+}
+
 /// How much of one neighbour's database its CSNPs have described since the
 /// adjacency came up, and what of it we still lack.
+///
+/// Every CSNP is kept until later CSNPs have described its whole range again;
+/// only then does what it listed stop counting. Ranges may come in any order,
+/// overlap, or share their boundary LSP ID (as one CSNP set split at an LSP
+/// both halves name): an LSP listed by any CSNP still kept must be held, and
+/// a CSNP that leaves out an LSP another one lists does not cancel it.
 #[derive(Default, Debug)]
 pub(super) struct DbSync {
-    /// The CSNPs cover the LSP IDs from the lowest one up to here, without a
-    /// gap.
-    covered: Option<u64>,
-    /// Entries those CSNPs listed that are newer than our copy (or that we do
-    /// not hold at all).
-    wanted: BTreeMap<LspId, LspEntry>,
+    /// Oldest first.
+    described: Vec<Described>,
 }
 
 impl DbSync {
     /// Take in one CSNP covering `[start, end]` with `entries`.
-    pub(super) fn csnp(&mut self, start: LspId, end: LspId, entries: &[LspEntry], db: &Lsdb) {
-        let range = id_key(&start)..=id_key(&end);
-        if range.is_empty() {
+    pub(super) fn csnp(&mut self, start: LspId, end: LspId, entries: &[LspEntry]) {
+        let range = (id_key(&start), id_key(&end));
+        if range.0 > range.1 {
             return;
         }
-        // What this CSNP says about its range replaces what earlier ones said.
-        self.wanted.retain(|id, _| !range.contains(&id_key(id)));
-        for e in entries {
-            if range.contains(&id_key(&e.lsp_id)) && db.evaluate_entry(e) == SyncAction::Request {
-                self.wanted.insert(e.lsp_id, *e);
-            }
+        let entries = entries
+            .iter()
+            .filter(|e| (range.0..=range.1).contains(&id_key(&e.lsp_id)))
+            .copied()
+            .collect();
+        self.described.push(Described { range, entries });
+        // Forget every CSNP whose range newer ones describe again in full.
+        let mut newer = Ranges::default();
+        let mut keep = vec![true; self.described.len()];
+        for (i, d) in self.described.iter().enumerate().rev() {
+            keep[i] = !newer.covers(d.range);
+            newer.add(d.range);
         }
-        let joins = match self.covered {
-            None => *range.start() == 0,
-            Some(c) => *range.start() <= c.saturating_add(1),
-        };
-        if joins {
-            self.covered = Some(self.covered.map_or(*range.end(), |c| c.max(*range.end())));
-        }
+        let mut keep = keep.into_iter();
+        self.described.retain(|_| keep.next().unwrap_or(true));
+        let excess = self.described.len().saturating_sub(MAX_DESCRIBED_CSNPS);
+        self.described.drain(..excess);
     }
 
     /// Whether the neighbour's whole database is described and held.
-    pub(super) fn complete(&mut self, db: &Lsdb) -> bool {
-        self.wanted
-            .retain(|_, e| db.evaluate_entry(e) == SyncAction::Request);
-        self.covered == Some(u64::MAX) && self.wanted.is_empty()
+    pub(super) fn complete(&self, db: &Lsdb) -> bool {
+        let mut all = Ranges::default();
+        for d in &self.described {
+            all.add(d.range);
+        }
+        all.covers((0, u64::MAX))
+            && self
+                .described
+                .iter()
+                .flat_map(|d| &d.entries)
+                .all(|e| db.evaluate_entry(e) != SyncAction::Request)
+    }
+}
+
+/// A union of inclusive `u64` ranges, kept merged: start to end.
+#[derive(Default, Debug)]
+struct Ranges(BTreeMap<u64, u64>);
+
+impl Ranges {
+    fn add(&mut self, (mut start, mut end): (u64, u64)) {
+        // The range starting at or before `start` may overlap or touch it.
+        if let Some((&s, &e)) = self.0.range(..=start).next_back() {
+            if e.saturating_add(1) >= start {
+                start = s;
+                end = end.max(e);
+                self.0.remove(&s);
+            }
+        }
+        // So may every range starting inside it or just after it.
+        while let Some((&s, &e)) = self.0.range(start..).next() {
+            if s > end.saturating_add(1) {
+                break;
+            }
+            end = end.max(e);
+            self.0.remove(&s);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn covers(&self, (start, end): (u64, u64)) -> bool {
+        self.0
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &e)| end <= e)
     }
 }
 
@@ -127,7 +187,7 @@ impl Runner {
             .syncs
             .entry(idx)
             .or_default()
-            .csnp(start, end, entries, &self.db);
+            .csnp(start, end, entries);
     }
 
     /// The adjacency on port `idx` came up or went down: its description
@@ -273,6 +333,21 @@ mod tests {
         }
     }
 
+    fn lsp_of(e: &LspEntry) -> wren_isis::pdu::Lsp {
+        wren_isis::pdu::Lsp {
+            level: wren_isis::IsLevel::L1,
+            remaining_lifetime: e.remaining_lifetime,
+            lsp_id: e.lsp_id,
+            sequence_number: e.sequence_number,
+            checksum: e.checksum,
+            partition: false,
+            attached: 0,
+            overload: false,
+            is_type: wren_isis::IsLevel::L1,
+            tlvs: vec![],
+        }
+    }
+
     fn min() -> LspId {
         LspId::new(SystemId([0; 6]), 0, 0)
     }
@@ -286,24 +361,24 @@ mod tests {
         let db = Lsdb::new();
         let mut s = DbSync::default();
         assert!(!s.complete(&db));
-        // A later range first does not join: nothing is covered yet.
-        s.csnp(id(5, 0), max(), &[], &db);
+        // Ranges may come in any order: a later one first covers only itself.
+        s.csnp(id(5, 0), max(), &[]);
         assert!(!s.complete(&db));
         // Two ranges that share their boundary (wren's own split) join.
-        s.csnp(min(), id(3, 0), &[], &db);
+        s.csnp(min(), id(3, 0), &[]);
         assert!(!s.complete(&db));
-        s.csnp(id(3, 0), max(), &[], &db);
+        s.csnp(id(3, 0), max(), &[]);
         assert!(s.complete(&db));
 
         // Ranges that start just after the previous end (the usual split) join.
         let mut s = DbSync::default();
-        s.csnp(min(), id(3, 0), &[], &db);
-        s.csnp(id(3, 1), max(), &[], &db);
+        s.csnp(min(), id(3, 0), &[]);
+        s.csnp(id(3, 1), max(), &[]);
         assert!(s.complete(&db));
         // A gap does not.
         let mut s = DbSync::default();
-        s.csnp(min(), id(3, 0), &[], &db);
-        s.csnp(id(3, 2), max(), &[], &db);
+        s.csnp(min(), id(3, 0), &[]);
+        s.csnp(id(3, 2), max(), &[]);
         assert!(!s.complete(&db));
     }
 
@@ -311,7 +386,7 @@ mod tests {
     fn listed_lsps_we_lack_must_arrive_before_the_description_is_complete() {
         let mut db = Lsdb::new();
         let mut s = DbSync::default();
-        s.csnp(min(), max(), &[entry(id(2, 0), 5)], &db);
+        s.csnp(min(), max(), &[entry(id(2, 0), 5)]);
         assert!(!s.complete(&db), "the listed LSP is missing");
         // An older copy is not enough.
         let lsp = |seq| wren_isis::pdu::Lsp {
@@ -334,9 +409,83 @@ mod tests {
         // settles it.
         let db = Lsdb::new();
         let mut s = DbSync::default();
-        s.csnp(min(), max(), &[entry(id(2, 0), 5)], &db);
-        s.csnp(min(), max(), &[], &db);
+        s.csnp(min(), max(), &[entry(id(2, 0), 5)]);
+        s.csnp(min(), max(), &[]);
         assert!(s.complete(&db));
+    }
+
+    /// One CSNP set split at an LSP both halves name (as wren's own split used
+    /// to): the first half lists it, the second does not. It is still wanted.
+    #[test]
+    fn an_lsp_listed_at_a_shared_boundary_is_still_wanted() {
+        let mut db = Lsdb::new();
+        let mut s = DbSync::default();
+        let held = [entry(id(1, 0), 1), entry(id(2, 0), 1)];
+        for e in &held {
+            db.install(lsp_of(e));
+        }
+        let boundary = entry(id(3, 0), 1);
+        s.csnp(min(), id(3, 0), &[held[0], held[1], boundary]);
+        s.csnp(id(3, 0), max(), &[]);
+        assert!(!s.complete(&db), "the boundary LSP is missing");
+        db.install(lsp_of(&boundary));
+        assert!(s.complete(&db));
+    }
+
+    /// Another stack's overlapping ranges: one CSNP leaving out what an
+    /// overlapping one lists does not cancel it; a later set describing the
+    /// whole range again does.
+    #[test]
+    fn overlapping_ranges_cancel_a_listing_only_when_described_again_in_full() {
+        let db = Lsdb::new();
+        let mut s = DbSync::default();
+        s.csnp(min(), id(5, 0), &[entry(id(4, 0), 1)]);
+        s.csnp(id(3, 0), max(), &[]);
+        assert!(!s.complete(&db));
+        // The next set no longer lists it: the neighbour dropped it.
+        s.csnp(min(), id(5, 0), &[]);
+        assert!(s.complete(&db));
+    }
+
+    /// Repeated CSNP sets do not pile up: each complete set retires the one
+    /// before, and a sender of endless partial ranges is capped.
+    #[test]
+    fn the_description_stays_bounded() {
+        let db = Lsdb::new();
+        let mut s = DbSync::default();
+        for _ in 0..100 {
+            s.csnp(min(), id(3, 0), &[]);
+            s.csnp(id(3, 1), id(9, 0), &[]);
+            s.csnp(id(9, 1), max(), &[]);
+        }
+        assert_eq!(s.described.len(), 3);
+        assert!(s.complete(&db));
+        let mut s = DbSync::default();
+        for n in 0..(MAX_DESCRIBED_CSNPS as u64 + 10) {
+            let at = LspId::new(SystemId([2, 0, 0, 0, (n >> 8) as u8, n as u8]), 0, 0);
+            s.csnp(at, at, &[]);
+        }
+        assert_eq!(s.described.len(), MAX_DESCRIBED_CSNPS);
+    }
+
+    #[test]
+    fn ranges_merge_when_they_touch() {
+        let mut r = Ranges::default();
+        r.add((10, 20));
+        r.add((30, 40));
+        assert!(!r.covers((10, 40)));
+        r.add((21, 29));
+        assert_eq!(r.0.iter().collect::<Vec<_>>(), [(&10, &40)]);
+        r.add((5, 9));
+        assert_eq!(r.0.len(), 1, "9 touches 10");
+        r.add((50, 60));
+        r.add((45, 55));
+        assert!(r.covers((45, 60)) && !r.covers((41, 45)));
+        r.add((0, u64::MAX));
+        assert!(r.covers((0, u64::MAX)));
+        assert_eq!(r.0.len(), 1);
+        r.add((u64::MAX, u64::MAX));
+        assert_eq!(r.0.len(), 1);
     }
 
     /// A pool of several ranges picks as §27.10 does over its VIDs alone: the
