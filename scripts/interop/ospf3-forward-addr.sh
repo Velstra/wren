@@ -26,6 +26,7 @@ require_within 70 adj "adjacency complete on both sides" adjacent
 check_within 20 fib "Wren: ${PEER_NET[6]} in the FIB" in_wren_fib 6 "${PEER_NET[6]}"
 check_within 20 fa-fib "Wren: ${PEER_EXT[6]} via the forwarding address in the FIB" \
   out_has 'via 2001:db8::9 ' ip -6 route show "${PEER_EXT[6]}"
+check_within 20 fa-back "peer: ${WREN_NET[6]} in the FIB, the way back" in_peer_fib 6 "${WREN_NET[6]}"
 check_within 5 fa-fwd "Wren reaches ${PEER_EXT_ADDR[6]}" ping_from "${WREN_ADDR[6]}" "${PEER_EXT_ADDR[6]}"
 igp_snapshot up
 interop_finish
