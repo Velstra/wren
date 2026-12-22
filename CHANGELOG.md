@@ -56,11 +56,8 @@ follows [Semantic Versioning](https://semver.org/).
   snapshot and then changes, for a data plane to program. Nothing is
   programmed into the kernel. The configuration is validated up front
   (duplicate VIDs and I-SIDs, ECT range, SPVID and VID ranges, the reserved
-  I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). Until the
-  agreement protocol exists, Hellos carry no SPB-Digest: RFC 6329 §13.2 turns
-  digest loop prevention off
-  on both ends when one side does not send it, where a placeholder digest
-  could make a digest-capable neighbour block the link indefinitely.
+  I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). Hellos
+  carry the SPB-Digest of the agreement protocol (see the entry below).
   `scripts/spb-smoke.sh` runs four bridges in a square, rootless:
   every FDB must equal the expectation computed offline from the same
   configuration files, the two B-VIDs must take different equal-cost paths,
@@ -131,6 +128,34 @@ follows [Semantic Versioning](https://semver.org/).
   a clash ends whichever rule the other bridge follows. Configured values
   stay the default. `show spb` marks auto-allocated values and says why one is
   missing; `scripts/spb-smoke.sh` runs one bridge with `sp-source-id = "auto"`.
+
+- **SPB loop prevention: the Agreement Digest and the agreement protocol
+  (IEEE 802.1Q-2022 §13.17, §28.4).** Every Hello carries the SPB-Digest
+  sub-TLV again, now with a real Agreement Digest (an MD5 signature of every
+  SPB-Metric in the database, summed) and each port's Agreement Number,
+  Discarded Agreement Number and V bit. After every computation a port that
+  speaks the protocol forwards only what its neighbour has agreed to: a
+  multicast tree whose ingress port has not agreed is published without
+  replicate-to ports or local delivery, a replicate-to port that has not
+  agreed is left out, and a unicast entry through it is withheld, until the
+  digests match (or the tree positions are as safe as before). Within one
+  batch, multicast changes now precede unicast ones (§27.14.1 b). New `[spb]`
+  key `digest-convention`: `"loop-free-both"` (the default),
+  `"loop-free-mcast-only"` (unicast is not held back) or `"off"` (nothing is
+  held back; the digest is still sent and answered). `show spb` shows the
+  digest, its edge count and how many entries are withheld; `show spb
+  adjacency` each port's sent and received fields and whether they match. The
+  digest computation is checked against six hand-computed vectors; a property
+  test drives the handshake through random loss, duplication and reordering of
+  Hellos with different Agreement Numbers and never sees a false match.
+  **Upgrading:** a neighbour whose Hellos carry no SPB-Digest (an older wren)
+  is never held back, as RFC 6329 §13.2 requires, so a rolling upgrade keeps
+  forwarding on every link. Once both ends of a link run this release, a
+  change in the topology holds back the affected entries on that link for the
+  few Hellos the handshake takes; each is sent within 100 ms of the change
+  that calls for it. One deviation: a Hello whose Agreement Number is three
+  behind the last one agreed is taken as reordered and ignored, unless three
+  such Hellos arrive in a row; see `docs/src/protocols/spb.md`.
 
 ### Changed
 
