@@ -44,8 +44,10 @@
 //! when the batch reaches the subscribers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
@@ -377,32 +379,78 @@ pub(super) fn prepare(job: &GateJob, last: &FeedState) -> Published {
     }
 }
 
+/// The longest wait before the gating worker tries again after a failure
+/// (seconds).
+const MAX_GATING_BACKOFF: u64 = 60;
+
 /// Start the gating worker: it prepares the newest job sent to `jobs`, from
 /// `last` (what subscribers have) on, off the runner's task, and sends each
 /// publication to the returned receiver in order. It ends when the runner
 /// drops the sender.
 pub(super) fn start_gating(
+    last: Arc<FeedState>,
+    jobs: watch::Receiver<Option<Arc<GateJob>>>,
+) -> mpsc::Receiver<Published> {
+    start_gating_with(last, jobs, prepare)
+}
+
+type PrepareFn = fn(&GateJob, &FeedState) -> Published;
+
+/// [`start_gating`] with `run` doing the work. A job that fails (panics) is
+/// tried again, newest first, after a backoff of up to a minute; the first
+/// failure of a series is logged, and the end of the series.
+fn start_gating_with(
     mut last: Arc<FeedState>,
     mut jobs: watch::Receiver<Option<Arc<GateJob>>>,
+    run: PrepareFn,
 ) -> mpsc::Receiver<Published> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
-        while jobs.changed().await.is_ok() {
+        let mut failures: u32 = 0;
+        loop {
+            if failures == 0 && jobs.changed().await.is_err() {
+                return;
+            }
             let Some(job) = jobs.borrow_and_update().clone() else {
                 continue;
             };
             let done = tokio::task::spawn_blocking(move || {
-                let p = prepare(&job, &last);
-                drop(last);
-                p
+                // `last` comes back unless the job succeeded, so that it is
+                // freed here, off the runtime's threads.
+                match catch_unwind(AssertUnwindSafe(|| run(&job, &last))) {
+                    Ok(p) => (Ok(p), None),
+                    Err(panic) => (Err(compute::panic_message(&*panic)), Some(last)),
+                }
             })
             .await;
-            let Ok(p) = done else {
+            let Ok((out, kept)) = done else {
                 return; // the runtime is shutting down
             };
-            last = p.feed.clone();
-            if tx.send(p).await.is_err() {
-                return;
+            match out {
+                Ok(p) => {
+                    if failures > 0 {
+                        info!(failures, "SPB gating works again");
+                    }
+                    failures = 0;
+                    last = p.feed.clone();
+                    if tx.send(p).await.is_err() {
+                        return;
+                    }
+                }
+                Err(why) => {
+                    last = kept.expect("kept on failure");
+                    failures += 1;
+                    let wait = (1u64 << (failures - 1).min(6)).min(MAX_GATING_BACKOFF);
+                    if failures == 1 {
+                        error!(reason = %why, retry_in_secs = wait,
+                            "SPB gating failed; the published forwarding is unchanged \
+                             until it works again");
+                    }
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if jobs.has_changed().is_err() {
+                        return;
+                    }
+                }
             }
         }
     });

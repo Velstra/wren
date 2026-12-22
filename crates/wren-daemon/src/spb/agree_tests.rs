@@ -337,3 +337,49 @@ async fn the_gating_worker_diffs_each_publication_against_the_last() {
     drop(jobs);
     assert!(out.recv().await.is_none());
 }
+
+/// How many more times [`flaky`] fails.
+static FLAKY_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`prepare`], failing (panicking) while [`FLAKY_FAILURES`] lasts.
+fn flaky(job: &GateJob, last: &FeedState) -> Published {
+    use std::sync::atomic::Ordering;
+    let left = FLAKY_FAILURES.load(Ordering::SeqCst);
+    if left > 0 {
+        FLAKY_FAILURES.store(left - 1, Ordering::SeqCst);
+        panic!("injected gating failure");
+    }
+    prepare(job, last)
+}
+
+#[tokio::test]
+async fn a_failed_gating_is_retried_after_a_backoff_by_the_same_worker() {
+    use std::sync::atomic::Ordering;
+    FLAKY_FAILURES.store(1, Ordering::SeqCst);
+    let f = Arc::new(feed());
+    let (jobs, rx) = tokio::sync::watch::channel(None);
+    let mut out = start_gating_with(Arc::default(), rx, flaky);
+    let job = Arc::new(GateJob {
+        epochs: BTreeMap::new(),
+        computed: f.clone(),
+        trees: Arc::new(trees(20, 30)),
+        gates: [
+            ("ab".to_string(), PortGate::Open),
+            ("ad".to_string(), PortGate::Open),
+        ]
+        .into(),
+        unicast: false,
+        digest: None,
+    });
+    jobs.send_replace(Some(job));
+    // The first try fails; the worker waits a second and tries the newest
+    // job again, instead of ending (which would have the runner restart it
+    // on every tick).
+    let wait = std::time::Duration::from_secs(5);
+    let p = tokio::time::timeout(wait, out.recv())
+        .await
+        .expect("retried within the backoff")
+        .expect("the worker is still there");
+    assert_eq!(FLAKY_FAILURES.load(Ordering::SeqCst), 0);
+    assert_eq!(p.events, feed::events_between(&FeedState::default(), &f));
+}
