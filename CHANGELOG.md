@@ -264,6 +264,10 @@ follows [Semantic Versioning](https://semver.org/).
   until the carrier returned it restored no route on any link, and reloads
   stayed pending. The mark is now ignored, as it already was for multipath
   routes.
+- **IPv6 multipath routes are no longer logged as refused although the kernel
+  took them.** Linux changes two flags in the request while it adds the paths,
+  and wren rejected the acknowledgement because it no longer matched what was
+  sent.
 - **`monitor spb` says when the SPSourceID changes.** The `+ spb local` line
   was sent in the snapshot only. With `sp-source-id = "auto"`, a subscriber
   from before the allocation kept `0x00000`, and a data plane that builds the

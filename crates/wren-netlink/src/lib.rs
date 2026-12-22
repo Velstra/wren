@@ -706,6 +706,17 @@ fn checked_ack(message: &[u8], request: &[u8]) -> Result<(), NetlinkFailure> {
         return Err(invalid("unexpected netlink ACK flags"));
     }
     let code = i32::from_ne_bytes(message[16..20].try_into().unwrap());
+    // Adding an IPv6 multipath route path by path, Linux clears these two flags in the
+    // request itself after the first path, and echoes it that way.
+    let mut issued = request.to_vec();
+    if u16::from_ne_bytes(request[4..6].try_into().unwrap()) == RTM_NEWROUTE {
+        let sent = u16::from_ne_bytes(request[6..8].try_into().unwrap());
+        let cleared = sent & !(NLM_F_REPLACE | NLM_F_EXCL);
+        if message[26..28] == cleared.to_ne_bytes() {
+            issued[6..8].copy_from_slice(&cleared.to_ne_bytes());
+        }
+    }
+    let request = issued.as_slice();
     if message[20..36] != request[..NLMSGHDR_LEN] {
         return Err(invalid(
             "netlink ACK does not echo the issued request header",
@@ -1645,6 +1656,30 @@ mod tests {
         }
         assert!(checked_ack(&reply(NLMSG_DONE, 0, &[0; 20]), &request).is_err());
         assert!(checked_ack(&ack(&request, 0, true), &[]).is_err());
+    }
+
+    #[test]
+    fn ack_may_echo_the_flags_linux_clears_for_an_ipv6_multipath_route() {
+        const SENT: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+        let echoing = |kind: u16, flags: u16, code: i32, capped: bool| {
+            let request = build_route_msg(kind, SENT, 7, &p("2001:db8:99::/48"), 254, None);
+            let mut echo = request.clone();
+            echo[6..8].copy_from_slice(&flags.to_ne_bytes());
+            checked_ack(&ack(&echo, code, capped), &request)
+        };
+        let cleared = SENT & !NLM_F_REPLACE;
+        for capped in [false, true] {
+            echoing(RTM_NEWROUTE, cleared, 0, capped).unwrap();
+            let refused = echoing(RTM_NEWROUTE, cleared, -libc::ENETUNREACH, capped);
+            assert_eq!(refused.unwrap_err().errno, Some(libc::ENETUNREACH));
+        }
+        for (kind, flags) in [
+            (RTM_NEWROUTE, SENT & !NLM_F_CREATE),
+            (RTM_NEWROUTE, cleared & !NLM_F_ACK),
+            (RTM_DELROUTE, cleared),
+        ] {
+            assert_eq!(echoing(kind, flags, 0, true).unwrap_err().errno, None);
+        }
     }
 
     #[test]
@@ -2612,6 +2647,33 @@ mod tests {
             Some("2001:db8::2".parse().unwrap()),
             "the IPv6 gateway survives the kernel round trip"
         );
+    }
+
+    /// Linux adds an IPv6 multipath route path by path and changes the request while
+    /// doing so; its acknowledgement must still count as one.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + 2001:db8{,:2}::/64 on two ifaces; run under unshare -Urn"]
+    fn ipv6_multipath_install_is_acknowledged() {
+        let mut fib = KernelFib::new().unwrap();
+        let gateways = ["2001:db8::2", "2001:db8:2::2"];
+        let hops = |n: usize| {
+            gateways[..n]
+                .iter()
+                .map(|g| NextHop::via(g.parse().unwrap()))
+        };
+        for paths in [2, 1, 2] {
+            let route = Route::new(
+                p("2001:db8:99::/48"),
+                Protocol::Bgp,
+                hops(paths).collect(),
+                20,
+            );
+            fib.apply(&FibChange::Install(route.clone())).unwrap();
+            let back = fib.owned_routes().unwrap();
+            let back: Vec<_> = back.iter().filter(|r| r.prefix == route.prefix).collect();
+            assert_eq!(back.len(), 1);
+            assert!(same_kernel_route(&route, back[0]), "{back:?}");
+        }
     }
 
     /// Kernel-acceptance smoke for ECMP — the one thing the round-trip test can't
