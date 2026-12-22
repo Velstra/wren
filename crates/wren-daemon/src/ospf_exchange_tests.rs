@@ -15,6 +15,8 @@ thread_local! {
     pub(super) static SENT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
+const UPDATE: u8 = 4;
+
 /// The packet type, which both versions carry in the second byte.
 fn kind(packet: &[u8]) -> u8 {
     packet[1]
@@ -25,7 +27,9 @@ fn sent() -> Vec<Vec<u8>> {
 }
 
 /// What the run loop does after every event.
-async fn settle(_speaker: &mut Ospf) {}
+async fn settle(speaker: &mut Ospf) {
+    speaker.advance_loading().await;
+}
 
 /// Every LSA header a speaker holds, by database, without the age.
 fn databases(speaker: &Ospf) -> Vec<(usize, LsaKey, i32, u16, u16)> {
@@ -82,6 +86,16 @@ impl Link {
             settle(&mut self.sides[to]).await;
             self.collect(to);
         }
+    }
+
+    /// A third router's LSA `id`, instance `seq`, reaches `side` from elsewhere.
+    async fn learn(&mut self, side: usize, id: u8, seq: i32) {
+        let area = self.sides[side].areas.get_mut(&BACKBONE).unwrap();
+        let id = [9, 9, 9, id];
+        let lsa = area.lsdb.originate(router_lsa(id, id, seq));
+        self.sides[side].flood_lsa(BACKBONE, &lsa).await;
+        settle(&mut self.sides[side]).await;
+        self.collect(side);
     }
 
     /// The retransmission timers of both sides, RxmtInterval later.
@@ -177,12 +191,25 @@ async fn any_one_lost_packet_is_recovered_without_a_restart() {
     }
 }
 
-/// A lossy link that also repeats packets: always Full with equal databases.
+/// A lossy link that also repeats packets, while other LSAs keep changing on both
+/// sides: always Full with equal databases.
 #[tokio::test]
 async fn a_lossy_link_ends_full_with_identical_databases() {
-    for case in 0..40u64 {
+    for case in 0..60u64 {
         let mut link = Link::new(1500, [250, 120]).await;
         let mut seed = case;
+        for change in 0..12 {
+            for _ in 0..percent(&mut seed) / 5 {
+                if !link.wire.is_empty() {
+                    link.step(usize::from(percent(&mut seed) >= 30)).await;
+                }
+            }
+            let (side, id) = (change % 2, change % 6);
+            link.learn(side, id as u8, change as i32 + 1).await;
+            if change % 3 == 2 {
+                link.tick().await;
+            }
+        }
         let converged = link
             .run(200, |_| match percent(&mut seed) {
                 0..30 => 0,
@@ -191,6 +218,30 @@ async fn a_lossy_link_ends_full_with_identical_databases() {
             })
             .await;
         assert!(converged, "seed {case}: {}", link.describe());
+    }
+}
+
+/// An LSA that reaches one side while the exchange is under way is flooded to the
+/// other, also if that packet is lost at first (RFC 2328 §13.3 step 1a, §13.6).
+#[tokio::test]
+async fn an_lsa_installed_during_the_exchange_reaches_the_neighbour() {
+    for lose_the_first in [false, true] {
+        for steps in 1..9 {
+            let mut link = Link::new(1500, [150, 200]).await;
+            for _ in 0..steps {
+                link.step(1).await;
+            }
+            // Side 1 has taken stock of its database already: this one is not in it.
+            link.learn(1, 1, 7).await;
+            let mut updates = 0;
+            let converged = link
+                .run(12, |p| {
+                    updates += usize::from(kind(p) == UPDATE);
+                    usize::from(!(lose_the_first && kind(p) == UPDATE && updates == 1))
+                })
+                .await;
+            assert!(converged, "after {steps} packets: {}", link.describe());
+        }
     }
 }
 
@@ -324,4 +375,95 @@ async fn stored_checksums_stay_right_when_an_lsa_changes() {
         .count();
     assert_eq!(flushed, 2);
     assert_stamped(&speaker, "flushed");
+}
+
+/// What an LSA that is flooded means for a neighbour we are still asking for its own
+/// instance of it (§13.3 step 1b).
+#[tokio::test]
+async fn flooding_looks_at_the_request_list_first() {
+    let instance = |seq| {
+        let mut lsa = router_lsa([9, 9, 9, 9], [9, 9, 9, 9], seq);
+        lsa.stamp();
+        lsa
+    };
+    for (seq, still_wanted, flooded) in [(4, true, false), (5, false, false), (6, false, true)] {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        let wanted = instance(5);
+        n.request_list.insert(wanted.key(), wanted.header);
+
+        // In ExStart it takes no part in flooding.
+        speaker.flood_lsa(BACKBONE, &instance(seq)).await;
+        assert_eq!(neighbor(&speaker).request_list.len(), 1);
+        assert!(sent().is_empty());
+
+        let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        n.fsm.state = NeighborState::Loading;
+        speaker.flood_lsa(BACKBONE, &instance(seq)).await;
+        let n = neighbor(&speaker);
+        assert_eq!(n.request_list.len(), usize::from(still_wanted), "{seq}");
+        assert_eq!(n.retransmit_list.len(), usize::from(flooded), "{seq}");
+        assert_eq!(sent().len(), usize::from(flooded), "{seq}");
+
+        // It is repeated until acknowledged, not only once the adjacency is Full.
+        speaker.retransmit_pending().await;
+        let updates = sent().iter().filter(|p| kind(p) == UPDATE).count();
+        assert_eq!(updates, usize::from(flooded), "{seq}");
+
+        // Nothing is left to wait for: the adjacency is complete.
+        settle(&mut speaker).await;
+        let expected = if still_wanted {
+            NeighborState::Loading
+        } else {
+            NeighborState::Full
+        };
+        assert_eq!(state(&speaker), expected, "{seq}");
+        sent();
+    }
+}
+
+/// A Link State Update from a neighbour that is not in Exchange yet is dropped (§13).
+#[tokio::test]
+async fn an_update_before_the_exchange_is_dropped() {
+    let mut lsa = router_lsa([9, 9, 9, 9], [9, 9, 9, 9], 5);
+    lsa.stamp();
+    for (state, installed) in [
+        (NeighborState::ExStart, 0),
+        (NeighborState::Exchange, 1),
+        (NeighborState::Full, 1),
+    ] {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        n.fsm.state = state;
+        let update = LinkStateUpdate {
+            lsas: vec![lsa.clone()],
+        };
+        speaker.handle_lsu(0, HIGH, update, 100).await;
+        assert_eq!(databases(&speaker).len(), installed, "{state:?}");
+        assert_eq!(sent().len(), installed, "{state:?}");
+    }
+}
+
+/// An answer completes a request also when its checksum is not the described one, as
+/// with a flushed LSA from an older wren; an instance from before that one does not.
+#[tokio::test]
+async fn an_answer_with_another_checksum_completes_the_request() {
+    let mut lsa = router_lsa([9, 9, 9, 9], [9, 9, 9, 9], 5);
+    lsa.stamp();
+    for (described_seq, expected) in [(5, NeighborState::Full), (6, NeighborState::Loading)] {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        n.fsm.state = NeighborState::Loading;
+        let mut described = lsa.header;
+        described.ls_checksum = u16::MAX;
+        described.ls_seq = described_seq;
+        n.request_list.insert(described.key(), described);
+        let update = LinkStateUpdate {
+            lsas: vec![lsa.clone()],
+        };
+        speaker.handle_lsu(0, HIGH, update, 100).await;
+        settle(&mut speaker).await;
+        assert_eq!(state(&speaker), expected);
+        sent();
+    }
 }

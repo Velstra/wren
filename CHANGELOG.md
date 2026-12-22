@@ -303,6 +303,12 @@ follows [Semantic Versioning](https://semver.org/).
   same answer again, and a stale one was taken for the next, which skipped part of
   the database. A repeated Database Description now names the current MTU, so an
   MTU lowered on both ends during an exchange no longer stops it.
+- **OSPFv2 and OSPFv3 flood to neighbours that are still exchanging databases (RFC
+  2328 §13.3).** An LSA that arrived while a neighbour was in Exchange or Loading
+  was not sent to it, and its database stayed behind although the adjacency reached
+  Full. Such LSAs are now sent and retransmitted from Exchange on, and an update
+  from a neighbour that is not in Exchange yet is dropped. A neighbour whose last
+  missing LSA arrived from another router no longer stays in Loading.
 
 ## [0.6.0] — 2026-12-17
 

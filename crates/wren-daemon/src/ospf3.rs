@@ -163,8 +163,9 @@ struct Ospf3Neighbor {
     last_received_dd: Option<DdIdentity>,
     /// The MTU check on this neighbour's Database Descriptions.
     mtu_check: MtuCheck,
-    /// The LSAs we still need from this neighbour (§10.9 request list).
-    request_list: Vec<LsaKey>,
+    /// The LSAs we still need from this neighbour (§10.9 request list), with the
+    /// header of the instance it has.
+    request_list: BTreeMap<LsaKey, LsaHeader>,
     /// The link-state retransmission list (RFC 2328 §13.5 as applied by RFC 5340):
     /// every LSA flooded to this neighbour that it has not yet acknowledged. The
     /// [`RXMT_INTERVAL_SECS`] timer resends everything here until a matching Link
@@ -184,7 +185,7 @@ impl Ospf3Neighbor {
             last_dd: None,
             last_received_dd: None,
             mtu_check: MtuCheck::default(),
-            request_list: Vec::new(),
+            request_list: BTreeMap::new(),
             retransmit_list: HashMap::new(),
         }
     }
@@ -209,6 +210,38 @@ impl Ospf3Neighbor {
             dd_sequence: self.dd_seq,
             lsa_headers,
         });
+    }
+
+    /// The neighbour itself sent `lsa`: that answers a request for it, unless it is an
+    /// instance from before the one it described. Only the sequence number counts
+    /// here. Wren up to 0.6 described a flushed LSA with the checksum of the instance
+    /// before, which the LSA it then sends never matches.
+    fn answered(&mut self, lsa: &LsaHeader) {
+        let key = lsa.key();
+        if let Some(wanted) = self.request_list.get(&key) {
+            if lsa.ls_seq >= wanted.ls_seq {
+                self.request_list.remove(&key);
+            }
+        }
+    }
+
+    /// Whether the new LSA `lsa` has to be flooded to this neighbour (RFC 2328 §13.3
+    /// step 1a and 1b). During the database exchange that depends on the instance
+    /// the neighbour has described: one we still wait for may be the newer one, and
+    /// is not needed any more if it is not.
+    fn takes_flooded(&mut self, lsa: &LsaHeader) -> bool {
+        if self.fsm.state < NeighborState::Exchange {
+            return false;
+        }
+        let key = lsa.key();
+        let Some(theirs) = self.request_list.get(&key) else {
+            return true;
+        };
+        let recency = lsa.compare_recency(theirs);
+        if recency != std::cmp::Ordering::Less {
+            self.request_list.remove(&key);
+        }
+        recency == std::cmp::Ordering::Greater
     }
 
     /// Whether the last Database Description we sent was our final one (M-bit clear).
@@ -633,6 +666,7 @@ pub async fn run(
                 }
             }
         }
+        ospf.advance_loading().await;
         // Keep the set of registered BFD sessions in step with the Full neighbours
         // (a no-op when `[ospf3] bfd` is off).
         ospf.reconcile_bfd().await;
@@ -1069,17 +1103,14 @@ impl Ospf {
 
     /// Note which of the neighbour's advertised LSAs we need (§10.6 / §10.9).
     fn process_dd_headers(&mut self, idx: usize, nbr_id: Ipv4Addr, headers: &[LsaHeader]) {
-        let needed: Vec<LsaKey> = headers
+        let needed: Vec<LsaHeader> = headers
             .iter()
             .filter(|h| self.need_lsa(idx, h))
-            .map(|h| h.key())
+            .copied()
             .collect();
         let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
-        for key in needed {
-            if !n.request_list.contains(&key) {
-                n.request_list.push(key);
-            }
-        }
+        n.request_list
+            .extend(needed.into_iter().map(|h| (h.key(), h)));
     }
 
     /// Exchange finished: go to Full (request list empty) or Loading (send LSRs).
@@ -1106,7 +1137,7 @@ impl Ospf {
         let Some(n) = iface.neighbors.get(&nbr_id) else {
             return;
         };
-        let packets = self.request_packets(iface, &n.request_list, n.addr);
+        let packets = self.request_packets(iface, n, n.addr);
         send_all(&iface.sock, n.addr, iface.ifindex, &packets).await;
     }
 
@@ -1134,9 +1165,10 @@ impl Ospf {
     async fn handle_lsu(&mut self, idx: usize, nbr_id: Ipv4Addr, upd: LinkStateUpdate, now: u64) {
         let self_id = self.cfg.router_id;
         let area = self.ifaces[idx].area;
+        // §13: a neighbour in a lesser state than Exchange takes no part in flooding.
         let src_addr = match self.ifaces[idx].neighbors.get(&nbr_id) {
-            Some(n) => n.addr,
-            None => return,
+            Some(n) if n.fsm.state >= NeighborState::Exchange => n.addr,
+            _ => return,
         };
         let mut installed = false;
         let mut reclaim_self = false;
@@ -1161,7 +1193,7 @@ impl Ospf {
             let on_request_list = self.ifaces[idx]
                 .neighbors
                 .get(&nbr_id)
-                .map(|n| n.request_list.contains(&lsa.key()))
+                .map(|n| n.request_list.contains_key(&lsa.key()))
                 .unwrap_or(false);
             let db_copy_age_since_install = arrival_scope.and_then(|s| {
                 self.lsa_installed_at
@@ -1191,7 +1223,10 @@ impl Ospf {
                 FloodDecision::Install { .. } => {
                     ack_headers.push(lsa.header);
                     let key = lsa.key();
-                    self.drop_from_request_lists(&key);
+                    // (Other neighbours' lists are looked at when it is flooded.)
+                    if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
+                        n.answered(&lsa.header);
+                    }
                     let third_party = lsa.header.advertising_router != self_id;
                     match scope {
                         wren_ospfv3::lsa::Scope::LinkLocal => {
@@ -1301,23 +1336,34 @@ impl Ospf {
             self.reoriginate_and_flood().await;
         }
 
-        let loading_done = {
-            let n = self.ifaces[idx].neighbors.get(&nbr_id);
-            n.map(|n| n.fsm.state == NeighborState::Loading && n.request_list.is_empty())
-                .unwrap_or(false)
-        };
-        if loading_done {
-            let acts = {
-                let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
-                n.fsm
-                    .handle(NeighborEvent::LoadingDone, NeighborContext::default())
-            };
-            self.act_on_neighbor(idx, nbr_id, acts).await;
-        }
-
         if installed {
             self.originate_summaries().await;
             self.run_spf_and_announce().await;
+        }
+    }
+
+    /// Take every neighbour whose request list has become empty from Loading to Full
+    /// (§10.9). Run after each event: the last LSA a neighbour was asked for can also
+    /// arrive from another one, or be superseded by an instance of our own.
+    async fn advance_loading(&mut self) {
+        loop {
+            let done = self.ifaces.iter().enumerate().find_map(|(idx, iface)| {
+                iface
+                    .neighbors
+                    .iter()
+                    .find(|(_, n)| {
+                        n.fsm.state == NeighborState::Loading && n.request_list.is_empty()
+                    })
+                    .map(|(nbr_id, _)| (idx, *nbr_id))
+            });
+            let Some((idx, nbr_id)) = done else {
+                break;
+            };
+            let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+            let acts = n
+                .fsm
+                .handle(NeighborEvent::LoadingDone, NeighborContext::default());
+            self.act_on_neighbor(idx, nbr_id, acts).await;
         }
     }
 
@@ -1788,65 +1834,53 @@ impl Ospf {
         }
     }
 
-    /// Flood one area LSA to every Full neighbour on an interface in `area`.
+    /// Flood one area LSA to every neighbour on an interface in `area` that needs it.
     async fn flood_lsa(&mut self, area: Ipv4Addr, lsa: &Lsa) {
         self.flood_lsa_except(area, lsa, Ipv6Addr::UNSPECIFIED)
             .await;
     }
 
-    /// Flood one area LSA to every Full neighbour in `area` except the one at
-    /// `except`, recording it on each recipient's retransmission list (§13.5) so it
-    /// is resent until acknowledged.
+    /// Flood one area LSA to every neighbour in `area` except the one at `except`.
     async fn flood_lsa_except(&mut self, area: Ipv4Addr, lsa: &Lsa, except: Ipv6Addr) {
-        let targets: Vec<(usize, Ipv4Addr, Ipv6Addr)> = self
-            .ifaces
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.area == area)
-            .flat_map(|(idx, i)| {
-                i.neighbors
-                    .iter()
-                    .filter(|(_, n)| n.fsm.state == NeighborState::Full && n.addr != except)
-                    .map(move |(rid, n)| (idx, *rid, n.addr))
-            })
-            .collect();
-        self.flood_to_targets(lsa, targets).await;
+        self.flood_out(lsa, except, |_, iface| iface.area == area)
+            .await;
     }
 
-    /// Flood a Link-LSA on its own interface only (link-local scope), recording it
-    /// on each recipient's retransmission list.
+    /// Flood a Link-LSA on its own interface only (link-local scope).
     async fn flood_link_lsa(&mut self, idx: usize, lsa: &Lsa) {
-        let targets: Vec<(usize, Ipv4Addr, Ipv6Addr)> = self.ifaces[idx]
-            .neighbors
-            .iter()
-            .filter(|(_, n)| n.fsm.state >= NeighborState::Exchange)
-            .map(|(rid, n)| (idx, *rid, n.addr))
-            .collect();
-        self.flood_to_targets(lsa, targets).await;
+        self.flood_out(lsa, Ipv6Addr::UNSPECIFIED, |i, _| i == idx)
+            .await;
     }
 
-    /// Flood an AS-external LSA AS-wide: every Full neighbour in every area except
-    /// the one at `except`, recording it on each recipient's retransmission list.
+    /// Flood an AS-external LSA AS-wide: in every area, except to the neighbour at
+    /// `except`.
     async fn flood_external_except(&mut self, lsa: &Lsa, except: Ipv6Addr) {
-        let targets: Vec<(usize, Ipv4Addr, Ipv6Addr)> = self
-            .ifaces
-            .iter()
-            .enumerate()
-            .flat_map(|(idx, i)| {
-                i.neighbors
-                    .iter()
-                    .filter(|(_, n)| n.fsm.state == NeighborState::Full && n.addr != except)
-                    .map(move |(rid, n)| (idx, *rid, n.addr))
-            })
-            .collect();
-        self.flood_to_targets(lsa, targets).await;
+        self.flood_out(lsa, except, |_, _| true).await;
     }
 
-    /// Send one LSA as an LSU to each `(iface index, neighbour router-id, neighbour
-    /// address)` target and record it on that neighbour's retransmission list. The
+    /// Send one LSA as an LSU out the `eligible` interfaces (by index) to every
+    /// neighbour that needs it (RFC 2328 §13.3: from Exchange on, see
+    /// [`Ospf3Neighbor::takes_flooded`]) except the one at `except`, and record it on
+    /// their retransmission lists (§13.5) so it is resent until acknowledged. The
     /// targets are gathered before sending so the per-destination `encode` can hold
     /// an immutable borrow while the list update takes a mutable one.
-    async fn flood_to_targets(&mut self, lsa: &Lsa, targets: Vec<(usize, Ipv4Addr, Ipv6Addr)>) {
+    async fn flood_out(
+        &mut self,
+        lsa: &Lsa,
+        except: Ipv6Addr,
+        eligible: impl Fn(usize, &Iface) -> bool,
+    ) {
+        let mut targets: Vec<(usize, Ipv4Addr, Ipv6Addr)> = Vec::new();
+        for (idx, iface) in self.ifaces.iter_mut().enumerate() {
+            if !eligible(idx, iface) {
+                continue;
+            }
+            for (rid, n) in &mut iface.neighbors {
+                if n.takes_flooded(&lsa.header) && n.addr != except {
+                    targets.push((idx, *rid, n.addr));
+                }
+            }
+        }
         let key = lsa.key();
         for (idx, rid, addr) in targets {
             let iface = &self.ifaces[idx];
@@ -2151,16 +2185,12 @@ impl Ospf {
     async fn retransmit_pending(&self) {
         for (idx, iface) in self.ifaces.iter().enumerate() {
             for (nbr_id, n) in &iface.neighbors {
-                let packets = match n.fsm.state {
-                    NeighborState::Full => {
-                        let lsas = n.retransmit_list.values().cloned().collect();
-                        self.update_packets(iface, lsas, n.addr)
-                    }
-                    NeighborState::Exchange | NeighborState::Loading => {
-                        self.request_packets(iface, &n.request_list, n.addr)
-                    }
-                    _ => continue,
-                };
+                if n.fsm.state < NeighborState::Exchange {
+                    continue;
+                }
+                let lsas = n.retransmit_list.values().cloned().collect();
+                let mut packets = self.update_packets(iface, lsas, n.addr);
+                packets.extend(self.request_packets(iface, n, n.addr));
                 send_all(&iface.sock, n.addr, iface.ifindex, &packets).await;
                 if n.fsm.state == NeighborState::Exchange && n.master {
                     self.resend_dd(idx, *nbr_id).await;
@@ -2314,14 +2344,6 @@ impl Ospf {
             .collect()
     }
 
-    fn drop_from_request_lists(&mut self, key: &LsaKey) {
-        for iface in &mut self.ifaces {
-            for n in iface.neighbors.values_mut() {
-                n.request_list.retain(|k| k != key);
-            }
-        }
-    }
-
     /// The largest packet body that leaves `iface` without IP fragmentation.
     fn max_body(&self, iface: &Iface) -> usize {
         max_body_len(iface.mtu.get(), &self.cfg.auth)
@@ -2343,10 +2365,11 @@ impl Ospf {
             .collect()
     }
 
-    /// Requests for the LSAs in `keys` that fit the MTU of `iface`.
-    fn request_packets(&self, iface: &Iface, keys: &[LsaKey], dst: Ipv6Addr) -> Vec<Vec<u8>> {
-        let entries = keys
-            .iter()
+    /// Requests for what we still need from `n` that fit the MTU of `iface`.
+    fn request_packets(&self, iface: &Iface, n: &Ospf3Neighbor, dst: Ipv6Addr) -> Vec<Vec<u8>> {
+        let entries = n
+            .request_list
+            .keys()
             .map(|(ls_type, lsid, advr)| LsRequest {
                 ls_type: *ls_type,
                 link_state_id: *lsid,
