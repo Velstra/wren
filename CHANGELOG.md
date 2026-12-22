@@ -346,6 +346,13 @@ follows [Semantic Versioning](https://semver.org/).
   (RFC 5882 §4.2). A peer heard while the session was Down that then fell silent
   left an elapsed detection timer armed, and the BFD task busy-looped until the
   next packet.
+- **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
+  designated router names the LAN in its Hellos only after it has elected itself.
+  A neighbour whose adjacency came up before that took the empty ID and never
+  looked again, so its LSP pointed at a LAN that does not exist and no route led
+  over that link. Whether it happened depended on the timing of the first Hellos.
+  Wren now follows the LAN ID the designated router announces, and its own LSP
+  follows every change of the designated router.
 - **HA witness: a commit that takes longer than the lease no longer fences
   both members.** If the owner was busy applying a configuration until its lease
   had expired, the witness refused it because its policy had changed. With an

@@ -850,7 +850,7 @@ impl Isis {
             if bfd_addr.is_some() {
                 nbr.bfd_addr = bfd_addr;
             }
-            nbr.lan_id[li] = Some((h.lan_id.0, h.lan_id.1));
+            let old_lan_id = nbr.lan_id[li].replace((h.lan_id.0, h.lan_id.1));
             let adj = nbr.adj[li].get_or_insert_with(|| Adjacency::new(h.source_id, level));
             let was_up = adj.is_up();
             adj.handle(event);
@@ -858,18 +858,17 @@ impl Isis {
             // The DIS election (ISO 10589 §8.4.5) ranks up neighbours by advertised
             // priority. A priority change on a neighbour that is up — and therefore a
             // candidate — can move the DIS even though the adjacency stayed up, so it
-            // must trigger a re-election too, not only up/down transitions.
-            let dis_input_changed = dis_election_input_changed(up_now, old_priority, h.priority);
+            // must trigger a re-election too, not only up/down transitions. So must
+            // a new LAN ID: the DIS names the LAN after we have seen it come up.
+            let dis_input_changed = dis_election_input_changed(up_now, old_priority, h.priority)
+                || (up_now && old_lan_id != nbr.lan_id[li]);
             (was_up != up_now, dis_input_changed)
         };
 
-        // A priority change re-runs the election but not LSP re-origination: our own
-        // LSP's neighbour list is unchanged, and run_dis re-originates the pseudonode
-        // LSP itself if the DIS identity moved.
-        if up_changed || dis_input_changed {
-            self.run_dis(idx, level).await;
-        }
-        if up_changed {
+        // Our own LSP lists the LAN by its DIS, so it follows the election as well as
+        // the adjacencies.
+        let dis_changed = (up_changed || dis_input_changed) && self.run_dis(idx, level).await;
+        if up_changed || dis_changed {
             self.reoriginate(level).await;
         }
     }
@@ -1023,10 +1022,11 @@ impl Isis {
     // --- DIS election ------------------------------------------------------
 
     /// Run the LAN DIS election for `(idx, level)` and re-originate the pseudonode
-    /// LSP if our role changed (point-to-point interfaces have no DIS).
-    async fn run_dis(&mut self, idx: usize, level: IsLevel) {
+    /// LSP if our role changed (point-to-point interfaces have no DIS). Returns
+    /// whether the LAN our own LSP must point at changed.
+    async fn run_dis(&mut self, idx: usize, level: IsLevel) -> bool {
         if self.ifaces[idx].iface_type != IfaceType::Broadcast {
-            return;
+            return false;
         }
         let li = lidx(level);
         let mut cands = vec![DisCandidate::new(
@@ -1054,7 +1054,9 @@ impl Isis {
                 .neighbors
                 .get(&w.system_id)
                 .and_then(|n| n.lan_id[li])
-                .or(Some((w.system_id, 0))),
+                // Its Hellos name the LAN only once it has elected itself. Until
+                // then there is no pseudonode to point at.
+                .filter(|(sys, pn)| *sys == w.system_id && *pn != 0),
         };
 
         let dis_changed =
@@ -1070,6 +1072,7 @@ impl Isis {
         if dis_changed || self.ifaces[idx].is_dis[li] {
             self.reoriginate_pseudonode(idx, level).await;
         }
+        dis_changed
     }
 
     // --- redistribution ---------------------------------------------------
@@ -2408,6 +2411,52 @@ mod tests {
             let lost = isis.ifaces.iter().map(|i| i.neighbors.is_empty());
             assert_eq!(lost.collect::<Vec<_>>(), [!scoped, true], "{peer}");
         }
+    }
+
+    #[tokio::test]
+    async fn our_lsp_follows_the_lan_id_the_dis_announces() {
+        let mut isis = dis_instance();
+        isis.ifaces[0].is_dis = [false, false];
+        let ours = isis.ifaces[0].snpa;
+        // Router 2 wins the election on its MAC address.
+        let mac = [2, 0, 0, 0, 0, 2];
+        let two = SystemId::new(mac);
+        let hello = |priority, lan_id| LanHello {
+            level: IsLevel::L2,
+            circuit_type: IsLevel::L2,
+            source_id: two,
+            holding_time: 30,
+            priority,
+            lan_id,
+            tlvs: vec![Tlv::LanNeighbors(vec![ours])],
+        };
+        let lans = |isis: &Isis| -> Vec<[u8; 7]> {
+            let id = LspId::new(isis.cfg.system_id, 0, 0);
+            let lsp = isis.dbs[1].get(&id).unwrap();
+            lsp.tlvs
+                .iter()
+                .filter_map(|t| match t {
+                    Tlv::ExtendedIsReachability(r) => Some(r[0].neighbor_id),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Up, but not elected in its own eyes yet: no LAN to point at.
+        isis.process_lan_hello(0, hello(64, (SystemId::ZERO, 0)), mac, 1)
+            .await;
+        assert!(isis.ifaces[0].neighbors[&two].up(1));
+        assert_eq!(lans(&isis), Vec::<[u8; 7]>::new());
+        // It names the LAN, and names it anew after a restart.
+        for pn in [5, 6] {
+            isis.process_lan_hello(0, hello(64, (two, pn)), mac, 2)
+                .await;
+            assert_eq!(lans(&isis), vec![node_id(two, pn)]);
+        }
+        // It lowers its priority: we are the DIS and our LSP says so.
+        isis.process_lan_hello(0, hello(1, (two, 6)), mac, 3).await;
+        assert!(isis.ifaces[0].is_dis[1]);
+        assert_eq!(lans(&isis), vec![node_id(isis.cfg.system_id, 1)]);
     }
 
     /// An LSP of ours that a neighbour still holds from before a restart.
