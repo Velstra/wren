@@ -17,7 +17,6 @@ source "$INTEROP_LIB_DIR/babel-lib.sh"
 
 IGP=babel FAMS=6
 babel_start
-interop_known_fail "flap-peer flap-wren flap-long" "$BABEL_INFEASIBLE" babel_no_route
 igp_converged up 40
 igp_flap 40
 igp_link_flap peer 20

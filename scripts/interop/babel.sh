@@ -17,9 +17,6 @@ source "$INTEROP_LIB_DIR/babel-lib.sh"
 
 IGP=babel FAMS=6
 babel_start
-if [[ "$PEER" == bird ]]; then
-  interop_known_fail peer-restart-rib6 "$BABEL_INFEASIBLE" babel_no_route
-fi
 igp_converged up 40
 igp_restart_wren 60
 # A restarted BIRD announces its routes with the sequence number it had before. FRR

@@ -20,11 +20,6 @@ source "$INTEROP_LIB_DIR/babel-lib.sh"
 
 IGP=babel FAMS=6
 babel_start
-if [[ "$PEER" == bird ]]; then
-  interop_known_fail peer-old6 \
-    "Wren never expires a Babel route, so the one that the restarted peer no longer announces stays for ever" \
-    in_wren_rib 2001:db8:22:5::/64
-fi
 igp_converged up 40
 if [[ "$PEER" == bird ]]; then igp_quick_peer 75; fi
 # FRR keeps a route for almost two minutes unless it notices the restart.
