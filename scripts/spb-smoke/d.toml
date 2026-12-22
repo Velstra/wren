@@ -4,6 +4,9 @@
 [spb]
 enabled = true
 system-id = "0200.5e00.0004"
+# Allocated at run time (IEEE 802.1Q-2022 §27.10). d transmits on no I-SID,
+# so its SPSourceID appears in no FDB entry and the expectation is unchanged.
+sp-source-id = "auto"
 hello-interval = 1
 auth-type = "hmac-sha256"
 auth-key = "spb-smoke-key"

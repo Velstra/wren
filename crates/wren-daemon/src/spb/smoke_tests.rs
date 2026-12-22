@@ -8,12 +8,14 @@
 //!
 //! `WREN_SPB_BLESS=1 cargo test -p wren-daemon spb::smoke` rewrites the file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wren_config::spb::SpbSettings;
 use wren_isis::lsdb::Lsdb;
 use wren_isis::pdu::{Lsp, Pdu, PduBody};
 use wren_isis::{IsLevel, LspId, SystemId};
+use wren_spb::allocation::{pick, SP_SOURCE_ID_SPACE};
+use wren_spb::BridgeId;
 
 use super::feed::{self, LocalInfo};
 use super::originate::{lsp_fragments, AdjAdvert};
@@ -112,10 +114,26 @@ fn flooded(
     db
 }
 
+/// Give every bridge with `sp-source-id = "auto"` the SPSourceID its runner
+/// allocates once it holds the other bridges' LSPs (IEEE 802.1Q-2022 §27.10):
+/// the candidate among the values the configured bridges leave free.
+fn allocate(bridges: &mut BTreeMap<&str, SpbSettings>) {
+    let taken: BTreeSet<u32> = bridges
+        .values()
+        .filter(|c| !c.sp_source_id_auto)
+        .map(|c| c.sp_source_id)
+        .collect();
+    for cfg in bridges.values_mut().filter(|c| c.sp_source_id_auto) {
+        let me = BridgeId::new(cfg.bridge_priority, SystemId(cfg.system_id));
+        cfg.sp_source_id = pick(me, SP_SOURCE_ID_SPACE, &taken).expect("a free SPSourceID");
+    }
+}
+
 /// `## <bridge>` then its `show spb fdb`, for every bridge.
 fn expected_fdb() -> String {
-    let bridges: BTreeMap<&str, SpbSettings> =
+    let mut bridges: BTreeMap<&str, SpbSettings> =
         FIXTURES.iter().map(|(n, t)| (*n, settings(t))).collect();
+    allocate(&mut bridges);
     let ports = ports(&bridges);
     let db = flooded(&bridges, &ports);
     let mut out = String::new();
@@ -133,6 +151,20 @@ fn expected_fdb() -> String {
         out.push_str(&render_fdb(&local, &resolved, FdbTable::All));
     }
     out
+}
+
+/// d's SPSourceID is auto-allocated: it gets one, nobody else's, and the
+/// configured ones are untouched.
+#[test]
+fn the_auto_bridge_gets_a_free_sp_source_id() {
+    let mut bridges: BTreeMap<&str, SpbSettings> =
+        FIXTURES.iter().map(|(n, t)| (*n, settings(t))).collect();
+    assert!(bridges["d"].sp_source_id_auto && bridges["d"].sp_source_id == 0);
+    allocate(&mut bridges);
+    let ids: BTreeSet<u32> = bridges.values().map(|c| c.sp_source_id).collect();
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    assert!(!ids.contains(&0));
+    assert_eq!(["a", "b", "c"].map(|n| bridges[n].sp_source_id), [1, 2, 3]);
 }
 
 #[test]
