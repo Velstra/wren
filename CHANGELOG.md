@@ -150,6 +150,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **IS-IS CSNP ranges no longer overlap.** A database described in several
+  CSNPs had each fragment start at the previous one's last LSP ID, so two
+  fragments shared it and the second described an LSP it did not list. Each
+  fragment now starts right after the previous one ends; the ranges still
+  cover the whole LSP ID space without a gap. This applies to `[isis]` and
+  `[spb]`.
 - **IS-IS kept receiving after a link went down.** When an interface goes
   down, the kernel reports `ENETDOWN` once on the `AF_PACKET` socket bound to
   it. If the receive side saw it first, the receiver task ended and the
