@@ -49,6 +49,18 @@ pub struct Target {
     pub table: u32,
 }
 
+impl Target {
+    /// Whether this is the neighbour with address `peer` on interface `ifindex`. Only a
+    /// link-local address needs the interface: another one is the same neighbour on all.
+    #[cfg_attr(
+        not(any(feature = "ospf3", feature = "isis", feature = "babel")),
+        allow(dead_code)
+    )]
+    pub fn is_neighbour(&self, peer: IpAddr, ifindex: u32) -> bool {
+        self.peer == peer && (self.scope == 0 || self.scope == ifindex)
+    }
+}
+
 /// The receive socket of one VRF and address family.
 struct Listener {
     table: u32,

@@ -192,8 +192,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<BabelQueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<IpAddr>,
-    mut bfd_down: mpsc::Receiver<IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let ifaces = open_interfaces(&cfg.interfaces)?;
@@ -281,8 +281,8 @@ pub async fn run(
             }
             // BFD (RFC 5880) reported a neighbour's forwarding path down: forget it
             // now and flush its routes, rather than waiting for missed Hellos.
-            Some(peer) = bfd_down.recv() => {
-                if let IpAddr::V6(addr) = peer {
+            Some(down) = bfd_down.recv() => {
+                if let IpAddr::V6(addr) = down.peer {
                     info!(neighbour = %addr, "Babel neighbour's path is down (BFD)");
                     speaker.forget(addr, now());
                 }
@@ -475,7 +475,7 @@ async fn reconcile_bfd(
     neighbours: &NeighbourTable,
     table: u32,
     bfd_register: &mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: &mpsc::Sender<IpAddr>,
+    bfd_notify: &mpsc::Sender<crate::bfd_net::Target>,
 ) {
     let active: std::collections::HashSet<(IpAddr, u32)> = neighbours
         .two_way()

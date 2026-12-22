@@ -134,7 +134,7 @@ pub enum BfdConsumer {
 
 /// A registration command from a protocol to the BFD engine.
 pub enum BfdCommand {
-    /// Track `peer` for `consumer`, notifying `notify` with the peer's address when
+    /// Track `peer` for `consumer`, notifying `notify` with the session's key when
     /// the session goes down (after having come up). Creates the session if new;
     /// adds the subscriber if the session already exists.
     Register {
@@ -146,8 +146,9 @@ pub enum BfdCommand {
         table: u32,
         /// Which protocol is subscribing.
         consumer: BfdConsumer,
-        /// Where to report this peer going down.
-        notify: mpsc::Sender<IpAddr>,
+        /// Where to report this peer going down. The address alone does not say which one
+        /// it was: another interface can have the same link-local one, another VRF any.
+        notify: mpsc::Sender<Target>,
         /// A per-session authentication override (RFC 5880 §6.7) — e.g. a distinct key
         /// per BGP neighbour. `None` falls back to the global `[bfd]` key. Only honoured
         /// when the session is first created; a session shared by several subscribers
@@ -207,7 +208,7 @@ struct PeerSession {
     /// first heard (detection is not armed before then).
     detect_deadline: Option<Instant>,
     /// The protocols to notify when this session goes down, by consumer.
-    subscribers: HashMap<BfdConsumer, mpsc::Sender<IpAddr>>,
+    subscribers: HashMap<BfdConsumer, mpsc::Sender<Target>>,
     /// The subscribers still owed a Down: their queue was full when the session fell.
     /// The runner retries them every [`DOWN_RETRY`] until the notification lands, so a
     /// transition is never lost to a momentarily busy consumer. A set, so a session
@@ -480,7 +481,7 @@ async fn service_echo(
         return;
     }
     let now = Instant::now();
-    for s in sessions.values_mut() {
+    for (key, s) in sessions.iter_mut() {
         if s.echo.is_none() {
             continue;
         }
@@ -508,7 +509,7 @@ async fn service_echo(
                 s.detect_deadline = None;
                 s.next_tx = now; // advertise the Down state at once
                 if t.from == State::Up {
-                    notify_down(s);
+                    notify_down(*key, s);
                 }
             }
             continue;
@@ -764,21 +765,21 @@ impl Launcher {
 /// Notify every subscriber that `peer`'s session has gone down. The runner must never
 /// block on a consumer, so delivery is `try_send`; a subscriber whose queue is full is
 /// remembered in `pending_down` and retried by [`service`] until it takes the Down.
-fn notify_down(s: &mut PeerSession) {
+fn notify_down(key: PeerKey, s: &mut PeerSession) {
     s.pending_down.extend(s.subscribers.keys().copied());
-    deliver_pending_down(s);
+    deliver_pending_down(key, s);
 }
 
 /// Hand every owed Down to its subscriber. One that is still full stays owed; one that
 /// is gone (closed channel, or deregistered meanwhile) no longer needs telling.
-fn deliver_pending_down(s: &mut PeerSession) {
-    let peer = s.peer;
+fn deliver_pending_down(key: PeerKey, s: &mut PeerSession) {
+    let peer = key.peer;
     let subscribers = &s.subscribers;
     s.pending_down.retain(|consumer| {
         let Some(tx) = subscribers.get(consumer) else {
             return false;
         };
-        match tx.try_send(peer) {
+        match tx.try_send(key) {
             Ok(()) => false,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 debug!(%peer, ?consumer, "BFD Down deferred: subscriber queue full");
@@ -869,7 +870,7 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
     if let Some(t) = transition {
         info!(peer = %s.peer, from = t.from.label(), to = t.to.label(), "BFD session state change");
         if t.from == State::Up && t.to == State::Down && pkt.state != State::AdminDown {
-            notify_down(s);
+            notify_down(key, s);
         }
     }
     let interval = s.sess.transmit_interval_us();
@@ -901,7 +902,7 @@ fn service(
     let now = Instant::now();
     for (key, s) in sessions.iter_mut() {
         if !s.pending_down.is_empty() {
-            deliver_pending_down(s);
+            deliver_pending_down(*key, s);
         }
         if let Some(d) = s.detect_deadline {
             if now >= d {
@@ -910,7 +911,7 @@ fn service(
                     warn!(peer = %s.peer, "BFD detection time expired; session down");
                     s.next_tx = now; // announce the Down state immediately
                     if t.from == State::Up {
-                        notify_down(s);
+                        notify_down(*key, s);
                     }
                 }
             }
@@ -1261,7 +1262,7 @@ mod tests {
     }
 
     /// A fresh session for `peer` with a single BGP subscriber reporting to `notify`.
-    async fn session_for(peer: IpAddr, discr: u32, notify: mpsc::Sender<IpAddr>) -> PeerSession {
+    async fn session_for(peer: IpAddr, discr: u32, notify: mpsc::Sender<Target>) -> PeerSession {
         let cfg = SessionConfig {
             desired_min_tx_us: 300_000,
             required_min_rx_us: 300_000,
@@ -1340,7 +1341,7 @@ mod tests {
             next_discr: &mut u32,
             cfg: &BfdConfig,
             peers: &[IpAddr],
-        ) -> mpsc::Receiver<IpAddr> {
+        ) -> mpsc::Receiver<Target> {
             let (notify, down) = mpsc::channel(4);
             for &peer in peers {
                 let register = BfdCommand::Register {
@@ -1372,7 +1373,7 @@ mod tests {
         expire(&mut sessions, key);
         pass(&mut sessions);
         let down = running.try_recv().ok();
-        assert_eq!(down, Some(kept), "the Down reaches the running generation");
+        assert_eq!(down, Some(key), "the Down reaches the running generation");
         // The protocol is disabled by a reload: its last generation ends.
         drop(running);
         retire_gone_subscribers(&mut sessions);
@@ -1387,7 +1388,7 @@ mod tests {
         let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let filler = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
         let (notify, mut rx) = mpsc::channel(1);
-        notify.try_send(filler).unwrap(); // the subscriber is behind: its queue is full
+        notify.try_send(at(filler)).unwrap(); // the subscriber is behind: its queue is full
         let key = at(peer);
         let mut sessions = HashMap::new();
         sessions.insert(key, session_for(peer, 1, notify).await);
@@ -1398,9 +1399,9 @@ mod tests {
         assert_eq!(sessions[&key].sess.state(), State::Down);
 
         // The subscriber catches up; the runner's next pass hands it the Down.
-        assert_eq!(rx.try_recv().ok(), Some(filler));
+        assert_eq!(rx.try_recv().ok(), Some(at(filler)));
         pass(&mut sessions);
-        assert_eq!(rx.try_recv().ok(), Some(peer));
+        assert_eq!(rx.try_recv().ok(), Some(at(peer)));
     }
 
     #[tokio::test]
@@ -1411,7 +1412,7 @@ mod tests {
         let free = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
         let filler = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
         let (stuck_tx, mut stuck_rx) = mpsc::channel(1);
-        stuck_tx.try_send(filler).unwrap();
+        stuck_tx.try_send(at(filler)).unwrap();
         let (free_tx, mut free_rx) = mpsc::channel(1);
         let mut sessions = HashMap::new();
         sessions.insert(at(stuck), session_for(stuck, 1, stuck_tx).await);
@@ -1422,7 +1423,7 @@ mod tests {
         expire(&mut sessions, at(stuck));
         expire(&mut sessions, at(free));
         pass(&mut sessions);
-        assert_eq!(free_rx.try_recv().ok(), Some(free));
+        assert_eq!(free_rx.try_recv().ok(), Some(at(free)));
 
         // The stuck peer comes back and fails again before its subscriber drained.
         bring_up(&mut sessions, at(stuck));
@@ -1430,9 +1431,9 @@ mod tests {
         pass(&mut sessions);
         assert_eq!(sessions[&at(stuck)].sess.state(), State::Down);
 
-        assert_eq!(stuck_rx.try_recv().ok(), Some(filler));
+        assert_eq!(stuck_rx.try_recv().ok(), Some(at(filler)));
         pass(&mut sessions);
-        assert_eq!(stuck_rx.try_recv().ok(), Some(stuck));
+        assert_eq!(stuck_rx.try_recv().ok(), Some(at(stuck)));
         pass(&mut sessions);
         assert!(
             stuck_rx.try_recv().is_err(),
@@ -1794,7 +1795,7 @@ mod tests {
         // A Down the neighbour signals is one.
         bring_up(&mut sessions, key);
         on_receive(&mut sessions, &peer_packet(State::Down, false, 1, 300), key);
-        assert_eq!(rx.try_recv().ok(), Some(peer));
+        assert_eq!(rx.try_recv().ok(), Some(at(peer)));
     }
 
     const LINK: u32 = 7;
@@ -2013,8 +2014,8 @@ mod tests {
     async fn an_owed_down_wakes_the_runner_soon_and_is_dropped_on_deregister() {
         let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let (notify, _rx) = mpsc::channel(1);
-        notify.try_send(peer).unwrap();
         let key = at(peer);
+        notify.try_send(key).unwrap();
         let mut sessions = HashMap::new();
         sessions.insert(key, session_for(peer, 1, notify).await);
         bring_up(&mut sessions, key);
@@ -2029,7 +2030,76 @@ mod tests {
         // A consumer that deregisters is no longer owed anything.
         let s = sessions.get_mut(&key).unwrap();
         s.subscribers.remove(&BfdConsumer::Bgp);
-        deliver_pending_down(s);
+        deliver_pending_down(key, s);
         assert!(s.pending_down.is_empty());
+    }
+
+    /// One address can be a neighbour of BGP in one VRF, of OSPF in another, and on two
+    /// links of OSPFv3 and Babel. Whoever loses a session has to learn which one it was, and
+    /// nobody else that there was one.
+    #[tokio::test]
+    async fn a_down_says_which_neighbour_with_that_address_it_was() {
+        let cfg = BfdConfig {
+            session: SessionConfig {
+                desired_min_tx_us: 300_000,
+                required_min_rx_us: 300_000,
+                detect_mult: 3,
+            },
+            auth: None,
+            echo: None,
+        };
+        let v4: IpAddr = "10.0.0.2".parse().unwrap();
+        let v6: IpAddr = "2001:db8::2".parse().unwrap();
+        let ll: IpAddr = "fe80::2".parse().unwrap();
+        for neighbours in [
+            // peer, interface, table and protocol of each
+            [
+                (v4, 0, 100, BfdConsumer::Bgp),
+                (v4, 0, 254, BfdConsumer::Ospf),
+            ],
+            [
+                (v6, 0, 100, BfdConsumer::Bgp),
+                (v6, 0, 200, BfdConsumer::Isis),
+            ],
+            [
+                (ll, 3, 254, BfdConsumer::Ospf3),
+                (ll, 4, 254, BfdConsumer::Ospf3),
+            ],
+            [
+                (ll, 3, 100, BfdConsumer::Babel),
+                (ll, 4, 100, BfdConsumer::Babel),
+            ],
+        ] {
+            let mut sessions = HashMap::new();
+            let mut discr = 1;
+            let mut downs = HashMap::new();
+            for (peer, scope_id, table, consumer) in neighbours {
+                // As in the daemon, a protocol has one channel for all its peers.
+                let (notify, _) = downs.entry(consumer).or_insert_with(|| mpsc::channel(4));
+                let register = BfdCommand::Register {
+                    peer,
+                    scope_id,
+                    table,
+                    consumer,
+                    notify: notify.clone(),
+                    auth: None,
+                };
+                handle_command(&mut sessions, &mut discr, &cfg, |table| table, register);
+                bring_up(&mut sessions, key_for(peer, scope_id, table));
+            }
+            for (peer, scope_id, table, consumer) in neighbours {
+                let key = key_for(peer, scope_id, table);
+                expire(&mut sessions, key);
+                pass(&mut sessions);
+                for (protocol, (_, down)) in &mut downs {
+                    let expected = (*protocol == consumer).then_some(key);
+                    assert_eq!(down.try_recv().ok(), expected, "{protocol:?}");
+                    assert!(down.try_recv().is_err(), "{protocol:?}");
+                }
+                assert!(key.is_neighbour(peer, scope_id));
+                let link_local = scope_id != 0;
+                assert_eq!(key.is_neighbour(peer, scope_id + 1), !link_local);
+            }
+        }
     }
 }

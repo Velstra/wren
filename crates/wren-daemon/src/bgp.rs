@@ -2049,7 +2049,7 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut rtr_rx: mpsc::Receiver<Vec<Roa>>,
     bmp: Option<(crate::bmp_feed::BmpFeed, crate::bmp_feed::BmpLink)>,
-    mut bfd_down: mpsc::Receiver<IpAddr>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
     mut evpn_subscribes: mpsc::Receiver<EvpnSubscribe>,
     mut flowspec_subscribes: mpsc::Receiver<FlowSpecSubscribe>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -2532,7 +2532,7 @@ pub async fn run(
             // the peer is not currently established (no session to shut). A session
             // too far behind to take the command is evicted instead, which resets it
             // and reports Down just the same.
-            Some(peer) = bfd_down.recv() => {
+            Some(crate::bfd_net::Target { peer, .. }) = bfd_down.recv() => {
                 if let Some(cmd_tx) = sessions.get(&peer) {
                     info!(%peer, "BFD session down; tearing down BGP session");
                     fanout(cmd_tx, peer, SessionCmd::BfdDown, &teardown);

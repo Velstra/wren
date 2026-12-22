@@ -377,7 +377,7 @@ struct Ospf {
     /// neighbours are link-local, so the scope is what keeps two links' sessions
     /// distinct.
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
     bfd_registered: HashSet<(Ipv6Addr, u32)>,
     /// RFC 7166 anti-replay: the highest cryptographic sequence number accepted
     /// from each `(interface index, neighbour link-local)`. A received packet
@@ -521,8 +521,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<Ospf3QueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<IpAddr>,
-    mut bfd_down: mpsc::Receiver<IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::new();
@@ -718,10 +718,8 @@ pub async fn run(
             // BFD (RFC 5880) reported a neighbour's forwarding path down: tear that
             // adjacency down at once (RFC 5882 §4.4), exactly as an inactivity
             // timeout would, instead of waiting for the dead interval.
-            Some(peer) = bfd_down.recv() => {
-                if let IpAddr::V6(v6) = peer {
-                    ospf.force_neighbor_down(v6).await;
-                }
+            Some(down) = bfd_down.recv() => {
+                ospf.force_neighbor_down(down).await;
             }
         }
         ospf.advance_loading().await;
@@ -2253,23 +2251,24 @@ impl Ospf {
         self.bfd_registered = full;
     }
 
-    /// Tear down the adjacency to the neighbour at `peer` (a BFD-reported path
+    /// Tear down the adjacency to the neighbour `down` (a BFD-reported path
     /// failure), mirroring [`Self::age_neighbors`]: remove the neighbour, drive its
     /// FSM down, re-run the interface's DR election and adjacency evaluation, and
     /// re-originate / re-run SPF. The BFD reconcile then drops the stale session.
-    async fn force_neighbor_down(&mut self, peer: Ipv6Addr) {
+    async fn force_neighbor_down(&mut self, down: crate::bfd_net::Target) {
         let mut changed = false;
         for idx in 0..self.ifaces.len() {
+            let ifindex = self.ifaces[idx].ifindex;
             let id = self.ifaces[idx]
                 .neighbors
                 .iter()
-                .find(|(_, n)| n.addr == peer)
+                .find(|(_, n)| down.is_neighbour(n.addr.into(), ifindex))
                 .map(|(id, _)| *id);
             let Some(id) = id else { continue };
             if let Some(mut n) = self.ifaces[idx].neighbors.remove(&id) {
                 n.fsm
                     .handle(NeighborEvent::InactivityTimer, NeighborContext::default());
-                info!(interface = %self.ifaces[idx].name, neighbor = %id, %peer, "OSPFv3 neighbour down (BFD)");
+                info!(interface = %self.ifaces[idx].name, neighbor = %id, peer = %down.peer, "OSPFv3 neighbour down (BFD)");
                 changed = true;
             }
             if self.run_interface_event(idx, InterfaceEvent::NeighborChange) {
@@ -3158,5 +3157,30 @@ mod tests {
         speaker.loopbacks[0].area = other;
         assert_eq!(advertised(&speaker, other), [host]);
         assert!(speaker.is_abr());
+    }
+
+    /// Two links can have a neighbour with the same link-local address.
+    #[tokio::test]
+    async fn bfd_takes_down_the_neighbour_on_its_own_interface_only() {
+        let peer: Ipv6Addr = "fe80::2".parse().unwrap();
+        for failed in [1, 2] {
+            let mut ospf = speaker(LOW, HIGH, 1500, 1).await;
+            let second = speaker(LOW, HIGH, 1500, 1).await.ifaces.remove(0);
+            ospf.ifaces.push(second);
+            for (iface, ifindex) in ospf.ifaces.iter_mut().zip(1..) {
+                iface.ifindex = ifindex;
+                iface.neighbors.get_mut(&HIGH).unwrap().addr = peer;
+            }
+            ospf.force_neighbor_down(crate::bfd_net::Target {
+                peer: peer.into(),
+                scope: failed,
+                table: wren_core::RT_TABLE_MAIN,
+            })
+            .await;
+            for iface in &ospf.ifaces {
+                let lost = iface.neighbors.is_empty();
+                assert_eq!(lost, iface.ifindex == failed, "{}", iface.ifindex);
+            }
+        }
     }
 }

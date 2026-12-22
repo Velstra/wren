@@ -253,6 +253,9 @@ follows [Semantic Versioning](https://semver.org/).
   when it can no longer send, so that a new route, source address or VRF device is
   used. The first packet no longer waits for a
   second, and the source port is one of those RFC 5881 §4 reserves (49152 and up).
+- **A BFD failure takes down the neighbour on its own link only.** Two links can have
+  a neighbour with the same link-local address. OSPFv3, IS-IS and Babel were told the
+  address only and dropped the neighbour on both links when one failed.
 - **BFD used a whole CPU when Echo was configured but not possible.** Without
   `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
   a session was Up. Such sessions now run without Echo, and `show bfd` says so.
