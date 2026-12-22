@@ -239,6 +239,12 @@ impl NeighbourTable {
         self.neighbours.keys().copied()
     }
 
+    /// The neighbours we have a usable link to.
+    pub fn reachable(&self) -> impl Iterator<Item = NeighbourId> + '_ {
+        let usable = |(_, n): &(_, &Neighbour)| n.cost() != METRIC_INFINITY;
+        self.neighbours.iter().filter(usable).map(|(id, _)| *id)
+    }
+
     /// The neighbours that have a Hello in their history.
     pub fn heard(&self) -> impl Iterator<Item = NeighbourId> + '_ {
         self.neighbours

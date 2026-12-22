@@ -25,6 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use wren_core::Prefix;
 
+mod budget;
 mod hold;
 pub mod limits;
 pub mod neighbor;

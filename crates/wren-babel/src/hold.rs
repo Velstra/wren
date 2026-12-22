@@ -4,11 +4,16 @@
 //! prefix. If they followed our route to a shorter prefix they could end up at that
 //! neighbour again. So the prefix is unreachable until every neighbour that may use us
 //! has acknowledged the retraction, or, if one does not, until its route has expired.
+//!
+//! Waiting for acknowledgments takes memory and packets for each prefix and neighbour.
+//! Once [`AWAITED_BURST`] of them are spent, a prefix is held for the whole time instead,
+//! which the RFC allows as well.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use wren_core::Prefix;
 
+use crate::budget::Budget;
 use crate::neighbor::NeighbourId;
 
 /// How often a retraction is sent with a request to acknowledge it.
@@ -18,8 +23,14 @@ const RETRY_MS: u64 = 1000;
 /// The most retractions one Acknowledgment Request covers. They have to fit into its
 /// packet.
 const PER_REQUEST: usize = 20;
+/// How many acknowledgments to wait for, counted per prefix and neighbour: this many at
+/// once, enough for a thousand routes and ten neighbours, and one more in each
+/// [`AWAITED_REFILL_MS`]. They count even after they have come. Otherwise a few routes
+/// that come and go all the time would cause a flood of requests.
+pub(crate) const AWAITED_BURST: u64 = 10_000;
+const AWAITED_REFILL_MS: u64 = 5;
 
-/// One prefix that is held unreachable.
+/// One prefix that is held unreachable until its retraction is acknowledged.
 struct Hold {
     /// Tells it from an earlier hold of the same prefix.
     id: u64,
@@ -34,9 +45,11 @@ struct Hold {
 }
 
 /// The prefixes that are held unreachable.
-#[derive(Default)]
 pub(crate) struct Holds {
     holds: BTreeMap<Prefix, Hold>,
+    awaited: Budget,
+    /// The prefixes that are held for the whole time, and when that ends.
+    timed: BTreeMap<Prefix, u64>,
     /// What an acknowledgment of a neighbour with a nonce stands for: prefixes, and the
     /// ids of their holds.
     requests: BTreeMap<(NeighbourId, u16), Vec<(Prefix, u64)>>,
@@ -44,10 +57,39 @@ pub(crate) struct Holds {
     last_nonce: u16,
 }
 
+impl Default for Holds {
+    fn default() -> Self {
+        Holds {
+            holds: BTreeMap::new(),
+            awaited: Budget::new(AWAITED_BURST, AWAITED_REFILL_MS),
+            timed: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            last_id: 0,
+            last_nonce: 0,
+        }
+    }
+}
+
 impl Holds {
     /// Hold `prefix` until all of `waiting` have acknowledged its retraction, but not
-    /// beyond `until`. The first request is due at `due`.
-    pub fn start(&mut self, prefix: Prefix, waiting: BTreeSet<NeighbourId>, due: u64, until: u64) {
+    /// beyond `until`. The first request is due at `due`. If these are too many to wait
+    /// for at `now`, hold it until `until`. Whether there will be requests.
+    pub fn start(
+        &mut self,
+        prefix: Prefix,
+        waiting: impl Iterator<Item = NeighbourId>,
+        due: u64,
+        until: u64,
+        now: u64,
+    ) -> bool {
+        let room = self.awaited.left(now) as usize;
+        let waiting: BTreeSet<_> = waiting.take(room + 1).collect();
+        if !self.awaited.spend(waiting.len() as u64, now) {
+            // Leave nothing, or we would count them again for the next prefix.
+            self.awaited.spend(room as u64, now);
+            self.timed.insert(prefix, until);
+            return false;
+        }
         self.last_id += 1;
         let hold = Hold {
             id: self.last_id,
@@ -58,20 +100,26 @@ impl Holds {
             delay: RETRY_MS,
         };
         self.holds.insert(prefix, hold);
+        true
     }
 
     /// End the hold of `prefix`. `false` if there is none.
     pub fn end(&mut self, prefix: Prefix) -> bool {
-        self.holds.remove(&prefix).is_some()
+        self.holds.remove(&prefix).is_some() || self.timed.remove(&prefix).is_some()
     }
 
     pub fn contains(&self, prefix: Prefix) -> bool {
-        self.holds.contains_key(&prefix)
+        self.holds.contains_key(&prefix) || self.timed.contains_key(&prefix)
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.holds.len()
+        self.holds.len() + self.timed.len()
+    }
+
+    #[cfg(test)]
+    pub fn awaited(&self) -> usize {
+        self.holds.values().map(|h| h.waiting.len()).sum()
     }
 
     /// When the next request is due.
@@ -127,15 +175,32 @@ impl Holds {
     /// Do not wait for `neighbour` any more: it is gone. Returns the prefixes whose
     /// hold that ends.
     pub fn release(&mut self, neighbour: NeighbourId) -> Vec<Prefix> {
-        for h in self.holds.values_mut() {
+        let mut ended = Vec::new();
+        for (prefix, h) in &mut self.holds {
             h.waiting.remove(&neighbour);
+            if h.waiting.is_empty() {
+                ended.push(*prefix);
+            }
         }
-        self.take_ended(0)
+        for prefix in &ended {
+            self.holds.remove(prefix);
+        }
+        ended
     }
 
     /// End the holds whose time is up at `now`, and return their prefixes.
     pub fn expire(&mut self, now: u64) -> Vec<Prefix> {
-        let ended = self.take_ended(now);
+        let over = self.holds.iter().filter(|(_, h)| h.until <= now);
+        let mut ended: Vec<Prefix> = over.map(|(p, _)| *p).collect();
+        for prefix in &ended {
+            self.holds.remove(prefix);
+        }
+        self.timed.retain(|prefix, until| {
+            if *until <= now {
+                ended.push(*prefix);
+            }
+            *until > now
+        });
         let holds = &self.holds;
         self.requests.retain(|_, prefixes| {
             let is_current = |(p, id): &(Prefix, u64)| holds.get(p).is_some_and(|h| h.id == *id);
@@ -144,19 +209,42 @@ impl Holds {
         ended
     }
 
-    fn take_ended(&mut self, now: u64) -> Vec<Prefix> {
-        let is_ended = |h: &Hold| h.waiting.is_empty() || h.until <= now;
-        let ended = self.holds.iter().filter(|(_, h)| is_ended(h));
-        let ended: Vec<Prefix> = ended.map(|(p, _)| *p).collect();
-        for prefix in &ended {
-            self.holds.remove(prefix);
-        }
-        ended
-    }
-
     /// End every hold, and return the prefixes.
     pub fn clear(&mut self) -> Vec<Prefix> {
         self.requests.clear();
-        std::mem::take(&mut self.holds).into_keys().collect()
+        let holds = std::mem::take(&mut self.holds);
+        let timed = std::mem::take(&mut self.timed);
+        holds.into_keys().chain(timed.into_keys()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::net::Ipv6Addr;
+
+    /// Finding out that there are too many neighbours to wait for costs something as
+    /// well. It is done once, not for each of the prefixes that are lost together.
+    #[test]
+    fn neighbours_are_not_counted_again_for_every_prefix() {
+        let looked_at = Cell::new(0);
+        let neighbours = || {
+            let id = |n| NeighbourId {
+                iface: 1,
+                addr: Ipv6Addr::from(n),
+            };
+            (0..900)
+                .map(id)
+                .inspect(|_| looked_at.set(looked_at.get() + 1))
+        };
+        let mut holds = Holds::default();
+        for i in 0..10_000u32 {
+            let prefix = Prefix::new(std::net::Ipv4Addr::from(i).into(), 32).unwrap();
+            holds.start(prefix, neighbours(), 100, 56_000, 0);
+        }
+        assert_eq!(holds.len(), 10_000);
+        assert_eq!(holds.awaited(), 9900);
+        assert!(looked_at.get() <= 25_000, "{}", looked_at.get());
     }
 }

@@ -799,17 +799,17 @@ impl Speaker {
         if !self.advertised.contains_key(&prefix) {
             return false;
         }
-        let may_use_us = |n: &NeighbourId| {
-            self.neighbours.cost(n) != METRIC_INFINITY && !self.table.has_retracted(prefix, *n)
-        };
-        let waiting: BTreeSet<_> = self.neighbours.ids().filter(may_use_us).collect();
-        if waiting.is_empty() {
+        let reachable = self.neighbours.reachable();
+        let may_use_us = reachable.filter(|n| !self.table.has_retracted(prefix, *n));
+        let mut waiting = may_use_us.peekable();
+        if waiting.peek().is_none() {
             return false;
         }
         let due = now + BATCH_MS;
         let until = now + RETRACTED_MS;
-        self.holds.start(prefix, waiting, due, until);
-        self.flush_by(due);
+        if self.holds.start(prefix, waiting, due, until, now) {
+            self.flush_by(due);
+        }
         self.outputs.push(Output::Unreachable(prefix));
         true
     }

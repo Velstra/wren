@@ -127,3 +127,53 @@ fn changing_originators_do_not_pile_up_as_sources() {
     b.recv_all(PEER, updates(0..200, id(999), 1600, 0));
     assert_eq!(b.s.table.selected(nth(0)).unwrap().router_id, id(999));
 }
+
+/// How many packets of `outputs` go to a single neighbour.
+fn unicasts(outputs: &[Output]) -> usize {
+    let is_unicast = |o: &&Output| matches!(o, Output::Send { to: Some(_), .. });
+    outputs.iter().filter(is_unicast).count()
+}
+
+/// A host that plays 1000 neighbours and retracts 20,000 routes would have us wait for 20
+/// million acknowledgments. We wait for some and hold the other prefixes for the time.
+#[test]
+fn lost_routes_cost_a_bounded_number_of_acknowledgments() {
+    let mut b = Bench::new();
+    for peer in 100..1100 {
+        b.link_up(IFACE, peer);
+    }
+    b.recv_all(PEER, updates(0..20_000, rid(9), 60_000, 0));
+    b.run(3000);
+    b.recv(vec![RETRACT_ALL]);
+    let out = b.run(200);
+    let held = |o: &&Output| matches!(o, Output::Unreachable(_));
+    assert_eq!(out.iter().filter(held).count(), 20_000);
+    assert_eq!(b.s.holds.len(), 20_000);
+    assert!(b.s.holds.awaited() <= 10_000);
+    // Everybody is asked at most four times, about ten prefixes.
+    let sent = unicasts(&out) + unicasts(&b.run(50_000));
+    assert!((3000..=4200).contains(&sent), "{sent}");
+    let out = b.run(10_000);
+    let gone = |o: &&Output| matches!(o, Output::Withdraw(_));
+    assert_eq!(out.iter().filter(gone).count(), 20_000);
+    assert_eq!(b.s.holds.len(), 0);
+}
+
+/// Routes that come and go all the time do not cause a flood of requests either, even
+/// if they are acknowledged.
+#[test]
+fn flapping_routes_do_not_multiply_into_requests() {
+    let mut b = Bench::new();
+    for peer in 100..1100 {
+        b.link_up(IFACE, peer);
+    }
+    b.run(3000);
+    let mut sent = 0;
+    for _ in 0..300 {
+        b.recv_all(PEER, updates(0..10, rid(9), 1600, 0));
+        sent += unicasts(&b.run(100));
+        b.recv(vec![RETRACT_ALL]);
+        sent += unicasts(&b.run(100));
+    }
+    assert!((1000..=25_000).contains(&sent), "{sent} in a minute");
+}
