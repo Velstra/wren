@@ -169,7 +169,8 @@ async fn one_below_the_largest_is_outrun_once_and_then_withdrawn() {
     assert_eq!(own(&r, 0).sequence_number, u32::MAX);
     assert_ne!(own(&r, 0).remaining_lifetime, 0);
     // A copy equal to ours changes nothing.
-    r.process_own_lsp(lsp(r.own_id(0), u32::MAX, 1200)).await;
+    let same = own(&r, 0).clone();
+    r.process_own_lsp(same).await;
     assert!(r.seq_hold.is_empty());
     // The next origination has no sequence number left.
     let tlvs = r.own[&0].clone();
@@ -177,6 +178,29 @@ async fn one_below_the_largest_is_outrun_once_and_then_withdrawn() {
     assert_eq!(own(&r, 0).sequence_number, u32::MAX);
     assert_eq!(own(&r, 0).remaining_lifetime, 0);
     assert!(r.seq_hold.contains_key(&0));
+}
+
+#[tokio::test]
+async fn a_pre_restart_copy_at_our_sequence_number_is_outrun() {
+    // We restarted and came to the sequence number a neighbour still holds,
+    // with other content. Whichever checksum is larger, only a newer instance
+    // makes every bridge agree (ISO 10589 §7.3.16.2).
+    for flip in [0x0001, 0x8000] {
+        let mut r = runner(settings());
+        r.reoriginate().await;
+        let ours = own(&r, 0).clone();
+        let mut old = ours.clone();
+        old.checksum ^= flip;
+        old.tlvs = vec![Tlv::ProtocolsSupported(vec![0xc1])];
+        r.process_own_lsp(old.clone()).await;
+        assert_eq!(own(&r, 0).sequence_number, ours.sequence_number + 1);
+        assert_eq!(own(&r, 0).tlvs, ours.tlvs);
+        // The old copy arriving again, or our own one, changes nothing more.
+        r.process_own_lsp(old).await;
+        let current = own(&r, 0).clone();
+        r.process_own_lsp(current).await;
+        assert_eq!(own(&r, 0).sequence_number, ours.sequence_number + 1);
+    }
 }
 
 #[tokio::test]

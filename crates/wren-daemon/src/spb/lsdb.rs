@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use tracing::{error, info, warn};
-use wren_isis::lsdb::Install;
+use wren_isis::lsdb::{must_outrun, Install};
 use wren_isis::pdu::{Csnp, Lsp, Pdu, PduBody, Psnp};
 use wren_isis::spb::SPB_MAX_LINK_METRIC;
 use wren_isis::tlv::{LspEntry, Tlv};
@@ -79,9 +79,9 @@ impl Runner {
         }
     }
 
-    /// A copy of one of our own fragments came back. One with a higher
-    /// sequence number than ours (a pre-restart copy, or a forgery) must not
-    /// stand (ISO 10589 §7.3.16.1): re-originate the fragment above it, or
+    /// A copy of one of our own fragments came back. One that is not our
+    /// current instance and not older (see [`must_outrun`]) must not stand
+    /// (ISO 10589 §7.3.16.1): re-originate the fragment above it, or
     /// purge it if we no longer originate that fragment. Above the largest
     /// sequence number nothing can be originated: the fragment is purged and
     /// withdrawn until no copy can be left (see [`Self::hold_fragment`]).
@@ -96,12 +96,11 @@ impl Runner {
             }
             return;
         }
-        // A purge of our current instance (a neighbour aged it out) also needs
-        // a newer instance, or it would stand until our next refresh.
-        let purged_current = lsp.sequence_number == ours
-            && lsp.remaining_lifetime == 0
-            && self.own.contains_key(&frag);
-        if lsp.sequence_number < ours || (lsp.sequence_number == ours && !purged_current) {
+        let outrun = match self.db.get(&lsp.lsp_id) {
+            Some(current) if self.own.contains_key(&frag) => must_outrun(&lsp, ours, current),
+            _ => lsp.sequence_number > ours,
+        };
+        if !outrun {
             return;
         }
         self.seqs.insert(frag, lsp.sequence_number);

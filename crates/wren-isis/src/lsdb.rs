@@ -263,6 +263,25 @@ impl Lsdb {
     }
 }
 
+/// Whether a received copy of one of the LSPs this system originates must be
+/// outrun by a newer instance (ISO 10589 §7.3.16.1, §7.3.16.2). `ours` is the
+/// current instance and `own_seq` its sequence number.
+///
+/// A higher sequence number is a copy from before a restart, or a forgery. An
+/// equal one needs the same answer if it is another LSP: after a restart our
+/// numbers start again and meet the ones our neighbours still hold. They keep
+/// whichever copy has the larger checksum, so ignoring theirs would leave the
+/// old content in the domain until our next refresh. A purge of our current
+/// instance also removes it everywhere else.
+pub fn must_outrun(received: &Lsp, own_seq: u32, ours: &Lsp) -> bool {
+    match received.sequence_number.cmp(&own_seq) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal if ours.remaining_lifetime == 0 => false,
+        Ordering::Equal => received.remaining_lifetime == 0 || received.checksum != ours.checksum,
+    }
+}
+
 /// Build an LSP Entry (the CSNP/PSNP advertisement) for a stored LSP.
 fn entry_of(lsp: &Lsp) -> LspEntry {
     LspEntry {
