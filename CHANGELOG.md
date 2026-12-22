@@ -199,6 +199,10 @@ follows [Semantic Versioning](https://semver.org/).
     need, or add a static route for the network and redistribute it.
   - A `/32` or `/128` inside another subnet of its interface, and an address that a
     `[[vrrp]]` section manages, disappear from RIP, RIPng, Babel, IS-IS and OSPFv3.
+  - A subnet whose only address is that of a `[[vrrp]]` section is no longer
+    advertised, and OSPFv2 does not run on an interface that has no other address.
+    This includes a router that uses the virtual address as its own. Give each router
+    an address of its own in the subnet, or priority 255 to the one that owns it.
   - A filter that matches one of these prefixes exactly, for example for
     `redistribute = ["connected"]`, may stop matching. Adapt it to the new prefix.
   - OSPFv3 now uses `lo`. If `lo` is in another area than the other interfaces, the
