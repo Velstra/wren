@@ -1,29 +1,18 @@
 //! # The Babel socket runner (RFC 8966)
 //!
-//! The async driver that turns the pure [`wren_babel`] library into a live
-//! protocol. Like [`crate::ripng`] it runs over IPv6: one UDP socket per interface
-//! bound to `[::]:6696`, joined to the Babel multicast group `ff02::1:6`. It owns a
-//! [`NeighbourTable`] (Hello/IHU link-cost) and a [`RouteTable`] (the feasibility
-//! condition and route selection), and translates selection changes into
-//! [`RouteUpdate`]s for the central router.
+//! The async driver of the pure [`wren_babel`] library. The protocol itself, with all
+//! its tables and timers, is in [`wren_babel::speaker`]; this module gives it what it
+//! cannot have on its own:
 //!
-//! Each cycle it:
-//!
-//! * sends a periodic **Hello** (an increasing seqno) plus an **IHU** per neighbour
-//!   advertising our receive cost for it, so both directions of the link cost
-//!   converge (§3.4);
-//! * sends periodic **Update**s advertising our own networks and re-advertising the
-//!   routes we have selected (distance-vector, §3.7);
-//! * on receipt feeds Hellos/IHUs into the neighbour table and Updates — costed by
-//!   the link to the sending neighbour — into the route table (§3.5), forwarding
-//!   any selection change to the RIB;
-//! * ages neighbours out (a lost neighbour flushes its routes, §3.4.2).
-//!
-//! Babel identifies a neighbour by its link-local source address and uses the
-//! packet's source address as the implicit next hop, so learned routes are pinned
-//! to the receiving interface before they go to the kernel (a link-local gateway is
-//! only installable with an outgoing interface).
+//! * one UDP socket per interface bound to `[::]:6696` and joined to the Babel
+//!   multicast group `ff02::1:6`;
+//! * the clock, and the addresses of the interfaces;
+//! * our own networks and the routes redistributed from the RIB;
+//! * the way to the RIB for the routes it selects, pinned to the interface of the
+//!   neighbour (a link-local gateway is only installable with one);
+//! * the BFD sessions to its neighbours.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem;
@@ -31,6 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,12 +29,13 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
-use wren_babel::tlv::Tlv;
+use wren_babel::speaker::Origin;
 use wren_babel::{
-    BabelEvent, NeighbourTable, Packet, RouteTable, METRIC_INFINITY, MULTICAST, PORT,
+    Limit, Limits, NeighbourTable, Output, Speaker, METRIC_INFINITY, MULTICAST, PORT,
 };
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
@@ -52,32 +43,19 @@ use crate::connected;
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 
-/// Send a Hello (and per-neighbour IHUs) this often (seconds).
-const HELLO_SECS: u64 = 4;
-/// Send a full Update dump this often (seconds).
-const UPDATE_SECS: u64 = 16;
-/// Advance neighbour expiry this often (seconds).
-const HOUSEKEEPING_SECS: u64 = 1;
+/// Look for changed interface addresses this often.
+const ADDRESS_CHECK: Duration = Duration::from_secs(4);
 
-/// The advertised Hello interval, in centiseconds (= [`HELLO_SECS`]).
-const HELLO_INTERVAL_CS: u16 = (HELLO_SECS * 100) as u16;
-/// The advertised IHU interval, in centiseconds (conventionally ~3× Hello).
-const IHU_INTERVAL_CS: u16 = 1200;
-/// The advertised Update interval, in centiseconds (= [`UPDATE_SECS`]).
-const UPDATE_INTERVAL_CS: u16 = (UPDATE_SECS * 100) as u16;
+/// Receive buffer. A neighbour may fill its link's MTU (RFC 8966 §4), and a datagram
+/// that does not fit the buffer is cut and lost, so take the largest there is.
+const RECV_BUF: usize = 65535;
+/// Wait this long after a failed receive before the next one.
+const RECV_RETRY: Duration = Duration::from_secs(1);
 
-/// Drop a neighbour whose last Hello is older than this (seconds, ~4× Hello).
-const HELLO_TIMEOUT: u64 = HELLO_SECS * 4;
-/// Treat a neighbour's txcost as infinite if its last IHU is older than this.
-const IHU_TIMEOUT: u64 = 12;
-
-/// Receive buffer (one Babel datagram fits in a link MTU).
-const RECV_BUF: usize = 1500;
-/// The sequence number we originate our own routes with (kept stable for a run;
-/// refreshes are byte-identical, so a neighbour treats them as no-ops).
-const OUR_SEQNO: u16 = 1;
-/// Cap on Update TLVs per packet, to stay well under the IPv6 minimum MTU.
-const MAX_UPDATES_PER_PACKET: usize = 40;
+/// The sequence number our routes are originated with (§3.2.2). It outlives the engine,
+/// which is restarted when its configuration changes: with an older number than before
+/// our routes would be unfeasible for our neighbours.
+static SEQNO: AtomicU16 = AtomicU16::new(1);
 
 /// Resolved Babel configuration for the runner.
 pub struct BabelConfig {
@@ -85,6 +63,9 @@ pub struct BabelConfig {
     pub router_id: [u8; 8],
     /// The interfaces Babel runs on.
     pub interfaces: Vec<String>,
+    /// What it costs to receive on the interfaces that have a cost of their own.
+    /// `[[babel.interface]] rxcost`.
+    pub rxcosts: BTreeMap<String, u16>,
     /// Networks to originate beyond the directly-connected ones.
     pub originate: Vec<Prefix>,
     /// The metric advertised for routes redistributed from the RIB (the metric
@@ -99,6 +80,9 @@ pub struct BabelConfig {
     /// (`[babel] vrf = "…"`) keeps its routes in the VRF's table instead of the main
     /// table. Defaults to [`wren_core::RT_TABLE_MAIN`] for the default VRF.
     pub vrf_table: u32,
+    /// How many neighbours and routes to keep. `[babel] max-neighbors`, `max-routes` and
+    /// `max-routes-per-neighbor`.
+    pub limits: Limits,
 }
 
 /// One Babel-speaking interface.
@@ -106,9 +90,8 @@ struct Iface {
     name: String,
     ifindex: u32,
     sock: Arc<UdpSocket>,
-    /// Our link-local address on this interface, if known (used to recognise IHUs
-    /// addressed to us).
-    link_local: Option<Ipv6Addr>,
+    /// Whether the last packet could not be sent.
+    is_failing: AtomicBool,
 }
 
 /// A datagram received on one interface.
@@ -118,37 +101,12 @@ struct Datagram {
     data: Vec<u8>,
 }
 
-/// The runner's mutable protocol state.
-struct State {
-    router_id: [u8; 8],
-    neighbours: NeighbourTable,
-    table: RouteTable,
-    /// Our own networks (connected + configured), advertised with our Router-ID.
-    self_prefixes: Vec<Prefix>,
-    /// Routes we have selected and re-advertise, with their origin `(router-id,
-    /// seqno, metric)`.
-    relayed: std::collections::BTreeMap<Prefix, ([u8; 8], u16, u16)>,
-    /// Routes redistributed from the RIB (other protocols), originated as ours
-    /// (origin = our Router-ID) at the configured metric. Prefix → advertised
-    /// metric.
-    redistributed: std::collections::BTreeMap<Prefix, u16>,
-    /// Prefixes just removed from [`State::redistributed`], to be advertised once
-    /// at metric infinity (a retraction, §3.5.5) on the next Update, then dropped.
-    retractions: Vec<Prefix>,
-    /// The next Hello sequence number to send.
-    hello_seqno: u16,
-    /// The interface index each neighbour was last heard on, so a BFD session can be
-    /// scoped to the right link (Babel neighbours are IPv6 link-local). Only tracked
-    /// when `[babel] bfd` is set.
-    neighbour_ifindex: std::collections::BTreeMap<IpAddr, u32>,
+/// The way to the RIB.
+struct RibSink {
+    updates: mpsc::Sender<RouteUpdate>,
+    vrf_table: u32,
 }
 
-/// Run Babel on `cfg.interfaces`, forwarding learned/lost routes to `updates`.
-///
-/// `redist` carries RIB best-path routes the central router pushes for
-/// redistribution; Babel originates each (under our Router-ID, at
-/// `cfg.redistribute_metric`) and retracts it (metric infinity) when its best
-/// path goes away. Babel is dual-stack, so both IPv4 and IPv6 routes are carried.
 /// A `show babel …` query, answered by the Babel task itself out of the state it
 /// owns (its neighbour table with the Hello/IHU link costs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,9 +125,9 @@ pub type BabelQueryRequest = crate::query::QueryRequest<BabelQuery>;
 pub struct BabelNeighborInfo {
     /// The neighbour's address (its link-local on the shared link).
     pub addr: IpAddr,
-    /// The receive cost the neighbour reported to us (IHU, §3.4.3).
+    /// Our receive cost, which the neighbour uses for the way to us (§3.4.3).
     pub rxcost: u16,
-    /// The link cost we use towards the neighbour (§3.4.3).
+    /// The link cost we use towards the neighbour: the receive cost it told us.
     pub cost: u16,
 }
 
@@ -209,18 +167,24 @@ pub fn render_babel_routes(routes: &[(Prefix, IpAddr, u16)]) -> String {
 
 /// Snapshot every neighbour and its link costs, for `show babel neighbors`.
 fn neighbor_infos(neighbours: &NeighbourTable) -> Vec<BabelNeighborInfo> {
-    let mut addrs = neighbours.addresses();
-    addrs.sort();
-    addrs
-        .into_iter()
-        .map(|addr| BabelNeighborInfo {
-            addr,
-            rxcost: neighbours.rxcost(&addr),
-            cost: neighbours.cost(&addr),
+    let mut infos: Vec<_> = neighbours
+        .ids()
+        .map(|id| BabelNeighborInfo {
+            addr: id.addr.into(),
+            rxcost: neighbours.rxcost(&id),
+            cost: neighbours.cost(&id),
         })
-        .collect()
+        .collect();
+    infos.sort_by_key(|n| n.addr);
+    infos
 }
 
+/// Run Babel on `cfg.interfaces`, forwarding learned/lost routes to `updates`.
+///
+/// `redist` carries RIB best-path routes the central router pushes for
+/// redistribution; Babel originates each (under our Router-ID, at
+/// `cfg.redistribute_metric`) and retracts it (metric infinity) when its best
+/// path goes away. Babel is dual-stack, so both IPv4 and IPv6 routes are carried.
 #[allow(clippy::too_many_arguments)] // engine entry point: config + every I/O channel, incl. BFD and shutdown
 pub async fn run(
     cfg: BabelConfig,
@@ -232,101 +196,76 @@ pub async fn run(
     mut bfd_down: mpsc::Receiver<IpAddr>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let bfd = cfg.bfd;
-    let mut ifaces = Vec::with_capacity(cfg.interfaces.len());
-    for name in &cfg.interfaces {
-        // A loopback has no neighbours; its addresses are advertised all the same.
-        if connected::is_loopback(name) {
-            continue;
-        }
-        let (ifindex, std_sock) =
-            open_babel_socket(name).with_context(|| format!("opening Babel socket on {name:?}"))?;
-        let sock =
-            Arc::new(UdpSocket::from_std(std_sock).context("registering Babel socket with tokio")?);
-        let link_local = link_local_of(name);
-        info!(interface = %name, ifindex, ?link_local, "Babel listening on [ff02::1:6]:6696");
-        ifaces.push(Iface {
-            name: name.clone(),
-            ifindex,
-            sock,
-            link_local,
-        });
-    }
+    let ifaces = open_interfaces(&cfg.interfaces)?;
     if ifaces.is_empty() {
         warn!("Babel is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Datagram>(256);
+    // Dropped when we return, which ends them: another engine may follow on the same port.
+    let mut receivers = JoinSet::new();
     for iface in &ifaces {
-        spawn_receiver(iface.sock.clone(), iface.ifindex, pkt_tx.clone());
+        receivers.spawn(receive(iface.sock.clone(), iface.ifindex, pkt_tx.clone()));
     }
     drop(pkt_tx);
 
-    let redistribute_metric = cfg.redistribute_metric;
-    let vrf_table = cfg.vrf_table;
-    let mut state = State {
-        router_id: cfg.router_id,
-        neighbours: NeighbourTable::new(),
-        table: RouteTable::new(),
-        self_prefixes: Vec::new(),
-        relayed: std::collections::BTreeMap::new(),
-        redistributed: std::collections::BTreeMap::new(),
-        retractions: Vec::new(),
-        hello_seqno: 0,
-        neighbour_ifindex: std::collections::BTreeMap::new(),
-    };
-
-    // Originate our directly-connected networks (announced to the RIB as connected,
-    // which the router tracks but lets the kernel own) plus any configured ones.
-    for net in connected::discover(&cfg.interfaces) {
-        if state.self_prefixes.contains(&net.prefix) {
-            continue;
-        }
-        state.self_prefixes.push(net.prefix);
-        info!(prefix = %net.prefix, interface = %net.ifname, "Babel originating connected network");
-        let route = Route::new(
-            net.prefix,
-            Protocol::Connected,
-            vec![NextHop::dev(net.ifname)],
-            0,
-        )
-        .with_table(vrf_table);
-        let _ = updates.send(RouteUpdate::Announce(route)).await;
-    }
-    for prefix in cfg.originate {
-        if !state.self_prefixes.contains(&prefix) {
-            info!(%prefix, "Babel originating configured network");
-            state.self_prefixes.push(prefix);
-        }
-    }
-
-    // Solicit each neighbour's whole table at startup (a wildcard Route Request).
-    let request = Packet::new(vec![Tlv::RouteRequest { prefix: None }]).encode();
-    for iface in &ifaces {
-        send_raw(&iface.sock, &request).await;
-    }
-
     let start = Instant::now();
-    let mut hello = tokio::time::interval(Duration::from_secs(HELLO_SECS));
-    hello.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut update = tokio::time::interval(Duration::from_secs(UPDATE_SECS));
-    update.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
-    housekeeping.tick().await;
+    let now = || start.elapsed().as_millis() as u64;
+    let mut speaker = Speaker::new(
+        cfg.router_id,
+        SEQNO.load(Ordering::Relaxed),
+        cfg.limits,
+        now(),
+    );
+    for iface in &ifaces {
+        if let Some(rxcost) = cfg.rxcosts.get(&iface.name) {
+            speaker.set_rxcost(iface.ifindex, *rxcost);
+        }
+    }
+    update_addresses(&mut speaker, &ifaces, now());
+    let rib = RibSink {
+        updates,
+        vrf_table: cfg.vrf_table,
+    };
+    originate_own_networks(&mut speaker, &cfg, &rib, now()).await;
+
+    let mut addresses = tokio::time::interval(ADDRESS_CHECK);
+    addresses.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    addresses.tick().await;
 
     // The neighbours we currently run a BFD session to, keyed by address and the
     // interface index that scopes their link-local. Empty when BFD is off.
     let mut bfd_registered: std::collections::HashSet<(IpAddr, u32)> =
         std::collections::HashSet::new();
+    let mut bfd_seen = None;
 
     loop {
+        carry_out(&mut speaker, &ifaces, &rib, now()).await;
+        SEQNO.store(speaker.seqno(), Ordering::Relaxed);
+        if cfg.bfd {
+            let neighbours = speaker.neighbours();
+            if bfd_seen.replace(neighbours.two_way_changes()) != Some(neighbours.two_way_changes())
+            {
+                let table = cfg.vrf_table;
+                reconcile_bfd(
+                    &mut bfd_registered,
+                    neighbours,
+                    table,
+                    &bfd_register,
+                    &bfd_notify,
+                )
+                .await;
+            }
+        }
+        let wakeup = start + Duration::from_millis(speaker.next_wakeup());
         tokio::select! {
-            // Graceful shutdown (M10): retract our own routes (metric 0xFFFF =
-            // infinity) so neighbours remove them immediately, then exit.
+            // Graceful shutdown (M10): retract every route we have advertised, so that
+            // our neighbours do not wait for them to expire, then exit.
             _ = shutdown.changed() => {
-                info!("Babel shutting down; retracting routes");
-                send_retractions(&state, &ifaces).await;
+                info!("Babel shutting down; retracting and withdrawing routes");
+                speaker.goodbye(now());
+                carry_out(&mut speaker, &ifaces, &rib, now()).await;
                 return Ok(());
             }
             received = pkt_rx.recv() => {
@@ -334,56 +273,39 @@ pub async fn run(
                     warn!("all Babel receivers stopped");
                     break;
                 };
-                let now = start.elapsed().as_secs();
-                let changed = handle_datagram(&mut state, &ifaces, &dg, now, vrf_table, &updates).await;
-                if changed {
-                    // A selection changed — flush a triggered Update promptly.
-                    send_updates(&mut state, &ifaces).await;
+                if !is_babel_source(&dg.src) {
+                    debug!(src = %dg.src, "ignoring a datagram that is not from a Babel neighbour");
+                } else if let Err(e) = speaker.receive(dg.ifindex, *dg.src.ip(), &dg.data, now()) {
+                    debug!(error = %e, src = %dg.src, "ignoring malformed Babel datagram");
                 }
-                reconcile_bfd(&mut bfd_registered, &state, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             // BFD (RFC 5880) reported a neighbour's forwarding path down: forget it
-            // now and flush its routes, rather than waiting for the Hello-timeout.
+            // now and flush its routes, rather than waiting for missed Hellos.
             Some(peer) = bfd_down.recv() => {
-                if state.neighbours.contains(&peer) {
-                    info!(neighbour = %peer, "Babel neighbour lost (BFD)");
-                    state.neighbours.forget(&peer);
-                    state.neighbour_ifindex.remove(&peer);
-                    for ev in state.table.neighbour_lost(peer) {
-                        forward_event(&mut state.relayed, ev, vrf_table, &updates).await;
-                    }
-                    send_updates(&mut state, &ifaces).await;
-                }
-                reconcile_bfd(&mut bfd_registered, &state, bfd, vrf_table, &bfd_register, &bfd_notify).await;
-            }
-            _ = hello.tick() => {
-                send_hellos(&mut state, &ifaces).await;
-            }
-            _ = update.tick() => {
-                send_updates(&mut state, &ifaces).await;
-            }
-            _ = housekeeping.tick() => {
-                let now = start.elapsed().as_secs();
-                let dead = state.neighbours.expire(now, HELLO_TIMEOUT, IHU_TIMEOUT);
-                for addr in dead {
-                    info!(neighbour = %addr, "Babel neighbour lost");
-                    state.neighbour_ifindex.remove(&addr);
-                    for ev in state.table.neighbour_lost(addr) {
-                        forward_event(&mut state.relayed, ev, vrf_table, &updates).await;
-                    }
-                }
-                reconcile_bfd(&mut bfd_registered, &state, bfd, vrf_table, &bfd_register, &bfd_notify).await;
-            }
-            Some(r) = redist.recv() => {
-                if apply_redistribution(&mut state, r, redistribute_metric) {
-                    // A redistributed route changed — flush a triggered Update.
-                    send_updates(&mut state, &ifaces).await;
+                if let IpAddr::V6(addr) = peer {
+                    info!(neighbour = %addr, "Babel neighbour's path is down (BFD)");
+                    speaker.forget(addr, now());
                 }
             }
+            _ = tokio::time::sleep_until(wakeup.into()) => speaker.tick(now()),
+            _ = addresses.tick() => update_addresses(&mut speaker, &ifaces, now()),
+            Some(r) = redist.recv() => match r {
+                Redistribution::Announce(route) => {
+                    let metric = cfg.redistribute_metric;
+                    speaker.originate(route.prefix, Origin::Redistributed, metric, now());
+                }
+                Redistribution::Withdraw(prefix) => {
+                    speaker.stop_originating(prefix, Origin::Redistributed, now());
+                }
+            },
             Some(req) = queries.recv() => {
                 let answer = match req.query {
-                    BabelQuery::Neighbors => render_babel_neighbors(&neighbor_infos(&state.neighbours)),
-                    BabelQuery::Routes => render_babel_routes(&state.table.selected_routes()),
+                    BabelQuery::Neighbors => render_babel_neighbors(&neighbor_infos(speaker.neighbours())),
+                    BabelQuery::Routes => {
+                        let routes = speaker.selected_routes();
+                        let routes: Vec<_> = routes.map(|(p, s)| (p, s.next_hop, s.metric)).collect();
+                        render_babel_routes(&routes)
+                    }
                 };
                 let _ = req.respond.send(answer);
             }
@@ -392,91 +314,179 @@ pub async fn run(
     Ok(())
 }
 
-/// Fold a redistribution change from the central router into our originated
-/// routes: an announced route is originated as ours (under our Router-ID, at
-/// `metric`); a withdrawal queues a retraction (metric infinity) so neighbours
-/// are told it is gone. A network we already originate ourselves (connected or
-/// configured) takes precedence and is left untouched. Returns whether anything
-/// changed (and so a triggered Update is due).
-fn apply_redistribution(state: &mut State, r: Redistribution, metric: u16) -> bool {
-    match r {
-        Redistribution::Announce(route) => {
-            if state.self_prefixes.contains(&route.prefix) {
-                return false; // our own connected/configured network wins
-            }
-            // Idempotent: re-announcing at the same metric is a no-op.
-            if state.redistributed.insert(route.prefix, metric) == Some(metric) {
-                return false;
-            }
-            // It is back — cancel any pending retraction for it.
-            state.retractions.retain(|p| *p != route.prefix);
-            true
+/// Open a socket on every configured interface that can have neighbours.
+fn open_interfaces(names: &[String]) -> Result<Vec<Iface>> {
+    let mut ifaces = Vec::with_capacity(names.len());
+    for name in names {
+        // A loopback has no neighbours; its addresses are advertised all the same.
+        if connected::is_loopback(name) {
+            continue;
         }
-        Redistribution::Withdraw(prefix) => {
-            if state.redistributed.remove(&prefix).is_some() {
-                state.retractions.push(prefix);
-                true
-            } else {
-                false
+        let (ifindex, std_sock) =
+            open_babel_socket(name).with_context(|| format!("opening Babel socket on {name:?}"))?;
+        let sock =
+            Arc::new(UdpSocket::from_std(std_sock).context("registering Babel socket with tokio")?);
+        info!(interface = %name, ifindex, "Babel listening on [ff02::1:6]:6696");
+        ifaces.push(Iface {
+            name: name.clone(),
+            ifindex,
+            sock,
+            is_failing: AtomicBool::new(false),
+        });
+    }
+    Ok(ifaces)
+}
+
+/// Originate our directly-connected networks (announced to the RIB as connected, which
+/// the router tracks but lets the kernel own) plus any configured ones.
+async fn originate_own_networks(speaker: &mut Speaker, cfg: &BabelConfig, rib: &RibSink, now: u64) {
+    let mut seen = std::collections::BTreeSet::new();
+    for net in connected::discover(&cfg.interfaces) {
+        if !seen.insert(net.prefix) {
+            continue;
+        }
+        info!(prefix = %net.prefix, interface = %net.ifname, "Babel originating connected network");
+        speaker.originate(net.prefix, Origin::Local, 0, now);
+        let nexthops = vec![NextHop::dev(net.ifname)];
+        let route = Route::new(net.prefix, Protocol::Connected, nexthops, 0);
+        let route = route.with_table(rib.vrf_table);
+        let _ = rib.updates.send(RouteUpdate::Announce(route)).await;
+    }
+    for prefix in &cfg.originate {
+        if seen.insert(*prefix) {
+            info!(%prefix, "Babel originating configured network");
+            speaker.originate(*prefix, Origin::Local, 0, now);
+        }
+    }
+}
+
+/// Tell the speaker the addresses the interfaces have now.
+fn update_addresses(speaker: &mut Speaker, ifaces: &[Iface], now: u64) {
+    for iface in ifaces {
+        let (link_local, ipv4) = addresses_of(&iface.name);
+        speaker.set_interface(iface.ifindex, link_local, ipv4, now);
+    }
+}
+
+/// Whether a datagram may be a Babel packet: from a link-local address and the Babel
+/// port (RFC 8966 §4). Anything else could have been forwarded to us.
+fn is_babel_source(src: &SocketAddrV6) -> bool {
+    src.ip().is_unicast_link_local() && src.port() == PORT
+}
+
+/// Do what the speaker wants done.
+async fn carry_out(speaker: &mut Speaker, ifaces: &[Iface], rib: &RibSink, now: u64) {
+    for output in speaker.take_outputs() {
+        match output {
+            Output::Send { iface, to, data } => {
+                if let Some(i) = ifaces.iter().find(|i| i.ifindex == iface) {
+                    // One neighbour that cannot be reached says nothing about the others.
+                    if !send_raw(i, to, &data).await && to.is_none() {
+                        speaker.send_failed(iface, now);
+                    }
+                }
+            }
+            Output::Install {
+                prefix,
+                next_hop,
+                iface,
+                metric,
+            } => {
+                let Some(i) = ifaces.iter().find(|i| i.ifindex == iface) else {
+                    continue;
+                };
+                let route =
+                    babel_route(prefix, next_hop, metric, &i.name).with_table(rib.vrf_table);
+                let _ = rib.updates.send(RouteUpdate::Announce(route)).await;
+            }
+            Output::Unreachable(prefix) => {
+                let route = Route::hold_down(prefix, Protocol::Babel).with_table(rib.vrf_table);
+                let _ = rib.updates.send(RouteUpdate::Announce(route)).await;
+            }
+            Output::Withdraw(prefix) => {
+                let withdraw = RouteUpdate::Withdraw {
+                    table: rib.vrf_table,
+                    prefix,
+                    protocol: Protocol::Babel,
+                    source: 0,
+                };
+                let _ = rib.updates.send(withdraw).await;
+            }
+            Output::LimitReached(limit) => {
+                let key = match limit {
+                    Limit::Neighbours => "max-neighbors",
+                    Limit::Routes => "max-routes",
+                    Limit::RoutesPerNeighbour => "max-routes-per-neighbor",
+                };
+                warn!("Babel reached its {key}; ignoring what goes beyond it");
+            }
+            Output::Link {
+                neighbour,
+                up,
+                withheld,
+            } => {
+                let name = ifaces
+                    .iter()
+                    .find(|i| i.ifindex == neighbour.iface)
+                    .map_or("?", |i| i.name.as_str());
+                let state = if up { "up" } else { "lost" };
+                info!(neighbour = %neighbour.addr, interface = name, "Babel neighbour {state}");
+                if withheld > 0 {
+                    warn!("{withheld} more Babel neighbours came or went before that");
+                }
             }
         }
     }
 }
 
-fn spawn_receiver(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Datagram>) {
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; RECV_BUF];
-        loop {
-            match sock.recv_from(&mut buf).await {
-                Ok((n, SocketAddr::V6(src))) => {
-                    let dg = Datagram {
-                        ifindex,
-                        src,
-                        data: buf[..n].to_vec(),
-                    };
-                    if pkt_tx.send(dg).await.is_err() {
-                        break;
-                    }
-                }
-                Ok((_, SocketAddr::V4(_))) => {} // an AF_INET6 socket; shouldn't happen
-                Err(e) => {
-                    warn!(ifindex, error = %e, "Babel receive failed");
+/// Receive on one interface and pass the datagrams on, until the engine stops.
+async fn receive(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Datagram>) {
+    let mut buf = vec![0u8; RECV_BUF];
+    loop {
+        match sock.recv_from(&mut buf).await {
+            Ok((n, SocketAddr::V6(src))) => {
+                let dg = Datagram {
+                    ifindex,
+                    src,
+                    data: buf[..n].to_vec(),
+                };
+                if pkt_tx.send(dg).await.is_err() {
                     break;
                 }
             }
+            Ok((_, SocketAddr::V4(_))) => {} // an AF_INET6 socket; shouldn't happen
+            Err(e) => {
+                // An error of the interface, for one, passes. Do not go deaf.
+                warn!(ifindex, error = %e, "Babel receive failed");
+                tokio::time::sleep(RECV_RETRY).await;
+            }
         }
-    });
+    }
 }
 
 /// Keep the BFD (RFC 5880) registrations in step with the current neighbour set:
 /// register a session as a neighbour appears, deregister it as the neighbour goes
-/// away. A no-op unless `[babel] bfd` is set. Each session is keyed by the
+/// away. Each session is keyed by the
 /// neighbour's link-local address *and* the interface index that scopes it. The BFD
 /// engine reports a session going down on `bfd_notify`, which the run loop turns
 /// into an immediate forget + route flush.
 async fn reconcile_bfd(
     registered: &mut std::collections::HashSet<(IpAddr, u32)>,
-    state: &State,
-    bfd: bool,
-    vrf_table: u32,
+    neighbours: &NeighbourTable,
+    table: u32,
     bfd_register: &mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: &mpsc::Sender<IpAddr>,
 ) {
-    if !bfd {
-        return;
-    }
-    let active: std::collections::HashSet<(IpAddr, u32)> = state
-        .neighbours
-        .addresses()
-        .into_iter()
-        .filter_map(|a| state.neighbour_ifindex.get(&a).map(|scope| (a, *scope)))
+    let active: std::collections::HashSet<(IpAddr, u32)> = neighbours
+        .two_way()
+        .map(|n| (IpAddr::V6(n.addr), n.iface))
         .collect();
     for (addr, scope) in active.difference(registered).copied().collect::<Vec<_>>() {
         let _ = bfd_register
             .send(crate::bfd::BfdCommand::Register {
                 peer: addr,
                 scope_id: scope,
-                table: vrf_table,
+                table,
                 consumer: crate::bfd::BfdConsumer::Babel,
                 notify: bfd_notify.clone(),
                 auth: None, // Babel uses the global [bfd] key
@@ -488,7 +498,7 @@ async fn reconcile_bfd(
             .send(crate::bfd::BfdCommand::Deregister {
                 peer: addr,
                 scope_id: scope,
-                table: vrf_table,
+                table,
                 consumer: crate::bfd::BfdConsumer::Babel,
             })
             .await;
@@ -496,365 +506,40 @@ async fn reconcile_bfd(
     *registered = active;
 }
 
-/// Process one received datagram, returning whether any route selection changed.
-async fn handle_datagram(
-    state: &mut State,
-    ifaces: &[Iface],
-    dg: &Datagram,
-    now: u64,
-    vrf_table: u32,
-    updates: &mpsc::Sender<RouteUpdate>,
-) -> bool {
-    let pkt = match Packet::decode(&dg.data) {
-        Ok(p) => p,
-        Err(e) => {
-            debug!(error = %e, src = %dg.src, "ignoring malformed Babel datagram");
-            return false;
-        }
-    };
-    let Some(iface) = ifaces.iter().find(|i| i.ifindex == dg.ifindex) else {
-        return false;
-    };
-    let src = IpAddr::V6(*dg.src.ip());
-
-    // TLVs carry running context: the Router-ID and Next Hop apply to the Updates
-    // that follow them in the same packet (§4.6.7–§4.6.9).
-    let mut cur_router_id: Option<[u8; 8]> = None;
-    let mut cur_nexthop: IpAddr = src;
-    let mut changed = false;
-
-    for tlv in &pkt.body {
-        match tlv {
-            Tlv::Hello { seqno, .. } => {
-                state.neighbours.on_hello(src, *seqno, now);
-                // Remember the link this neighbour lives on, so its BFD session can be
-                // scoped to the right interface (link-local addresses need a scope).
-                state.neighbour_ifindex.insert(src, dg.ifindex);
-            }
-            Tlv::Ihu {
-                rxcost, address, ..
-            } => {
-                if ihu_is_for_us(iface, address) {
-                    state.neighbours.on_ihu(src, *rxcost, now);
-                }
-            }
-            Tlv::RouterId(id) => cur_router_id = Some(*id),
-            Tlv::NextHop(ip) => cur_nexthop = *ip,
-            Tlv::Update {
-                seqno,
-                metric,
-                prefix,
-                ..
-            } => {
-                let Some(router_id) = cur_router_id else {
-                    // An Update with no Router-ID in scope is malformed; skip it.
-                    debug!(src = %dg.src, "Babel Update without a Router-ID; ignoring");
-                    continue;
-                };
-                let cost = state.neighbours.cost(&src);
-                if let Some(ev) =
-                    state
-                        .table
-                        .update(*prefix, router_id, src, cur_nexthop, *seqno, *metric, cost)
-                {
-                    // If this very Update became the selected route, remember its
-                    // origin so we can re-advertise it.
-                    if let BabelEvent::Select { next_hop, .. } = &ev {
-                        if *next_hop == cur_nexthop {
-                            state
-                                .relayed
-                                .insert(*prefix, (router_id, *seqno, route_metric(&ev)));
-                        }
-                    }
-                    forward_event_pinned(&mut state.relayed, ev, &iface.name, vrf_table, updates)
-                        .await;
-                    changed = true;
-                }
-            }
-            Tlv::RouteRequest { .. } | Tlv::SeqnoRequest { .. } => {
-                // Answer any request with a fresh full dump (handled below).
-                changed = true;
-            }
-            _ => {}
-        }
-    }
-    changed
-}
-
-/// The metric carried by a `Select` event (0 for a `Retract`).
-fn route_metric(ev: &BabelEvent) -> u16 {
-    match ev {
-        BabelEvent::Select { metric, .. } => *metric,
-        BabelEvent::Retract(_) => 0,
-    }
-}
-
-/// Whether an IHU's target address is us (or a wildcard IHU).
-fn ihu_is_for_us(iface: &Iface, address: &Option<IpAddr>) -> bool {
-    match (address, iface.link_local) {
-        (None, _) => true, // wildcard IHU
-        (_, None) => true, // we don't know our own address — accept
-        (Some(IpAddr::V6(a)), Some(ll)) => *a == ll,
-        (Some(_), _) => false,
-    }
-}
-
-/// Send a Hello on every interface, followed by an IHU per known neighbour
-/// advertising our receive cost for it (so the neighbour learns its txcost).
-async fn send_hellos(state: &mut State, ifaces: &[Iface]) {
-    let seqno = state.hello_seqno;
-    state.hello_seqno = state.hello_seqno.wrapping_add(1);
-
-    for iface in ifaces {
-        let mut tlvs = vec![Tlv::Hello {
-            flags: 0,
-            seqno,
-            interval: HELLO_INTERVAL_CS,
-        }];
-        for addr in state.neighbours.addresses() {
-            tlvs.push(Tlv::Ihu {
-                rxcost: state.neighbours.rxcost(&addr),
-                interval: IHU_INTERVAL_CS,
-                address: Some(addr),
-            });
-        }
-        send_raw(&iface.sock, &Packet::new(tlvs).encode()).await;
-    }
-}
-
-/// Send our full route advertisement on every interface: our own networks (origin
-/// = us, metric 0) and the routes we have selected (re-advertised with their
-/// origin Router-ID and our computed metric). Updates are grouped under their
-/// Router-ID and chunked into MTU-safe packets.
-async fn send_updates(state: &mut State, ifaces: &[Iface]) {
-    let tlvs = build_update_tlvs(state);
-    // Retractions are advertised exactly once; build_update_tlvs has captured them.
-    state.retractions.clear();
-    if tlvs.is_empty() {
-        return;
-    }
-    for iface in ifaces {
-        for chunk in chunk_updates(&tlvs) {
-            send_raw(&iface.sock, &Packet::new(chunk).encode()).await;
-        }
-    }
-}
-
-/// Graceful-shutdown goodbye (§3.5.5): re-advertise every route we originate — our
-/// own networks and any redistributed routes, all under our Router-ID — once at
-/// metric infinity (`METRIC_INFINITY` = 0xFFFF), so neighbours retract them
-/// immediately instead of waiting for us to time out. Reuses the ordinary
-/// [`chunk_updates`]/[`send_raw`] send path.
-async fn send_retractions(state: &State, ifaces: &[Iface]) {
-    let mut tlvs = vec![Tlv::RouterId(state.router_id)];
-    let own = state
-        .self_prefixes
-        .iter()
-        .copied()
-        .chain(state.redistributed.keys().copied());
-    for prefix in own {
-        tlvs.push(Tlv::Update {
-            flags: 0,
-            interval: UPDATE_INTERVAL_CS,
-            seqno: OUR_SEQNO,
-            metric: METRIC_INFINITY,
-            prefix,
-        });
-    }
-    if tlvs.len() == 1 {
-        return; // nothing of our own to retract
-    }
-    for iface in ifaces {
-        for chunk in chunk_updates(&tlvs) {
-            send_raw(&iface.sock, &Packet::new(chunk).encode()).await;
-        }
-    }
-}
-
-/// Build the Update TLV stream: our own networks first (under our Router-ID), then
-/// each relayed route under its origin Router-ID. A `RouterId` TLV is emitted only
-/// when the originator changes (§4.6.7).
-fn build_update_tlvs(state: &State) -> Vec<Tlv> {
-    let mut tlvs = Vec::new();
-    let mut cur_rid: Option<[u8; 8]> = None;
-
-    let mut push_update =
-        |rid: [u8; 8], seqno: u16, metric: u16, prefix: Prefix, out: &mut Vec<Tlv>| {
-            if cur_rid != Some(rid) {
-                out.push(Tlv::RouterId(rid));
-                cur_rid = Some(rid);
-            }
-            out.push(Tlv::Update {
-                flags: 0,
-                interval: UPDATE_INTERVAL_CS,
-                seqno,
-                metric,
-                prefix,
-            });
-        };
-
-    for prefix in &state.self_prefixes {
-        push_update(state.router_id, OUR_SEQNO, 0, *prefix, &mut tlvs);
-    }
-    // Routes redistributed from the RIB, originated as ours at their metric.
-    for (prefix, metric) in &state.redistributed {
-        push_update(state.router_id, OUR_SEQNO, *metric, *prefix, &mut tlvs);
-    }
-    // One-shot retractions for redistributed routes that just went away.
-    for prefix in &state.retractions {
-        push_update(
-            state.router_id,
-            OUR_SEQNO,
-            METRIC_INFINITY,
-            *prefix,
-            &mut tlvs,
-        );
-    }
-    for (prefix, (rid, seqno, metric)) in &state.relayed {
-        // Don't re-advertise a route we also originate ourselves.
-        if state.self_prefixes.contains(prefix)
-            || state.redistributed.contains_key(prefix)
-            || *rid == state.router_id
-        {
-            continue;
-        }
-        push_update(*rid, *seqno, *metric, *prefix, &mut tlvs);
-    }
-    tlvs
-}
-
-/// Split an Update TLV stream into MTU-safe packets, re-emitting the active
-/// `RouterId` at the head of each packet so every Update keeps its originator.
-fn chunk_updates(tlvs: &[Tlv]) -> Vec<Vec<Tlv>> {
-    let mut packets = Vec::new();
-    let mut cur: Vec<Tlv> = Vec::new();
-    let mut last_rid: Option<Tlv> = None;
-    let mut updates_in_cur = 0;
-
-    for tlv in tlvs {
-        if let Tlv::RouterId(_) = tlv {
-            last_rid = Some(tlv.clone());
-        }
-        if updates_in_cur >= MAX_UPDATES_PER_PACKET {
-            packets.push(std::mem::take(&mut cur));
-            updates_in_cur = 0;
-            if let Some(rid) = &last_rid {
-                cur.push(rid.clone());
-            }
-        }
-        if let Tlv::Update { .. } = tlv {
-            updates_in_cur += 1;
-        }
-        cur.push(tlv.clone());
-    }
-    if !cur.is_empty() {
-        packets.push(cur);
-    }
-    packets
-}
-
-/// Forward a selection event to the RIB, pinning a link-local next hop to the
-/// receiving interface so the kernel can install it. Also keeps `relayed` in sync.
-async fn forward_event_pinned(
-    relayed: &mut std::collections::BTreeMap<Prefix, ([u8; 8], u16, u16)>,
-    ev: BabelEvent,
-    ifname: &str,
-    vrf_table: u32,
-    updates: &mpsc::Sender<RouteUpdate>,
-) {
-    match ev {
-        BabelEvent::Select {
-            prefix,
-            next_hop,
-            metric,
-        } => {
-            let route = babel_route(prefix, next_hop, metric, ifname).with_table(vrf_table);
-            let _ = updates.send(RouteUpdate::Announce(route)).await;
-        }
-        BabelEvent::Retract(prefix) => {
-            relayed.remove(&prefix);
-            let _ = updates
-                .send(RouteUpdate::Withdraw {
-                    table: vrf_table,
-                    prefix,
-                    protocol: Protocol::Babel,
-                    source: 0,
-                })
-                .await;
-        }
-    }
-}
-
-/// Forward a selection event with no interface to pin (used for neighbour-loss
-/// fallbacks, where the surviving route's next hop is already routable or will be
-/// refreshed by the next Update).
-async fn forward_event(
-    relayed: &mut std::collections::BTreeMap<Prefix, ([u8; 8], u16, u16)>,
-    ev: BabelEvent,
-    vrf_table: u32,
-    updates: &mpsc::Sender<RouteUpdate>,
-) {
-    match ev {
-        BabelEvent::Select {
-            prefix,
-            next_hop,
-            metric,
-        } => {
-            let nh = nexthop_for(next_hop, None);
-            let route =
-                Route::new(prefix, Protocol::Babel, vec![nh], metric as u32).with_table(vrf_table);
-            let _ = updates.send(RouteUpdate::Announce(route)).await;
-        }
-        BabelEvent::Retract(prefix) => {
-            relayed.remove(&prefix);
-            let _ = updates
-                .send(RouteUpdate::Withdraw {
-                    table: vrf_table,
-                    prefix,
-                    protocol: Protocol::Babel,
-                    source: 0,
-                })
-                .await;
-        }
-    }
-}
-
-/// Build a Babel route, pinning a link-local gateway to `ifname`.
+/// Build a Babel route. The gateway is pinned to `ifname`: a link-local one means
+/// nothing without its interface, and an IPv4 one is on that link as well.
 fn babel_route(prefix: Prefix, next_hop: IpAddr, metric: u16, ifname: &str) -> Route {
-    Route::new(
-        prefix,
-        Protocol::Babel,
-        vec![nexthop_for(next_hop, Some(ifname))],
-        metric as u32,
-    )
+    let nexthops = vec![NextHop::via_dev(next_hop, ifname)];
+    Route::new(prefix, Protocol::Babel, nexthops, metric.into())
 }
 
-/// A next hop for `gw`: a link-local IPv6 gateway is pinned to `ifname` (it is only
-/// installable with an outgoing interface); a global/IPv4 gateway is left bare.
-fn nexthop_for(gw: IpAddr, ifname: Option<&str>) -> NextHop {
-    let link_local = matches!(gw, IpAddr::V6(a) if (a.segments()[0] & 0xffc0) == 0xfe80);
-    match (link_local, ifname) {
-        (true, Some(name)) => NextHop::via_dev(gw, name.to_string()),
-        _ => NextHop::via(gw),
+/// Send a Babel packet on `iface` to a neighbour, or to `ff02::1:6`. Returns whether that
+/// worked, and warns when it stops working.
+async fn send_raw(iface: &Iface, to: Option<Ipv6Addr>, data: &[u8]) -> bool {
+    let to = to.unwrap_or(MULTICAST);
+    let dst = SocketAddr::V6(SocketAddrV6::new(to, PORT, 0, iface.ifindex));
+    let result = iface.sock.send_to(data, dst).await;
+    let was_failing = iface.is_failing.swap(result.is_err(), Ordering::Relaxed);
+    match &result {
+        Err(e) if was_failing => {
+            debug!(interface = %iface.name, error = %e, "sending Babel packet")
+        }
+        Err(e) => warn!(interface = %iface.name, error = %e, "sending Babel packet"),
+        Ok(_) => {}
     }
+    result.is_ok()
 }
 
-/// Multicast a pre-encoded Babel packet to `ff02::1:6` out of `sock`'s interface.
-async fn send_raw(sock: &UdpSocket, data: &[u8]) {
-    let dst = SocketAddr::V6(SocketAddrV6::new(MULTICAST, PORT, 0, 0));
-    if let Err(e) = sock.send_to(data, dst).await {
-        warn!(error = %e, "sending Babel packet");
-    }
-}
-
-/// Our link-local (`fe80::/10`) IPv6 address on `ifname`, via `getifaddrs(3)`.
-fn link_local_of(ifname: &str) -> Option<Ipv6Addr> {
+/// The first link-local IPv6 (`fe80::/10`) and the first IPv4 address of `ifname`, via
+/// `getifaddrs(3)`.
+fn addresses_of(ifname: &str) -> (Option<Ipv6Addr>, Option<Ipv4Addr>) {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a list into `head`; checked and freed below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
+        return (None, None);
     }
-    let mut found = None;
+    let mut link_local = None;
+    let mut ipv4 = None;
     let mut cur = head;
     while !cur.is_null() {
         // SAFETY: `cur` is a non-null node in the kernel-provided list.
@@ -869,20 +554,26 @@ fn link_local_of(ifname: &str) -> Option<Ipv6Addr> {
             continue;
         }
         // SAFETY: reading sa_family is valid for any sockaddr.
-        if unsafe { (*ifa.ifa_addr).sa_family } as i32 != libc::AF_INET6 {
-            continue;
-        }
-        // SAFETY: family is AF_INET6, so the sockaddr is a sockaddr_in6.
-        let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-        let a = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-        if (a.segments()[0] & 0xffc0) == 0xfe80 {
-            found = Some(a);
-            break;
+        match unsafe { (*ifa.ifa_addr).sa_family } as i32 {
+            libc::AF_INET => {
+                // SAFETY: family is AF_INET, so the sockaddr is a sockaddr_in.
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                ipv4 = ipv4.or(Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))));
+            }
+            libc::AF_INET6 => {
+                // SAFETY: family is AF_INET6, so the sockaddr is a sockaddr_in6.
+                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                let a = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                if a.is_unicast_link_local() {
+                    link_local = link_local.or(Some(a));
+                }
+            }
+            _ => {}
         }
     }
     // SAFETY: freeing exactly the list getifaddrs allocated above.
     unsafe { libc::freeifaddrs(head) };
-    found
+    (link_local, ipv4)
 }
 
 /// Open a non-blocking IPv6 UDP socket for Babel on `ifname`: reuse-port +
@@ -963,6 +654,7 @@ fn open_babel_socket(ifname: &str) -> Result<(u32, std::net::UdpSocket)> {
     )?;
     setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_LOOP, 0)?;
     setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, 1)?;
+    setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, 1)?;
 
     Ok((ifindex, sock))
 }
@@ -977,10 +669,7 @@ pub fn router_id_from_ipv4(v4: Ipv4Addr) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn pfx(s: &str) -> Prefix {
-        s.parse().unwrap()
-    }
+    use wren_babel::{Packet, Tlv};
 
     #[test]
     fn router_id_packs_ipv4_into_low_octets() {
@@ -989,166 +678,88 @@ mod tests {
     }
 
     #[test]
-    fn self_routes_advertise_under_our_router_id_with_metric_zero() {
-        let state = State {
-            router_id: [0, 0, 0, 0, 10, 0, 0, 1],
-            neighbours: NeighbourTable::new(),
-            table: RouteTable::new(),
-            self_prefixes: vec![pfx("10.0.0.0/24"), pfx("2001:db8::/64")],
-            relayed: std::collections::BTreeMap::new(),
-            redistributed: std::collections::BTreeMap::new(),
-            retractions: Vec::new(),
-            hello_seqno: 0,
-            neighbour_ifindex: std::collections::BTreeMap::new(),
-        };
-        let tlvs = build_update_tlvs(&state);
-        // One Router-ID followed by the two Updates (same originator).
-        assert_eq!(tlvs.len(), 3);
-        assert!(matches!(tlvs[0], Tlv::RouterId(id) if id == state.router_id));
-        let metrics: Vec<u16> = tlvs
-            .iter()
-            .filter_map(|t| match t {
-                Tlv::Update { metric, .. } => Some(*metric),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(metrics, vec![0, 0]);
-    }
-
-    fn empty_state() -> State {
-        State {
-            router_id: [0, 0, 0, 0, 10, 0, 0, 1],
-            neighbours: NeighbourTable::new(),
-            table: RouteTable::new(),
-            self_prefixes: Vec::new(),
-            relayed: std::collections::BTreeMap::new(),
-            redistributed: std::collections::BTreeMap::new(),
-            retractions: Vec::new(),
-            hello_seqno: 0,
-            neighbour_ifindex: std::collections::BTreeMap::new(),
+    fn gateways_of_both_families_are_pinned_to_the_interface() {
+        for (prefix, gateway) in [
+            ("2001:db8::/32", "fe80::1"),
+            ("10.0.0.0/24", "192.0.2.1"),
+            ("10.0.0.0/24", "fe80::1"),
+        ] {
+            let gateway: IpAddr = gateway.parse().unwrap();
+            let route = babel_route(prefix.parse().unwrap(), gateway, 96, "eth1");
+            assert_eq!(route.nexthops, vec![NextHop::via_dev(gateway, "eth1")]);
+            assert_eq!(route.protocol, Protocol::Babel);
+            assert_eq!(route.metric, 96);
         }
     }
 
-    fn route(prefix: &str) -> Route {
-        Route::new(pfx(prefix), Protocol::Static, vec![NextHop::dev("eth0")], 0)
+    /// RFC 8966 §4: a packet that is not from a link-local address and the Babel port
+    /// is ignored.
+    #[test]
+    fn only_link_local_sources_on_the_babel_port_are_neighbours() {
+        let from = |ip: &str, port| SocketAddrV6::new(ip.parse().unwrap(), port, 0, 3);
+        assert!(is_babel_source(&from("fe80::1", PORT)));
+        assert!(!is_babel_source(&from("fe80::1", 40000)));
+        assert!(!is_babel_source(&from("2001:db8::1", PORT)));
     }
 
     #[test]
-    fn redistributed_route_is_originated_under_our_router_id_at_its_metric() {
-        let mut state = empty_state();
-        assert!(apply_redistribution(
-            &mut state,
-            Redistribution::Announce(route("2001:db8:99::/64")),
-            96
-        ));
-        // Idempotent: the same announce at the same metric changes nothing.
-        assert!(!apply_redistribution(
-            &mut state,
-            Redistribution::Announce(route("2001:db8:99::/64")),
-            96
-        ));
-        let tlvs = build_update_tlvs(&state);
-        // Origin is us, metric is the redistribute metric.
-        assert!(matches!(tlvs[0], Tlv::RouterId(id) if id == state.router_id));
-        assert!(tlvs.iter().any(|t| matches!(
-            t,
-            Tlv::Update { metric: 96, prefix, .. } if *prefix == pfx("2001:db8:99::/64")
-        )));
+    fn the_loopback_interface_has_an_ipv4_address_and_no_link_local() {
+        let (link_local, ipv4) = addresses_of("lo");
+        assert_eq!(link_local, None);
+        assert_eq!(ipv4, Some(Ipv4Addr::LOCALHOST));
+        assert_eq!(addresses_of("no-such-interface"), (None, None));
     }
 
-    #[test]
-    fn withdrawing_a_redistributed_route_retracts_it_once_at_infinity() {
-        let mut state = empty_state();
-        apply_redistribution(
-            &mut state,
-            Redistribution::Announce(route("2001:db8:99::/64")),
-            0,
-        );
-        assert!(apply_redistribution(
-            &mut state,
-            Redistribution::Withdraw(pfx("2001:db8:99::/64")),
-            0
-        ));
-        // The route is gone from the originated set and queued as a retraction.
-        assert!(!state.redistributed.contains_key(&pfx("2001:db8:99::/64")));
-        let tlvs = build_update_tlvs(&state);
-        assert!(tlvs.iter().any(|t| matches!(
-            t,
-            Tlv::Update { metric: METRIC_INFINITY, prefix, .. } if *prefix == pfx("2001:db8:99::/64")
-        )));
-        // Withdrawing an unknown prefix is a no-op.
-        assert!(!apply_redistribution(
-            &mut state,
-            Redistribution::Withdraw(pfx("2001:db8:99::/64")),
-            0
-        ));
-    }
-
-    #[test]
-    fn an_own_network_is_not_clobbered_by_redistribution() {
-        let mut state = empty_state();
-        state.self_prefixes.push(pfx("2001:db8::/64"));
-        assert!(!apply_redistribution(
-            &mut state,
-            Redistribution::Announce(route("2001:db8::/64")),
-            96
-        ));
-        assert!(!state.redistributed.contains_key(&pfx("2001:db8::/64")));
-    }
-
-    #[test]
-    fn relayed_route_keeps_its_origin_router_id() {
-        let mut relayed = std::collections::BTreeMap::new();
-        let rid = [1, 1, 1, 1, 1, 1, 1, 1];
-        relayed.insert(pfx("203.0.113.0/24"), (rid, 7u16, 150u16));
-        let state = State {
-            router_id: [0, 0, 0, 0, 10, 0, 0, 1],
-            neighbours: NeighbourTable::new(),
-            table: RouteTable::new(),
-            self_prefixes: vec![],
-            relayed,
-            redistributed: std::collections::BTreeMap::new(),
-            retractions: Vec::new(),
-            hello_seqno: 0,
-            neighbour_ifindex: std::collections::BTreeMap::new(),
+    /// The engine hears of it when a packet was not sent, so an interface that cannot send
+    /// yet does not use up the retractions it starts with.
+    #[tokio::test]
+    async fn the_engine_learns_that_nothing_could_be_sent() {
+        const NO_SUCH_INTERFACE: u32 = i32::MAX as u32;
+        let sock = UdpSocket::bind("[::]:0").await.unwrap();
+        let ifaces = [Iface {
+            name: "gone0".into(),
+            ifindex: NO_SUCH_INTERFACE,
+            sock: Arc::new(sock),
+            is_failing: AtomicBool::new(false),
+        }];
+        let (updates, _rx) = mpsc::channel(8);
+        let rib = RibSink {
+            updates,
+            vrf_table: 254,
         };
-        let tlvs = build_update_tlvs(&state);
-        assert!(matches!(tlvs[0], Tlv::RouterId(id) if id == rid));
-        assert!(matches!(
-            tlvs[1],
-            Tlv::Update {
-                seqno: 7,
-                metric: 150,
-                ..
+        let mut speaker = Speaker::new([1; 8], 1, Limits::default(), 0);
+        let link_local = Some("fe80::1".parse().unwrap());
+        speaker.set_interface(NO_SUCH_INTERFACE, link_local, None, 0);
+        speaker.originate("2001:db8::/32".parse().unwrap(), Origin::Local, 0, 0);
+        let mut now = 0;
+        while now < 10_000 {
+            now = now.max(speaker.next_wakeup());
+            speaker.tick(now);
+            carry_out(&mut speaker, &ifaces, &rib, now).await;
+        }
+        assert!(ifaces[0].is_failing.load(Ordering::Relaxed));
+
+        // Still no routes: the next packets are the three retractions.
+        let mut packets = Vec::new();
+        while packets.len() < 4 {
+            speaker.tick(speaker.next_wakeup());
+            for output in speaker.take_outputs() {
+                let Output::Send { data, .. } = output else {
+                    continue;
+                };
+                let body = Packet::decode(&data).unwrap().body;
+                let is = |f: fn(&Tlv) -> bool| body.iter().any(f);
+                if is(|t| matches!(t, Tlv::RetractAll { .. })) {
+                    packets.push("retraction");
+                } else if is(|t| matches!(t, Tlv::Update { .. })) {
+                    packets.push("routes");
+                }
             }
-        ));
-    }
-
-    #[test]
-    fn link_local_gateway_is_pinned_to_interface() {
-        let route = babel_route(pfx("10.0.0.0/24"), "fe80::1".parse().unwrap(), 96, "eth1");
-        assert_eq!(route.nexthops.len(), 1);
-        assert_eq!(route.nexthops[0].iface.as_deref(), Some("eth1"));
-        assert_eq!(route.protocol, Protocol::Babel);
-    }
-
-    #[test]
-    fn chunking_re_emits_router_id_per_packet() {
-        let rid = [0, 0, 0, 0, 10, 0, 0, 1];
-        let mut tlvs = vec![Tlv::RouterId(rid)];
-        for i in 0..(MAX_UPDATES_PER_PACKET + 5) {
-            tlvs.push(Tlv::Update {
-                flags: 0,
-                interval: UPDATE_INTERVAL_CS,
-                seqno: 1,
-                metric: 0,
-                prefix: pfx(&format!("10.0.{i}.0/24")),
-            });
         }
-        let packets = chunk_updates(&tlvs);
-        assert_eq!(packets.len(), 2);
-        // Every packet starts with the Router-ID so each Update keeps its origin.
-        assert!(matches!(packets[0][0], Tlv::RouterId(id) if id == rid));
-        assert!(matches!(packets[1][0], Tlv::RouterId(id) if id == rid));
+        assert_eq!(packets[packets.len() - 1], "routes");
+        assert!(
+            packets[..3].iter().all(|p| *p == "retraction"),
+            "{packets:?}"
+        );
     }
 }

@@ -1367,6 +1367,32 @@ pub struct Babel {
     /// installed into the VRF's kernel table instead of the main table. Unset runs
     /// Babel in the default VRF (main table).
     pub vrf: Option<String>,
+    /// The most neighbours Babel keeps, on all interfaces together. Further ones are
+    /// ignored. Defaults to 1024.
+    #[serde(rename = "max-neighbors")]
+    pub max_neighbors: Option<u32>,
+    /// The most routes Babel keeps, of all neighbours together, whether selected or
+    /// not. Further ones are ignored. Defaults to 400000.
+    #[serde(rename = "max-routes")]
+    pub max_routes: Option<u32>,
+    /// The most routes Babel keeps of one neighbour. Defaults to 100000.
+    #[serde(rename = "max-routes-per-neighbor")]
+    pub max_routes_per_neighbor: Option<u32>,
+    /// Interfaces with settings of their own. Babel runs on them whether or not
+    /// [`Babel::interfaces`] lists them, too.
+    #[serde(default)]
+    pub interface: Vec<BabelInterface>,
+}
+
+/// The settings of one Babel interface (`[[babel.interface]]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BabelInterface {
+    /// The interface name.
+    pub name: String,
+    /// What it costs to receive on this interface, 1 to 65534. The neighbours use it
+    /// as the cost of the link towards us. Defaults to 256.
+    pub rxcost: Option<u16>,
 }
 
 /// IS-IS protocol configuration (`[isis]`, ISO/IEC 10589 + RFC 1195).
@@ -2865,10 +2891,22 @@ distance = 254
             enabled = true
             interfaces = ["eth1", "eth2"]
             network = ["10.10.0.0/24"]
+            max-neighbors = 20
+            max-routes = 3000
+            max-routes-per-neighbor = 400
+            [[babel.interface]]
+            name = "eth3"
+            rxcost = 96
             "#,
         )
         .expect("valid config");
         let babel = cfg.babel.expect("babel present");
+        assert_eq!(babel.interface.len(), 1);
+        assert_eq!(babel.interface[0].name, "eth3");
+        assert_eq!(babel.interface[0].rxcost, Some(96));
+        assert_eq!(babel.max_neighbors, Some(20));
+        assert_eq!(babel.max_routes, Some(3000));
+        assert_eq!(babel.max_routes_per_neighbor, Some(400));
         assert!(babel.enabled);
         assert_eq!(babel.interfaces, vec!["eth1", "eth2"]);
         assert_eq!(babel.network, vec!["10.10.0.0/24"]);

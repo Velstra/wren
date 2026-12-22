@@ -386,6 +386,22 @@ impl Route {
         self
     }
 
+    /// A placeholder that makes `prefix` unreachable for the moment, so that its packets
+    /// do not follow a route to a shorter prefix (Babel, RFC 8966 §3.5.4). It has the
+    /// lowest preference: any other route to the prefix is better.
+    pub fn hold_down(prefix: Prefix, protocol: Protocol) -> Self {
+        Self {
+            preference: 0,
+            ..Self::new(prefix, protocol, Vec::new(), u32::from(u16::MAX))
+        }
+    }
+
+    /// Whether this is a [`Route::hold_down`]: discarded in the forwarding plane, and
+    /// nothing to announce to another protocol.
+    pub fn is_hold_down(&self) -> bool {
+        self.protocol == Protocol::Babel && self.nexthops.is_empty()
+    }
+
     /// The identity used to replace/withdraw this route in the RIB.
     fn key(&self) -> (Protocol, u64) {
         (self.protocol, self.source)

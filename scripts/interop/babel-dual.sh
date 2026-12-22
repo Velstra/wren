@@ -18,16 +18,6 @@ source "$INTEROP_LIB_DIR/babel-lib.sh"
 IGP=babel FAMS="4 6"
 babel_start
 
-# How the known defect looks on the wire: updates for IPv4, and no Next Hop TLV.
-no_ipv4_at_peer() { ! in_peer_rib 4 "${WREN_NET[4]}" && ! in_peer_rib 4 "${WREN_EXT[4]}"; }
-known="peer4 peer4-ext fwd4"
-what="Wren sends IPv4 updates without a Next Hop TLV, so the peer drops them"
-if [[ "$PEER" == bird ]]; then
-  known+=" fib6 fib6-ext peer6 peer6-ext fwd6"
-  what+="; Wren uses the IPv4 next hop of a packet for its IPv6 routes too, which the kernel refuses. BIRD discards the whole packet, IPv6 routes included"
-fi
-interop_known_fail "$known" "$what" no_ipv4_at_peer
-
 require_within 30 adj "adjacency complete on both sides" adjacent
 for f in 4 6; do
   check_within 20 "rib$f" "Wren: ${PEER_NET[$f]} in the RIB" in_wren_rib "${PEER_NET[$f]}"

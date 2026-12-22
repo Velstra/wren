@@ -1,28 +1,44 @@
-//! The Babel route table and the feasibility condition (RFC 8966 §3.5–§3.6).
+//! The Babel source and route tables and the feasibility condition (RFC 8966
+//! §3.5–§3.6).
 //!
-//! This is the pure routing kernel: it takes received Updates as plain values and
-//! decides which route to each prefix is selected, with no sockets and no clock.
+//! * The **source table** keeps, per source `(prefix, router-id)`, the *feasibility
+//!   distance*: the best `(seqno, metric)` **we have advertised** to anyone (§3.7.3).
+//!   It is not the distance we received: an update is infeasible only if it could
+//!   have come from a router that forwards to us, and such a router has a metric at
+//!   least as large as the one it got from us.
+//! * The **route table** keeps the route each neighbour offers for a prefix, with its
+//!   expiry timer (§3.5.3), and picks for each prefix the feasible route of smallest
+//!   metric (advertised metric plus the link cost to the neighbour).
 //!
-//! Two tables cooperate:
-//!
-//! * the **source table** ([`SourceTable`]) keeps, per source `(prefix,
-//!   router-id)`, the *feasibility distance* — the best `(seqno, metric)` we have
-//!   committed to. The **feasibility condition** (§3.5.1) uses it to reject routes
-//!   that could form a loop: a received `(seqno, metric)` is feasible only if it is
-//!   strictly better than the feasibility distance (a more recent seqno, or the
-//!   same seqno with a strictly smaller metric), or the source is new, or it is a
-//!   retraction.
-//! * the **route table** ([`RouteTable`]) keeps every neighbour's offered route per
-//!   source and selects, for each prefix, the feasible route of smallest metric
-//!   (advertised metric plus the link cost to the neighbour). Selection changes are
-//!   reported as [`BabelEvent`]s for the central RIB.
+//! No sockets and no clock: time is passed in as a count of milliseconds.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use wren_core::Prefix;
 
+use crate::limits::{Limit, Limits};
+use crate::neighbor::NeighbourId;
 use crate::METRIC_INFINITY;
+
+/// The 8-octet identity of the router that originates a route (§4.1.3).
+pub type RouterId = [u8; 8];
+
+/// How long a source is remembered after we last advertised a route to it, in
+/// milliseconds (Appendix B, "Source GC time").
+pub const SOURCE_GC_MS: u64 = 180_000;
+
+/// How long a retracted route is remembered, ours and those of our neighbours, in
+/// milliseconds: 3.5 times our update interval (§3.5.4).
+///
+/// The same for all, whatever interval was announced. If the entry of a neighbour's
+/// lost route went before our own retraction of it, its limit would not bound those.
+pub const RETRACTED_MS: u64 = 56_000;
+
+/// How many sources there may be for each route the [`Limits`] allow. A prefix whose
+/// originator changes leaves a source behind each time.
+const SOURCES_PER_ROUTE: usize = 2;
 
 /// Whether sequence number `a` is strictly more recent than `b`, compared modulo
 /// 2¹⁶ (§3.2.1): `a` is newer when `(a - b) mod 65536` lies in `1..=32767`.
@@ -33,261 +49,472 @@ pub fn seqno_newer(a: u16, b: u16) -> bool {
 /// Add a link `cost` to an advertised `metric`, saturating at infinity (§3.5.2):
 /// an infinite operand, or any sum that reaches `0xFFFF`, is infinity.
 pub fn add_metric(metric: u16, cost: u16) -> u16 {
-    if metric == METRIC_INFINITY || cost == METRIC_INFINITY {
-        METRIC_INFINITY
-    } else {
-        metric.saturating_add(cost)
-    }
+    metric.saturating_add(cost)
 }
 
-/// A feasibility distance: the best `(seqno, metric)` committed for a source.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Fd {
+/// A feasibility distance and when to forget it.
+#[derive(Clone, Copy, Debug)]
+struct Source {
     seqno: u16,
     metric: u16,
+    expires: u64,
+    /// The neighbour whose route we advertised first, unless it was our own.
+    cause: Option<NeighbourId>,
 }
 
-/// Whether `(seqno, metric)` is strictly better than the feasibility distance
-/// `fd` (§3.5.1): a more recent seqno, or the same seqno with a smaller metric.
-fn strictly_better(seqno: u16, metric: u16, fd: Fd) -> bool {
-    seqno_newer(seqno, fd.seqno) || (seqno == fd.seqno && metric < fd.metric)
-}
-
-/// The source table: the feasibility distance per `(prefix, router-id)`.
+/// The source table: the feasibility distance per `(prefix, router-id)` (§3.2.5).
 #[derive(Default)]
 pub struct SourceTable {
-    fds: BTreeMap<(Prefix, [u8; 8]), Fd>,
+    sources: BTreeMap<(Prefix, RouterId), Source>,
+    /// How many sources each neighbour is the cause of.
+    caused: BTreeMap<NeighbourId, usize>,
 }
 
 impl SourceTable {
     /// Whether an Update with `(seqno, metric)` for `(prefix, router_id)` satisfies
     /// the feasibility condition (§3.5.1). Retractions (`metric == infinity`) and
     /// updates for an unknown source are always feasible.
-    pub fn is_feasible(&self, prefix: Prefix, router_id: [u8; 8], seqno: u16, metric: u16) -> bool {
-        if metric == METRIC_INFINITY {
-            return true;
-        }
-        match self.fds.get(&(prefix, router_id)) {
-            None => true,
-            Some(fd) => strictly_better(seqno, metric, *fd),
-        }
+    pub fn is_feasible(
+        &self,
+        prefix: Prefix,
+        router_id: RouterId,
+        seqno: u16,
+        metric: u16,
+    ) -> bool {
+        metric == METRIC_INFINITY
+            || self.sources.get(&(prefix, router_id)).is_none_or(|s| {
+                seqno_newer(seqno, s.seqno) || (seqno == s.seqno && metric < s.metric)
+            })
     }
 
-    /// Lower the feasibility distance for a selected route, if it improves on the
-    /// current one (§3.5.3). Never raises it for the same seqno.
-    fn update(&mut self, prefix: Prefix, router_id: [u8; 8], seqno: u16, metric: u16) {
+    /// Record that we are about to advertise `(seqno, metric)` for the source
+    /// (§3.7.3). A retraction changes nothing. `cause` is the neighbour the route comes
+    /// from, `None` if it is ours.
+    pub fn on_advertise(
+        &mut self,
+        prefix: Prefix,
+        router_id: RouterId,
+        seqno: u16,
+        metric: u16,
+        cause: Option<NeighbourId>,
+        now: u64,
+    ) {
         if metric == METRIC_INFINITY {
             return;
         }
-        let key = (prefix, router_id);
-        let better = match self.fds.get(&key) {
-            None => true,
-            Some(fd) => strictly_better(seqno, metric, *fd),
+        let better = self.is_feasible(prefix, router_id, seqno, metric);
+        let expires = now + SOURCE_GC_MS;
+        let new = Source {
+            seqno,
+            metric,
+            expires,
+            cause,
         };
-        if better {
-            self.fds.insert(key, Fd { seqno, metric });
+        match self.sources.entry((prefix, router_id)) {
+            Entry::Occupied(mut known) => {
+                let s = known.get_mut();
+                if better {
+                    (s.seqno, s.metric) = (seqno, metric);
+                }
+                s.expires = expires;
+            }
+            Entry::Vacant(place) => {
+                place.insert(new);
+                if let Some(neighbour) = cause {
+                    *self.caused.entry(neighbour).or_default() += 1;
+                }
+            }
         }
     }
 
-    /// The number of sources tracked.
-    pub fn len(&self) -> usize {
-        self.fds.len()
+    #[cfg(test)]
+    pub fn source_count(&self) -> usize {
+        self.sources.len()
     }
 
-    /// Whether no sources are tracked.
-    pub fn is_empty(&self) -> bool {
-        self.fds.is_empty()
+    /// The sequence number of the feasibility distance for a source, if there is one.
+    pub fn seqno(&self, prefix: Prefix, router_id: RouterId) -> Option<u16> {
+        self.sources.get(&(prefix, router_id)).map(|s| s.seqno)
+    }
+
+    /// Forget the sources whose garbage-collection timer has run out.
+    pub fn expire(&mut self, now: u64) {
+        let caused = &mut self.caused;
+        self.sources.retain(|_, s| {
+            let keep = now < s.expires;
+            if let Some(n) = s.cause.filter(|_| !keep) {
+                *caused.entry(n).or_default() -= 1;
+            }
+            keep
+        });
+        caused.retain(|_, count| *count > 0);
     }
 }
 
-/// The index of one offered route: a source reached through a particular neighbour.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct RouteKey {
-    prefix: Prefix,
-    router_id: [u8; 8],
-    neighbour: IpAddr,
+/// The content of an Update that offers a route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Offer {
+    /// The originator of the route.
+    pub router_id: RouterId,
+    /// The originator's sequence number.
+    pub seqno: u16,
+    /// The metric as the neighbour advertises it.
+    pub metric: u16,
+    /// The next hop to install if the route is selected.
+    pub next_hop: IpAddr,
+    /// How long the route is good for without another update, in milliseconds.
+    pub hold: u64,
 }
 
-/// One neighbour's offered route to a source.
+/// One entry of the route table: what a neighbour last told us about a prefix.
 #[derive(Clone, Copy, Debug)]
 struct RouteEntry {
-    seqno: u16,
-    /// The metric as advertised by the neighbour (used for feasibility).
-    advertised: u16,
-    /// The link cost to that neighbour.
-    cost: u16,
-    /// The next hop to install if this route is selected.
-    next_hop: IpAddr,
-    /// Whether this route passed the feasibility condition.
-    feasible: bool,
+    offer: Offer,
+    expires: u64,
+    /// Whether the neighbour itself has retracted the route.
+    retracted: bool,
+    /// Whether we have asked the neighbour to repeat the route before it expires.
+    refresh_asked: bool,
 }
 
-impl RouteEntry {
-    /// The route's own metric: advertised metric plus the link cost (§3.5.2).
-    fn metric(&self) -> u16 {
-        add_metric(self.advertised, self.cost)
+/// What became of an offered route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Learned {
+    /// It is in the table and may be selected.
+    Feasible,
+    /// It fails the feasibility condition. It is in the table, but not selectable,
+    /// unless it is an update of the selected route: then the route stays as it was,
+    /// and expires unless a feasible update follows (§3.5.3).
+    Unfeasible,
+    /// The route or its originator is new and there is no room for it, so it is
+    /// ignored.
+    NoRoom(Limit),
+}
+
+/// The route selected for a prefix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Selected {
+    /// The neighbour that offers it.
+    pub neighbour: NeighbourId,
+    /// The originator of the route.
+    pub router_id: RouterId,
+    /// The originator's sequence number.
+    pub seqno: u16,
+    /// Our metric: the neighbour's plus the link cost (§3.5.2).
+    pub metric: u16,
+    /// The next hop.
+    pub next_hop: IpAddr,
+}
+
+/// What [`RouteTable::expire`] did.
+#[derive(Default, PartialEq, Eq, Debug)]
+pub struct Expired {
+    /// Prefixes that lost a route, to be selected for again.
+    pub changed: Vec<Prefix>,
+    /// Selected routes about to expire, to be asked for (§3.8.2.3).
+    pub refresh: Vec<(Prefix, NeighbourId)>,
+}
+
+/// The prefixes one neighbour has an entry for.
+#[derive(Default)]
+struct Entries {
+    /// Those with a route.
+    offered: BTreeSet<Prefix>,
+    /// Those whose route was retracted or has expired.
+    lost: BTreeSet<Prefix>,
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        self.offered.len() + self.lost.len()
+    }
+
+    fn offer(&mut self, prefix: Prefix) {
+        self.lost.remove(&prefix);
+        self.offered.insert(prefix);
+    }
+
+    fn lose(&mut self, prefix: Prefix) {
+        self.offered.remove(&prefix);
+        self.lost.insert(prefix);
     }
 }
 
-/// A change to the selected route for a prefix, for the central RIB to apply.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum BabelEvent {
-    /// `prefix`'s best route appeared or changed — install it.
-    Select {
-        /// The destination.
-        prefix: Prefix,
-        /// The next hop to forward via.
-        next_hop: IpAddr,
-        /// The selected route's metric.
-        metric: u16,
-    },
-    /// `prefix` has no feasible route any more — withdraw it.
-    Retract(Prefix),
-}
-
-/// The Babel route table: every neighbour's offered route, and the selected best
-/// per prefix.
+/// The route table (§3.2.6): one entry per prefix and neighbour, the selected route
+/// per prefix, and the source table.
 #[derive(Default)]
 pub struct RouteTable {
-    sources: SourceTable,
-    routes: BTreeMap<RouteKey, RouteEntry>,
-    /// The currently selected route per prefix, as last emitted: `(key, next_hop,
-    /// metric)`, for change detection.
-    selected: BTreeMap<Prefix, (RouteKey, IpAddr, u16)>,
+    /// The feasibility distances.
+    pub sources: SourceTable,
+    routes: BTreeMap<(Prefix, NeighbourId), RouteEntry>,
+    /// The keys of `routes`, by neighbour.
+    entries: BTreeMap<NeighbourId, Entries>,
+    selected: BTreeMap<Prefix, Selected>,
+    limits: Limits,
 }
 
 impl RouteTable {
     /// An empty table.
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
     }
 
-    /// Process a received Update for `(prefix, router_id)` from `neighbour`, with
-    /// the advertised `seqno`/`metric` and the `cost` of the link to that
-    /// neighbour. `next_hop` is what to install if the route is selected. Returns a
-    /// selection change for this prefix, if any.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update(
+    /// The limit that keeps another route of `neighbour` out, if one does. Retracted
+    /// routes count until they are flushed.
+    fn limit_reached(&self, neighbour: NeighbourId) -> Option<Limit> {
+        let entries = self.entries.get(&neighbour).map_or(0, Entries::len);
+        if entries >= self.limits.routes_per_neighbour {
+            Some(Limit::RoutesPerNeighbour)
+        } else if self.routes.len() >= self.limits.routes {
+            Some(Limit::Routes)
+        } else {
+            None
+        }
+    }
+
+    /// The limit that keeps a new source out, if one does. We could not advertise the
+    /// route without remembering its feasibility distance, so it is not learned either.
+    fn source_limit_reached(
+        &self,
+        prefix: Prefix,
+        router_id: RouterId,
+        neighbour: NeighbourId,
+    ) -> Option<Limit> {
+        let sources = &self.sources;
+        if sources.sources.contains_key(&(prefix, router_id)) {
+            return None;
+        }
+        let caused = sources.caused.get(&neighbour).copied().unwrap_or(0);
+        if caused >= SOURCES_PER_ROUTE.saturating_mul(self.limits.routes_per_neighbour) {
+            Some(Limit::RoutesPerNeighbour)
+        } else if sources.sources.len() >= SOURCES_PER_ROUTE.saturating_mul(self.limits.routes) {
+            Some(Limit::Routes)
+        } else {
+            None
+        }
+    }
+
+    /// Process an Update with a finite metric (§3.5.3).
+    pub fn learn(
         &mut self,
         prefix: Prefix,
-        router_id: [u8; 8],
-        neighbour: IpAddr,
-        next_hop: IpAddr,
-        seqno: u16,
-        advertised: u16,
-        cost: u16,
-    ) -> Option<BabelEvent> {
-        let key = RouteKey {
-            prefix,
-            router_id,
-            neighbour,
-        };
-        if advertised == METRIC_INFINITY {
-            // A retraction withdraws this neighbour's route to the source.
-            self.routes.remove(&key);
-        } else {
-            // The currently selected route to a source is feasible by definition —
-            // it is the one that set the feasibility distance, so a refresh of it
-            // (which is never "strictly better" than itself) must not be rejected.
-            // Feasibility otherwise gates only the selection of *other* routes.
-            let feasible = self.is_selected_route(&key)
-                || self
-                    .sources
-                    .is_feasible(prefix, router_id, seqno, advertised);
-            self.routes.insert(
-                key,
-                RouteEntry {
-                    seqno,
-                    advertised,
-                    cost,
-                    next_hop,
-                    feasible,
-                },
-            );
+        neighbour: NeighbourId,
+        offer: Offer,
+        now: u64,
+    ) -> Learned {
+        if let Some(limit) = self.source_limit_reached(prefix, offer.router_id, neighbour) {
+            return Learned::NoRoom(limit);
         }
-        self.reselect(prefix)
-    }
-
-    /// Drop every route through `neighbour` (its session went down), returning the
-    /// selection change for each affected prefix.
-    pub fn neighbour_lost(&mut self, neighbour: IpAddr) -> Vec<BabelEvent> {
-        let affected: BTreeSet<Prefix> = self
-            .routes
-            .keys()
-            .filter(|k| k.neighbour == neighbour)
-            .map(|k| k.prefix)
-            .collect();
-        self.routes.retain(|k, _| k.neighbour != neighbour);
-        affected
-            .into_iter()
-            .filter_map(|p| self.reselect(p))
-            .collect()
-    }
-
-    /// Whether `key` indexes the route currently selected for its prefix.
-    fn is_selected_route(&self, key: &RouteKey) -> bool {
-        self.selected
-            .get(&key.prefix)
-            .is_some_and(|(k, _, _)| k == key)
-    }
-
-    /// The selected next hop and metric for `prefix`, if any.
-    pub fn selected(&self, prefix: &Prefix) -> Option<(IpAddr, u16)> {
-        self.selected.get(prefix).map(|(_, nh, m)| (*nh, *m))
-    }
-
-    /// Every prefix with a selected route, as `(prefix, next_hop, metric)`, sorted
-    /// by prefix — for the operational `show babel routes` view.
-    pub fn selected_routes(&self) -> Vec<(Prefix, IpAddr, u16)> {
-        self.selected
-            .iter()
-            .map(|(p, (_, nh, m))| (*p, *nh, *m))
-            .collect()
-    }
-
-    /// The number of prefixes with a selected route.
-    pub fn len(&self) -> usize {
-        self.selected.len()
-    }
-
-    /// Whether no prefix has a selected route.
-    pub fn is_empty(&self) -> bool {
-        self.selected.is_empty()
-    }
-
-    /// Re-run selection for one prefix: pick the feasible, finite-metric route of
-    /// smallest metric (ties broken deterministically by route key), update the
-    /// source's feasibility distance, and emit a change versus what was selected.
-    fn reselect(&mut self, prefix: Prefix) -> Option<BabelEvent> {
-        let best = self
-            .routes
-            .iter()
-            .filter(|(k, e)| k.prefix == prefix && e.feasible && e.metric() < METRIC_INFINITY)
-            .min_by_key(|(k, e)| (e.metric(), **k))
-            .map(|(k, e)| (*k, *e));
-
-        match best {
-            Some((key, entry)) => {
-                let metric = entry.metric();
-                self.sources
-                    .update(prefix, key.router_id, entry.seqno, entry.advertised);
-                let now = (key, entry.next_hop, metric);
-                if self.selected.get(&prefix) == Some(&now) {
-                    None // unchanged
-                } else {
-                    self.selected.insert(prefix, now);
-                    Some(BabelEvent::Select {
-                        prefix,
-                        next_hop: entry.next_hop,
-                        metric,
-                    })
+        let feasible = self
+            .sources
+            .is_feasible(prefix, offer.router_id, offer.seqno, offer.metric);
+        let of_selected = self
+            .selected
+            .get(&prefix)
+            .is_some_and(|s| s.neighbour == neighbour && s.router_id == offer.router_id);
+        if feasible || !of_selected {
+            if !self.routes.contains_key(&(prefix, neighbour)) {
+                if let Some(limit) = self.limit_reached(neighbour) {
+                    return Learned::NoRoom(limit);
                 }
             }
-            None => self
-                .selected
-                .remove(&prefix)
-                .map(|_| BabelEvent::Retract(prefix)),
+            let entry = RouteEntry {
+                offer,
+                expires: now + offer.hold,
+                retracted: false,
+                refresh_asked: false,
+            };
+            self.routes.insert((prefix, neighbour), entry);
+            self.entries.entry(neighbour).or_default().offer(prefix);
         }
+        if feasible {
+            Learned::Feasible
+        } else {
+            Learned::Unfeasible
+        }
+    }
+
+    /// Process a retraction of `prefix` by `neighbour`. The entry stays, with an
+    /// infinite metric, for [`RETRACTED_MS`]. `false` if there was no route.
+    pub fn retract(&mut self, prefix: Prefix, neighbour: NeighbourId, now: u64) -> bool {
+        self.make_infinite(prefix, neighbour, true, now)
+    }
+
+    /// Do not use the route of `neighbour` to `prefix` any more: it leads back to us.
+    /// Other than after a retraction, the neighbour has one. `false` if we had none.
+    pub fn disregard(&mut self, prefix: Prefix, neighbour: NeighbourId, now: u64) -> bool {
+        self.make_infinite(prefix, neighbour, false, now)
+    }
+
+    fn make_infinite(
+        &mut self,
+        prefix: Prefix,
+        neighbour: NeighbourId,
+        retracted: bool,
+        now: u64,
+    ) -> bool {
+        let Some(r) = self.routes.get_mut(&(prefix, neighbour)) else {
+            return false;
+        };
+        r.retracted = retracted;
+        if r.offer.metric == METRIC_INFINITY {
+            return false;
+        }
+        r.offer.metric = METRIC_INFINITY;
+        r.expires = now + RETRACTED_MS;
+        self.entries.entry(neighbour).or_default().lose(prefix);
+        true
+    }
+
+    /// Whether the last thing `neighbour` said about `prefix` is that it has no route.
+    pub fn has_retracted(&self, prefix: Prefix, neighbour: NeighbourId) -> bool {
+        let entry = self.routes.get(&(prefix, neighbour));
+        entry.is_some_and(|r| r.retracted)
+    }
+
+    #[cfg(test)]
+    pub fn entry_count(&self) -> usize {
+        self.routes.len()
+    }
+
+    /// What `neighbour` last offered for `prefix`. Its metric is infinite if it has
+    /// retracted the route.
+    pub fn offer(&self, prefix: Prefix, neighbour: NeighbourId) -> Option<&Offer> {
+        self.routes.get(&(prefix, neighbour)).map(|r| &r.offer)
+    }
+
+    /// The prefixes `neighbour` offers a route to, retracted ones not included.
+    pub fn prefixes_of(&self, neighbour: NeighbourId) -> Vec<Prefix> {
+        let entries = self.entries.get(&neighbour);
+        entries.map_or(Vec::new(), |e| e.offered.iter().copied().collect())
+    }
+
+    /// Drop every route through `neighbour`, returning the prefixes affected.
+    pub fn drop_neighbour(&mut self, neighbour: NeighbourId) -> Vec<Prefix> {
+        let Entries { offered, lost } = self.entries.remove(&neighbour).unwrap_or_default();
+        for prefix in offered.iter().chain(&lost) {
+            self.routes.remove(&(*prefix, neighbour));
+        }
+        offered.into_iter().collect()
+    }
+
+    /// Run the expiry timers (§3.5.3): a route that was not repeated in time is
+    /// retracted, and a retracted one removed.
+    pub fn expire(&mut self, now: u64) -> Expired {
+        let mut out = Expired::default();
+        let selected = &self.selected;
+        let entries = &mut self.entries;
+        self.routes.retain(|(prefix, neighbour), r| {
+            let hold = r.offer.hold;
+            if r.expires <= now {
+                let of_neighbour = entries.entry(*neighbour).or_default();
+                if r.offer.metric == METRIC_INFINITY {
+                    of_neighbour.lost.remove(prefix);
+                    return false;
+                }
+                r.offer.metric = METRIC_INFINITY;
+                r.expires = now + RETRACTED_MS;
+                of_neighbour.lose(*prefix);
+                out.changed.push(*prefix);
+                return true;
+            }
+            let is_selected = selected
+                .get(prefix)
+                .is_some_and(|s| s.neighbour == *neighbour);
+            if is_selected && !r.refresh_asked && r.expires - now <= hold / 8 {
+                r.refresh_asked = true;
+                out.refresh.push((*prefix, *neighbour));
+            }
+            true
+        });
+        self.entries.retain(|_, e| e.len() > 0);
+        self.sources.expire(now);
+        out
+    }
+
+    /// The entries for `prefix` that are not retracted.
+    fn offers(&self, prefix: Prefix) -> impl Iterator<Item = (NeighbourId, &Offer)> {
+        let id = |iface, addr| NeighbourId { iface, addr };
+        let first = id(0, Ipv6Addr::UNSPECIFIED);
+        let last = id(u32::MAX, Ipv6Addr::from(u128::MAX));
+        self.routes
+            .range((prefix, first)..=(prefix, last))
+            .map(|((_, n), r)| (*n, &r.offer))
+            .filter(|(_, o)| o.metric != METRIC_INFINITY)
+    }
+
+    fn feasible(&self, prefix: Prefix, o: &Offer) -> bool {
+        self.sources
+            .is_feasible(prefix, o.router_id, o.seqno, o.metric)
+    }
+
+    /// The best route to `prefix` (§3.6): feasible, reachable at a finite metric, and
+    /// of the smallest metric given the link `cost` of each neighbour. Between equal
+    /// metrics the selected route stays.
+    pub fn best(&self, prefix: Prefix, cost: impl Fn(&NeighbourId) -> u16) -> Option<Selected> {
+        let current = self.selected.get(&prefix).map(|s| s.neighbour);
+        self.offers(prefix)
+            .filter(|(_, o)| self.feasible(prefix, o))
+            .map(|(neighbour, o)| Selected {
+                neighbour,
+                router_id: o.router_id,
+                seqno: o.seqno,
+                metric: add_metric(o.metric, cost(&neighbour)),
+                next_hop: o.next_hop,
+            })
+            .filter(|s| s.metric != METRIC_INFINITY)
+            .min_by_key(|s| (s.metric, Some(s.neighbour) != current, s.neighbour))
+    }
+
+    /// The originators of the routes to `prefix` that are reachable but unfeasible.
+    pub fn unfeasible(&self, prefix: Prefix, cost: impl Fn(&NeighbourId) -> u16) -> Vec<RouterId> {
+        let mut ids: Vec<RouterId> = self
+            .offers(prefix)
+            .filter(|(n, o)| add_metric(o.metric, cost(n)) != METRIC_INFINITY)
+            .filter(|(_, o)| !self.feasible(prefix, o))
+            .map(|(_, o)| o.router_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// The neighbour to forward a seqno request for `prefix` to (§3.8.1.2): the best
+    /// one offering a feasible route, else one offering an unfeasible route, but not
+    /// `requester`.
+    pub fn forward_to(
+        &self,
+        prefix: Prefix,
+        requester: NeighbourId,
+        cost: impl Fn(&NeighbourId) -> u16,
+    ) -> Option<NeighbourId> {
+        self.offers(prefix)
+            .filter(|(n, _)| *n != requester)
+            .map(|(n, o)| (!self.feasible(prefix, o), add_metric(o.metric, cost(&n)), n))
+            .filter(|(_, metric, _)| *metric != METRIC_INFINITY)
+            .min()
+            .map(|(_, _, n)| n)
+    }
+
+    /// Record the outcome of a selection for `prefix`, returning the previous one.
+    pub fn select(&mut self, prefix: Prefix, route: Option<Selected>) -> Option<Selected> {
+        match route {
+            Some(s) => self.selected.insert(prefix, s),
+            None => self.selected.remove(&prefix),
+        }
+    }
+
+    /// The selected route to `prefix`.
+    pub fn selected(&self, prefix: Prefix) -> Option<&Selected> {
+        self.selected.get(&prefix)
+    }
+
+    /// Every selected route, sorted by prefix.
+    pub fn selected_routes(&self) -> impl Iterator<Item = (Prefix, &Selected)> {
+        self.selected.iter().map(|(p, s)| (*p, s))
     }
 }
 
@@ -295,13 +522,34 @@ impl RouteTable {
 mod tests {
     use super::*;
 
-    fn pfx(s: &str) -> Prefix {
-        s.parse().unwrap()
+    const RID: RouterId = [1; 8];
+
+    fn dst() -> Prefix {
+        "2001:db8:1::/48".parse().unwrap()
     }
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
+    fn nb(n: u16) -> NeighbourId {
+        let addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n);
+        NeighbourId { iface: 1, addr }
     }
-    const RID: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1];
+    fn offer(n: NeighbourId, seqno: u16, metric: u16) -> Offer {
+        Offer {
+            router_id: RID,
+            seqno,
+            metric,
+            next_hop: n.addr.into(),
+            hold: 56_000,
+        }
+    }
+    /// Learn a route and select, with a link cost of 96, as the speaker does.
+    fn learn(t: &mut RouteTable, n: NeighbourId, seqno: u16, metric: u16) -> Learned {
+        let learned = t.learn(dst(), n, offer(n, seqno, metric), 0);
+        let best = t.best(dst(), |_| 96);
+        t.select(dst(), best);
+        learned
+    }
+    fn selected(t: &RouteTable) -> Option<(NeighbourId, u16)> {
+        t.selected(dst()).map(|s| (s.neighbour, s.metric))
+    }
 
     #[test]
     fn seqno_comparison_wraps() {
@@ -320,110 +568,140 @@ mod tests {
         assert_eq!(add_metric(60000, 60000), METRIC_INFINITY);
     }
 
+    /// §3.7.3: the feasibility distance is what we advertised, so the update that a
+    /// neighbour repeats after an outage is as good as the first time.
     #[test]
-    fn first_route_is_selected_and_sets_feasibility_distance() {
-        let mut t = RouteTable::new();
-        let ev = t.update(
-            pfx("10.0.0.0/8"),
-            RID,
-            ip("fe80::1"),
-            ip("fe80::1"),
-            1,
-            100,
-            10,
-        );
-        assert_eq!(
-            ev,
-            Some(BabelEvent::Select {
-                prefix: pfx("10.0.0.0/8"),
-                next_hop: ip("fe80::1"),
-                metric: 110,
-            })
-        );
-        assert_eq!(t.selected(&pfx("10.0.0.0/8")), Some((ip("fe80::1"), 110)));
+    fn a_repeated_update_is_feasible_after_the_route_was_lost() {
+        let mut t = RouteTable::new(Limits::default());
+        assert_eq!(learn(&mut t, nb(1), 1, 0), Learned::Feasible);
+        assert_eq!(selected(&t), Some((nb(1), 96)));
+        t.sources.on_advertise(dst(), RID, 1, 96, None, 0);
+
+        assert_eq!(t.drop_neighbour(nb(1)), vec![dst()]);
+        assert_eq!(t.best(dst(), |_| 96), None);
+        t.select(dst(), None);
+
+        assert_eq!(learn(&mut t, nb(1), 1, 0), Learned::Feasible);
+        assert_eq!(selected(&t), Some((nb(1), 96)));
     }
 
     #[test]
-    fn worse_metric_same_seqno_is_infeasible() {
-        let mut t = RouteTable::new();
-        let dst = pfx("10.0.0.0/8");
-        // Select advertised metric 100 → feasibility distance (1, 100).
-        t.update(dst, RID, ip("fe80::1"), ip("fe80::1"), 1, 100, 0);
-        // A second neighbour advertises the same source with a *higher* metric and
-        // the same seqno: infeasible, so it is not selectable even if its computed
-        // metric were lower.
-        let ev = t.update(dst, RID, ip("fe80::2"), ip("fe80::2"), 1, 150, 0);
-        assert_eq!(ev, None);
-        // The original route stays selected.
-        assert_eq!(t.selected(&dst), Some((ip("fe80::1"), 100)));
+    fn feasibility_compares_with_the_best_distance_advertised() {
+        let mut s = SourceTable::default();
+        assert!(s.is_feasible(dst(), RID, 5, 9999), "unknown source");
+        s.on_advertise(dst(), RID, 5, 200, None, 0);
+        s.on_advertise(dst(), RID, 5, 300, None, 0); // worse: no change
+        s.on_advertise(dst(), RID, 4, 10, None, 0); // older: no change
+        s.on_advertise(dst(), RID, 9, METRIC_INFINITY, None, 0); // a retraction: no change
+        assert!(s.is_feasible(dst(), RID, 5, 199));
+        assert!(!s.is_feasible(dst(), RID, 5, 200), "equal is not better");
+        assert!(!s.is_feasible(dst(), RID, 4, 0));
+        assert!(s.is_feasible(dst(), RID, 6, 9999));
+        assert!(s.is_feasible(dst(), RID, 4, METRIC_INFINITY));
+        s.on_advertise(dst(), RID, 6, 400, None, 0); // a newer seqno raises the metric
+        assert!(s.is_feasible(dst(), RID, 6, 399));
+        assert!(s.is_feasible(dst(), [2; 8], 1, 9999), "another source");
     }
 
     #[test]
-    fn newer_seqno_is_feasible_even_with_higher_metric() {
-        let mut t = RouteTable::new();
-        let dst = pfx("10.0.0.0/8");
-        t.update(dst, RID, ip("fe80::1"), ip("fe80::1"), 1, 100, 0);
-        // The same route refreshed with a newer seqno but a *higher* metric is
-        // still feasible (the seqno rule keeps it loop-free), so the selected route
-        // tracks the new, higher metric rather than being retracted.
-        let ev = t.update(dst, RID, ip("fe80::1"), ip("fe80::1"), 2, 150, 0);
-        assert_eq!(
-            ev,
-            Some(BabelEvent::Select {
-                prefix: dst,
-                next_hop: ip("fe80::1"),
-                metric: 150,
-            })
-        );
+    fn a_source_is_forgotten_three_minutes_after_the_last_advertisement() {
+        let mut s = SourceTable::default();
+        s.on_advertise(dst(), RID, 5, 200, None, 0);
+        s.on_advertise(dst(), RID, 5, 300, None, 100_000); // no change, but still in use
+        s.expire(279_999);
+        assert_eq!(s.seqno(dst(), RID), Some(5));
+        s.expire(280_000);
+        assert_eq!(s.seqno(dst(), RID), None);
+    }
+
+    /// An unfeasible route is kept, to send a request along, but never selected.
+    #[test]
+    fn an_unfeasible_route_is_kept_but_not_selected() {
+        let mut t = RouteTable::new(Limits::default());
+        t.sources.on_advertise(dst(), RID, 1, 100, None, 0);
+        assert_eq!(learn(&mut t, nb(1), 1, 150), Learned::Unfeasible);
+        assert_eq!(selected(&t), None);
+        assert_eq!(t.unfeasible(dst(), |_| 96), vec![RID]);
+        assert_eq!(t.unfeasible(dst(), |_| METRIC_INFINITY), vec![[0; 8]; 0]);
+        assert_eq!(learn(&mut t, nb(1), 2, 150), Learned::Feasible);
+        assert_eq!(selected(&t), Some((nb(1), 246)));
     }
 
     #[test]
-    fn lower_metric_neighbour_wins_then_loss_falls_back() {
-        let mut t = RouteTable::new();
-        let dst = pfx("203.0.113.0/24");
-        // Two feasible routes (different seqnos keep both feasible); the lower
-        // computed metric wins.
-        t.update(dst, RID, ip("fe80::1"), ip("fe80::1"), 1, 100, 50); // metric 150
-        let ev = t.update(dst, RID, ip("fe80::2"), ip("fe80::2"), 2, 100, 10); // metric 110
-        assert!(
-            matches!(ev, Some(BabelEvent::Select { next_hop, .. }) if next_hop == ip("fe80::2"))
-        );
+    fn an_unfeasible_update_of_the_selected_route_is_ignored() {
+        let mut t = RouteTable::new(Limits::default());
+        learn(&mut t, nb(1), 1, 50);
+        t.sources.on_advertise(dst(), RID, 1, 146, None, 0);
+        assert_eq!(learn(&mut t, nb(1), 1, 500), Learned::Unfeasible);
+        assert_eq!(selected(&t), Some((nb(1), 146)));
+        // From another originator it replaces the route, which then is not selected.
+        t.sources.on_advertise(dst(), [2; 8], 1, 10, None, 0);
+        let other = Offer {
+            router_id: [2; 8],
+            ..offer(nb(1), 1, 50)
+        };
+        assert_eq!(t.learn(dst(), nb(1), other, 0), Learned::Unfeasible);
+        assert_eq!(t.best(dst(), |_| 96), None);
+    }
 
-        // Losing the best neighbour falls back to the other.
-        let evs = t.neighbour_lost(ip("fe80::2"));
-        assert!(evs.iter().any(
-            |e| matches!(e, BabelEvent::Select { next_hop, .. } if *next_hop == ip("fe80::1"))
-        ));
+    /// The table has one route per prefix and neighbour (§3.2.6): when a neighbour
+    /// switches to another originator, the old route is gone.
+    #[test]
+    fn a_new_router_id_replaces_the_neighbours_route() {
+        let mut t = RouteTable::new(Limits::default());
+        learn(&mut t, nb(1), 1, 50);
+        let other = Offer {
+            router_id: [2; 8],
+            ..offer(nb(1), 7, 60)
+        };
+        t.learn(dst(), nb(1), other, 0);
+        assert_eq!(t.best(dst(), |_| 96).unwrap().router_id, [2; 8]);
+        assert!(t.retract(dst(), nb(1), 0));
+        assert_eq!(t.best(dst(), |_| 96), None);
+        assert!(!t.retract(dst(), nb(1), 0), "already retracted");
+        assert!(!t.retract(dst(), nb(2), 0), "never offered");
     }
 
     #[test]
-    fn retraction_withdraws_the_prefix() {
-        let mut t = RouteTable::new();
-        let dst = pfx("10.0.0.0/8");
-        t.update(dst, RID, ip("fe80::1"), ip("fe80::1"), 1, 100, 0);
-        // A retraction (infinite metric) from the only neighbour withdraws it.
-        let ev = t.update(
-            dst,
-            RID,
-            ip("fe80::1"),
-            ip("fe80::1"),
-            1,
-            METRIC_INFINITY,
-            0,
-        );
-        assert_eq!(ev, Some(BabelEvent::Retract(dst)));
-        assert!(t.is_empty());
+    fn the_smallest_metric_wins_and_ties_keep_the_selected_route() {
+        let mut t = RouteTable::new(Limits::default());
+        learn(&mut t, nb(2), 1, 100);
+        learn(&mut t, nb(1), 1, 100);
+        assert_eq!(selected(&t), Some((nb(2), 196)), "equal: no switch");
+        learn(&mut t, nb(1), 1, 99);
+        assert_eq!(selected(&t), Some((nb(1), 195)));
+        // The seqno does not matter for the choice (§3.6).
+        learn(&mut t, nb(2), 9, 100);
+        assert_eq!(selected(&t), Some((nb(1), 195)));
+        t.drop_neighbour(nb(1));
+        assert_eq!(t.best(dst(), |_| 96).unwrap().neighbour, nb(2));
+        // The cost counts.
+        assert_eq!(t.best(dst(), |_| METRIC_INFINITY), None);
     }
 
     #[test]
-    fn re_announcing_the_same_route_is_a_no_op() {
-        let mut t = RouteTable::new();
-        let dst = pfx("10.0.0.0/8");
-        assert!(t
-            .update(dst, RID, ip("fe80::1"), ip("fe80::1"), 1, 100, 10)
-            .is_some());
-        assert!(t
-            .update(dst, RID, ip("fe80::1"), ip("fe80::1"), 1, 100, 10)
-            .is_none());
+    fn a_route_that_is_not_repeated_is_refreshed_then_retracted_then_removed() {
+        let mut t = RouteTable::new(Limits::default());
+        learn(&mut t, nb(1), 1, 0);
+        assert_eq!(t.expire(48_999), Expired::default());
+        assert_eq!(t.expire(49_000).refresh, vec![(dst(), nb(1))]);
+        assert_eq!(t.expire(50_000), Expired::default(), "asked only once");
+        assert_eq!(t.expire(56_000).changed, vec![dst()]);
+        assert_eq!(t.best(dst(), |_| 96), None);
+        assert!(t.offer(dst(), nb(1)).is_some());
+        assert_eq!(t.expire(112_000), Expired::default());
+        assert!(t.offer(dst(), nb(1)).is_none());
+    }
+
+    #[test]
+    fn a_request_goes_to_a_feasible_route_first_and_never_back() {
+        let mut t = RouteTable::new(Limits::default());
+        t.sources.on_advertise(dst(), RID, 1, 100, None, 0);
+        learn(&mut t, nb(1), 1, 200); // unfeasible
+        learn(&mut t, nb(2), 1, 90);
+        assert_eq!(t.forward_to(dst(), nb(3), |_| 96), Some(nb(2)));
+        assert_eq!(t.forward_to(dst(), nb(2), |_| 96), Some(nb(1)));
+        t.retract(dst(), nb(1), 0);
+        assert_eq!(t.forward_to(dst(), nb(2), |_| 96), None);
     }
 }

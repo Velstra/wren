@@ -2,22 +2,19 @@
 //!
 //! Babel is a loop-avoiding distance-vector routing protocol that works well on
 //! both wired and wireless links and carries IPv4 and IPv6 routes over a single
-//! IPv6 transport. Like [`wren_ospf`] and [`wren_bgp`], this crate is a
-//! dependency-free (`std`-only) library holding the protocol's *pure* parts so
-//! they are fully unit-testable with no sockets; the async UDP runner that drives
-//! it lives in `wren-daemon`.
+//! IPv6 transport. This crate is a dependency-free (`std`-only) library holding the
+//! whole protocol with no sockets and no clock, so that two or more speakers can be
+//! run against each other in a unit test. The async UDP runner that drives it lives
+//! in `wren-daemon`.
 //!
-//! What is in place so far:
-//!
-//! * the packet framing (§4.2) — the 4-byte header (Magic 42, Version 2, body
-//!   length) and the body as a sequence of TLVs (§4.3), with `Pad1`/`PadN`;
-//! * the [`tlv`] codec — Hello, IHU, Router-ID, Next Hop, Update, Route Request,
-//!   Seqno Request, Acknowledgment Request/Acknowledgment, and the address
-//!   encodings (AE 0 wildcard / 1 IPv4 / 2 IPv6 / 3 link-local IPv6), including
-//!   prefix de-compression of `Update`s on receive (the §4.5 "default prefix").
-//!
-//! Still to come: the route table with the feasibility condition (§3.5), the
-//! neighbour table and link-cost (Hello/IHU) computation, and the UDP runner.
+//! * [`Packet`] and [`tlv`]: the packet framing (§4.2) and the TLV codec (§4.6),
+//!   including prefix decompression (§4.5), sub-TLVs with the mandatory bit (§4.4)
+//!   and the v4-via-v6 address encoding (RFC 9229).
+//! * [`neighbor`]: Hello histories, IHUs and the link cost (§3.4, Appendix A).
+//! * [`table`]: the source table with the feasibility condition (§3.5.1), the route
+//!   table with its expiry timers (§3.5.3) and route selection (§3.6).
+//! * [`speaker`]: the protocol itself. It takes datagrams and the passing of time
+//!   and returns the packets to send and the routes to install.
 //!
 //! Babel runs over UDP port [`PORT`] (6696), sending to the link-local multicast
 //! group [`MULTICAST`] (`ff02::1:6`) and to unicast neighbours.
@@ -28,12 +25,19 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use wren_core::Prefix;
 
+mod budget;
+mod hold;
+pub mod limits;
 pub mod neighbor;
+pub mod speaker;
 pub mod table;
 pub mod tlv;
+mod writer;
 
-pub use neighbor::NeighbourTable;
-pub use table::{BabelEvent, RouteTable};
+pub use limits::{Limit, Limits};
+pub use neighbor::{NeighbourId, NeighbourTable};
+pub use speaker::{Output, Speaker};
+pub use table::{RouteTable, RouterId};
 pub use tlv::Tlv;
 
 // ===========================================================================
@@ -70,6 +74,9 @@ pub const AE_IPV4: u8 = 1;
 pub const AE_IPV6: u8 = 2;
 /// AE 3 — link-local IPv6 (the `fe80::/64` prefix is implied; 8 octets on wire).
 pub const AE_IPV6_LL: u8 = 3;
+/// AE 4 — v4-via-v6 (RFC 9229): an IPv4 prefix whose next hop is an IPv6 address.
+/// Only allowed for prefixes.
+pub const AE_V4_VIA_V6: u8 = 4;
 
 // ===========================================================================
 // Packet
@@ -172,8 +179,8 @@ impl Packet {
             }
             match Tlv::decode(t, &body[start..end], &mut ctx) {
                 Some(tlv) => tlvs.push(tlv),
-                // Unknown / unparseable TLVs are preserved verbatim (Babel ignores
-                // types it does not understand, §4.3).
+                // TLVs that are unknown (§4.3), malformed or to be ignored because of a
+                // mandatory sub-TLV (§4.4) are preserved verbatim, and mean nothing.
                 None => tlvs.push(Tlv::Unknown {
                     tlv_type: t,
                     body: body[start..end].to_vec(),
@@ -190,34 +197,46 @@ impl Packet {
 // ===========================================================================
 
 /// The per-packet parser state used to de-compress `Update` prefixes: the most
-/// recent "default prefix" per address family (§4.5). Only the receive path needs
-/// it; we always transmit uncompressed.
+/// recent "default prefix" of each address encoding that allows compression (§4.5,
+/// and RFC 9229 §4.1 for AE 4). Undefined at the start of a packet. Only the receive
+/// path needs it; we always transmit uncompressed.
 #[derive(Default)]
 pub(crate) struct Compress {
-    default_v4: [u8; 4],
-    default_v6: [u8; 16],
+    default_v4: Option<Ipv4Addr>,
+    default_v6: Option<Ipv6Addr>,
+    default_v4_via_v6: Option<Ipv4Addr>,
 }
 
 impl Compress {
-    /// Record `prefix` as the default for its address family (Update flag 0x80).
-    pub(crate) fn set_default(&mut self, prefix: &Prefix) {
-        match prefix.addr() {
-            IpAddr::V4(a) => self.default_v4 = a.octets(),
-            IpAddr::V6(a) => self.default_v6 = a.octets(),
+    /// Record `prefix` as the default for the encoding `ae` (Update flag 0x80).
+    pub(crate) fn set_default(&mut self, ae: u8, prefix: &Prefix) {
+        match (ae, prefix.addr()) {
+            (AE_IPV4, IpAddr::V4(a)) => self.default_v4 = Some(a),
+            (AE_V4_VIA_V6, IpAddr::V4(a)) => self.default_v4_via_v6 = Some(a),
+            (AE_IPV6, IpAddr::V6(a)) => self.default_v6 = Some(a),
+            _ => {}
         }
     }
 
-    fn default_for(&self, ae: u8) -> &[u8] {
+    /// The octets of the default prefix for `ae`, left-aligned, if one is defined.
+    fn default_for(&self, ae: u8) -> Option<[u8; 16]> {
+        let v4 = |a: Ipv4Addr| {
+            let mut full = [0u8; 16];
+            full[..4].copy_from_slice(&a.octets());
+            full
+        };
         match ae {
-            AE_IPV4 => &self.default_v4,
-            _ => &self.default_v6,
+            AE_IPV4 => self.default_v4.map(v4),
+            AE_V4_VIA_V6 => self.default_v4_via_v6.map(v4),
+            AE_IPV6 => self.default_v6.map(|a| a.octets()),
+            _ => None,
         }
     }
 }
 
 /// Whether an IPv6 address is in `fe80::/10` (link-local), so it can be written
 /// with AE 3.
-fn is_link_local(a: &Ipv6Addr) -> bool {
+pub(crate) fn is_link_local(a: &Ipv6Addr) -> bool {
     a.segments()[0] & 0xffc0 == 0xfe80
 }
 
@@ -283,7 +302,8 @@ pub(crate) fn write_prefix(out: &mut Vec<u8>, prefix: &Prefix) -> (u8, u8) {
 
 /// Reconstruct a prefix of encoding `ae`, length `plen`, with `omitted` leading
 /// octets taken from the default prefix in `ctx`. Returns the prefix and the
-/// number of address bytes consumed from `buf`.
+/// number of address bytes consumed from `buf`, or `None` if it is malformed or
+/// omits octets while no default prefix is defined (§4.6.9).
 pub(crate) fn read_prefix(
     ae: u8,
     plen: u8,
@@ -298,7 +318,7 @@ pub(crate) fn read_prefix(
     // panics. `Prefix::new` further down would reject it, but only after the
     // slice write. Mirrors the family-width clamp wren-ospfv3/wren-isis apply.
     let max_bits = match ae {
-        AE_IPV4 => 32,
+        AE_IPV4 | AE_V4_VIA_V6 => 32,
         AE_IPV6 => 128,
         _ => return None,
     };
@@ -315,13 +335,12 @@ pub(crate) fn read_prefix(
         return None;
     }
     let mut addr = [0u8; 16];
-    let deflt = ctx.default_for(ae);
-    for (k, slot) in addr.iter_mut().take(omitted).enumerate() {
-        *slot = *deflt.get(k)?;
+    if omitted > 0 {
+        addr[..omitted].copy_from_slice(&ctx.default_for(ae)?[..omitted]);
     }
     addr[omitted..omitted + present].copy_from_slice(&buf[..present]);
     let ip = match ae {
-        AE_IPV4 => IpAddr::V4(Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3])),
+        AE_IPV4 | AE_V4_VIA_V6 => IpAddr::V4(Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3])),
         AE_IPV6 => {
             let b: [u8; 16] = addr;
             IpAddr::V6(Ipv6Addr::from(b))

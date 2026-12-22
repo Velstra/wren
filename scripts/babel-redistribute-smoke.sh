@@ -15,9 +15,7 @@
 #   * phase 2 — A has `redistribute = ["static"]`: B must learn 2001:db8:99::/64
 #     over Babel and install it `proto babel`.
 #
-# (An IPv6 static is used so B can install it with a link-local next hop; Babel
-# carries IPv4 too, but installing an IPv4 route via an IPv6 next hop needs the
-# RTA_VIA support that wren-netlink does not have yet.)
+# (An IPv6 static is used, so B installs it with a link-local next hop.)
 #
 # Usage:  bash scripts/babel-redistribute-smoke.sh
 set -euo pipefail

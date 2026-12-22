@@ -2,12 +2,6 @@
 # Configuration files for the Babel cases, on top of igp.sh.
 # shellcheck disable=SC2034
 
-BABEL_INFEASIBLE="Wren keeps the received metric as feasibility distance and not the one it advertises, so a route that was lost once is infeasible until its sequence number changes, and Wren does not request a new one"
-
-# The neighbours hear each other, and still Wren has no route. Wren's cost for a
-# neighbour is infinite for a moment whenever an IHU is a little late, so wait.
-babel_no_route() { wait_until 20 "adjacency" adjacent && not in_wren_rib "${PEER_NET[6]}"; }
-
 wren_conf() {  # [static prefixes to redistribute...]
   cat >"$CASE_DIR/wren.toml" <<CONF
 router-id = "$WREN_RID"

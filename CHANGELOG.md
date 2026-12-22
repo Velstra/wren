@@ -178,6 +178,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **`secondary-subnets` for OSPFv2.** With `secondary-subnets = false` in `[ospf]`,
   only the subnet of the first address of an interface is advertised, as in Wren 0.6
   and older. On by default.
+- **The cost of a Babel link can be set.** `rxcost` in a `[[babel.interface]]`
+  entry (1 to 65534) replaces the default of 256, for example with the 96 that
+  BIRD and FRR (`babel wired`) use on wired links. The default is unchanged.
 
 ### Changed
 
@@ -502,6 +505,58 @@ follows [Semantic Versioning](https://semver.org/).
   `redistribute = ["connected"]`.
 - **An address with a label, such as `lo:1`, is no longer overlooked.** It counted for
   an interface of that name, not for `lo`.
+
+- **Babel works with other implementations, and its routes come back.** The
+  protocol was rewritten after RFC 8966 and tested against FRR 10.7.1 and BIRD
+  3.4.1:
+  - IPv4 routes are announced with a Next Hop TLV (§4.6.8). Without it FRR
+    ignored them, and BIRD dropped the whole packet, IPv6 routes included. On an
+    interface without an IPv4 address they are announced with an IPv6 next hop
+    (RFC 9229).
+  - Received next hops are kept per address family. IPv6 routes were installed
+    with an IPv4 next hop before, which the kernel refused again and again.
+  - The feasibility distance is the metric wren advertises, not the one it
+    received (§3.7.3), entries expire after three minutes, and wren sends,
+    answers and forwards seqno requests (§3.8). Routes used to stay away for
+    good after a neighbour had been lost for a moment.
+  - Routes expire when they are no longer announced (§3.5.3).
+  - Retractions work without a preceding Router-Id and for all prefixes at once
+    (AE 0), and wren retracts the relayed routes it loses. A prefix that moves to
+    another originator no longer leaves its old route behind.
+  - Hello and IHU timeouts follow the announced intervals, and a changed link
+    cost applies to the routes already learned.
+  - Unknown mandatory sub-TLVs, unicast Hellos, the Router-Id flag of an Update
+    and Acknowledgment Requests are handled as the RFC says.
+  - Packets longer than 1500 octets are received whole, and only packets from a
+    link-local address and port 6696 are accepted.
+  - When `[babel]` is removed or changed by a reload, the learned routes are
+    withdrawn. They used to stay in the kernel.
+  - A prefix that was lost is unreachable until the neighbours have acknowledged
+    the retraction, at most for 56 seconds (§3.5.4). Its packets used to follow a
+    default route at once and could loop. `show routes` marks it `hold-down`. A
+    route of another protocol to the same prefix is used, and nothing is
+    redistributed.
+  - Wren retracts everything at start (§4.6.9). After a crash its neighbours kept
+    the prefixes it no longer announced for up to two minutes, and could offer it
+    routes that led back through itself.
+  - The tables are limited: `max-neighbors` (1024), `max-routes` (400,000) and
+    `max-routes-per-neighbor` (100,000) in `[babel]`. Wren logs when a limit is
+    reached. Updates of senders without Hellos are ignored. What a neighbour can
+    make wren send and compute is limited as well, see the Babel chapter.
+
+  **Upgrading from 0.6.0 or earlier:** update all routers that speak Babel in one
+  maintenance window, from one end of the network to the other. Until both ends
+  of a link are updated:
+  - The older side does not take back the routes of a neighbour that was
+    restarted, and updating is a restart. Traffic between the two fails until
+    the older side is updated or restarted. This is so between two older
+    routers, too.
+  - On a link without an IPv4 address the older side does not learn IPv4 routes
+    from the updated one, even after a restart, because it does not know RFC
+    9229. IPv6 routes are not affected. To avoid it, give both ends an IPv4
+    address before the first update.
+  - The older side does not acknowledge retractions, so a prefix that was lost
+    stays unreachable for the full 56 seconds.
 
 ## [0.6.0] — 2026-12-17
 

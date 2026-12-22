@@ -53,11 +53,11 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf3-mtu9000` | OSPFv3 at MTU 9000. | PASS | PASS |
 | `ospf3-auth` | OSPFv3 with the authentication trailer (RFC 7166, HMAC-SHA-256), right and wrong key. | XFAIL | XFAIL |
 | `rip`, `ripng` | RIPv2 and RIPng: life cycle, with external routes. | PASS | PASS |
-| `babel` | Babel with IPv6 routes: exchange, restart of Wren and of BIRD. | PASS | XFAIL |
-| `babel-dual` | Babel with IPv4 and IPv6 routes on one link. | XFAIL | XFAIL |
-| `babel-withdraw` | A prefix is withdrawn at either end and announced again. BIRD sends a retraction; FRR stops announcing, so the route has to expire. | XFAIL | XFAIL |
-| `babel-flap` | The link goes down for 3 s at either end, and for 20 s. | XFAIL | XFAIL |
-| `babel-quick-restart` | As `ospf-quick-restart`. With FRR only Wren restarts; see [Known limitations](#limitations). | PASS | XFAIL |
+| `babel` | Babel with IPv6 routes: exchange, restart of Wren and of BIRD. | PASS | PASS |
+| `babel-dual` | Babel with IPv4 and IPv6 routes on one link. | PASS | PASS |
+| `babel-withdraw` | A prefix is withdrawn at either end and announced again. BIRD sends a retraction; FRR stops announcing, so the route has to expire. | PASS | PASS |
+| `babel-flap` | The link goes down for 3 s at either end, and for 20 s. | PASS | PASS |
+| `babel-quick-restart` | As `ospf-quick-restart`. With FRR only Wren restarts; see [Known limitations](#limitations). | PASS | PASS |
 | `isis` | IS-IS level 2 on a point-to-point link, IPv4 and IPv6: life cycle. BIRD has no IS-IS. | XFAIL | N/A |
 | `isis-v6` | The same with IPv6 only. | XFAIL | N/A |
 | `isis-lan` | IS-IS level 2 with three routers on one LAN. The designated router crashes, Wren takes over and gives the role back. Then the third router is cut off and returns. | XFAIL | N/A |
@@ -176,11 +176,8 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 | IS-IS: on a LAN, Wren can keep an all-zero LAN ID, and then has no path. | `isis-lan`, `isis-parallel` |
 | IS-IS: the attached bit does not follow whether level 2 reaches another area. | `isis-attached` |
 | IS-IS: Hellos list global IPv6 addresses. RFC 5308 section 3 allows only link-local ones there, and FRR installs no route through Wren. It shows once the next hop is right. | `isis`, `isis-v6`, `isis-parallel` |
-| Babel: IPv4 updates carry no Next Hop TLV, and a received one is applied to IPv6 routes too. | `babel-dual` |
-| Babel: a route that was lost once is not accepted again with the same sequence number, and Wren does not request a new one. | `babel`, `babel-flap` |
-| Babel: a retraction without a Router-ID is ignored, and routes never expire. | `babel-withdraw`, `babel-quick-restart` |
 | OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
-| No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. Babel does not recover at all, because of the defects below. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel` |
+| No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: about ten seconds for Babel, up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel` |
 | OSPFv2: two networks with the same address and different masks get the same Link State ID, so only one is announced. | `ospf-same-address` |
 
 ## Defects the matrix found {#found}
