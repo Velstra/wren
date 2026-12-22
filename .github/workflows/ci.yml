@@ -179,6 +179,7 @@ jobs:
             ospf3-show-smoke.sh            # OSPFv3
             rip-redistribute-smoke.sh      # RIPv2
             ripng-redistribute-smoke.sh    # RIPng
+            isis-nexthop-smoke.sh          # IS-IS next hops, ECMP, default route
             config-hotreload-smoke.sh      # full-config SIGHUP hot-reload
             pim-sm-smoke.sh                # PIM-SM sparse-mode multicast
           )
