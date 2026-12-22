@@ -896,7 +896,7 @@ struct PropRoute {
     /// The destination.
     prefix: Prefix,
     /// Its selected best path, as learned.
-    path: Path,
+    path: Arc<Path>,
 }
 
 /// One learned path advertised to an ADD-PATH (RFC 7911) peer under a Path
@@ -910,7 +910,7 @@ struct AddPathRoute {
     /// per source path so a later withdrawal references the same id).
     path_id: u32,
     /// The path to advertise (its attributes and the peer it was learned from).
-    path: Path,
+    path: Arc<Path>,
 }
 
 /// One peer's identity as a session task sees it.
@@ -3351,6 +3351,7 @@ pub async fn run(
                         Some(nh) => {
                             let mut path = build_path(&update, IpAddr::V4(nh), None, facts);
                             path.otc = path.otc.or(otc_add);
+                            let path = Arc::new(path);
                             for (i, p) in update.nlri.iter().enumerate() {
                                 let path_id = update.nlri_path_ids.get(i).copied().unwrap_or(0);
                                 import_and_install(
@@ -3386,6 +3387,7 @@ pub async fn run(
                     };
                     let mut path = build_path(&update, next_hop, iface, facts);
                     path.otc = path.otc.or(otc_add);
+                    let path = Arc::new(path);
                     for (path_id, p) in routes {
                         import_and_install(
                             import,
@@ -3784,19 +3786,29 @@ fn path_to_route(prefix: Prefix, path: &Path) -> Route {
 /// Run a path through a route filter (this peer's inbound import or outbound export
 /// route-map). Returns the path to use — possibly with set-metric (→MED),
 /// set-preference (→LOCAL_PREF) and set-community modifications folded back in — or
-/// `None` if the filter rejected it. `None` filter is an unconditional pass-through.
-fn filter_path(filter: Option<&Filter>, prefix: Prefix, path: &Path) -> Option<Path> {
+/// `None` if the filter rejected it. `None` filter is an unconditional pass-through. A
+/// path that comes out unchanged is the same shared one, so a filter that only selects
+/// prefixes costs no memory per route.
+fn filter_path(filter: Option<&Filter>, prefix: Prefix, path: &Arc<Path>) -> Option<Arc<Path>> {
     let Some(filter) = filter else {
-        return Some(path.clone());
+        return Some(Arc::clone(path));
     };
     let modified = filter.apply(&path_to_route(prefix, path)).accepted()?;
-    let mut out = path.clone();
+    let unchanged = modified.metric == path.med
+        && modified.preference == path.local_pref
+        && modified.communities == path.communities
+        && modified.large_communities == path.large_communities
+        && modified.ext_communities == path.ext_communities;
+    if unchanged {
+        return Some(Arc::clone(path));
+    }
+    let mut out = Path::clone(path);
     out.med = modified.metric;
     out.local_pref = modified.preference;
     out.communities = modified.communities;
     out.large_communities = modified.large_communities;
     out.ext_communities = modified.ext_communities;
-    Some(out)
+    Some(Arc::new(out))
 }
 
 /// Run an originated/aggregate route through this peer's outbound export filter. An
@@ -3831,7 +3843,7 @@ async fn import_and_install(
     peer: IpAddr,
     path_id: u32,
     prefix: Prefix,
-    path: &Path,
+    path: &Arc<Path>,
     roa: &RoaTable,
     reject_invalid: bool,
     rib: &mut BgpRib,
@@ -3972,7 +3984,8 @@ async fn propagate_addpath(
             continue;
         }
         // The paths to offer this peer, each under its stable Path Identifier.
-        let mut desired: std::collections::BTreeMap<u32, Path> = std::collections::BTreeMap::new();
+        let mut desired: std::collections::BTreeMap<u32, Arc<Path>> =
+            std::collections::BTreeMap::new();
         for (src, path) in rib.paths(&prefix) {
             // Split horizon: never advertise a path back to the peer it came from.
             if src.0 == peer {
@@ -8612,12 +8625,13 @@ mod tests {
     fn import_filter_rejects_passes_and_modifies() {
         use wren_filter::{Action, Filter, Match, Modify, PrefixList, PrefixPattern, Rule};
         let prefix: Prefix = "10.50.0.0/16".parse().unwrap();
-        let path = learned_path(true, [10, 0, 0, 2]);
+        let path = Arc::new(learned_path(true, [10, 0, 0, 2]));
 
-        // No filter: the path passes through untouched.
-        let out = filter_path(None, prefix, &path).expect("no filter accepts");
-        assert_eq!(out.local_pref, 100);
-        assert!(out.communities.is_empty());
+        // No filter, or one that changes nothing: the same path, not a copy of it.
+        for filter in [None, Some(&Filter::accept_all())] {
+            let out = filter_path(filter, prefix, &path).expect("accepted");
+            assert!(Arc::ptr_eq(&out, &path));
+        }
 
         // reject-all drops the route.
         assert!(filter_path(Some(&Filter::reject_all()), prefix, &path).is_none());

@@ -202,7 +202,10 @@ async fn a_learned_route_that_stops_being_exportable_is_withdrawn() {
     for (why, peer, local, change) in cases {
         let mut rig = Rig::new(local, peer, vec![]).await;
         for prefix in [pfx("10.1.0.0/16"), pfx("2001:db8:1::/48")] {
-            let announce = |path: Path| SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
+            let announce = |path: Path| {
+                let path = Arc::new(path);
+                SessionCmd::Propagate(vec![PropRoute { prefix, path }])
+            };
             let mut refused = exportable(&prefix);
             change(&mut refused);
             for round in 0..2 {
@@ -229,7 +232,10 @@ async fn a_reflector_withdraws_from_a_non_client_but_not_from_a_client() {
         };
         let mut rig = Rig::new(test_local(), peer, vec![]).await;
         let prefix = pfx("10.1.0.0/16");
-        let announce = |path| SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
+        let announce = |path: Path| {
+            let path = Arc::new(path);
+            SessionCmd::Propagate(vec![PropRoute { prefix, path }])
+        };
         rig.run(announce(learned_path(true, TEACHER))).await;
         let withdrawn = rig.run(announce(learned_path(false, TEACHER))).await;
         assert_eq!(withdrawn, withdrawals);
@@ -296,6 +302,7 @@ async fn no_export_set_by_the_export_filter_is_for_the_peer() {
             communities: has.clone(),
             ..learned_path(true, TEACHER)
         };
+        let path = Arc::new(path);
         let learned = SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
         for (what, cmd) in [("our own", own), ("learned", learned)] {
             let local = with_export(test_local(), tag_with(sets.clone()));
@@ -350,7 +357,7 @@ async fn a_learned_route_that_goes_leaves_the_originated_one_announced() {
     // announced last, so only the end of that one is a withdrawal.
     let mut rig = Rig::new(test_local(), test_peer(PEER), vec![]).await;
     let prefix = pfx("10.4.0.0/16");
-    let path = learned_path(true, TEACHER);
+    let path = Arc::new(learned_path(true, TEACHER));
     rig.run(SessionCmd::Propagate(vec![PropRoute { prefix, path }]))
         .await;
     rig.run(SessionCmd::Advertise(vec![origin("10.4.0.0/16", vec![])]))
@@ -580,10 +587,10 @@ async fn an_add_path_that_stops_being_exportable_is_withdrawn_under_its_id() {
         };
         let mut rig = Rig::new(test_local(), peer, vec![ADD_PATH_CAP()]).await;
         let prefix = pfx("10.5.0.0/16");
-        let route = |path_id, path| AddPathRoute {
+        let route = |path_id, path: Path| AddPathRoute {
             prefix,
             path_id,
-            path,
+            path: Arc::new(path),
         };
         let good = learned_path(true, TEACHER);
         let mut refused = good.clone();
