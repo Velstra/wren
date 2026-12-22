@@ -51,6 +51,22 @@
 //! and its numbers taken. Ignoring a Hello is always safe: the protocol
 //! already survives losing one.
 //!
+//! Neither the standard nor this deviation detects two Hellos with the same
+//! AN swapped, or a Hello two ANs behind (it reads as two ahead). The
+//! property test's guarantee (no false match under loss, duplication and
+//! reordering of Hellos with different ANs) holds between two bridges that
+//! both deviate; against a peer that takes overtaken Hellos' numbers, a
+//! false match stays possible, rarely, when a Hello is delayed across two
+//! recomputations.
+//!
+//! # What the digest does not protect
+//!
+//! The digest covers the SPB-Metric advertisements only. Changes that move
+//! trees without changing any of them are not held back by the agreement: an
+//! overload bit, a bridge left out of the computation for advertising
+//! SPSourceID 0 or taken in once its SPSourceID is allocated, I-SID
+//! membership and SPBV MACs.
+//!
 //! # When a port may forward on a tree ([`Gate`])
 //!
 //! §13.17 summarises, for a bridge whose ports are all inside the SPT Region,
@@ -64,6 +80,9 @@
 //!   and as long as no such agreement is for a topology in which the neighbour
 //!   is as close to the root as this bridge is now, or closer, or in which the
 //!   port was a Root or Alternate Port.
+//!
+//! Tree positions name neighbours, not ports: with parallel links to one
+//! neighbour, a move from one link to another is not seen.
 //!
 //! A distance is the path cost to the root ([`TreePosition::cost`](crate::state::TreePosition::cost)): the
 //! priority vectors of §13.9 are not totally ordered for SPTs, and the summary

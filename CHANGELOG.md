@@ -129,33 +129,42 @@ follows [Semantic Versioning](https://semver.org/).
   stay the default. `show spb` marks auto-allocated values and says why one is
   missing; `scripts/spb-smoke.sh` runs one bridge with `sp-source-id = "auto"`.
 
-- **SPB loop prevention: the Agreement Digest and the agreement protocol
-  (IEEE 802.1Q-2022 §13.17, §28.4).** Every Hello carries the SPB-Digest
-  sub-TLV again, now with a real Agreement Digest (an MD5 signature of every
+- **SPB loop prevention: the Agreement Digest and the agreement protocol (IEEE
+  802.1Q-2022 §13.17, §28.4).** Every Hello carries the SPB-Digest sub-TLV
+  again, now with a real Agreement Digest (an MD5 signature of every
   SPB-Metric in the database, summed) and each port's Agreement Number,
   Discarded Agreement Number and V bit. After every computation a port that
   speaks the protocol forwards only what its neighbour has agreed to: a
   multicast tree whose ingress port has not agreed is published without
-  replicate-to ports or local delivery, a replicate-to port that has not
-  agreed is left out, and a unicast entry through it is withheld, until the
-  digests match (or the tree positions are as safe as before). Within one
-  batch, multicast changes now precede unicast ones (§27.14.1 b). New `[spb]`
-  key `digest-convention`: `"loop-free-both"` (the default),
+  replicate-to ports or local delivery (an SPVID tree is withheld), a
+  replicate-to port that has not agreed is left out, and a unicast entry
+  through it is withheld, until the digests match (or the tree positions are
+  as safe as before). Gating runs off the protocol task, after every
+  computation and at most once per 100 ms after Hellos. Within one batch,
+  multicast changes now precede unicast ones (§27.14.1 b). New `[spb]` key
+  `digest-convention`: `"loop-free-both"` (the default),
   `"loop-free-mcast-only"` (unicast is not held back) or `"off"` (nothing is
   held back; the digest is still sent and answered). `show spb` shows the
   digest, its edge count and how many entries are withheld; `show spb
-  adjacency` each port's sent and received fields and whether they match. The
-  digest computation is checked against six hand-computed vectors; a property
-  test drives the handshake through random loss, duplication and reordering of
-  Hellos with different Agreement Numbers and never sees a false match.
-  **Upgrading:** a neighbour whose Hellos carry no SPB-Digest (an older wren)
-  is never held back, as RFC 6329 §13.2 requires, so a rolling upgrade keeps
-  forwarding on every link. Once both ends of a link run this release, a
-  change in the topology holds back the affected entries on that link for the
-  few Hellos the handshake takes; each is sent within 100 ms of the change
-  that calls for it. One deviation: a Hello whose Agreement Number is three
-  behind the last one agreed is taken as reordered and ignored, unless three
-  such Hellos arrive in a row; see `docs/src/protocols/spb.md`.
+  adjacency` each port's sent and received fields and whether they match, and
+  `digest mismatch since N s` (with one warning in the log) when the digests
+  have differed for more than three Hello intervals. Parallel links count as
+  two edges each (§28.4.5). Changes that move trees without changing an
+  SPB-Metric (overload, a bridge without or newly with an SPSourceID, I-SID
+  membership) are not held back. The digest computation is checked against
+  nine hand-computed vectors; a property test drives the handshake through
+  random loss, duplication and reordering of Hellos with different Agreement
+  Numbers and never sees a false match. **Upgrading:** a neighbour whose
+  Hellos carry no SPB-Digest (an older wren) is never held back, as RFC 6329
+  §13.2 requires, so a rolling upgrade keeps forwarding on every link. Once
+  both ends of a link run this release, a change in the topology holds back
+  the affected entries on that link for the few Hellos the handshake takes;
+  each is sent within 100 ms of the change that calls for it. One deviation: a
+  Hello whose Agreement Number is three behind the last one agreed is taken as
+  reordered and ignored, unless three such Hellos arrive in a row; see
+  `docs/src/protocols/spb.md`. The no-false-match guarantee holds between wren
+  bridges; against a bridge that follows the standard's procedure literally, a
+  false match stays possible, rarely, when Hellos are reordered.
 
 ### Changed
 
