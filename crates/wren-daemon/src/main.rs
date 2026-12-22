@@ -14,6 +14,8 @@
 mod babel;
 mod bfd;
 mod bfd_echo;
+mod bfd_rx;
+mod bfd_vrf;
 mod bgp;
 mod bgp_vpn;
 mod bmp;
@@ -967,6 +969,13 @@ async fn main() -> Result<()> {
                 for n in &bgpcfg.neighbor {
                     if !n.bfd {
                         continue;
+                    }
+                    if [n.ebgp_multihop, n.ttl_security]
+                        .iter()
+                        .flatten()
+                        .any(|&hops| hops > 1)
+                    {
+                        warn!(neighbor = %n.address, "BFD is single-hop only: with a router in between, its packets are discarded and the session stays down");
                     }
                     // A per-neighbour key overrides the global `[bfd]` one, so distinct
                     // peers can authenticate with distinct passwords; `None` inherits

@@ -7,8 +7,9 @@
 //!
 //! * binds the shared receive sockets on the BFD Control port **3784** — one for
 //!   IPv4 (`0.0.0.0`) and one for IPv6 (`[::]`, `IPV6_V6ONLY` so the two coexist) —
-//!   and, per peer, a connected transmit socket sending with TTL / hop limit 255
-//!   (the GTSM check single-hop BFD uses, RFC 5881 §5);
+//!   and, per peer, a connected transmit socket sending with TTL / hop limit 255;
+//! * discards a packet that did not arrive with 255, or not on the interface its peer is
+//!   connected to: it was not sent by a neighbour on the link (RFC 5881 §5, §9);
 //! * demultiplexes received packets to a session by `(source address, scope)`
 //!   — the scope (the receiving interface index) distinguishes IPv6 link-local
 //!   peers, which is exactly how OSPFv3 identifies its neighbours;
@@ -27,8 +28,10 @@
 //! Scope: single-hop asynchronous mode, **IPv4 and IPv6**, no authentication, no
 //! Echo — the configuration that drives routing-protocol failover.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::{io, mem};
@@ -42,6 +45,8 @@ use tracing::{debug, error, info, warn};
 use wren_bfd::{AuthConfig, AuthState, ControlPacket, Diag, Session, SessionConfig, State};
 
 use crate::bfd_echo::{self, EchoSock, ECHO_PORT};
+use crate::bfd_rx::{self, Links, Received};
+use crate::bfd_vrf;
 use crate::sockopt::setsockopt_int;
 
 /// The well-known UDP port for single-hop BFD Control packets (RFC 5881 §4).
@@ -50,6 +55,14 @@ const CONTROL_PORT: u16 = 3784;
 /// The IP TTL / IPv6 hop limit single-hop BFD transmits with, so the receiver can
 /// apply the GTSM check that the neighbour is exactly one hop away (RFC 5881 §5).
 const SINGLE_HOP_TTL: u32 = 255;
+
+/// How often at most discarded packets are logged. Whoever can send them must not be able
+/// to fill the log as well; the counts in `show bfd` stay exact.
+const DISCARD_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How many of the last Echoes sent may still come back. Generous, as a long path can hold
+/// many: what keeps a guess out is the random start of the sequence, not a short window.
+const ECHO_WINDOW: u64 = 1024;
 
 /// How soon the runner retries a Down notification that a subscriber's full queue
 /// refused. Short against every consumer's own failure timers (BFD exists to beat
@@ -192,6 +205,48 @@ struct PeerSession {
     echo: Option<EchoState>,
 }
 
+/// Why a Control packet addressed to a session was discarded before it was looked at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Discard {
+    /// The TTL / Hop Limit was not 255: it came from beyond the link (RFC 5881 §5).
+    Ttl,
+    /// It arrived on an interface other than the one the peer is connected to.
+    Interface,
+}
+
+/// The discarded packets since the engine started, and when they were last logged.
+#[derive(Default)]
+struct Discards {
+    ttl: u64,
+    interface: u64,
+    last_log: Option<Instant>,
+}
+
+impl Discards {
+    /// Count one, and log it unless one was logged less than [`DISCARD_LOG_INTERVAL`] ago.
+    /// Returns whether it was logged.
+    fn note(&mut self, why: Discard, peer: IpAddr, rx: &Received) -> bool {
+        match why {
+            Discard::Ttl => self.ttl += 1,
+            Discard::Interface => self.interface += 1,
+        }
+        let now = Instant::now();
+        if self
+            .last_log
+            .is_some_and(|t| now.duration_since(t) < DISCARD_LOG_INTERVAL)
+        {
+            return false;
+        }
+        self.last_log = Some(now);
+        let reason = match why {
+            Discard::Ttl => "TTL is not 255, so not sent by a neighbour on the link",
+            Discard::Interface => "not the interface the peer is connected to",
+        };
+        warn!(%peer, reason, ttl = ?rx.ttl, ifindex = ?rx.ifindex, discarded_ttl = self.ttl, discarded_interface = self.interface, "BFD packet discarded");
+        true
+    }
+}
+
 /// Per-session BFD Echo state: where to send the looped packets, the sequence, and
 /// when the last one returned. Echo runs only while the session is Up.
 struct EchoState {
@@ -205,7 +260,8 @@ struct EchoState {
     our_ip: IpAddr,
     /// The neighbour's MAC, resolved lazily from the kernel neighbour cache once known.
     dst_mac: Option<[u8; 6]>,
-    /// The next Echo sequence number to send.
+    /// The next Echo sequence number to send. It starts at a random number, so that
+    /// nobody who does not see the Echoes can send one that is outstanding.
     seq: u64,
     /// When to transmit the next Echo packet.
     next_tx: Instant,
@@ -221,6 +277,19 @@ impl EchoState {
     /// The Echo detection time: no return within this window fails the session.
     fn detect_us(&self) -> u64 {
         self.params.interval_us * self.params.detect_mult as u64
+    }
+
+    /// Whether a received Echo is one of ours that the neighbour returned: from and to our
+    /// address, on the link it went out on, with at most the one hop it takes to loop it,
+    /// and one of those still outstanding. The neighbour's own Echoes, which pass us too,
+    /// can carry the same discriminator.
+    fn is_ours(&self, pkt: &bfd_echo::Echo, ifindex: u32) -> bool {
+        let age = self.seq.wrapping_sub(pkt.seq);
+        ifindex == self.ifindex
+            && pkt.src == self.our_ip
+            && pkt.dst == self.our_ip
+            && pkt.ttl >= bfd_echo::MIN_RETURNED_TTL
+            && (1..=ECHO_WINDOW).contains(&age)
     }
 }
 
@@ -249,7 +318,7 @@ pub async fn run(
     // The shared receive sockets: every peer sends its Control packets to our 3784.
     // Bind both families so one engine serves IPv4 (BGP) and IPv6 (OSPFv3) peers; a
     // family whose bind fails (e.g. IPv6 disabled) is simply not listened on.
-    let rx4 = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, CONTROL_PORT)).await {
+    let rx4 = match bind_rx_v4().await {
         Ok(s) => Some(s),
         Err(e) => {
             warn!(error = %e, "BFD could not bind 0.0.0.0:{CONTROL_PORT}");
@@ -278,6 +347,12 @@ pub async fn run(
     // address and scope) needs.
     let mut sessions: HashMap<PeerKey, PeerSession> = HashMap::new();
     let mut next_discr: u32 = 1;
+    let mut discards = Discards::default();
+    let mut links = Links::default();
+    // Whether each receive socket belongs to one VRF, as with `ip vrf exec`.
+    let bound =
+        |s: &Option<UdpSocket>| s.as_ref().is_some_and(|s| bfd_vrf::is_bound(s.as_raw_fd()));
+    let (bound4, bound6) = (bound(&rx4), bound(&rx6));
 
     // The shared Echo sockets (RFC 5880 §6.4), opened only when Echo is configured — one
     // per family, since an AF_PACKET socket delivers only frames of its bound ethertype.
@@ -330,23 +405,27 @@ pub async fn run(
                 return Ok(());
             }
             r = recv_from_opt(&rx4, &mut buf4) => {
-                if let Some((n, src)) = r {
-                    on_receive(&mut sessions, &buf4[..n], key_of(src));
+                if let Some(rx) = r {
+                    on_datagram(&mut sessions, &mut discards, &buf4[..rx.len], &rx, &mut |peer, ifindex| {
+                        links.accept(peer, ifindex, bound4, &bfd_rx::Kernel)
+                    });
                 }
             }
             r = recv_from_opt(&rx6, &mut buf6) => {
-                if let Some((n, src)) = r {
-                    on_receive(&mut sessions, &buf6[..n], key_of(src));
+                if let Some(rx) = r {
+                    on_datagram(&mut sessions, &mut discards, &buf6[..rx.len], &rx, &mut |peer, ifindex| {
+                        links.accept(peer, ifindex, bound6, &bfd_rx::Kernel)
+                    });
                 }
             }
             r = echo_recv_opt(&echo_sock) => {
-                if let Some(pkt) = r {
-                    on_echo_receive(&mut sessions, &pkt);
+                if let Some((pkt, ifindex)) = r {
+                    on_echo_receive(&mut sessions, &pkt, ifindex);
                 }
             }
             r = echo_recv_opt(&echo_sock6) => {
-                if let Some(pkt) = r {
-                    on_echo_receive(&mut sessions, &pkt);
+                if let Some((pkt, ifindex)) = r {
+                    on_echo_receive(&mut sessions, &pkt, ifindex);
                 }
             }
             () = &mut timer => {}
@@ -355,7 +434,9 @@ pub async fn run(
             }
             Some(req) = queries.recv() => {
                 let resp = match req.query {
-                    BfdQuery::Sessions => render_bfd_sessions(&snapshot(&sessions)),
+                    BfdQuery::Sessions => {
+                        render_bfd_sessions(&snapshot(&sessions)) + &render_discards(&discards)
+                    }
                 };
                 let _ = req.respond.send(resp);
             }
@@ -373,16 +454,16 @@ pub async fn run(
 
 /// Receive on an optional socket, or block forever if it is not bound — so a missing
 /// address family simply never fires its `select!` branch.
-async fn recv_from_opt(sock: &Option<UdpSocket>, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+async fn recv_from_opt(sock: &Option<UdpSocket>, buf: &mut [u8]) -> Option<Received> {
     match sock {
-        Some(s) => s.recv_from(buf).await.ok(),
+        Some(s) => bfd_rx::recv(s, buf).await.ok(),
         None => std::future::pending().await,
     }
 }
 
 /// Receive a looped-back Echo packet, or block forever when Echo is not enabled (so
 /// its `select!` branch simply never fires).
-async fn echo_recv_opt(sock: &Option<EchoSock>) -> Option<Vec<u8>> {
+async fn echo_recv_opt(sock: &Option<EchoSock>) -> Option<(Vec<u8>, u32)> {
     match sock {
         Some(s) => s.recv().await.ok(),
         None => std::future::pending().await,
@@ -391,16 +472,16 @@ async fn echo_recv_opt(sock: &Option<EchoSock>) -> Option<Vec<u8>> {
 
 /// Fold a looped-back Echo packet into the session that sent it: match it to the
 /// session by the local discriminator carried in the payload and (re)arm its Echo
-/// detection by recording the receipt time.
-fn on_echo_receive(sessions: &mut HashMap<PeerKey, PeerSession>, pkt: &[u8]) {
-    let Some((discr, _seq)) = bfd_echo::parse_echo(pkt) else {
+/// detection by recording the receipt time, if it [is ours](EchoState::is_ours).
+fn on_echo_receive(sessions: &mut HashMap<PeerKey, PeerSession>, pkt: &[u8], ifindex: u32) {
+    let Some(pkt) = bfd_echo::parse_echo(pkt) else {
         return;
     };
     for s in sessions.values_mut() {
-        if s.sess.local_discr() == discr {
-            if let Some(echo) = s.echo.as_mut() {
+        if s.sess.local_discr() == pkt.discr {
+            if let Some(echo) = s.echo.as_mut().filter(|e| e.is_ours(&pkt, ifindex)) {
                 echo.last_rx = Some(Instant::now());
-                debug!(peer = %s.peer, discr, "BFD Echo returned");
+                debug!(peer = %s.peer, discr = pkt.discr, "BFD Echo returned");
             }
             return;
         }
@@ -577,7 +658,7 @@ async fn handle_command(
                     ifname,
                     our_ip,
                     dst_mac: None,
-                    seq: 0,
+                    seq: RandomState::new().build_hasher().finish(),
                     next_tx: Instant::now(),
                     last_rx: None,
                     params,
@@ -618,6 +699,14 @@ async fn handle_command(
     }
 }
 
+/// Bind the shared IPv4 receive socket on `0.0.0.0:3784`, reporting each packet's TTL
+/// and interface.
+async fn bind_rx_v4() -> Result<UdpSocket> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, CONTROL_PORT)).await?;
+    bfd_rx::request_metadata_v4(sock.as_raw_fd())?;
+    Ok(sock)
+}
+
 /// Bind the shared IPv6 receive socket on `[::]:3784` with `IPV6_V6ONLY`, so it can
 /// coexist with the IPv4 socket already bound to the same port. Hand-built because
 /// the option must be set before `bind`.
@@ -636,6 +725,7 @@ fn bind_rx_v6() -> Result<UdpSocket> {
     // SAFETY: `fd` was just returned by socket() and is owned by nobody else.
     let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
     setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1).context("IPV6_V6ONLY")?;
+    bfd_rx::request_metadata_v6(fd)?;
     // SAFETY: a zeroed sockaddr_in6 is a valid "any address" once family/port are set.
     let mut sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
     sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
@@ -801,6 +891,49 @@ fn deliver_pending_down(s: &mut PeerSession) {
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     });
+}
+
+/// The single-hop checks on a packet for the session keyed `key` (RFC 5881 §5, §9), before anything
+/// in it is looked at. They apply to authenticated sessions as well, where the RFC leaves
+/// the choice: every sender has to use 255, so the check costs no interoperability, and it
+/// spares the digest of a packet from beyond the link. `on_link` tells whether the peer
+/// belongs on an interface.
+fn admit(
+    key: PeerKey,
+    rx: &Received,
+    on_link: &mut dyn FnMut(IpAddr, u32) -> bool,
+) -> Result<(), Discard> {
+    let (peer, scope) = key;
+    if rx.ttl.map(u32::from) != Some(SINGLE_HOP_TTL) {
+        return Err(Discard::Ttl);
+    }
+    match rx.ifindex {
+        // A link-local peer's session is keyed by the receiving interface already.
+        Some(_) if scope != 0 => Ok(()),
+        Some(ifindex) if on_link(peer, ifindex) => Ok(()),
+        _ => Err(Discard::Interface),
+    }
+}
+
+/// Handle a datagram as it came off a receive socket: find its session, apply the
+/// [single-hop checks](admit), and hand what passes to [`on_receive`].
+fn on_datagram(
+    sessions: &mut HashMap<PeerKey, PeerSession>,
+    discards: &mut Discards,
+    buf: &[u8],
+    rx: &Received,
+    on_link: &mut dyn FnMut(IpAddr, u32) -> bool,
+) {
+    let key = key_of(rx.src);
+    if !sessions.contains_key(&key) {
+        return;
+    }
+    match admit(key, rx, on_link) {
+        Ok(()) => on_receive(sessions, buf, key),
+        Err(why) => {
+            discards.note(why, key.0, rx);
+        }
+    }
 }
 
 /// Handle a received datagram: decode it, demultiplex by `(source, scope)` to the
@@ -975,6 +1108,17 @@ fn render_bfd_sessions(rows: &[SessionInfo]) -> String {
         );
     }
     out
+}
+
+/// The line `show bfd` ends with once packets were discarded; empty until then.
+fn render_discards(d: &Discards) -> String {
+    if d.ttl == 0 && d.interface == 0 {
+        return String::new();
+    }
+    format!(
+        "discarded packets: {} with a TTL other than 255, {} on another interface\n",
+        d.ttl, d.interface
+    )
 }
 
 /// A short label for a BFD diagnostic code (RFC 5880 §4.1) for `show bfd`.
@@ -1581,6 +1725,212 @@ mod tests {
         bring_up(&mut sessions, key);
         on_receive(&mut sessions, &peer_packet(State::Down, false, 1, 300), key);
         assert_eq!(rx.try_recv().ok(), Some(peer));
+    }
+
+    const LINK: u32 = 7;
+
+    fn arrival(src: &str, ttl: Option<u8>, ifindex: Option<u32>) -> Received {
+        Received {
+            len: 24,
+            src: src.parse().unwrap(),
+            ttl,
+            ifindex,
+        }
+    }
+
+    /// Feed a session that is Up a forged Down as it arrives in `rx`; returns the state
+    /// after it, whether the Detection Time was extended, and the two discard counts.
+    async fn forge_down(rx: Received, auth: Option<AuthState>) -> (State, bool, (u64, u64)) {
+        let key = key_of(rx.src);
+        let (notify, mut down) = mpsc::channel(4);
+        let mut session = session_for(key.0, 1, notify).await;
+        session.auth = auth;
+        // Up without a packet of its own, so an authenticated session needs no digest.
+        session
+            .sess
+            .on_packet(&ControlPacket::decode(&peer_packet(State::Init, false, 1, 300)).unwrap());
+        assert_eq!(session.sess.state(), State::Up);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        session.detect_deadline = Some(deadline);
+        let mut sessions = HashMap::from([(key, session)]);
+        let mut discards = Discards::default();
+        let pkt = peer_packet(State::Down, false, 1, 300);
+        on_datagram(&mut sessions, &mut discards, &pkt, &rx, &mut |_, i| {
+            i == LINK
+        });
+        let s = &sessions[&key];
+        assert_eq!(s.sess.state() == State::Down, down.try_recv().is_ok());
+        (
+            s.sess.state(),
+            s.detect_deadline != Some(deadline),
+            (discards.ttl, discards.interface),
+        )
+    }
+
+    /// RFC 5881 §5: only 255 proves that a packet came from the link. Anything else must
+    /// neither take the session down nor hold it up, over IPv4, IPv6 and link-local.
+    #[tokio::test]
+    async fn a_packet_with_a_ttl_other_than_255_does_not_reach_the_session() {
+        let peers = ["10.0.0.2:49152", "[2001:db8::2]:49152", "[fe80::2%7]:49152"];
+        for src in peers {
+            for ttl in [Some(254), Some(64), Some(0), None] {
+                let got = forge_down(arrival(src, ttl, Some(LINK)), None).await;
+                assert_eq!(got, (State::Up, false, (1, 0)), "{src} with TTL {ttl:?}");
+            }
+            // The same packet with 255 is the neighbour's, and does take it down.
+            let got = forge_down(arrival(src, Some(255), Some(LINK)), None).await;
+            assert_eq!(got, (State::Down, true, (0, 0)), "{src}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_packet_on_another_interface_does_not_reach_the_session() {
+        for src in ["10.0.0.2:49152", "[2001:db8::2]:49152"] {
+            for ifindex in [Some(LINK + 1), None] {
+                let got = forge_down(arrival(src, Some(255), ifindex), None).await;
+                assert_eq!(got, (State::Up, false, (0, 1)), "{src} on {ifindex:?}");
+            }
+        }
+    }
+
+    /// An authenticated session makes the same check, and makes it before the digest.
+    #[tokio::test]
+    async fn an_authenticated_session_checks_the_ttl_too() {
+        let auth = AuthConfig {
+            auth_type: wren_bfd::AuthType::MeticulousKeyedSha1,
+            key_id: 1,
+            secret: b"secret".to_vec(),
+        };
+        let rx = arrival("10.0.0.2:49152", Some(254), Some(LINK));
+        let got = forge_down(rx, Some(auth.new_state(3))).await;
+        assert_eq!(got, (State::Up, false, (1, 0)));
+    }
+
+    /// A flood from another link with the peer's address, timed to win every race, must
+    /// not shut the peer out, whenever the addresses are read again.
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_on_another_interface_does_not_shut_the_peer_out() {
+        let good = arrival("10.0.0.2:49152", Some(255), Some(LINK));
+        let bad = arrival("10.0.0.2:49152", Some(255), Some(LINK + 1));
+        let key = key_of(good.src);
+        struct OneLink;
+        impl bfd_rx::LinkSource for OneLink {
+            fn interfaces(&self) -> io::Result<bfd_rx::Interfaces> {
+                Ok(bfd_rx::Interfaces {
+                    addrs: vec![bfd_rx::LinkAddr {
+                        ifindex: LINK,
+                        addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                        prefix_len: 24,
+                    }],
+                    ..Default::default()
+                })
+            }
+            fn egress(&self, _peer: IpAddr) -> Option<u32> {
+                Some(LINK)
+            }
+        }
+        let mut links = Links::default();
+        let mut on_link = |peer: IpAddr, i: u32| links.accept(peer, i, false, &OneLink);
+        for ms in (0..30_000).step_by(100) {
+            for _ in 0..3 {
+                assert_eq!(admit(key, &bad, &mut on_link), Err(Discard::Interface));
+            }
+            assert_eq!(admit(key, &good, &mut on_link), Ok(()), "after {ms} ms");
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discards_are_counted_one_by_one_and_logged_once_per_interval() {
+        let rx = arrival("10.0.0.2:49152", Some(254), Some(LINK));
+        let mut d = Discards::default();
+        assert_eq!(render_discards(&d), "");
+        assert!(d.note(Discard::Ttl, rx.src.ip(), &rx));
+        for _ in 0..99 {
+            assert!(!d.note(Discard::Ttl, rx.src.ip(), &rx));
+        }
+        assert!(!d.note(Discard::Interface, rx.src.ip(), &rx));
+        tokio::time::advance(DISCARD_LOG_INTERVAL).await;
+        assert!(d.note(Discard::Ttl, rx.src.ip(), &rx));
+        assert_eq!(
+            render_discards(&d),
+            "discarded packets: 101 with a TTL other than 255, 1 on another interface\n"
+        );
+    }
+
+    /// An Echo counts only if it is one of ours that the neighbour returned. The
+    /// neighbour's own Echo can carry our discriminator (both sides number from 1).
+    #[tokio::test]
+    async fn only_our_own_returned_echo_keeps_the_echo_function_alive() {
+        let ours = Ipv4Addr::new(10, 0, 0, 1);
+        let peer = Ipv4Addr::new(10, 0, 0, 2);
+        let key = (IpAddr::V4(peer), 0);
+        let returned = |from: Ipv4Addr, discr: u32, seq: u64, ttl: u8, ifindex: u32| {
+            let mut pkt = bfd_echo::build_echo(from, discr, seq);
+            pkt[8] = ttl; // the checksum is the kernel's business, not the parser's
+            (pkt, ifindex)
+        };
+        let next = 5000;
+        let cases = [
+            (returned(ours, 1, next - 1, 254, LINK), true, "ours, looped"),
+            (
+                returned(ours, 1, next - 1, 255, LINK),
+                true,
+                "not decremented",
+            ),
+            (
+                returned(ours, 1, next - ECHO_WINDOW, 254, LINK),
+                true,
+                "the oldest outstanding",
+            ),
+            (
+                returned(peer, 1, next - 1, 255, LINK),
+                false,
+                "the neighbour's own",
+            ),
+            (
+                returned(ours, 2, next - 1, 254, LINK),
+                false,
+                "another session's",
+            ),
+            (
+                returned(ours, 1, next - 1, 253, LINK),
+                false,
+                "from beyond the link",
+            ),
+            (
+                returned(ours, 1, next - 1, 254, LINK + 1),
+                false,
+                "another interface",
+            ),
+            (returned(ours, 1, next, 254, LINK), false, "not sent yet"),
+            (
+                returned(ours, 1, next - ECHO_WINDOW - 1, 254, LINK),
+                false,
+                "long gone",
+            ),
+        ];
+        for ((pkt, ifindex), counts, what) in cases {
+            let (notify, _rx) = mpsc::channel(1);
+            let mut s = session_for(key.0, 1, notify).await;
+            s.echo = Some(EchoState {
+                ifindex: LINK,
+                ifname: "test".into(),
+                our_ip: ours.into(),
+                dst_mac: None,
+                seq: next,
+                next_tx: Instant::now(),
+                last_rx: None,
+                params: EchoParams {
+                    interval_us: 100_000,
+                    detect_mult: 3,
+                },
+            });
+            let mut sessions = HashMap::from([(key, s)]);
+            on_echo_receive(&mut sessions, &pkt, ifindex);
+            let echo = sessions[&key].echo.as_ref().unwrap();
+            assert_eq!(echo.last_rx.is_some(), counts, "{what}");
+        }
     }
 
     #[tokio::test]

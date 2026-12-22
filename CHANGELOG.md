@@ -208,6 +208,21 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Security: BFD accepts single-hop packets from the link only.** wren sent its
+  Control packets with a TTL / Hop Limit of 255 but did not check it on packets it
+  received, as RFC 5881 §5 requires, so a packet forged from beyond the link could
+  take a session down or hold it up. A packet that did not arrive with 255 is now
+  discarded, over IPv4 and IPv6 and for authenticated sessions too. So is one that
+  arrives on another interface than the one whose connected prefix holds the peer; a
+  peer on no connected prefix (loopback peering, an unnumbered link) is checked by
+  TTL alone. Only packets and prefixes in the peer's own VRF count, as another VRF can
+  reuse the address. Returned Echo packets are recognised by address, interface, TTL and an
+  outstanding, unpredictable sequence number; before, a neighbour's own Echo could
+  pass for one of ours, so a neighbour that did not return Echoes went unnoticed.
+  `show bfd` counts the discarded packets and the log mentions them at most once a
+  minute. wren has no multihop BFD (RFC 5883): `bfd = true` on a BGP neighbour behind
+  another router worked by accident, stays down now, and is warned about where the
+  configuration shows it.
 - **BFD: a session no longer drops 0.9 s after coming Up against a peer that
   polls.** wren answered a Poll with its next periodic packet instead of at once
   (RFC 5880 §6.8.7), and kept the 1 s interval of the peer's Down state for that

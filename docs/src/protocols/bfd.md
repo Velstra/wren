@@ -57,6 +57,23 @@ A neighbor that takes BFD **administratively** down (`shutdown` on its BFD sessi
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/bgp-bfd-smoke.sh).
 
+## Packets from beyond the link {#single-hop}
+
+Wren runs single-hop BFD only. It discards a Control packet unless both hold (RFC 5881 §5 and §9), with or without authentication:
+
+- It arrived with a TTL or Hop Limit of 255. Every router on the way lowers the value, so 255 proves that the packet was sent on the link.
+- It arrived on the interface whose connected prefix holds the peer. Only prefixes in the peer's VRF count, so another VRF may reuse the address. That is the VRF of Wren's socket, or without one the VRF of the route to the peer. A peer on no connected prefix, such as a loopback address or an unnumbered link, is checked by TTL alone. Do not peer with such an address if it lies inside the connected prefix of some other interface in the VRF: its packets are then expected there and discarded.
+
+Discarded packets never touch the session. `show bfd` ends with their number once there are any, and the log mentions them at most once a minute:
+
+```text
+discarded packets: 20 with a TTL other than 255, 10 on another interface
+```
+
+Multihop BFD (RFC 5883) is not implemented, and no lower minimum TTL can be configured. With `bfd = true` on a BGP neighbor behind another router, the session stays down and BGP relies on its hold timer. Wren warns at startup if `ebgp-multihop` or `ttl-security` on that neighbor allows more than one hop.
+
+The [receive check test](https://github.com/Velstra/wren/blob/main/scripts/bfd-ttl-smoke.sh) sends forged packets at a running session.
+
 <a id="per-neighbour-keys"></a>
 <a id="echo-rfc-5880-64"></a>
 
