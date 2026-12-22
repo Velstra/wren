@@ -14,8 +14,7 @@
 # into Babel. B must learn 2001:db8:99::/64 over Babel and install it into **table
 # 100**, not the main table — proving Babel's routes are VRF-scoped.
 #
-# (An IPv6 static is used so B installs it via a link-local next hop; a v4 route via
-# a v6 next hop needs RTA_VIA, which wren-netlink does not have yet.)
+# (An IPv6 static is used, so B installs it via a link-local next hop.)
 #
 # Usage:  bash scripts/vrf-babel-smoke.sh
 set -euo pipefail
