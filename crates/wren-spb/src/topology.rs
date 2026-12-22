@@ -90,6 +90,9 @@ pub(crate) struct Advert {
     pub(crate) node: SpbNode,
     /// Advertised SPB metric towards each neighbour (highest of duplicates).
     pub(crate) metrics: BTreeMap<SystemId, u32>,
+    /// Every advertised SPB metric towards each neighbour, one per adjacency
+    /// (parallel links give several), for the Agreement Digest.
+    pub(crate) all_metrics: BTreeMap<SystemId, Vec<u32>>,
 }
 
 /// Every bridge of SPB instance `mt_id` in `db` with what it advertises,
@@ -241,6 +244,7 @@ fn advert(sys: SystemId, frags: &[&Lsp], mt_id: u16) -> Option<Advert> {
     let mut services = Vec::new();
     let mut spbv_addrs = Vec::new();
     let mut metrics: BTreeMap<SystemId, u32> = BTreeMap::new();
+    let mut all_metrics: BTreeMap<SystemId, Vec<u32>> = BTreeMap::new();
     for frag in frags {
         for cap in mt_caps(frag, mt_id) {
             for sub in &cap.sub_tlvs {
@@ -262,6 +266,7 @@ fn advert(sys: SystemId, frags: &[&Lsp], mt_id: u16) -> Option<Advert> {
             nbr.copy_from_slice(&r.neighbor_id[..6]);
             let slot = metrics.entry(SystemId(nbr)).or_insert(m.metric);
             *slot = (*slot).max(m.metric);
+            all_metrics.entry(SystemId(nbr)).or_default().push(m.metric);
         }
     }
     Some(Advert {
@@ -274,6 +279,7 @@ fn advert(sys: SystemId, frags: &[&Lsp], mt_id: u16) -> Option<Advert> {
             spbv_addrs,
         },
         metrics,
+        all_metrics,
     })
 }
 

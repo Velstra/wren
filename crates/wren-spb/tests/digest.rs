@@ -26,7 +26,7 @@ fn square() -> Vec<Bridge> {
 fn by_hand(bridges: &[Bridge], edges: &[(usize, usize, u32)]) -> TopologyDigest {
     let mut d = DigestBuilder::new(&[0]);
     for &(from, to, metric) in edges {
-        d.set(bid(&bridges[from]), bid(&bridges[to]), 0, Some(metric));
+        d.set(bid(&bridges[from]), bid(&bridges[to]), 0, &[metric]);
     }
     d.digest()
 }
@@ -122,4 +122,23 @@ fn an_unrelated_system_changes_nothing() {
     // An adjacency to a system that has no LSP at all.
     b[0] = b[0].clone().link(SystemId::new([2, 0, 0, 0, 0, 9]), 10);
     assert_eq!(topology_digest(&lsdb(&b, 0), 0), before);
+}
+
+#[test]
+fn parallel_links_are_one_edge_per_adjacency() {
+    // Bridges 1 and 2 joined by two links: each LSP lists the other twice,
+    // one SPB-Metric per adjacency (§28.4.5: each physical link is two
+    // Edges). The path computation sees one link; the digest four Edges.
+    let mut b: Vec<Bridge> = (1..=2).map(|n| Bridge::new(sid(n))).collect();
+    connect(&mut b, 0, 1, 10);
+    connect(&mut b, 0, 1, 10);
+    let d = topology_digest(&lsdb(&b, 0), 0);
+    assert_eq!(d.edge_count, 4);
+    let mut by_hand = DigestBuilder::new(&[0]);
+    by_hand.set(bid(&b[0]), bid(&b[1]), 0, &[10, 10]);
+    by_hand.set(bid(&b[1]), bid(&b[0]), 0, &[10, 10]);
+    assert_eq!(d, by_hand.digest());
+    // A third link, advertised by one end only so far: one more Edge.
+    b[0] = b[0].clone().link(sid(2), 10);
+    assert_eq!(topology_digest(&lsdb(&b, 0), 0).edge_count, 5);
 }

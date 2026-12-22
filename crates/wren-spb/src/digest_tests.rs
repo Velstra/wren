@@ -15,7 +15,7 @@ fn hex(b: &[u8]) -> String {
 fn field(mt_ids: &[u16], edges: &[(BridgeId, BridgeId, u16, u32)]) -> String {
     let mut b = DigestBuilder::new(mt_ids);
     for &(from, to, mt, metric) in edges {
-        b.set(from, to, mt, Some(metric));
+        b.set(from, to, mt, &[metric]);
     }
     AgreementDigest::new(Convention::LoopFreeBoth, &b.digest()).hex()
 }
@@ -130,6 +130,56 @@ fn a_one_way_edge_is_one_edge_with_metric_0_for_the_other_end() {
     );
 }
 
+/// The field of `ends` (from, to, every metric `from` advertises for `to`)
+/// in MT 0.
+fn field_of_lists(ends: &[(BridgeId, BridgeId, &[u32])]) -> String {
+    let mut b = DigestBuilder::new(&[0]);
+    for &(from, to, metrics) in ends {
+        b.set(from, to, 0, metrics);
+    }
+    AgreementDigest::new(Convention::LoopFreeBoth, &b.digest()).hex()
+}
+
+#[test]
+fn p1_parallel_links_are_two_edges_each() {
+    // Two links between A and B, metric 10 on all four ends (§28.4.5: each
+    // physical link is two Edges): four Edges with the same signature.
+    let (a, b) = (bid(0x8000, 1), bid(0x8000, 2));
+    let msg = "80004455667701028000445566770101000000000a00000a";
+    assert_eq!(md5_hex(msg), "7eee95987f4b1c8746d56d2730938141");
+    assert_eq!(
+        field_of_lists(&[(a, b, &[10, 10]), (b, a, &[10, 10])]),
+        "00200004000000000000000000000001fbba5661fd2c721d1b55b49cc24e0504"
+    );
+}
+
+#[test]
+fn p2_parallel_links_pair_their_ends_in_ascending_metric_order() {
+    // A advertises 20 and 10, B (greater) 30 and 10: paired as B 10 / A 10
+    // and B 30 / A 20, whatever order the LSPs list them in.
+    let (a, b) = (bid(0x8000, 1), bid(0x8000, 2));
+    let msg = "80004455667701028000445566770101000000001e000014";
+    assert_eq!(md5_hex(msg), "0cb7946335dbde6f6a2a18226ec8ef9f");
+    let want = "00200004000000000000000000000001174c53f76a4df5ed61ff0a933eb8e1c0";
+    assert_eq!(
+        field_of_lists(&[(a, b, &[20, 10]), (b, a, &[30, 10])]),
+        want
+    );
+    assert_eq!(
+        field_of_lists(&[(b, a, &[10, 30]), (a, b, &[10, 20])]),
+        want
+    );
+}
+
+#[test]
+fn p3_a_parallel_link_advertised_by_one_end_only_is_one_edge() {
+    let (a, b) = (bid(0x8000, 1), bid(0x8000, 2));
+    assert_eq!(
+        field_of_lists(&[(a, b, &[10, 10]), (b, a, &[10])]),
+        "00200003000000000000000000000001bf9902d6241397f33f67304961aa4d56"
+    );
+}
+
 // --- Incremental maintenance ---------------------------------------------------
 
 /// SplitMix64.
@@ -154,33 +204,41 @@ fn incremental_changes_equal_a_full_recomputation() {
             .collect();
         let mt_ids = [0u16, 5];
         let mut live = DigestBuilder::new(&mt_ids);
-        let mut edges: BTreeMap<(BridgeId, BridgeId, u16), u32> = BTreeMap::new();
+        let mut edges: BTreeMap<(BridgeId, BridgeId, u16), Vec<u32>> = BTreeMap::new();
         for _ in 0..200 {
             let from = bridges[rng.below(8) as usize];
             let to = bridges[rng.below(8) as usize];
             let mt = mt_ids[rng.below(2) as usize];
-            let metric = match rng.below(4) {
-                0 => None,
-                1 => Some(0xff_ffff),
-                _ => Some(1 + rng.below(20) as u32),
-            };
-            live.set(from, to, mt, metric);
+            // None, one or (parallel links) up to three adjacencies.
+            let metrics: Vec<u32> = (0..rng.below(4))
+                .map(|_| match rng.below(3) {
+                    0 => 0xff_ffff,
+                    _ => 1 + rng.below(20) as u32,
+                })
+                .collect();
+            live.set(from, to, mt, &metrics);
             if from != to {
-                match metric {
-                    Some(m) => edges.insert((from, to, mt), m),
-                    None => edges.remove(&(from, to, mt)),
-                };
+                if metrics.is_empty() {
+                    edges.remove(&(from, to, mt));
+                } else {
+                    edges.insert((from, to, mt), metrics);
+                }
             }
         }
         let mut full = DigestBuilder::new(&mt_ids);
-        for (&(from, to, mt), &m) in &edges {
-            full.set(from, to, mt, Some(m));
+        for (&(from, to, mt), m) in &edges {
+            let mut m = m.clone();
+            m.reverse(); // the order of the advertisements does not matter
+            full.set(from, to, mt, &m);
         }
         assert_eq!(live.digest(), full.digest(), "round {round}");
-        assert_eq!(usize::from(live.digest().edge_count), edges.len());
+        assert_eq!(
+            usize::from(live.digest().edge_count),
+            edges.values().map(Vec::len).sum::<usize>()
+        );
         // Removing every Edge gets back to nothing.
         for &(from, to, mt) in edges.keys() {
-            live.set(from, to, mt, None);
+            live.set(from, to, mt, &[]);
         }
         assert_eq!(live.digest(), TopologyDigest::default());
     }
@@ -190,8 +248,8 @@ fn incremental_changes_equal_a_full_recomputation() {
 fn edges_of_undeclared_topologies_and_self_loops_are_ignored() {
     let (a, b) = (bid(0, 1), bid(0, 2));
     let mut d = DigestBuilder::new(&[0]);
-    d.set(a, b, 7, Some(10));
-    d.set(a, a, 0, Some(10));
+    d.set(a, b, 7, &[10]);
+    d.set(a, a, 0, &[10]);
     assert_eq!(d.digest(), TopologyDigest::default());
 }
 
@@ -204,8 +262,8 @@ fn the_edge_count_wraps_modulo_2_16() {
             let b = k.to_be_bytes();
             BridgeId::new(0, SystemId([0, 0, b[0], b[1], b[2], b[3]]))
         };
-        d.set(sys(2 * n), sys(2 * n + 1), 0, Some(1));
-        d.set(sys(2 * n + 1), sys(2 * n), 0, Some(1));
+        d.set(sys(2 * n), sys(2 * n + 1), 0, &[1]);
+        d.set(sys(2 * n + 1), sys(2 * n), 0, &[1]);
     }
     assert_eq!(d.digest().edge_count, (66_000 % 65_536) as u16);
 }

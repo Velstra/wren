@@ -46,10 +46,16 @@
 //!   Priority of a bridge's SPB-Inst sub-TLV and its System ID (§28.12.5 e),
 //!   so an advertisement to or from a bridge whose fragment zero carries no
 //!   SPB-Inst for the topology is left out until it does.
-//! * **Parallel links** between the same two bridges cannot be told apart in
-//!   an LSP (an entry names only the neighbour): each end counts once per
-//!   neighbour, with its highest advertised metric, exactly as the path
-//!   computation reads it ([`crate::topology`]).
+//! * **Parallel links** between the same two bridges are one Edge per
+//!   advertisement, as §28.4.5 counts them (each physical link is two
+//!   Edges). An LSP entry names only the neighbour, so which advertisement of
+//!   one end belongs to which of the other cannot be read from the database:
+//!   each end's metrics towards the other are sorted, and the i-th of one end
+//!   is paired with the i-th of the other (metric 0 where one end has fewer).
+//!   With equal metrics on the parallel links, the usual case, any pairing
+//!   gives the same digest. (The path computation reads one link per
+//!   neighbour, at the highest metric each end advertises,
+//!   [`crate::topology`].)
 //! * The sum wraps modulo 2^160 (it cannot reach it below 2^32 Edges).
 //!
 //! [`DigestBuilder`] maintains the digest incrementally (§28.4.6 NOTE 2):
@@ -216,40 +222,53 @@ impl U160 {
     }
 }
 
-/// The two directions of one link: what the greater Bridge Identifier
-/// advertises, and what the lesser one does, per MT ID.
+/// The links between two bridges: the SPB Link Metrics the greater Bridge
+/// Identifier advertises for the other one, and those the lesser one does,
+/// per MT ID. More than one per end means parallel links.
 #[derive(Clone, Default, Debug)]
 struct Link {
-    /// MT ID → (metric from the greater end, metric from the lesser end).
-    metrics: BTreeMap<u16, (Option<u32>, Option<u32>)>,
+    /// MT ID → (metrics from the greater end, metrics from the lesser end),
+    /// each ascending.
+    metrics: BTreeMap<u16, (Vec<u32>, Vec<u32>)>,
 }
 
 impl Link {
-    /// The number of directions advertised in any topology (0, 1 or 2): how
-    /// many Edges carry this link's signature.
-    fn directions(&self) -> u128 {
-        let hi = self.metrics.values().any(|m| m.0.is_some());
-        let lo = self.metrics.values().any(|m| m.1.is_some());
+    /// The number of physical links: the most advertisements either end
+    /// makes in any topology.
+    fn count(&self) -> usize {
+        self.metrics
+            .values()
+            .map(|(hi, lo)| hi.len().max(lo.len()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The number of directions of physical link `i` advertised in any
+    /// topology (0, 1 or 2): how many Edges carry its signature.
+    fn directions(&self, i: usize) -> u128 {
+        let hi = self.metrics.values().any(|m| m.0.len() > i);
+        let lo = self.metrics.values().any(|m| m.1.len() > i);
         u128::from(hi) + u128::from(lo)
     }
 
-    /// The number of Edges (directions × topologies).
+    /// The number of Edges: advertisements in all topologies.
     fn edges(&self) -> usize {
-        self.metrics
-            .values()
-            .map(|m| usize::from(m.0.is_some()) + usize::from(m.1.is_some()))
-            .sum()
+        self.metrics.values().map(|m| m.0.len() + m.1.len()).sum()
     }
 }
 
-/// The Edge signature of the link between `hi` (the greater Bridge
+/// The Edge signature of physical link `i` between `hi` (the greater Bridge
 /// Identifier) and `lo`, over `mt_ids` (descending).
-fn signature(hi: BridgeId, lo: BridgeId, mt_ids: &[u16], link: &Link) -> u128 {
+fn signature(hi: BridgeId, lo: BridgeId, mt_ids: &[u16], link: &Link, i: usize) -> u128 {
     let mut msg = Vec::with_capacity(16 + 8 * mt_ids.len());
     msg.extend_from_slice(&hi.0);
     msg.extend_from_slice(&lo.0);
     for &mt in mt_ids {
-        let (from_hi, from_lo) = link.metrics.get(&mt).copied().unwrap_or_default();
+        let (from_hi, from_lo) = link
+            .metrics
+            .get(&mt)
+            .map(|(h, l)| (h.get(i).copied(), l.get(i).copied()))
+            .unwrap_or_default();
         msg.extend_from_slice(&(mt & 0x0fff).to_be_bytes());
         msg.extend_from_slice(&from_hi.unwrap_or(0).to_be_bytes()[1..]);
         msg.extend_from_slice(&from_lo.unwrap_or(0).to_be_bytes()[1..]);
@@ -283,10 +302,11 @@ impl DigestBuilder {
         }
     }
 
-    /// Set the SPB Link Metric bridge `from` advertises for neighbour `to` in
-    /// topology `mt_id`, or remove that Edge (`None`). Edges of an undeclared
-    /// MT ID and from a bridge to itself are ignored.
-    pub fn set(&mut self, from: BridgeId, to: BridgeId, mt_id: u16, metric: Option<u32>) {
+    /// Set the SPB Link Metrics bridge `from` advertises for neighbour `to`
+    /// in topology `mt_id`: one per adjacency, so more than one for parallel
+    /// links; empty removes them. Edges of an undeclared MT ID and from a
+    /// bridge to itself are ignored.
+    pub fn set(&mut self, from: BridgeId, to: BridgeId, mt_id: u16, metrics: &[u32]) {
         let mt_id = mt_id & 0x0fff;
         if from == to || !self.mt_ids.contains(&mt_id) {
             return;
@@ -295,13 +315,15 @@ impl DigestBuilder {
         let key = if from_is_hi { (from, to) } else { (to, from) };
         let mut link = self.links.remove(&key).unwrap_or_default();
         self.forget(key, &link);
+        let mut metrics: Vec<u32> = metrics.iter().map(|m| m & 0x00ff_ffff).collect();
+        metrics.sort_unstable();
         let slot = link.metrics.entry(mt_id).or_default();
         if from_is_hi {
-            slot.0 = metric.map(|m| m & 0x00ff_ffff);
+            slot.0 = metrics;
         } else {
-            slot.1 = metric.map(|m| m & 0x00ff_ffff);
+            slot.1 = metrics;
         }
-        if *slot == (None, None) {
+        if slot.0.is_empty() && slot.1.is_empty() {
             link.metrics.remove(&mt_id);
         }
         if !link.metrics.is_empty() {
@@ -311,20 +333,21 @@ impl DigestBuilder {
     }
 
     fn forget(&mut self, (hi, lo): (BridgeId, BridgeId), link: &Link) {
-        if link.metrics.is_empty() {
-            return;
-        }
-        let sig = signature(hi, lo, &self.mt_ids, link);
-        for _ in 0..link.directions() {
-            self.sum.sub(sig);
+        for i in 0..link.count() {
+            let sig = signature(hi, lo, &self.mt_ids, link, i);
+            for _ in 0..link.directions(i) {
+                self.sum.sub(sig);
+            }
         }
         self.edges -= link.edges();
     }
 
     fn count(&mut self, (hi, lo): (BridgeId, BridgeId), link: &Link) {
-        let sig = signature(hi, lo, &self.mt_ids, link);
-        for _ in 0..link.directions() {
-            self.sum.add(sig);
+        for i in 0..link.count() {
+            let sig = signature(hi, lo, &self.mt_ids, link, i);
+            for _ in 0..link.directions(i) {
+                self.sum.add(sig);
+            }
         }
         self.edges += link.edges();
     }
@@ -349,9 +372,9 @@ pub fn topology_digest(db: &Lsdb, mt_id: u16) -> TopologyDigest {
         .collect();
     let mut b = DigestBuilder::new(&[mt_id]);
     for a in &adverts {
-        for (nbr, &metric) in &a.metrics {
+        for (nbr, metrics) in &a.all_metrics {
             if let Some(&to) = ids.get(nbr) {
-                b.set(a.node.bridge_id, to, mt_id, Some(metric));
+                b.set(a.node.bridge_id, to, mt_id, metrics);
             }
         }
     }
