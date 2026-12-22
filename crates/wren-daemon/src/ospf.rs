@@ -437,7 +437,7 @@ struct Ospf {
     /// addresses currently registered (the Full neighbours). Unused when
     /// `cfg.bfd` is false.
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<std::net::IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
     bfd_registered: HashSet<Ipv4Addr>,
     /// The highest cryptographic sequence number accepted from each neighbour, keyed
     /// by `(ifindex, source address)`, for RFC 2328 §D.3 anti-replay. A received MD5
@@ -686,8 +686,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<OspfQueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<std::net::IpAddr>,
-    mut bfd_down: mpsc::Receiver<std::net::IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::new();
@@ -898,7 +898,7 @@ pub async fn run(
             // BFD (RFC 5880) reported a neighbour's forwarding path down: tear that
             // adjacency down at once (RFC 5882 §4.4), exactly as an inactivity
             // timeout would, instead of waiting for the dead interval.
-            Some(peer) = bfd_down.recv() => {
+            Some(crate::bfd_net::Target { peer, .. }) = bfd_down.recv() => {
                 if let std::net::IpAddr::V4(v4) = peer {
                     ospf.force_neighbor_down(v4).await;
                 }

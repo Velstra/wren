@@ -740,7 +740,7 @@ fn arbitrary_packets_do_no_harm() {
         let _ = b.s.receive(iface, ll(from), &packet(&body), b.now);
         b.run(random() % 300);
     }
-    b.s.forget(ll(PEER), b.now);
+    b.s.forget(at(IFACE, PEER), b.now);
     b.link_up(IFACE, PEER);
     b.recv(vec![Tlv::RouterId(rid(2)), update("2001:db8:1::/64", 1, 0)]);
     b.run(500);
@@ -1353,8 +1353,72 @@ fn nobody_who_cannot_use_us_is_waited_for() {
         vec![],
         "it had no route to retract"
     );
-    b.s.forget(ll(3), b.now);
+    b.s.forget(at(IFACE, 3), b.now);
     assert_eq!(removals(&b.run(200), V6), withdrawn);
+}
+
+fn at(iface: u32, peer: u16) -> NeighbourId {
+    NeighbourId {
+        iface,
+        addr: ll(peer),
+    }
+}
+
+/// The links that were reported as lost.
+fn lost(outputs: &[Output]) -> Vec<NeighbourId> {
+    let lost = |o: &Output| match o {
+        Output::Link {
+            neighbour,
+            up: false,
+            ..
+        } => Some(*neighbour),
+        _ => None,
+    };
+    outputs.iter().filter_map(lost).collect()
+}
+
+/// Neighbours on two links can have the same link-local address. Losing one of them
+/// moves its routes to the other and leaves that one alone.
+#[test]
+fn a_neighbour_is_forgotten_on_its_own_interface_only() {
+    for (failed, other) in [(IFACE, 2), (2, IFACE)] {
+        let mut b = Bench::new();
+        b.s.set_interface(2, Some(ll(1)), None, b.now);
+        b.link_up(2, PEER);
+        for iface in [IFACE, 2] {
+            b.recv_from(iface, PEER, vec![Tlv::RouterId(rid(2)), update(V6, 1, 0)]);
+        }
+        b.run(500);
+        b.s.forget(at(failed, PEER), b.now);
+        let out = b.run(200);
+        assert_eq!(lost(&out), [at(failed, PEER)]);
+        let used: Vec<_> = b.s.selected_routes().map(|(_, r)| r.neighbour).collect();
+        assert_eq!(used, [at(other, PEER)]);
+    }
+}
+
+/// All neighbours on an interface that went down are lost at once, and nobody else.
+#[test]
+fn an_interface_that_goes_down_takes_its_neighbours_with_it() {
+    const OTHER: &str = "2001:db8:2::/64";
+    let mut b = Bench::new();
+    b.s.set_interface(2, Some(ll(1)), None, b.now);
+    b.link_up(IFACE, 3);
+    b.link_up(2, PEER);
+    b.recv(vec![Tlv::RouterId(rid(2)), update(V6, 1, 0)]);
+    b.recv_from(IFACE, 3, vec![Tlv::RouterId(rid(3)), update(OTHER, 1, 0)]);
+    b.recv_from(2, PEER, vec![Tlv::RouterId(rid(2)), update(V6, 1, 50)]);
+    b.run(500);
+    b.s.interface_down(IFACE, b.now);
+    let out = b.run(200);
+    assert_eq!(lost(&out), [at(IFACE, PEER), at(IFACE, 3)]);
+    let left: Vec<_> = b.s.neighbours().ids().collect();
+    assert_eq!(left, [at(2, PEER)]);
+    let used: Vec<_> =
+        b.s.selected_routes()
+            .map(|(p, r)| (p, r.neighbour))
+            .collect();
+    assert_eq!(used, [(p(V6), at(2, PEER))]);
 }
 
 /// A neighbour that sends our own route back uses us, even if it had retracted another

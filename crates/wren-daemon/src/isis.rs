@@ -274,7 +274,7 @@ struct Isis {
     /// pairs currently registered (the neighbours with an up adjacency that advertise
     /// an IP). Unused when `cfg.bfd` is false.
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
     bfd_registered: HashSet<(IpAddr, u32)>,
 }
 
@@ -527,8 +527,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<IsisQueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<IpAddr>,
-    mut bfd_down: mpsc::Receiver<IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::with_capacity(cfg.interfaces.len());
@@ -655,7 +655,7 @@ pub async fn run(
             // BFD (RFC 5880) reported a neighbour's forwarding path down: tear that
             // adjacency down at once (RFC 5882 §4.4), exactly as a holding-time
             // expiry would, instead of waiting for the holding time.
-            Some(peer) = bfd_down.recv() => isis.force_neighbor_down(peer).await,
+            Some(down) = bfd_down.recv() => isis.force_neighbor_down(down).await,
         }
         // Keep the set of registered BFD sessions in step with the up adjacencies
         // (a no-op when `[isis] bfd` is off).
@@ -1674,18 +1674,21 @@ impl Isis {
         self.bfd_registered = want;
     }
 
-    /// Tear down the adjacency to the neighbour at `peer` (a BFD-reported path
+    /// Tear down the adjacency to the neighbour `down` (a BFD-reported path
     /// failure), mirroring the holding-time expiry in [`Self::housekeeping`]: remove
     /// the neighbour, re-run any affected DIS election, re-originate the LSP and
     /// re-run SPF. The BFD reconcile then drops the stale session.
-    async fn force_neighbor_down(&mut self, peer: IpAddr) {
+    async fn force_neighbor_down(&mut self, down: crate::bfd_net::Target) {
         let mut dead_levels: Vec<IsLevel> = Vec::new();
         let mut redo_dis: Vec<(usize, IsLevel)> = Vec::new();
         for idx in 0..self.ifaces.len() {
             let sys = self.ifaces[idx]
                 .neighbors
                 .iter()
-                .find(|(_, n)| n.bfd_addr.map(|(a, _)| a) == Some(peer))
+                .find(|(_, n)| {
+                    let addr = n.bfd_addr;
+                    addr.is_some_and(|(peer, scope)| down.is_neighbour(peer, scope))
+                })
                 .map(|(s, _)| *s);
             let Some(sys) = sys else { continue };
             if let Some(nbr) = self.ifaces[idx].neighbors.remove(&sys) {
@@ -1697,7 +1700,7 @@ impl Isis {
                         redo_dis.push((idx, level));
                     }
                 }
-                info!(neighbor = %sys, interface = %self.ifaces[idx].name, %peer, "IS-IS adjacency down (BFD)");
+                info!(neighbor = %sys, interface = %self.ifaces[idx].name, peer = %down.peer, "IS-IS adjacency down (BFD)");
             }
         }
         for (idx, level) in redo_dis {
@@ -2377,6 +2380,33 @@ mod tests {
             bfd_register: mpsc::channel(1).0,
             bfd_notify: mpsc::channel(1).0,
             bfd_registered: HashSet::new(),
+        }
+    }
+
+    /// Two links can have a neighbour with the same link-local address, while another
+    /// address is the same neighbour on both.
+    #[tokio::test]
+    async fn bfd_takes_down_the_neighbour_on_its_own_interface_only() {
+        for (peer, scoped) in [("fe80::2", true), ("2001:db8::2", false)] {
+            let peer: IpAddr = peer.parse().unwrap();
+            let mut isis = dis_instance();
+            let second = dis_instance().ifaces.remove(0);
+            isis.ifaces.push(second);
+            for (iface, ifindex) in isis.ifaces.iter_mut().zip(1..) {
+                iface.ifindex = ifindex;
+                let mut nbr = Nbr::new([2, 0, 0, 0, 0, 2], 30);
+                nbr.bfd_addr = Some((peer, if scoped { ifindex } else { 0 }));
+                let sys = SystemId::new([2, 0, 0, 0, 0, 2]);
+                iface.neighbors.insert(sys, nbr);
+            }
+            isis.force_neighbor_down(crate::bfd_net::Target {
+                peer,
+                scope: if scoped { 2 } else { 0 },
+                table: wren_core::RT_TABLE_MAIN,
+            })
+            .await;
+            let lost = isis.ifaces.iter().map(|i| i.neighbors.is_empty());
+            assert_eq!(lost.collect::<Vec<_>>(), [!scoped, true], "{peer}");
         }
     }
 

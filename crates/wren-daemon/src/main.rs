@@ -453,7 +453,7 @@ async fn main() -> Result<()> {
     let (bfd_register_tx, bfd_register_rx) = mpsc::channel::<bfd::BfdCommand>(BFD_QUEUE);
     let (bfd_queries, bfd_query_route) =
         query::broker::<bfd::BfdQuery>(QUERY_QUEUE, query::Unrouted::protocol("bfd"));
-    let (bfd_down_tx, bfd_down_rx) = mpsc::channel::<std::net::IpAddr>(QUERY_QUEUE);
+    let (bfd_down_tx, bfd_down_rx) = mpsc::channel::<bfd_net::Target>(QUERY_QUEUE);
     let mut bfd_down_rx = Some(bfd_down_rx);
     let bgp_bfd = cfg
         .bgp
@@ -2020,7 +2020,10 @@ fn bfd_generation(
     launcher: &bfd::Launcher,
     cfg: &wren_config::Config,
     enabled: bool,
-) -> (mpsc::Sender<IpAddr>, mpsc::Receiver<IpAddr>) {
+) -> (
+    mpsc::Sender<bfd_net::Target>,
+    mpsc::Receiver<bfd_net::Target>,
+) {
     if enabled {
         launcher.ensure_running(|| bfd_engine_config(cfg.bfd.as_ref()));
     }

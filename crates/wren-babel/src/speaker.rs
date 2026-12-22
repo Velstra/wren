@@ -661,11 +661,21 @@ impl Speaker {
         });
     }
 
-    /// Forget the neighbour with this address, on every interface, and its routes.
-    pub fn forget(&mut self, addr: Ipv6Addr, now: u64) {
-        let usable = self.neighbours.reachable().filter(|n| n.addr == addr);
-        let usable: Vec<_> = usable.collect();
-        let gone: BTreeSet<_> = self.neighbours.ids().filter(|n| n.addr == addr).collect();
+    /// The path to a neighbour failed: forget it and its routes at once. It is a
+    /// neighbour again when it is heard again.
+    pub fn forget(&mut self, neighbour: NeighbourId, now: u64) {
+        self.forget_all(|n| *n == neighbour, now);
+    }
+
+    /// `iface` went down or lost its carrier: forget all neighbours there and their
+    /// routes at once.
+    pub fn interface_down(&mut self, iface: u32, now: u64) {
+        self.forget_all(|n| n.iface == iface, now);
+    }
+
+    fn forget_all(&mut self, is_gone: impl Fn(&NeighbourId) -> bool, now: u64) {
+        let usable: Vec<_> = self.neighbours.reachable().filter(&is_gone).collect();
+        let gone: BTreeSet<_> = self.neighbours.ids().filter(&is_gone).collect();
         for id in &gone {
             self.neighbours.forget(id);
         }

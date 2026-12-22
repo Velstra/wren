@@ -131,8 +131,8 @@ pub async fn run(
     mut queries: mpsc::Receiver<RipQueryRequest>,
     bfd: bool,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<IpAddr>,
-    mut bfd_down: mpsc::Receiver<IpAddr>,
+    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::with_capacity(interfaces.len());
@@ -231,7 +231,7 @@ pub async fn run(
             }
             // BFD (RFC 5880) reported a gateway's forwarding path down: expire every
             // route learned through it now, rather than after the 180 s route timeout.
-            Some(peer) = bfd_down.recv() => {
+            Some(crate::bfd_net::Target { peer, .. }) = bfd_down.recv() => {
                 let now = start.elapsed().as_secs();
                 if let IpAddr::V4(v4) = peer {
                     let events = table.expire_via(peer, now);
@@ -376,7 +376,7 @@ async fn reconcile_bfd(
     bfd: bool,
     vrf_table: u32,
     bfd_register: &mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: &mpsc::Sender<IpAddr>,
+    bfd_notify: &mpsc::Sender<crate::bfd_net::Target>,
 ) {
     if !bfd {
         return;
