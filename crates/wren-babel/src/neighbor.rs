@@ -218,6 +218,11 @@ impl NeighbourTable {
         self.rxcosts.insert(iface, rxcost);
     }
 
+    /// Go back to the usual cost on `iface`.
+    pub fn reset_rxcost(&mut self, iface: u32) {
+        self.rxcosts.remove(&iface);
+    }
+
     /// Note that a packet arrived from `id`, creating its entry if there is none. If the
     /// table is full, that takes the place of the neighbour we have not heard from for
     /// the longest time among those the link was never usable to.

@@ -667,9 +667,15 @@ impl Speaker {
         self.forget_all(|n| *n == neighbour, now);
     }
 
-    /// `iface` went down or lost its carrier: forget all neighbours there and their
-    /// routes at once.
-    pub fn interface_down(&mut self, iface: u32, now: u64) {
+    /// `iface` is gone, went down or lost its carrier: forget it with its cost, all its
+    /// neighbours and their routes at once. Nobody there is waited for any more.
+    ///
+    /// [`Speaker::set_rxcost`] and [`Speaker::set_interface`] bring it back. It then starts
+    /// with a retraction of everything, as the neighbours may have missed some.
+    pub fn remove_interface(&mut self, iface: u32, now: u64) {
+        self.ifaces.remove(&iface);
+        self.queue.retain(|(i, _), _| *i != iface);
+        self.neighbours.reset_rxcost(iface);
         self.forget_all(|n| n.iface == iface, now);
     }
 
