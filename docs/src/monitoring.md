@@ -152,7 +152,7 @@ The `vni … mac` lines keep their format for multihomed MACs too. Their `vtep` 
 wren show metrics
 ```
 
-The Unix socket returns Prometheus exposition text. Inspect `wren_bgp_neighbor_up` by neighbor and ASN and `wren_rib_routes` by protocol. For node_exporter’s textfile collector, write a temporary file in its configured directory and rename it into place after a successful read.
+The Unix socket returns Prometheus exposition text. Inspect `wren_bgp_neighbor_up` by neighbor and ASN and `wren_rib_routes` by protocol. With BFD in use, `wren_bfd_session_up` has every session with its kind (`hops="single"` or `"multi"`), and `wren_bfd_discarded_packets_total` counts packets that failed the [checks on where they came from](protocols/bfd.md#single-hop). For node_exporter’s textfile collector, write a temporary file in its configured directory and rename it into place after a successful read.
 
 ## Stream BGP events to a collector {#bmp--streaming-bgp-state-to-a-monitoring-station}
 

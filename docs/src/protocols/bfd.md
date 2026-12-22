@@ -63,7 +63,7 @@ That silence is on purpose. With `AdminDown` at a stop, a peer with OSPFv2 grace
 
 ## Packets from beyond the link {#single-hop}
 
-Wren runs single-hop BFD only. It discards a Control packet unless both hold (RFC 5881 §5 and §9), with or without authentication:
+A session with a neighbor on the same link is a single-hop session. Wren discards a Control packet for it unless both hold (RFC 5881 §5 and §9), with or without authentication:
 
 - It arrived with a TTL or Hop Limit of 255. Every router on the way lowers the value, so 255 proves that the packet was sent on the link.
 - It arrived on the interface whose connected prefix holds the peer. Only prefixes in the peer's VRF count, so another VRF may reuse the address. A peer on no connected prefix, such as a loopback address or an unnumbered link, is checked by TTL alone. Do not peer with such an address if it lies inside the connected prefix of some other interface in the VRF: its packets are then expected there and discarded.
@@ -74,9 +74,84 @@ Discarded packets never touch the session. `show bfd` ends with their number onc
 discarded packets: 20 with a TTL other than 255, 10 on another interface
 ```
 
-Multihop BFD (RFC 5883) is not implemented, and no lower minimum TTL can be configured. With `bfd = true` on a BGP neighbor behind another router, the session stays down and BGP relies on its hold timer. Wren warns at startup if `ebgp-multihop` or `ttl-security` on that neighbor allows more than one hop.
-
 The [receive check test](https://github.com/Velstra/wren/blob/main/scripts/bfd-ttl-smoke.sh) sends forged packets at a running session.
+
+## Neighbors behind another router {#multihop}
+
+A BGP neighbor that is not on the link gets a multihop session (RFC 5883). `bfd = true` is all it takes for iBGP between loopback addresses, and for an eBGP neighbor with `ebgp-multihop` or `ttl-security`:
+
+```toml
+[bfd.multihop]
+min-tx      = 1000          # milliseconds; these are the defaults
+min-rx      = 1000
+detect-mult = 3
+[[bgp.neighbor]]
+address           = "10.255.0.2"
+remote-as         = 65001
+update-source     = "10.255.0.1"
+bfd               = true
+bfd-min-ttl       = 253     # at most two routers in between
+bfd-auth-type     = "meticulous-sha1"
+bfd-auth-key-id   = 1
+bfd-auth-key      = "a long shared secret"
+```
+
+Multihop packets go to UDP port 4784 instead of 3784, so firewalls on the way must let that port through.
+
+### Which kind a neighbor gets {#multihop-kind}
+
+Both ends must run the same kind of session, or neither comes up. Wren decides like this:
+
+| Neighbor | Session |
+| --- | --- |
+| Link-local address | single-hop |
+| iBGP, on a connected network of the VRF | single-hop |
+| iBGP, on no connected network | multihop |
+| eBGP without `ebgp-multihop` or `ttl-security`, or with 1 | single-hop |
+| eBGP with either above 1, on a connected network | single-hop |
+| eBGP with either above 1, on no connected network | multihop |
+
+`bfd-multihop = true` or `false` on the neighbor overrides the table. The other end may decide differently in these cases:
+
+- **BIRD** runs multihop BFD for every iBGP session unless the protocol says `direct`, and for every session with `multihop`. If such a neighbor is on a connected network, set `bfd-multihop = true` in Wren, or `direct` in BIRD.
+- **FRR** decides as Wren does for iBGP. For eBGP it runs multihop BFD whenever `ebgp-multihop` or `ttl-security hops` allows more than one hop, even on a connected network. Set `bfd-multihop = true` for such a neighbor.
+- **Wren before this version** had single-hop BFD only. Between loopback addresses at the two ends of one link that worked. Upgrade both ends, or set `bfd-multihop = false` until the other one follows.
+
+While a session is Up it keeps its kind, whatever happens to routes and addresses. Once it is not, Wren looks again with every packet it sends.
+
+`show bfd` has the kind in the column `hops`, and the local address in `local`.
+
+### What a multihop session accepts {#multihop-checks}
+
+A multihop packet can come from anywhere, so the interface says nothing about it. Wren discards it unless all of these hold:
+
+- It came from the neighbor's address, in the neighbor's VRF.
+- It was sent to the local address of the session. That is `update-source`, or without it the address the BGP session uses. Several neighbors can have the same address if their sessions use different local ones.
+- Its TTL or Hop Limit is at least `bfd-min-ttl`. A neighbor sends with 255, and every router lowers that by one: 256 − N allows N hops, which is N − 1 routers in between. The default is what `ttl-security` allows, or 1 without it, which is no limit.
+
+The limit works only with a neighbor that sends with 255, as Wren and FRR do. BIRD uses the system's default, usually 64: leave the limit out for it.
+
+`show bfd` counts the discarded packets:
+
+```text
+discarded multihop packets: 20 below the minimum TTL, 0 to another local address
+```
+
+Neither the addresses nor the TTL prove who sent a packet. RFC 5883 therefore recommends authentication for multihop sessions (§6) and strongly encourages it as the distance grows (§8); see [below](#authentication-rfc-5880-67). Wren warns once about each multihop session to an eBGP neighbor that has none.
+
+Echo is not used on multihop sessions (RFC 5883 §3).
+
+### When the way changes {#multihop-reroute}
+
+A multihop session watches whether the neighbor can be reached, not one link. If the network finds another way before the detection time is over, the session stays Up and BGP does not notice. The default of 3 × 1000 ms leaves an IGP time for that. With shorter intervals, a session can go Down for a failure the IGP repairs a moment later.
+
+The [multihop test](https://github.com/Velstra/wren/blob/main/scripts/bfd-multihop-smoke.sh) has two routers in between. It fails one, sends forged packets, reloads the limit, and then cuts both ways.
+
+## Reload {#reload}
+
+A reload (`SIGHUP`) applies `bfd`, `bfd-multihop`, `bfd-min-ttl` and the `bfd-auth-…` keys of BGP neighbors. A new `bfd-min-ttl` takes effect without interrupting the session. A changed key starts the session over, and so does a change of its kind. The sessions of all other neighbors are left alone.
+
+Timing and the global key, in `[bfd]` and `[bfd.multihop]`, are read when BFD starts.
 
 ## Sessions in a VRF {#vrf}
 

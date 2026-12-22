@@ -1355,8 +1355,8 @@ pub struct BgpNeighbor {
     #[serde(rename = "bfd-multihop")]
     pub bfd_multihop: Option<bool>,
     /// The lowest TTL / Hop Limit multihop BFD packets from this neighbour may arrive with:
-    /// 256 − N to allow N hops, provided the neighbour sends with 255 (RFC 5883 does not
-    /// make it). Defaults to what `ttl-security` allows, or else to 1, which is no limit.
+    /// 256 − N to allow N hops, provided the neighbour sends with 255, which not all
+    /// do. Defaults to what `ttl-security` allows, or else to 1, which is no limit.
     #[serde(rename = "bfd-min-ttl")]
     pub bfd_min_ttl: Option<u8>,
 }

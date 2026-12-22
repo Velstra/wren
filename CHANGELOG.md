@@ -191,6 +191,18 @@ follows [Semantic Versioning](https://semver.org/).
 - **The cost of a Babel link can be set.** `rxcost` in a `[[babel.interface]]`
   entry (1 to 65534) replaces the default of 256, for example with the 96 that
   BIRD and FRR (`babel wired`) use on wired links. The default is unchanged.
+- **Multihop BFD (RFC 5883).** `bfd = true` now works for a BGP neighbour behind
+  another router, over IPv4 and IPv6 and in a VRF: the session runs on UDP port 4784,
+  from `update-source` or else the address of the BGP session. iBGP neighbours, and
+  eBGP ones that `ebgp-multihop` or `ttl-security` allows more than one hop, get such
+  a session unless they are on a connected network. `bfd-multihop = true|false`
+  overrides that, for peers that decide differently. `bfd-min-ttl` limits the
+  distance packets may come from; it defaults to what `ttl-security` allows.
+  `[bfd.multihop]` has `min-tx`, `min-rx` (1000 ms) and `detect-mult` (3) of its own.
+  Checked against FRR and BIRD (`scripts/interop/bfd-multihop.sh`).
+- **BFD in `show metrics`:** `wren_bfd_session_up` for every session and
+  `wren_bfd_discarded_packets_total` by reason. `show bfd` has new last columns with
+  the kind of session and its local address.
 
 ### Changed
 
@@ -298,6 +310,14 @@ follows [Semantic Versioning](https://semver.org/).
   transit and only skipped its multicast trees; it now leaves it out of the
   computation entirely. A bridge with only SPBV VLANs may advertise
   SPSourceID 0 with the V bit clear (§28.12.5 g) and stays a normal bridge.
+- **iBGP between loopback addresses uses multihop BFD.** Such a session worked
+  before if the two routers shared a link, as a single-hop one on port 3784. Upgrade
+  both ends together, or set `bfd-multihop = false` until the other one follows.
+  FRR and BIRD expect port 4784 here.
+- **A reload applies the BFD settings of BGP neighbours.** They were read at start
+  only, so a neighbour added by a reload had no BFD. Sessions of neighbours whose
+  settings did not change are not touched.
+- **BFD discriminators are random** instead of counted from 1 (RFC 5880 §6.3).
 
 ### Fixed
 
@@ -388,9 +408,8 @@ follows [Semantic Versioning](https://semver.org/).
   outstanding, unpredictable sequence number; before, a neighbour's own Echo could
   pass for one of ours, so a neighbour that did not return Echoes went unnoticed.
   `show bfd` counts the discarded packets and the log mentions them at most once a
-  minute. wren has no multihop BFD (RFC 5883): `bfd = true` on a BGP neighbour behind
-  another router worked by accident, stays down now, and is warned about where the
-  configuration shows it.
+  minute. `bfd = true` on a BGP neighbour behind another router worked by accident;
+  it now takes a multihop session, see above.
 - **BGP: a session no longer resets itself with "bad BGP marker" under load.** The
   session waits for the next message beside its timers and its command queue. When
   one of those was ready first, the part of a message already read was thrown away,
