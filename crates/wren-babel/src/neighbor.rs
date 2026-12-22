@@ -25,7 +25,8 @@ use std::net::Ipv6Addr;
 
 use crate::METRIC_INFINITY;
 
-/// The nominal cost of one perfect wired hop (§3.4.3 / Appendix A.2.1).
+/// The receive cost of a working link on an interface without a cost of its own
+/// (§3.4.3, Appendix A.2.1).
 pub const NOMINAL_RXCOST: u16 = 256;
 
 /// The longest Hello interval we go by, in milliseconds. A neighbour that announces a
@@ -144,22 +145,19 @@ impl Neighbour {
         }
     }
 
-    fn rxcost(&self) -> u16 {
-        if self.multicast.is_up() || self.unicast.is_up() {
-            NOMINAL_RXCOST
-        } else {
-            METRIC_INFINITY
-        }
+    /// Whether we hear it well enough to use the link.
+    fn is_up(&self) -> bool {
+        self.multicast.is_up() || self.unicast.is_up()
     }
 
     /// What the cost of the link is by the Hellos and IHUs. Never 0, whatever the
     /// neighbour reports: a cost has to be strictly positive (§3.4.3), or the metric
     /// stops growing along a loop.
     fn link_cost(&self) -> u16 {
-        if self.rxcost() == METRIC_INFINITY {
-            METRIC_INFINITY
-        } else {
+        if self.is_up() {
             self.txcost.max(1)
+        } else {
+            METRIC_INFINITY
         }
     }
 
@@ -200,6 +198,8 @@ pub enum Admission {
 #[derive(Default)]
 pub struct NeighbourTable {
     neighbours: BTreeMap<NeighbourId, Neighbour>,
+    /// The receive cost of the interfaces that do not have the nominal one.
+    rxcosts: BTreeMap<u32, u16>,
     limit: usize,
     two_way_changes: u64,
 }
@@ -211,6 +211,11 @@ impl NeighbourTable {
             limit,
             ..Self::default()
         }
+    }
+
+    /// Set the receive cost of the working links on `iface`.
+    pub fn set_rxcost(&mut self, iface: u32, rxcost: u16) {
+        self.rxcosts.insert(iface, rxcost);
     }
 
     /// Note that a packet arrived from `id`, creating its entry if there is none. If the
@@ -300,9 +305,10 @@ impl NeighbourTable {
     /// Our receive cost from `id` — the value to advertise in an IHU to it (infinite
     /// if unknown).
     pub fn rxcost(&self, id: &NeighbourId) -> u16 {
-        self.neighbours
-            .get(id)
-            .map_or(METRIC_INFINITY, Neighbour::rxcost)
+        if !self.neighbours.get(id).is_some_and(Neighbour::is_up) {
+            return METRIC_INFINITY;
+        }
+        *self.rxcosts.get(&id.iface).unwrap_or(&NOMINAL_RXCOST)
     }
 
     /// The cost of sending to `id` as of the last [`NeighbourTable::settle`] (infinite if

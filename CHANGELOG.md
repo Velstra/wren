@@ -178,6 +178,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **`secondary-subnets` for OSPFv2.** With `secondary-subnets = false` in `[ospf]`,
   only the subnet of the first address of an interface is advertised, as in Wren 0.6
   and older. On by default.
+- **The cost of a Babel link can be set.** `rxcost` in a `[[babel.interface]]`
+  entry (1 to 65534) replaces the default of 256, for example with the 96 that
+  BIRD and FRR (`babel wired`) use on wired links. The default is unchanged.
 
 ### Changed
 

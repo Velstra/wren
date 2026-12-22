@@ -12,6 +12,7 @@
 //!   neighbour (a link-local gateway is only installable with one);
 //! * the BFD sessions to its neighbours.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem;
@@ -62,6 +63,9 @@ pub struct BabelConfig {
     pub router_id: [u8; 8],
     /// The interfaces Babel runs on.
     pub interfaces: Vec<String>,
+    /// What it costs to receive on the interfaces that have a cost of their own.
+    /// `[[babel.interface]] rxcost`.
+    pub rxcosts: BTreeMap<String, u16>,
     /// Networks to originate beyond the directly-connected ones.
     pub originate: Vec<Prefix>,
     /// The metric advertised for routes redistributed from the RIB (the metric
@@ -119,9 +123,9 @@ pub type BabelQueryRequest = crate::query::QueryRequest<BabelQuery>;
 pub struct BabelNeighborInfo {
     /// The neighbour's address (its link-local on the shared link).
     pub addr: IpAddr,
-    /// The receive cost the neighbour reported to us (IHU, §3.4.3).
+    /// Our receive cost, which the neighbour uses for the way to us (§3.4.3).
     pub rxcost: u16,
-    /// The link cost we use towards the neighbour (§3.4.3).
+    /// The link cost we use towards the neighbour: the receive cost it told us.
     pub cost: u16,
 }
 
@@ -212,6 +216,11 @@ pub async fn run(
         cfg.limits,
         now(),
     );
+    for iface in &ifaces {
+        if let Some(rxcost) = cfg.rxcosts.get(&iface.name) {
+            speaker.set_rxcost(iface.ifindex, *rxcost);
+        }
+    }
     update_addresses(&mut speaker, &ifaces, now());
     let rib = RibSink {
         updates,

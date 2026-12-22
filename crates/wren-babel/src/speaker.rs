@@ -313,6 +313,12 @@ impl Speaker {
         }
     }
 
+    /// Set the cost of receiving on `iface`, 256 otherwise. Its neighbours use it for
+    /// the way to us.
+    pub fn set_rxcost(&mut self, iface: u32, rxcost: u16) {
+        self.neighbours.set_rxcost(iface, rxcost);
+    }
+
     /// Originate `prefix` at `metric`. It takes precedence over any route we learn.
     pub fn originate(&mut self, prefix: Prefix, origin: Origin, metric: u16, now: u64) {
         let origins = self.originated.entry(prefix).or_default();

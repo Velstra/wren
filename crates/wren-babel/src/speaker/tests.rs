@@ -399,6 +399,34 @@ fn routes_wait_for_the_link_to_become_usable() {
     assert!(sent(&out).contains(&(IFACE, Some(ll(3)), request)));
 }
 
+/// The receive cost of an interface is what its neighbours are told in IHUs. They use
+/// it for the way to us; our own way to them costs what they tell us.
+#[test]
+fn a_neighbour_is_told_the_receive_cost_of_its_interface() {
+    let mut b = Bench::new();
+    b.s.set_interface(2, Some(ll(1)), None, b.now);
+    b.s.set_rxcost(2, 96);
+    b.link_up(2, PEER);
+    let out = b.run(20_000);
+    let told = |wanted| -> BTreeSet<u16> {
+        let mut costs = BTreeSet::new();
+        for o in &out {
+            let Output::Send { iface, data, .. } = o else {
+                continue;
+            };
+            for tlv in Packet::decode(data).unwrap().body {
+                match tlv {
+                    Tlv::Ihu { rxcost, .. } if *iface == wanted => costs.insert(rxcost),
+                    _ => continue,
+                };
+            }
+        }
+        costs
+    };
+    assert_eq!(told(2), BTreeSet::from([96]));
+    assert_eq!(told(IFACE), BTreeSet::from([256]), "the default");
+}
+
 /// The same link-local address on two links is two neighbours.
 #[test]
 fn neighbours_with_one_address_on_two_interfaces_are_kept_apart() {

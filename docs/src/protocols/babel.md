@@ -39,10 +39,37 @@ The lab finds a link-local neighbor with numeric `rxcost` and `cost` values, the
 Wren implements RFC 8966 and is tested against FRR and BIRD, for IPv4 and IPv6. These points matter in a mixed network:
 
 - **IPv4 next hops.** An interface with an IPv4 address announces it as the next hop of IPv4 routes. An interface without one announces them with its IPv6 link-local address (RFC 9229). The neighbor must support that; wren 0.6.0 and earlier do not.
-- **Link cost.** Every working link costs 256. This cannot be configured, and link quality is not measured. FRR and BIRD use 96 for a wired link by default, so set their receive cost if paths through both must compare.
+- **Link cost.** Every working link costs 256 unless you [set another cost](#link-cost). FRR and BIRD use other values.
 - **Lost routes.** A neighbor is given up when it misses its announced Hello or IHU interval, and a route when it is not announced again within 3.5 update intervals. Enable BFD for faster detection.
 - **Unreachable for a moment.** When a prefix is lost, wren discards its packets until every neighbor has acknowledged the retraction, instead of sending them along a default route, where they could loop. FRR and BIRD acknowledge at once. Wren 0.6.0 and earlier do not, so with them it takes 56 seconds. `wren show routes` marks such a prefix `hold-down`. A route of another protocol to the same prefix is used at once.
 - **Restarted neighbors.** A router that starts again with a lower sequence number than before is refused at first, because its routes could form a loop. Its routes return after at most three minutes. FRR picks a random number at each start, so this happens after about half of its restarts.
+
+### Set the link cost {#link-cost}
+
+```toml
+[babel]
+enabled = true
+interfaces = ["eth0", "eth1"]
+
+[[babel.interface]]
+name = "eth1"
+rxcost = 96                       # 1 to 65534, default 256
+```
+
+`rxcost` is what it costs to receive on an interface. Wren tells it to the neighbors there, and they use it as the cost of the link towards wren. The cost in the other direction is the neighbor's own setting. Set both ends of a link alike, or traffic can take different paths in each direction. Wren does not measure link quality. An interface with an entry need not be listed in `interfaces` as well.
+
+| Router | Cost of a wired link |
+| --- | --- |
+| wren | 256 |
+| BIRD | 96 |
+| FRR with `babel wired` on the interface | 96 |
+| FRR without it | 256 or more: FRR takes the link for wireless, and the cost grows with every lost Hello |
+
+In a mixed network, configure `babel wired` on the wired interfaces of FRR and `rxcost = 96` on those of wren. Change all routers together: while some links cost 96 and others 256, traffic prefers the cheaper ones. A changed cost restarts Babel on the router, so traffic over it stops for up to about 10 seconds.
+
+`wren show babel neighbors` shows both values: `rxcost` is wren's own, `cost` is what the neighbor asks for.
+
+### Trust and limits {#limits}
 
 Babel authentication (RFC 8967) is not supported. Run Babel only on links whose neighbors you trust. Limits keep a faulty or hostile neighbor from exhausting the router; wren ignores what goes beyond them and logs a warning:
 

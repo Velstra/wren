@@ -3805,10 +3805,30 @@ fn build_babel_config(
             defaults.routes_per_neighbour,
         )?,
     };
+    let mut interfaces = babel.interfaces.clone();
+    let mut rxcosts = std::collections::BTreeMap::new();
+    let mut names = std::collections::BTreeSet::new();
+    for entry in &babel.interface {
+        let name = &entry.name;
+        if !names.insert(name) {
+            anyhow::bail!("babel interface {name:?} has more than one [[babel.interface]] entry");
+        }
+        if !interfaces.contains(name) {
+            interfaces.push(name.clone());
+        }
+        match entry.rxcost {
+            Some(0 | wren_babel::METRIC_INFINITY) => {
+                anyhow::bail!("babel rxcost of interface {name:?} must be 1 to 65534")
+            }
+            Some(rxcost) => _ = rxcosts.insert(name.clone(), rxcost),
+            None => {}
+        }
+    }
     Ok(babel::BabelConfig {
         limits,
         router_id: babel::router_id_from_ipv4(router_id_v4),
-        interfaces: babel.interfaces.clone(),
+        interfaces,
+        rxcosts,
         originate,
         redistribute_metric: babel.redistribute_metric.unwrap_or(0),
         bfd: babel.bfd,
@@ -4222,6 +4242,40 @@ mod tests {
             shown,
             ["eth0 10.0.0.100", "eth0 10.0.0.101", "eth1 2001:db8::100"]
         );
+    }
+
+    #[cfg(feature = "babel")]
+    #[test]
+    fn babel_runs_on_the_listed_interfaces_and_those_with_an_entry() {
+        let build = |entries: &str| {
+            let toml = format!(
+                "router-id = \"10.0.0.1\"\n[babel]\nenabled = true\n\
+                 interfaces = [\"eth0\", \"eth1\"]\n{entries}"
+            );
+            let cfg = wren_config::Config::from_toml(&toml).unwrap();
+            build_babel_config(&cfg, cfg.babel.as_ref().unwrap())
+        };
+        let entry =
+            |name: &str, rest: &str| format!("[[babel.interface]]\nname = {name:?}\n{rest}\n");
+
+        let built = build(&(entry("eth1", "rxcost = 96") + &entry("eth2", ""))).unwrap();
+        assert_eq!(built.interfaces, ["eth0", "eth1", "eth2"]);
+        assert_eq!(
+            built.rxcosts,
+            std::collections::BTreeMap::from([("eth1".to_string(), 96)])
+        );
+
+        for cost in [1, 65534] {
+            assert!(build(&entry("eth1", &format!("rxcost = {cost}"))).is_ok());
+        }
+        for cost in [0, 65535] {
+            let error = build(&entry("eth1", &format!("rxcost = {cost}")))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("rxcost"), "{error}");
+        }
+        let twice = entry("eth1", "rxcost = 96") + &entry("eth1", "rxcost = 200");
+        assert!(build(&twice).is_err());
     }
 
     #[cfg(feature = "babel")]
