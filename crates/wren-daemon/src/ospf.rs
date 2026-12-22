@@ -52,7 +52,7 @@ use wren_ospf::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE,
 };
-use wren_ospf::spf::{self, SpfRoute};
+use wren_ospf::spf::{self, ForwardingPaths, SpfRoute};
 use wren_ospf::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_REFRESH_TIME, MAX_AGE,
     OPT_E, OPT_NP,
@@ -181,6 +181,27 @@ pub struct RedistRoute {
     pub prefix: Prefix,
     /// The advertised (type-2) external metric.
     pub metric: u32,
+    /// The gateway of the route, see [`next_hop`].
+    pub next_hop: Option<Ipv4Addr>,
+}
+
+/// The gateway of a route to redistribute, if there is exactly one: an external LSA can
+/// name it as the forwarding address. Traffic for several has to come to us.
+pub fn next_hop(route: &wren_core::Route) -> Option<Ipv4Addr> {
+    match route.nexthops[..] {
+        [wren_core::NextHop {
+            gateway: Some(IpAddr::V4(gateway)),
+            ..
+        }] => Some(gateway),
+        _ => None,
+    }
+}
+
+/// How an external destination is advertised.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct External {
+    metric: u32,
+    next_hop: Option<Ipv4Addr>,
 }
 
 /// A neighbour on one interface: its FSM plus the runtime exchange state.
@@ -353,6 +374,11 @@ impl Iface {
     fn on_link(&self, addr: Ipv4Addr) -> bool {
         on_same_subnet(addr, self.addr, self.mask_len)
     }
+
+    /// Every subnet on this interface, as an address in it and the prefix length.
+    fn subnets(&self) -> impl Iterator<Item = (Ipv4Addr, u8)> + '_ {
+        std::iter::once((self.addr, self.mask_len)).chain(self.more_subnets.iter().copied())
+    }
 }
 
 /// A loopback interface OSPF covers. It has no socket and no neighbours; each of its
@@ -417,7 +443,7 @@ struct Ospf {
     /// The external destinations this ASBR currently originates, prefix → type-2
     /// metric. Seeded from `redistribute-static` and updated by RIB-based
     /// redistribution (`[ospf] redistribute`).
-    externals: BTreeMap<Prefix, u32>,
+    externals: BTreeMap<Prefix, External>,
     /// The AS-external LSAs we currently originate (for flush bookkeeping).
     originated_externals: HashSet<LsaKey>,
     /// The AS-external (type-5) LSAs we currently originate by translating NSSA
@@ -772,10 +798,16 @@ pub async fn run(
 
     // Seed the external set from the from-config statics (`redistribute-static`);
     // RIB-based redistribution then adds to it over the run.
-    let externals: BTreeMap<Prefix, u32> = cfg
+    let externals: BTreeMap<Prefix, External> = cfg
         .redistribute
         .iter()
-        .map(|r| (r.prefix, r.metric))
+        .map(|r| {
+            let external = External {
+                metric: r.metric,
+                next_hop: r.next_hop,
+            };
+            (r.prefix, external)
+        })
         .collect();
     let seq_store = match cfg.auth {
         Auth::Md5 { .. } => SeqStore::open(&format!("ospf-auth-seq-{}", cfg.router_id)),
@@ -1967,7 +1999,8 @@ impl Ospf {
         let was_asbr = self.is_asbr();
         let mut to_flood = Vec::new();
         let mut want = HashSet::new();
-        let externals: Vec<(Prefix, u32)> = self.externals.iter().map(|(p, m)| (*p, *m)).collect();
+        let externals: Vec<(Prefix, u32)> =
+            self.externals.iter().map(|(p, e)| (*p, e.metric)).collect();
         for (prefix, metric) in externals {
             let net = match prefix.addr() {
                 IpAddr::V4(a) => a,
@@ -2027,8 +2060,8 @@ impl Ospf {
     /// Originate this ASBR's external destinations as NSSA type-7 LSAs into each
     /// not-so-stubby area it is attached to (RFC 3101 §2). The body is identical to
     /// a type-5; the area border router translates it to type-5 for the rest of the
-    /// AS. The forwarding address is left `0.0.0.0` (forward via the originator),
-    /// matching what the SPF resolves.
+    /// AS, which takes the P-bit and a forwarding address (§2.3). A border router
+    /// originates the type-5 itself and leaves both out (§2.4).
     async fn originate_nssa(&mut self) {
         let nssa_areas: Vec<Ipv4Addr> = self
             .areas
@@ -2039,23 +2072,23 @@ impl Ospf {
         for area in nssa_areas {
             let mut to_flood = Vec::new();
             let mut want = HashSet::new();
-            let externals: Vec<(Prefix, u32)> =
-                self.externals.iter().map(|(p, m)| (*p, *m)).collect();
-            for (prefix, metric) in externals {
+            let externals: Vec<(Prefix, External)> =
+                self.externals.iter().map(|(p, e)| (*p, *e)).collect();
+            for (prefix, External { metric, next_hop }) in externals {
                 let net = match prefix.addr() {
                     IpAddr::V4(a) => a,
                     IpAddr::V6(_) => continue,
                 };
+                let forwarding_address = self.nssa_forwarding_address(area, next_hop);
+                // Type-7 (RFC 3101): the N/P-bit, not the E-bit.
+                let options = forwarding_address.map_or(0, |_| OPT_NP);
                 let mut lsa = Lsa {
-                    header: {
-                        // Type-7 (RFC 3101): the N/P-bit, not the E-bit.
-                        self.self_header(LsType::Nssa, net, OPT_NP)
-                    },
+                    header: self.self_header(LsType::Nssa, net, options),
                     body: LsaBody::AsExternal(AsExternalLsa {
                         network_mask: len_to_mask(prefix.len()),
                         external_type2: true,
                         metric,
-                        forwarding_address: Ipv4Addr::UNSPECIFIED,
+                        forwarding_address: forwarding_address.unwrap_or(Ipv4Addr::UNSPECIFIED),
                         route_tag: 0,
                     }),
                 };
@@ -2082,6 +2115,27 @@ impl Ospf {
         }
     }
 
+    /// The forwarding address of a type-7 LSA we originate into the NSSA `area` for a
+    /// route via `next_hop` (RFC 3101 §2.3): the next hop itself if the area has a route
+    /// to it, because it is on one of our networks there, or else an address of ours in
+    /// the area, a loopback one first. `None` if the LSA is not to be translated.
+    fn nssa_forwarding_address(
+        &self,
+        area: Ipv4Addr,
+        next_hop: Option<Ipv4Addr>,
+    ) -> Option<Ipv4Addr> {
+        if self.is_abr() {
+            return None;
+        }
+        let ifaces = || self.ifaces.iter().filter(|i| i.area == area);
+        let mut subnets = ifaces().flat_map(Iface::subnets);
+        let direct = next_hop.filter(|gw| subnets.any(|(net, len)| on_same_subnet(*gw, net, len)));
+        let loopbacks = self.loopbacks.iter().filter(|lo| lo.area == area);
+        direct
+            .or_else(|| loopbacks.flat_map(|lo| &lo.addrs).next().copied())
+            .or_else(|| ifaces().min_by_key(|i| i.mask_len != 32).map(|i| i.addr))
+    }
+
     /// Fold a redistribution change from the central router into the external set
     /// and re-originate. OSPFv2 is IPv4-only, so non-IPv4 routes are ignored. When
     /// the ASBR status flips (first external added / last removed) the Router-LSA's
@@ -2094,8 +2148,12 @@ impl Ospf {
                     return;
                 }
                 let metric = self.cfg.redistribute_metric;
-                if self.externals.insert(route.prefix, metric) == Some(metric) {
-                    return; // already redistributed at this metric — nothing to do
+                let external = External {
+                    metric,
+                    next_hop: next_hop(&route),
+                };
+                if self.externals.insert(route.prefix, external) == Some(external) {
+                    return; // already redistributed like this — nothing to do
                 }
                 info!(prefix = %route.prefix, metric, "OSPF redistributing external route (type-5)");
             }
@@ -2272,13 +2330,13 @@ impl Ospf {
             return;
         }
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
-        let mut intra: BTreeMap<Ipv4Addr, Vec<SpfRoute>> = BTreeMap::new();
-        for a in &areas {
-            intra.insert(
-                *a,
-                spf::compute(&self.areas[a].lsdb, self.cfg.router_id).routes,
-            );
-        }
+        let intra: BTreeMap<Ipv4Addr, spf::SpfResult> = areas
+            .iter()
+            .map(|a| {
+                let result = spf::compute(&self.areas[a].lsdb, self.cfg.router_id);
+                (*a, result)
+            })
+            .collect();
 
         for &dest in &areas {
             let sources: Vec<Ipv4Addr> = if dest == BACKBONE {
@@ -2289,7 +2347,7 @@ impl Ospf {
             // The lowest cost to each destination network from the source areas.
             let mut want_routes: BTreeMap<Prefix, u32> = BTreeMap::new();
             for src in &sources {
-                for r in &intra[src] {
+                for r in &intra[src].routes {
                     let slot = want_routes.entry(r.prefix).or_insert(r.cost);
                     *slot = (*slot).min(r.cost);
                 }
@@ -2335,7 +2393,7 @@ impl Ospf {
         // As an ABR, inject the type-7 default into any totally-NSSA area, and
         // translate any NSSA type-7 LSAs to type-5 for the rest of the AS.
         self.originate_nssa_default().await;
-        self.translate_nssa().await;
+        self.translate_nssa(&intra).await;
     }
 
     /// Inject a type-7 default route (`0.0.0.0/0`) into each NSSA that wants one, as
@@ -2378,11 +2436,12 @@ impl Ospf {
     /// Translate the NSSA type-7 LSAs held in each not-so-stubby area into AS-external
     /// type-5 LSAs and flood them into the rest of the AS (RFC 3101 §3.2). Only an
     /// ABR translates (this is reached only after the `is_abr` guard in
-    /// [`Ospf::originate_summaries`]). The single-ABR case here translates every
-    /// reachable, non-self type-7 — the §3.2 translator election (highest Router ID,
-    /// P-bit gating) is a refinement left for later. The forwarding address is
-    /// carried through unchanged (`0.0.0.0` ⇒ forward via us, the translator).
-    async fn translate_nssa(&mut self) {
+    /// [`Ospf::originate_summaries`]), and only an LSA with the P-bit and a forwarding
+    /// address that it could use itself, so the ASBR and the address have to be reachable
+    /// in the area (`intra`, the SPF results by area). The type-5 has the same address:
+    /// traffic need not pass the translator. The translator election (§3.1) is left for
+    /// later, every ABR of the area translates.
+    async fn translate_nssa(&mut self, intra: &BTreeMap<Ipv4Addr, spf::SpfResult>) {
         let nssa_areas: Vec<Ipv4Addr> = self
             .areas
             .keys()
@@ -2391,14 +2450,27 @@ impl Ospf {
             .collect();
         let mut to_flood = Vec::new();
         let mut want = HashSet::new();
+        let own = self.own_networks();
         for area in &nssa_areas {
-            let sevens: Vec<Lsa> = self.areas[area]
-                .lsdb
-                .iter_type(LsType::Nssa)
-                .filter(|l| {
-                    l.header.advertising_router != self.cfg.router_id && l.header.ls_age < MAX_AGE
+            let routes = by_prefix(&intra[area].routes);
+            let paths = ForwardingPaths {
+                routes: &routes,
+                excluded: &HashSet::new(),
+                own: &own,
+            };
+            let reachable = |asbr| intra[area].routers.contains_key(asbr);
+            let sevens: Vec<Lsa> = self
+                .foreign_externals(&self.areas[area].lsdb, LsType::Nssa)
+                .filter(|(lsa, _)| lsa.header.options & OPT_NP != 0)
+                .filter(|(lsa, address)| {
+                    let usable = reachable(&lsa.header.advertising_router)
+                        && paths.resolve(*address).is_some();
+                    if !usable {
+                        debug!(id = %lsa.header.link_state_id, router = %lsa.header.advertising_router, %address, "NSSA external not translated: no path to its forwarding address in the area");
+                    }
+                    usable
                 })
-                .cloned()
+                .map(|(lsa, _)| lsa.clone())
                 .collect();
             for seven in sevens {
                 let LsaBody::AsExternal(ext) = seven.body else {
@@ -2605,10 +2677,17 @@ impl Ospf {
         let mut chosen: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
         // The best reachability to each router across areas (for the external calc).
         let mut merged = spf::SpfResult::default();
+        // The routes of `chosen` through a stub area or an NSSA, and the results for the
+        // NSSAs alone: the forwarding address of an external may take only some paths.
+        let mut no_externals = HashSet::new();
+        let mut nssas = Vec::new();
 
         // Intra-area routes (best by cost across areas).
         for area in &areas {
             let res = spf::compute(&self.areas[area].lsdb, self.cfg.router_id);
+            if self.is_nssa(*area) {
+                nssas.push((*area, res.clone()));
+            }
             for (rid, cost) in &res.routers {
                 match merged.routers.get(rid) {
                     Some(c) if *c <= *cost => {}
@@ -2625,6 +2704,11 @@ impl Ospf {
                 match chosen.get(&r.prefix) {
                     Some(e) if e.cost <= r.cost => {}
                     _ => {
+                        if self.no_externals(*area) {
+                            no_externals.insert(r.prefix);
+                        } else {
+                            no_externals.remove(&r.prefix);
+                        }
                         chosen.insert(r.prefix, r);
                     }
                 }
@@ -2655,17 +2739,31 @@ impl Ospf {
 
         // AS-external routes (§16.4) — least preferred: only for prefixes not
         // already covered by an intra- or inter-area route.
-        for r in spf::external_routes(&self.external_lsdb, &merged, self.cfg.router_id) {
+        let own = self.own_networks();
+        let internal = chosen.clone();
+        let paths = ForwardingPaths {
+            routes: &internal,
+            excluded: &no_externals,
+            own: &own,
+        };
+        self.log_unusable_externals(&self.external_lsdb, LsType::AsExternal, paths);
+        for r in spf::external_routes(&self.external_lsdb, &merged, paths, self.cfg.router_id) {
             chosen.entry(r.prefix).or_insert(r);
         }
         // NSSA type-7 externals (RFC 3101): the type-7 LSAs in each NSSA area's own
-        // database, computed like AS-externals. A router inside an NSSA reaches its
-        // externals this way without the type-5s the area never receives.
-        for area in &areas {
-            if self.is_nssa(*area) {
-                for r in spf::nssa_routes(&self.areas[area].lsdb, &merged, self.cfg.router_id) {
-                    chosen.entry(r.prefix).or_insert(r);
-                }
+        // database, computed like AS-externals but with the paths of that area only. A
+        // router inside an NSSA reaches its externals this way without the type-5s the
+        // area never receives.
+        for (area, res) in &nssas {
+            let lsdb = &self.areas[area].lsdb;
+            let paths = ForwardingPaths {
+                routes: &by_prefix(&res.routes),
+                excluded: &HashSet::new(),
+                own: &own,
+            };
+            self.log_unusable_externals(lsdb, LsType::Nssa, paths);
+            for r in spf::nssa_routes(lsdb, res, paths, self.cfg.router_id) {
+                chosen.entry(r.prefix).or_insert(r);
             }
         }
 
@@ -2976,6 +3074,41 @@ impl Ospf {
 
     // --- Helpers ----------------------------------------------------------
 
+    /// The networks we are attached to and advertise. An address on a loopback is none:
+    /// no other host can be there.
+    fn own_networks(&self) -> Vec<(Ipv4Addr, u8)> {
+        self.ifaces.iter().flat_map(Iface::subnets).collect()
+    }
+
+    /// The external LSAs of other routers in `lsdb` that are not flushed, each with its
+    /// forwarding address.
+    fn foreign_externals<'a>(
+        &'a self,
+        lsdb: &'a Lsdb,
+        ls_type: LsType,
+    ) -> impl Iterator<Item = (&'a Lsa, Ipv4Addr)> {
+        lsdb.iter_type(ls_type)
+            .filter(|lsa| {
+                lsa.header.advertising_router != self.cfg.router_id && lsa.header.ls_age < MAX_AGE
+            })
+            .filter_map(|lsa| match &lsa.body {
+                LsaBody::AsExternal(body) => Some((lsa, body.forwarding_address)),
+                _ => None,
+            })
+    }
+
+    /// Name the externals that yield no route because of their forwarding address.
+    fn log_unusable_externals(&self, lsdb: &Lsdb, ls_type: LsType, paths: ForwardingPaths<'_>) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        for (lsa, address) in self.foreign_externals(lsdb, ls_type) {
+            if !address.is_unspecified() && paths.resolve(address).is_none() {
+                debug!(id = %lsa.header.link_state_id, router = %lsa.header.advertising_router, %address, "OSPF external not used: no internal path to its forwarding address, or it is our own");
+            }
+        }
+    }
+
     fn iface_index(&self, ifindex: u32) -> Option<usize> {
         self.ifaces.iter().position(|i| i.ifindex == ifindex)
     }
@@ -3193,6 +3326,11 @@ impl Ospf {
                 .map_or(Ipv4Addr::UNSPECIFIED, |n| n.addr)
         }
     }
+}
+
+/// `routes` by their prefix.
+fn by_prefix(routes: &[SpfRoute]) -> BTreeMap<Prefix, SpfRoute> {
+    routes.iter().map(|r| (r.prefix, r.clone())).collect()
 }
 
 /// The 2-Way-or-better neighbours as election candidates (§9.4).
@@ -3941,5 +4079,255 @@ mod tests {
 
         speaker.ifaces[0].more_subnets = more_subnets(&addrs, false);
         assert_eq!(stubs(&speaker, BACKBONE), expected[..1]);
+    }
+
+    // --- Forwarding addresses and NSSAs -----------------------------------
+
+    const NSSA: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    /// Router LOW with one interface, 10.1.0.1/24 in `area`, and on it the router HIGH
+    /// at 10.1.0.2, which has the network 192.0.2.0/24 behind it.
+    async fn beside_a_router(area: Ipv4Addr) -> Ospf {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        if area == NSSA {
+            speaker.cfg.nssa_areas.insert(NSSA);
+        }
+        speaker.ifaces[0].addr = ip("10.1.0.1");
+        speaker.ifaces[0].area = area;
+        speaker.ifaces[0]
+            .neighbors
+            .get_mut(&HIGH)
+            .unwrap()
+            .fsm
+            .state = NeighborState::Full;
+        let mut db = Area::new();
+        for (id, peer, addr, network) in [
+            (LOW, HIGH, "10.1.0.1", "10.1.0.0"),
+            (HIGH, LOW, "10.1.0.2", "192.0.2.0"),
+        ] {
+            let mut lsa = router_lsa(id.octets(), id.octets(), 1);
+            let LsaBody::Router(body) = &mut lsa.body else {
+                unreachable!()
+            };
+            body.flags = RTR_FLAG_E;
+            body.links = vec![
+                RouterLink {
+                    link_id: peer,
+                    link_data: ip(addr),
+                    link_type: RouterLinkType::PointToPoint,
+                    metric: 10,
+                },
+                RouterLink {
+                    link_id: ip(network),
+                    link_data: len_to_mask(24),
+                    link_type: RouterLinkType::Stub,
+                    metric: 10,
+                },
+            ];
+            db.lsdb.install(lsa);
+        }
+        speaker.areas = BTreeMap::from([(area, db)]);
+        speaker
+    }
+
+    /// Make `speaker` a border router, with 10.0.0.1/24 in the backbone.
+    fn attach_backbone(speaker: &mut Ospf) {
+        speaker.ifaces.push(Iface {
+            name: "test1".into(),
+            ifindex: 2,
+            addr: ip("10.0.0.1"),
+            mask_len: 24,
+            more_subnets: Vec::new(),
+            area: BACKBONE,
+            sock: speaker.ifaces[0].sock.clone(),
+            mtu: LinkMtu::fixed(1500),
+            fsm: Interface::new(LOW, 1, InterfaceType::PointToPoint),
+            neighbors: HashMap::new(),
+            wait_deadline: None,
+            passive: false,
+            crypto_seq: AtomicU64::new(0),
+        });
+        speaker.areas.insert(BACKBONE, Area::new());
+    }
+
+    /// An external LSA of HIGH for 203.0.113.0/24.
+    fn external_lsa(ls_type: LsType, options: u8, forwarding_address: &str) -> Lsa {
+        Lsa {
+            header: LsaHeader {
+                ls_age: 1,
+                options,
+                ls_type,
+                link_state_id: ip("203.0.113.0"),
+                advertising_router: HIGH,
+                ls_seq: INITIAL_SEQUENCE_NUMBER,
+                ls_checksum: 0,
+                length: 0,
+            },
+            body: LsaBody::AsExternal(AsExternalLsa {
+                network_mask: len_to_mask(24),
+                external_type2: true,
+                metric: 20,
+                forwarding_address: ip(forwarding_address),
+                route_tag: 0,
+            }),
+        }
+    }
+
+    /// The gateway `speaker` announces for 203.0.113.0/24.
+    async fn gateway(speaker: &mut Ospf) -> Option<IpAddr> {
+        let (tx, mut rx) = mpsc::channel(100);
+        speaker.updates = tx;
+        speaker.run_spf_and_announce().await;
+        let mut gateway = None;
+        while let Ok(update) = rx.try_recv() {
+            if let RouteUpdate::Announce(route) = update {
+                if route.prefix.to_string() == "203.0.113.0/24" {
+                    gateway = route.nexthops[0].gateway;
+                }
+            }
+        }
+        gateway
+    }
+
+    #[tokio::test]
+    async fn an_external_goes_to_its_forwarding_address() {
+        for (area, ls_type, options) in [
+            (BACKBONE, LsType::AsExternal, OPT_E),
+            (NSSA, LsType::Nssa, OPT_NP),
+        ] {
+            for (forwarding_address, expected) in [
+                ("0.0.0.0", Some("10.1.0.2")),    // to the ASBR
+                ("10.1.0.9", Some("10.1.0.9")),   // on our own network: straight to it
+                ("192.0.2.33", Some("10.1.0.2")), // the path to that network
+                ("10.2.0.9", Some("10.2.0.9")),   // on a further subnet of our interface
+                ("10.1.0.1", None),               // that is us
+                ("198.51.100.1", None),           // no path
+            ] {
+                let mut speaker = beside_a_router(area).await;
+                let further = (ip("10.2.0.0"), 24);
+                speaker.ifaces[0].more_subnets = vec![further];
+                let mut router_lsa = speaker.build_router_lsa(area);
+                router_lsa.header.ls_seq = 2;
+                speaker
+                    .areas
+                    .get_mut(&area)
+                    .unwrap()
+                    .lsdb
+                    .originate(router_lsa);
+                let lsa = external_lsa(ls_type, options, forwarding_address);
+                if ls_type == LsType::Nssa {
+                    speaker.areas.get_mut(&area).unwrap().lsdb.install(lsa);
+                } else {
+                    speaker.external_lsdb.install(lsa);
+                }
+                assert_eq!(
+                    gateway(&mut speaker).await,
+                    expected.map(|gw| IpAddr::V4(ip(gw))),
+                    "{ls_type:?} with {forwarding_address}"
+                );
+            }
+        }
+    }
+
+    /// A type-5 LSA is not used through an area that does not carry type-5 LSAs: the
+    /// routers there would not know the destination (RFC 3101 §2.5 (3)).
+    #[tokio::test]
+    async fn a_type_5_does_not_go_through_an_nssa() {
+        let mut speaker = beside_a_router(NSSA).await;
+        attach_backbone(&mut speaker);
+        for address in ["192.0.2.33", "10.1.0.9"] {
+            speaker
+                .external_lsdb
+                .install(external_lsa(LsType::AsExternal, OPT_E, address));
+            assert_eq!(gateway(&mut speaker).await, None, "{address}");
+        }
+    }
+
+    /// The options and the forwarding address of the type-7 LSA `speaker` originates
+    /// for a static route to 203.0.113.0/24 via `next_hop`.
+    async fn own_type_7(speaker: &mut Ospf, next_hop: wren_core::NextHop) -> (u8, String) {
+        let route = wren_core::Route::new(
+            "203.0.113.0/24".parse().unwrap(),
+            wren_core::Protocol::Static,
+            vec![next_hop],
+            0,
+        );
+        speaker
+            .apply_redistribution(Redistribution::Announce(route))
+            .await;
+        let lsas: Vec<&Lsa> = speaker.areas[&NSSA].lsdb.iter_type(LsType::Nssa).collect();
+        let [lsa] = lsas[..] else {
+            panic!("{lsas:?}");
+        };
+        let LsaBody::AsExternal(body) = &lsa.body else {
+            unreachable!()
+        };
+        (lsa.header.options, body.forwarding_address.to_string())
+    }
+
+    /// RFC 3101 §2.3: a type-7 LSA with the P-bit needs a forwarding address.
+    #[tokio::test]
+    async fn a_type_7_to_be_translated_has_a_forwarding_address() {
+        let via = |gw: &str| wren_core::NextHop::via(gw.parse().unwrap());
+        // The next hop, if it is on a network of the NSSA.
+        let mut speaker = beside_a_router(NSSA).await;
+        let own = own_type_7(&mut speaker, via("10.1.0.9")).await;
+        assert_eq!(own, (OPT_NP, "10.1.0.9".into()));
+        // Otherwise an address of our own there. The LSA follows the next hop.
+        let own = own_type_7(&mut speaker, via("172.16.0.1")).await;
+        assert_eq!(own, (OPT_NP, "10.1.0.1".into()));
+
+        // A further subnet of the interface is a network of the NSSA, too, and a loopback
+        // address there comes before that of an interface.
+        let mut speaker = beside_a_router(NSSA).await;
+        speaker.ifaces[0].more_subnets = vec![(ip("10.2.0.0"), 24)];
+        let own = own_type_7(&mut speaker, via("10.2.0.9")).await;
+        assert_eq!(own, (OPT_NP, "10.2.0.9".into()));
+        speaker.loopbacks = vec![Loopback {
+            name: "lo".into(),
+            addrs: vec![ip("10.255.0.1")],
+            area: NSSA,
+        }];
+        let own = own_type_7(&mut speaker, via("172.16.0.1")).await;
+        assert_eq!(own, (OPT_NP, "10.255.0.1".into()));
+
+        // A border router originates the type 5 itself: no P-bit (§2.4).
+        let mut speaker = beside_a_router(NSSA).await;
+        attach_backbone(&mut speaker);
+        let own = own_type_7(&mut speaker, via("10.1.0.9")).await;
+        assert_eq!(own, (0, "0.0.0.0".into()));
+        assert_eq!(speaker.external_lsdb.iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_border_router_translates_only_usable_type_7_lsas() {
+        for (options, address, translated) in [
+            (OPT_NP, "192.0.2.33", true),
+            (OPT_NP, "10.1.0.2", true),
+            (0, "192.0.2.33", false),        // P-bit clear
+            (OPT_NP, "0.0.0.0", false),      // no forwarding address
+            (OPT_NP, "198.51.100.1", false), // unreachable
+        ] {
+            let mut speaker = beside_a_router(NSSA).await;
+            attach_backbone(&mut speaker);
+            let area = speaker.areas.get_mut(&NSSA).unwrap();
+            area.lsdb
+                .install(external_lsa(LsType::Nssa, options, address));
+            speaker.originate_summaries().await;
+            let addresses: Vec<String> = speaker
+                .external_lsdb
+                .iter()
+                .map(|lsa| match &lsa.body {
+                    LsaBody::AsExternal(body) => body.forwarding_address.to_string(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let expected: &[&str] = if translated { &[address] } else { &[] };
+            assert_eq!(addresses, expected, "options {options:#x}, {address}");
+        }
     }
 }

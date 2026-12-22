@@ -57,7 +57,7 @@ use wren_ospfv3::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE, OPTION_AT_BIT,
 };
-use wren_ospfv3::spf::{self, SpfRoute};
+use wren_ospfv3::spf::{self, ForwardingPaths, SpfRoute};
 use wren_ospfv3::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_REFRESH_TIME, MAX_AGE,
     OPT_E, OPT_R, OPT_V6,
@@ -2060,6 +2060,28 @@ impl Ospf {
         }
     }
 
+    /// Name the externals that yield no route because of their forwarding address.
+    fn log_unusable_externals(&self, paths: ForwardingPaths<'_>) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        for lsa in self.external_lsdb.iter_type(LsType::AsExternal) {
+            let router = lsa.header.advertising_router;
+            let LsaBody::AsExternal(body) = &lsa.body else {
+                continue;
+            };
+            let Some(address) = body.forwarding_address else {
+                continue;
+            };
+            if router != self.cfg.router_id
+                && lsa.header.ls_age < MAX_AGE
+                && paths.resolve(address).is_none()
+            {
+                debug!(id = %lsa.header.link_state_id, %router, %address, "OSPFv3 external not used: no internal path to its forwarding address, or it is our own");
+            }
+        }
+    }
+
     /// Run an SPF per area, fold in the inter-area and AS-external routes, and
     /// reconcile the announced routes with the router. Intra-area beats inter-area
     /// beats external (§4.8 preference).
@@ -2117,7 +2139,22 @@ impl Ospf {
         }
 
         // AS-external routes — least preferred.
-        for r in spf::external_routes(&self.external_lsdb, &merged, self.cfg.router_id) {
+        let own: Vec<(Ipv6Addr, u8, u32)> = self
+            .ifaces
+            .iter()
+            .flat_map(|i| {
+                i.prefixes
+                    .iter()
+                    .map(|(net, len)| (*net, *len, i.interface_id))
+            })
+            .collect();
+        let internal = chosen.clone();
+        let paths = ForwardingPaths {
+            routes: &internal,
+            own: &own,
+        };
+        self.log_unusable_externals(paths);
+        for r in spf::external_routes(&self.external_lsdb, &merged, paths, self.cfg.router_id) {
             chosen.entry(r.prefix).or_insert(r);
         }
 

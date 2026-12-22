@@ -121,6 +121,12 @@ Two old routers also became neighbors when the MTUs of their interfaces differed
 
 Stub areas suppress external LSAs. An NSSA may originate local externals as type 7. An ABR can inject a default into a plain NSSA. Use the [stub](https://github.com/Velstra/wren/blob/main/scripts/ospf-stub-area-smoke.sh), [NSSA default](https://github.com/Velstra/wren/blob/main/scripts/ospf-nssa-default-smoke.sh), or [totally stubby](https://github.com/Velstra/wren/blob/main/scripts/ospf-totally-stubby-smoke.sh) lab to check what each router learns.
 
+A type-7 LSA names a forwarding address, the router in the NSSA that traffic is sent to: the next hop of the redistributed route if it is on a network of the NSSA, or else an address of the ASBR there. A border router translates a type-7 LSA to type 5 only if it can reach that address in the NSSA. If an external route is missing although its LSA is in the database, run Wren with `RUST_LOG=wren=debug`: it names every external LSA whose forwarding address has no internal route.
+
+### Upgrade an NSSA from Wren 0.6 or older {#nssa-upgrade}
+
+Wren 0.6 and older ignores external routes with a forwarding address, and its own type-7 LSAs have none, so a new border router does not translate them. Upgrade the Wren routers outside the NSSA first, then all routers of the NSSA together. Until then, external routes from the NSSA are missing on some routers. OSPF without an NSSA is not affected.
+
 <a id="authentication-rfc-2328-d"></a>
 
 ## Authenticate the packets {#authentication}

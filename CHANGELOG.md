@@ -240,6 +240,15 @@ follows [Semantic Versioning](https://semver.org/).
   digest. To keep routing in the meantime, remove `auth-type` and `auth-key` from
   `[ospf3]` on every router of the link first and set them again after the upgrade.
   Links without OSPFv3 authentication and OSPFv2 are not affected.
+- **Upgrade all wren routers of an OSPFv2 NSSA together, and those outside it
+  first.** The type-7 LSAs of this release name a forwarding address (see *Fixed*).
+  Wren 0.6 and older ignores an external route that does, also after its translation
+  to type 5. The other way round, a border router with this release does not
+  translate the type-7 LSAs of an older router, which name none. OSPF without an
+  NSSA is not affected.
+- **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
+  `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
+  address up in, a source change for code embedding the crates.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -616,6 +625,20 @@ follows [Semantic Versioning](https://semver.org/).
   dropped everything below it until wren was restarted. The number now goes with the
   neighbour, after the dead interval. OSPFv3 also keeps one per packet type (RFC 7166
   §4.1), so a Hello that overtakes another packet no longer makes that one a replay.
+- **OSPFv2 and OSPFv3 use external routes with a forwarding address.** Such an LSA,
+  type 5 or type 7, was ignored without a log line. FRR and BIRD send them for a
+  route whose next hop is on an OSPF network, and in an NSSA for every route. The
+  address is now looked up in the internal routes (RFC 2328 §16.4 (3)), for a type-7
+  LSA in those of its NSSA (RFC 3101 §2.5), and an LSA that yields no route because of
+  it is named in the debug log.
+- **OSPFv2 originates type-7 LSAs that others translate (RFC 3101 §2.3).** They asked
+  for the translation to type 5 with the P-bit but named no forwarding address, so an
+  FRR border router did not translate them. They now name the next hop of the route
+  if it is on a network of the NSSA, or else an address of the router there. A border
+  router leaves the P-bit clear, because it originates the type-5 LSA itself (§2.4).
+- **An OSPFv2 border router translates only the type-7 LSAs it may (RFC 3101 §3.2):**
+  those with the P-bit and a forwarding address that is reachable in the NSSA. It
+  translated all of them.
 
 - **Babel works with other implementations, and its routes come back.** The
   protocol was rewritten after RFC 8966 and tested against FRR 10.7.1 and BIRD

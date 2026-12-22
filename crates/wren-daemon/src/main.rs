@@ -1699,6 +1699,7 @@ fn build_ospf_config(
             .map(|r| ospf::RedistRoute {
                 prefix: r.prefix,
                 metric,
+                next_hop: ospf::next_hop(&r),
             })
             .collect()
     } else {
