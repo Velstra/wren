@@ -1507,6 +1507,9 @@ pub fn render_routes(
             if let Some(dev) = &nh.iface {
                 let _ = write!(out, " dev {dev}");
             }
+            if nh.onlink {
+                out.push_str(" onlink");
+            }
         }
         if route.table != wren_core::RT_TABLE_MAIN {
             let _ = write!(out, " table {}", route.table);
@@ -3633,6 +3636,7 @@ mod tests {
                 gateway: None,
                 iface: None,
                 weight: 1,
+                onlink: false,
             }],
             1,
         )

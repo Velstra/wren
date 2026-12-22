@@ -189,6 +189,8 @@ fn node_id(sys: SystemId, pseudonode: u8) -> [u8; 7] {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct NbrAddrs {
     v4: Option<Ipv4Addr>,
+    /// Whether `v4` is on no network of ours here, as on an unnumbered link.
+    v4_onlink: bool,
     v6: Option<Ipv6Addr>,
     /// The family it has addresses of, but none that we can use as a next hop.
     off_link: Option<&'static str>,
@@ -329,8 +331,10 @@ impl Iface {
     }
 
     /// The addresses to reach a neighbour at on this link, out of those its Hello
-    /// lists. For IPv4 that is one on a network of ours here; the kernel refuses a route
-    /// over any other. For IPv6 it is the link-local one. A Hello may list no other kind
+    /// lists. For IPv4 that is one on a network of ours here. If there is none, a
+    /// point-to-point link is unnumbered, and the first address is as good as any: only
+    /// this neighbour can be at the other end. On a LAN it could be anywhere, so there
+    /// it is no next hop. For IPv6 it is the link-local one. A Hello may list no other kind
     /// (RFC 5308 §3), but wren up to 0.6 does, and lists those first.
     fn neighbor_addrs(&self, tlvs: &[Tlv]) -> NbrAddrs {
         let mut v4 = Vec::new();
@@ -353,8 +357,12 @@ impl Iface {
         let attached =
             |a: IpAddr| self.networks.iter().any(|n| n.contains(a)) || self.peers.contains(&a);
         let on_v4 = v4.iter().find(|a| attached(IpAddr::V4(**a))).copied();
+        let unnumbered = v4
+            .first()
+            .filter(|_| on_v4.is_none() && self.iface_type == IfaceType::PointToPoint)
+            .copied();
         let on_v6 = v6.iter().find(|a| is_link_local(a)).copied();
-        let off_link = if on_v4.is_none() && !v4.is_empty() {
+        let off_link = if on_v4.or(unnumbered).is_none() && !v4.is_empty() {
             Some("IPv4")
         } else if on_v6.is_none() && !v6.is_empty() {
             Some("IPv6")
@@ -362,7 +370,8 @@ impl Iface {
             None
         };
         NbrAddrs {
-            v4: on_v4,
+            v4: on_v4.or(unnumbered),
+            v4_onlink: unnumbered.is_some(),
             v6: on_v6,
             off_link,
         }
@@ -670,7 +679,11 @@ pub async fn run(
         }
         let (ifindex, snpa, sock) = open_isis_socket(&ic.name)
             .with_context(|| format!("opening IS-IS socket on {:?}", ic.name))?;
-        let (v4, v6) = iface_ips(&ic.name);
+        let (mut v4, v6) = iface_ips(&ic.name);
+        if v4.is_empty() && ic.iface_type == IfaceType::PointToPoint {
+            // The neighbour needs some address to send to, or has no IPv4 over us.
+            v4.extend(router_address(&cfg.interfaces));
+        }
         info!(interface = %ic.name, ifindex, snpa = %mac_str(&snpa), "IS-IS listening (802.2 LLC)");
         ifaces.push(Iface {
             name: ic.name.clone(),
@@ -922,6 +935,7 @@ impl Isis {
                     lan,
                     iface: iface.name.clone(),
                     v4: n.addrs.v4,
+                    v4_onlink: n.addrs.v4_onlink,
                     v6: n.addrs.v6,
                 }));
             }
@@ -2580,6 +2594,20 @@ fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     (v4, v6)
 }
 
+/// The IPv4 address of the router itself rather than of a network: the first host
+/// address on one of its IS-IS interfaces, normally a loopback or dummy.
+fn router_address(interfaces: &[IsisIfaceCfg]) -> Option<Ipv4Addr> {
+    let addrs = interfaces
+        .iter()
+        .flat_map(|ic| connected::addresses(&ic.name));
+    addrs
+        .filter(|a| a.network().is_some_and(|n| n.len() == 32))
+        .find_map(|a| match a.addr {
+            IpAddr::V4(addr) => Some(addr),
+            IpAddr::V6(_) => None,
+        })
+}
+
 /// Strip the IS-IS 802.2 LLC header (DSAP = SSAP = `0xFE`, control = `0x03`),
 /// returning the IS-IS PDU bytes, or `None` if it is not an IS-IS LLC frame.
 pub(crate) fn strip_llc(payload: &[u8]) -> Option<&[u8]> {
@@ -2807,7 +2835,8 @@ mod tests {
             vec![NextHop {
                 gateway: Some("10.0.0.2".parse().unwrap()),
                 iface: Some("isist-absent0".into()),
-                weight: 1
+                weight: 1,
+                onlink: false,
             }]
         );
     }
@@ -2883,13 +2912,20 @@ mod tests {
         let hello = [v6(&["2001:db8::2"])];
         assert_eq!(got(&iface, &hello), pair("", ""));
         assert_eq!(iface.neighbor_addrs(&hello).off_link, Some("IPv6"));
-        // Nothing on our network: no next hop, on a point-to-point link neither. The
-        // kernel would refuse it, and good parallel ones with it.
-        for iface_type in [IfaceType::Broadcast, IfaceType::PointToPoint] {
+        // Nothing on our network: no next hop on a LAN. A point-to-point link is an
+        // unnumbered one then.
+        for (iface_type, via, off_link) in [
+            (IfaceType::Broadcast, "", Some("IPv4")),
+            (IfaceType::PointToPoint, "172.16.0.2", None),
+        ] {
             iface.iface_type = iface_type;
             let hello = [v4(&["127.0.0.1", "172.16.0.2"]), v6(&["fe80::2"])];
-            assert_eq!(got(&iface, &hello), pair("", "fe80::2"));
-            assert_eq!(iface.neighbor_addrs(&hello).off_link, Some("IPv4"));
+            assert_eq!(got(&iface, &hello), pair(via, "fe80::2"));
+            assert_eq!(iface.neighbor_addrs(&hello).off_link, off_link);
+            assert_eq!(iface.neighbor_addrs(&hello).v4_onlink, off_link.is_none());
+            let both = [v4(&["172.16.0.2", "10.0.0.2"])];
+            assert_eq!(got(&iface, &both), pair("10.0.0.2", ""));
+            assert!(!iface.neighbor_addrs(&both).v4_onlink);
             // A family that the neighbour does not have is nothing to warn about.
             assert_eq!(got(&iface, &[]), pair("", ""));
             assert_eq!(iface.neighbor_addrs(&[]).off_link, None);
@@ -2898,6 +2934,7 @@ mod tests {
         // An address with the neighbour's as its peer is a link to it.
         iface.peers = vec!["172.16.0.2".parse().unwrap()];
         assert_eq!(got(&iface, &[v4(&["172.16.0.2"])]), pair("172.16.0.2", ""));
+        assert!(!iface.neighbor_addrs(&[v4(&["172.16.0.2"])]).v4_onlink);
     }
 
     /// RFC 5308 §3: link-local addresses in Hellos, the others in the LSP.
@@ -2936,6 +2973,7 @@ mod tests {
         let both = NbrAddrs {
             off_link: None,
             v4: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            v4_onlink: false,
             v6: Some(v6),
         };
         assert_eq!(both.bfd(7), Some(("10.0.0.2".parse().unwrap(), 0)));

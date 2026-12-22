@@ -106,6 +106,8 @@ pub struct FirstHop {
     pub iface: String,
     /// The neighbour's IPv4 address on that interface, from its Hellos.
     pub v4: Option<Ipv4Addr>,
+    /// Whether `v4` is on no network of ours there: an unnumbered link.
+    pub v4_onlink: bool,
     /// The neighbour's IPv6 address on that interface, from its Hellos (normally
     /// link-local).
     pub v6: Option<Ipv6Addr>,
@@ -280,10 +282,10 @@ impl Spf<'_> {
     fn nexthops(&self, hops: &[usize], ipv4: bool) -> Vec<NextHop> {
         let mut out = Vec::new();
         for h in hops.iter().map(|&i| &self.first_hops[i]) {
-            let gateway = if ipv4 {
-                h.v4.map(IpAddr::V4)
+            let (gateway, onlink) = if ipv4 {
+                (h.v4.map(IpAddr::V4), h.v4_onlink)
             } else {
-                h.v6.map(IpAddr::V6)
+                (h.v6.map(IpAddr::V6), false)
             };
             // A neighbour on two pseudonodes of one LAN is still one next hop.
             merge(
@@ -293,6 +295,7 @@ impl Spf<'_> {
                         gateway: Some(gateway),
                         iface: Some(h.iface.clone()),
                         weight: 1,
+                        onlink,
                     })
                     .as_slice(),
             );
@@ -538,6 +541,7 @@ mod tests {
             lan,
             iface: iface.into(),
             v4: Some(on_link4(n)),
+            v4_onlink: false,
             v6: Some(on_link6(n)),
         }
     }
@@ -547,6 +551,7 @@ mod tests {
             gateway: Some(IpAddr::V4(on_link4(n))),
             iface: Some(iface.into()),
             weight: 1,
+            onlink: false,
         }
     }
 
@@ -678,6 +683,27 @@ mod tests {
         for n in [3, 4] {
             let far = find(&res, &format!("192.168.{n}.0/24"));
             assert_eq!(far.nexthops, vec![via4(3, "eth0")]);
+        }
+    }
+
+    #[test]
+    fn a_neighbour_on_an_unnumbered_link_is_an_onlink_next_hop() {
+        let db = database(vec![
+            router(1, &[(nid(2, 0), 10)]),
+            router(2, &[(nid(1, 0), 10)]),
+        ]);
+        let mut hops = [hop(2, None, "eth0")];
+        for onlink in [false, true] {
+            hops[0].v4_onlink = onlink;
+            let res = compute(&db, sid(1), IsLevel::L1, &hops);
+            let far = res.routes.iter().filter(|r| !r.nexthops.is_empty());
+            let mut families = [false; 2];
+            for route in far {
+                let v4 = route.prefix.is_ipv4();
+                families[usize::from(v4)] = true;
+                assert!(route.nexthops.iter().all(|h| h.onlink == (v4 && onlink)));
+            }
+            assert!(families[1]);
         }
     }
 

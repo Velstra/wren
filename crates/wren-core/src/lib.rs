@@ -274,6 +274,9 @@ pub struct NextHop {
     pub iface: Option<String>,
     /// Relative weight for weighted multipath (1 = unweighted).
     pub weight: u16,
+    /// The gateway is reached directly over `iface`, although no network of that
+    /// interface contains it: an unnumbered link. Needs both a gateway and an interface.
+    pub onlink: bool,
 }
 
 impl NextHop {
@@ -283,6 +286,7 @@ impl NextHop {
             gateway: Some(gateway),
             iface: None,
             weight: 1,
+            onlink: false,
         }
     }
 
@@ -292,6 +296,7 @@ impl NextHop {
             gateway: None,
             iface: Some(iface.into()),
             weight: 1,
+            onlink: false,
         }
     }
 
@@ -301,6 +306,16 @@ impl NextHop {
             gateway: Some(gateway),
             iface: Some(iface.into()),
             weight: 1,
+            onlink: false,
+        }
+    }
+
+    /// The same next hop, with the gateway directly on the link (see
+    /// [`onlink`](Self::onlink)).
+    pub fn on_link(self) -> Self {
+        Self {
+            onlink: true,
+            ..self
         }
     }
 }
