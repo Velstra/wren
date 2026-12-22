@@ -9,7 +9,7 @@ follows [Semantic Versioning](https://semver.org/).
 ### Added
 
 - **The interoperability matrix covers the interior protocols, and runs in CI.**
-  `scripts/interop-matrix.sh` has 27 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
+  `scripts/interop-matrix.sh` has 28 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
   Babel, IS-IS and BFD against FRR and BIRD: exchange, withdrawal, link flaps
   and restarts, judged by the kernel's routes and by packets in both directions.
   `--jobs N` runs cells in parallel. A new workflow runs the matrix every night

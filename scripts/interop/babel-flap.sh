@@ -21,6 +21,6 @@ interop_known_fail "flap-peer flap-wren flap-long" "$BABEL_INFEASIBLE" babel_no_
 igp_converged up 40
 igp_flap 40
 igp_link_flap peer 20
-require_within 40 flap-long "link down for 20 s at peer: routes and forwarding return" igp_routes_back
+require_within 40 flap-long "link down for 20 s at peer: routes and forwarding return" igp_routes_stay
 igp_snapshot flapped-long
 interop_finish

@@ -400,12 +400,12 @@ check() {
   fi
 }
 
-# Like check, but first waits up to <seconds> for the condition to become true.
+# Like check, but waits up to <seconds> for the condition to become true. It counts
+# as soon as it was true once: asking again could meet the next change of state.
 check_within() {  # <seconds> <id> <description> <cmd...>
   local secs="$1"; shift
   local id="$1" what="$2"; shift 2
-  wait_until "$secs" "$what" "$@" || true
-  check "$id" "$what" "$@"
+  if wait_until "$secs" "$what" "$@"; then check "$id" "$what" true; else check "$id" "$what" false; fi
 }
 
 # The inverse — the condition must still be false after <seconds> (an unauthorized

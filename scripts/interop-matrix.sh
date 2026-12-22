@@ -50,7 +50,7 @@ ALL_CASES=(
   dual-stack unnumbered filters max-prefix bfd evpn withdraw restart bgp-bfd-flap
   ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
   ospf-stub ospf-nssa ospf-forward-addr ospf-loopback ospf-bfd
-  ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-loopback ospf3-bfd
+  ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-forward-addr ospf3-loopback ospf3-bfd
   rip ripng babel babel-dual babel-withdraw babel-flap isis isis-v6 reinstall
 )
 ALL_PEERS=(frr bird)

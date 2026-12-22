@@ -92,7 +92,7 @@ wren_ext_prefixes() {
 }
 # FRR configuration lines for the peer's externals.
 frr_static() {  # <4|6>
-  if [[ $1 == 4 ]]; then echo "ip route ${PEER_EXT[4]} ${PEER_EXT_VIA:-blackhole}"; else echo "ipv6 route ${PEER_EXT[6]} blackhole"; fi
+  if [[ $1 == 4 ]]; then echo "ip route ${PEER_EXT[4]} ${PEER_EXT_VIA:-blackhole}"; else echo "ipv6 route ${PEER_EXT[6]} ${PEER_EXT_VIA:-blackhole}"; fi
 }
 frr_statics() {
   local f
@@ -236,6 +236,10 @@ igp_routes_back() {
   done
 }
 
+# Right after a flap the routes can come back and go again, for instance when the
+# peer drops the adjacency from before.
+igp_routes_stay() { igp_routes_back && sleep 5 && igp_routes_back; }
+
 # ---------------------------------------------------------------------------
 # Evidence.
 # ---------------------------------------------------------------------------
@@ -356,8 +360,8 @@ igp_flap() {  # <seconds>
   local side t0
   for side in peer wren; do
     igp_link_flap "$side"
-    t0=$(igp_ms)
-    require_within "$1" "flap-$side" "link down for 3 s at $side: routes and forwarding return" igp_routes_back
+    t0=$(( $(igp_ms) + 5000 ))  # not counting the 5 s of igp_routes_stay
+    require_within "$1" "flap-$side" "link down for 3 s at $side: routes and forwarding return" igp_routes_stay
     igp_timing "flap-$side" "$t0"
     # The routes can be back before the peer notices that it lost the adjacency.
     check_within 20 "flap-$side-adj" "link down for 3 s at $side: adjacency complete" adjacent
