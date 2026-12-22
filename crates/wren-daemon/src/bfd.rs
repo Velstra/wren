@@ -1223,10 +1223,12 @@ mod tests {
     /// The far end of a session as FRR's bfdd runs it: Init and Up are answered by the
     /// RFC 5880 §6.8.6 FSM, going Up starts a Poll Sequence that advertises the fast
     /// timers at once, and the periodic transmissions stay at the 1 s rate of a session
-    /// that is not Up until the Final arrives.
-    struct PollingPeer {
+    /// that is not Up until the Final arrives. With `polls` off it announces the same
+    /// timers without a Poll and uses them at once.
+    struct SimulatedPeer {
         sock: std::net::UdpSocket,
         state: State,
+        polls: bool,
         polling: bool,
         remote_discr: u32,
         /// The jitter applied to every interval, in percent of it.
@@ -1241,7 +1243,7 @@ mod tests {
 
     const PEER_DISCR: u32 = 0xbeef;
 
-    impl PollingPeer {
+    impl SimulatedPeer {
         fn interval(&self) -> Duration {
             let fast = self.state == State::Up && !self.polling;
             let base = if fast { 300_000 } else { 1_000_000 };
@@ -1289,7 +1291,10 @@ mod tests {
                     (State::Down, State::Down) => self.state = State::Init,
                     (State::Down, State::Init) | (State::Init, State::Init | State::Up) => {
                         self.state = State::Up;
-                        self.polling = true;
+                        self.polling = self.polls;
+                        if !self.polls {
+                            self.next_tx = now + self.interval();
+                        }
                         out.push(self.packet(false));
                     }
                     (State::Up, State::Down) => {
@@ -1312,13 +1317,25 @@ mod tests {
         }
     }
 
-    /// Run a session against a [`PollingPeer`] on the paused clock for `run_for`, the way
-    /// [`run`] drives it, and return the peer and how often the session went down.
-    async fn run_against_polling_peer(
+    /// How a simulated run starts.
+    #[derive(Clone, Copy)]
+    struct Setup {
+        /// The peer announces its fast timers in a Poll Sequence.
+        polls: bool,
+        /// The peer's Down is heard first, so the session under test comes Up through
+        /// Init; otherwise the peer is the one in Init and it goes from Down to Up.
+        peer_first: bool,
+    }
+
+    /// Run a session against a [`SimulatedPeer`] on the paused clock for `run_for`, the
+    /// way [`run`] drives it. Returns the peer, how often the session went down, its
+    /// final state and the state it last came Up from.
+    async fn run_against_peer(
+        setup: Setup,
         discr: u32,
         jitter: u64,
         run_for: Duration,
-    ) -> (PollingPeer, usize, State) {
+    ) -> (SimulatedPeer, usize, State, State) {
         let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let key = (addr, 0);
         let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1334,9 +1351,10 @@ mod tests {
         session.tx.writable().await.unwrap();
         session.next_tx = Instant::now();
         let mut sessions = HashMap::from([(key, session)]);
-        let mut peer = PollingPeer {
+        let mut peer = SimulatedPeer {
             sock,
             state: State::Down,
+            polls: setup.polls,
             polling: false,
             remote_discr: 0,
             jitter,
@@ -1346,7 +1364,11 @@ mod tests {
             longest_gap: Duration::ZERO,
         };
         let end = Instant::now() + run_for;
+        if setup.peer_first {
+            on_receive(&mut sessions, &peer.packet(false), key);
+        }
         service(&mut sessions);
+        let mut up_from = sessions[&key].sess.state();
         loop {
             // Deliver everything in flight before the clock moves.
             loop {
@@ -1355,6 +1377,9 @@ mod tests {
                     break;
                 }
                 for a in answers {
+                    if sessions[&key].sess.state() != State::Up {
+                        up_from = sessions[&key].sess.state();
+                    }
                     on_receive(&mut sessions, &a, key);
                     service(&mut sessions);
                 }
@@ -1367,6 +1392,9 @@ mod tests {
             if Instant::now() >= peer.next_tx {
                 let pkt = peer.packet(false);
                 peer.next_tx = Instant::now() + peer.interval();
+                if sessions[&key].sess.state() != State::Up {
+                    up_from = sessions[&key].sess.state();
+                }
                 on_receive(&mut sessions, &pkt, key);
             }
             service(&mut sessions);
@@ -1375,24 +1403,24 @@ mod tests {
         while down.try_recv().is_ok() {
             downs += 1;
         }
-        (peer, downs, sessions[&key].sess.state())
+        (peer, downs, sessions[&key].sess.state(), up_from)
     }
 
-    /// A peer that advertises its fast timers in a Poll Sequence while it still sends at
-    /// 1 s needs the Final before the (already short) Detection Time runs out, whatever
-    /// the jitter on either side.
-    #[tokio::test(start_paused = true)]
-    async fn a_session_stays_up_with_a_peer_that_is_slow_until_its_poll_is_answered() {
+    /// Run `setup` over every jitter factor of ours and a range of the peer's, and check
+    /// that the session comes Up from `up_from`, never goes down, and from then on never
+    /// leaves the peer without a packet for longer than the interval it accepts.
+    async fn assert_stays_up(setup: Setup, up_from: State) {
         let mut fell = Vec::new();
         let mut late = Vec::new();
         for discr in 1..=16 {
             for jitter in [75, 82, 90, 95, 100] {
-                let (peer, downs, state) =
-                    run_against_polling_peer(discr, jitter, Duration::from_secs(20)).await;
-                if downs > 0 || state != State::Up || peer.finals != 1 {
+                let (peer, downs, state, from) =
+                    run_against_peer(setup, discr, jitter, Duration::from_secs(20)).await;
+                if downs > 0 || state != State::Up || peer.finals != usize::from(setup.polls) {
                     fell.push((discr, jitter));
+                } else {
+                    assert_eq!(from, up_from, "the path to Up this case is about");
                 }
-                // §6.8.3: the faster rate the peer now accepts is used at once.
                 if peer.longest_gap > Duration::from_millis(300) {
                     late.push((discr, jitter, peer.longest_gap));
                 }
@@ -1403,6 +1431,40 @@ mod tests {
             "went down with (discr, jitter %): {fell:?}"
         );
         assert!(late.is_empty(), "transmitted too late: {late:?}");
+    }
+
+    /// A peer that advertises its fast timers in a Poll Sequence while it still sends at
+    /// 1 s needs the Final before the (already short) Detection Time runs out (RFC 5880
+    /// §6.8.7), whatever the jitter on either side.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stays_up_with_a_peer_that_is_slow_until_its_poll_is_answered() {
+        let setup = Setup {
+            polls: true,
+            peer_first: false,
+        };
+        assert_stays_up(setup, State::Down).await;
+    }
+
+    /// The same peer, heard first: the session comes Up through Init, on the very packet
+    /// that carries the Poll.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_coming_up_through_init_answers_the_poll_too() {
+        let setup = Setup {
+            polls: true,
+            peer_first: true,
+        };
+        assert_stays_up(setup, State::Init).await;
+    }
+
+    /// A peer that lowers its Required Min RX Interval without a Poll gets no Final to
+    /// hurry the next packet; the new interval alone must (RFC 5880 §6.8.3).
+    #[tokio::test(start_paused = true)]
+    async fn a_receive_interval_lowered_without_a_poll_is_used_at_once() {
+        let setup = Setup {
+            polls: false,
+            peer_first: false,
+        };
+        assert_stays_up(setup, State::Down).await;
     }
 
     /// A Control packet of the far end, addressed to the session with `your_discr`.
