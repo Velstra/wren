@@ -54,7 +54,7 @@ use wren_isis::adjacency::AdjEvent;
 use wren_isis::adjacency::{AdjState, Adjacency};
 use wren_isis::auth::IsisAuth;
 use wren_isis::dis::{elect_dis, DisCandidate};
-use wren_isis::lsdb::Lsdb;
+use wren_isis::lsdb::{CsnpSync, Lsdb};
 use wren_isis::pdu::{Csnp, LanHello, Lsp, P2pHello, Pdu, PduBody, Psnp};
 use wren_isis::spf;
 use wren_isis::tlv::{ExtIpReach, ExtIsReach, Ipv6Reach, LspEntry, Tlv};
@@ -965,7 +965,28 @@ impl Isis {
         let li = lidx(level);
         let entries = lsp_entries(&csnp.tlvs);
         let sync = self.dbs[li].evaluate_csnp(&entries, csnp.start_lsp_id, csnp.end_lsp_id);
-        // Send any LSP the sender lacks or holds an older copy of.
+        self.apply_sync(idx, level, &sync).await;
+    }
+
+    /// Handle a PSNP per ISO 10589 §7.3.15.2. An entry equal to our copy is an
+    /// acknowledgement and needs nothing — answering it with the LSP made two
+    /// speakers that acknowledge on point-to-point links resend the same LSPs
+    /// to each other forever. Only an entry older than ours (a request carries
+    /// sequence number 0) gets our copy, and a newer one is requested.
+    async fn process_psnp(&mut self, idx: usize, psnp: Psnp) {
+        let level = psnp.level;
+        if !self.cfg.level_active(level) {
+            return;
+        }
+        let li = lidx(level);
+        let sync = self.dbs[li].evaluate_psnp(&lsp_entries(&psnp.tlvs));
+        self.apply_sync(idx, level, &sync).await;
+    }
+
+    /// Send the LSPs the neighbour lacks or holds an older copy of, and request
+    /// the ones we lack or hold an older copy of with a PSNP.
+    async fn apply_sync(&mut self, idx: usize, level: IsLevel, sync: &CsnpSync) {
+        let li = lidx(level);
         for id in &sync.send {
             if let Some(lsp) = self.dbs[li].get(id) {
                 let bytes = self.encode_pdu(Pdu {
@@ -975,28 +996,9 @@ impl Isis {
                 self.send_on(idx, level, &bytes).await;
             }
         }
-        // Request the LSPs we are missing or hold an older copy of, via a PSNP.
         if !sync.request.is_empty() {
             let psnp = self.build_psnp(level, &sync.request);
             self.send_on(idx, level, &psnp).await;
-        }
-    }
-
-    async fn process_psnp(&mut self, idx: usize, psnp: Psnp) {
-        let level = psnp.level;
-        if !self.cfg.level_active(level) {
-            return;
-        }
-        let li = lidx(level);
-        // Treat every listed entry as a request: send the LSP if we hold it.
-        for entry in lsp_entries(&psnp.tlvs) {
-            if let Some(lsp) = self.dbs[li].get(&entry.lsp_id) {
-                let bytes = self.encode_pdu(Pdu {
-                    max_area_addresses: 0,
-                    body: PduBody::Lsp(lsp.clone()),
-                });
-                self.send_on(idx, level, &bytes).await;
-            }
         }
     }
 

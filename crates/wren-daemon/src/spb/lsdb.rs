@@ -126,39 +126,46 @@ impl Runner {
         // Queued, not sent here: a CSNP is answered at the pacing rate, and a
         // repeated one adds nothing to the queue.
         self.ports[idx].requested.extend(sync.send);
-        if !sync.request.is_empty() {
-            let psnp = self.encode(Pdu {
-                max_area_addresses: 0,
-                body: PduBody::Psnp(Psnp {
-                    level: IsLevel::L1,
-                    source_id: (self.me, 0),
-                    tlvs: vec![Tlv::LspEntries(
-                        sync.request
-                            .iter()
-                            .map(|id| LspEntry {
-                                remaining_lifetime: 0,
-                                lsp_id: *id,
-                                sequence_number: 0,
-                                checksum: 0,
-                            })
-                            .collect(),
-                    )],
-                }),
-            });
-            self.send_on(idx, &psnp).await;
-        }
+        self.request_lsps(idx, &sync.request).await;
     }
 
+    /// Ask the neighbour on `idx` for `ids` with a PSNP whose entries carry
+    /// sequence number 0, which is older than any instance it holds.
+    async fn request_lsps(&mut self, idx: usize, ids: &[LspId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let psnp = self.encode(Pdu {
+            max_area_addresses: 0,
+            body: PduBody::Psnp(Psnp {
+                level: IsLevel::L1,
+                source_id: (self.me, 0),
+                tlvs: vec![Tlv::LspEntries(
+                    ids.iter()
+                        .map(|id| LspEntry {
+                            remaining_lifetime: 0,
+                            lsp_id: *id,
+                            sequence_number: 0,
+                            checksum: 0,
+                        })
+                        .collect(),
+                )],
+            }),
+        });
+        self.send_on(idx, &psnp).await;
+    }
+
+    /// Handle a PSNP per ISO 10589 §7.3.15.2: an entry equal to our copy
+    /// acknowledges it and needs nothing; only an entry older than our copy
+    /// (a request carries sequence number 0) gets our copy sent, and an entry
+    /// newer than ours is requested from the neighbour.
     pub(super) async fn process_psnp(&mut self, idx: usize, psnp: Psnp) {
         if psnp.level != IsLevel::L1 || !self.ports[idx].up() {
             return;
         }
-        let held: Vec<LspId> = lsp_entries(&psnp.tlvs)
-            .into_iter()
-            .map(|e| e.lsp_id)
-            .filter(|id| self.db.contains(id))
-            .collect();
-        self.ports[idx].requested.extend(held);
+        let sync = self.db.evaluate_psnp(&lsp_entries(&psnp.tlvs));
+        self.ports[idx].requested.extend(sync.send);
+        self.request_lsps(idx, &sync.request).await;
     }
 
     /// Send up to [`REQUEST_BURST`] requested LSPs out of each port.
