@@ -346,6 +346,17 @@ follows [Semantic Versioning](https://semver.org/).
   (RFC 5882 §4.2). A peer heard while the session was Down that then fell silent
   left an elapsed detection timer armed, and the BFD task busy-looped until the
   next packet.
+- **IS-IS routes reach the kernel when a neighbour has more than one address.**
+  Wren took the next hops of a neighbour from the interface addresses in its LSP,
+  which are those of the whole router: a loopback address, or the address of
+  another link, became a next hop, and the kernel refused the route. IPv6 next hops
+  had no interface, which the kernel refuses for link-local addresses. A next hop is
+  now the address from the neighbour's Hellos on the outgoing interface, always with
+  that interface. For IPv6 that is the link-local address, where it was a global one if
+  the neighbour had any. Parallel links to one neighbour give one next hop each, also when
+  they are LANs, where one of them could be lost before. A neighbour without an
+  address of a family gives no routes for that family, neither for itself nor for
+  the routers behind it. BFD sessions use the same address.
 - **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
   designated router names the LAN in its Hellos only after it has elected itself.
   A neighbour whose adjacency came up before that took the empty ID and never

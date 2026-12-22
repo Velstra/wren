@@ -175,6 +175,27 @@ fn node_id(sys: SystemId, pseudonode: u8) -> [u8; 7] {
     n
 }
 
+/// A neighbour's addresses on the link we share with it, one per family.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct NbrAddrs {
+    v4: Option<Ipv4Addr>,
+    v6: Option<Ipv6Addr>,
+}
+
+impl NbrAddrs {
+    /// The address for a BFD session, IPv4 first, with the interface scope an IPv6
+    /// link-local one needs.
+    fn bfd(&self, ifindex: u32) -> Option<(IpAddr, u32)> {
+        let v6 = |a: Ipv6Addr| {
+            let scope = if is_link_local(&a) { ifindex } else { 0 };
+            (IpAddr::V6(a), scope)
+        };
+        self.v4
+            .map(|a| (IpAddr::V4(a), 0))
+            .or_else(|| self.v6.map(v6))
+    }
+}
+
 /// A neighbour on one interface: its per-level adjacency FSMs plus runtime facts.
 struct Nbr {
     snpa: [u8; 6],
@@ -185,11 +206,11 @@ struct Nbr {
     adj: [Option<Adjacency>; 2],
     /// The LAN ID (DIS System ID + pseudonode) the neighbour advertised, per level.
     lan_id: [Option<(SystemId, u8)>; 2],
-    /// The neighbour's IP address for BFD, learned from the IP Interface Address TLV
-    /// in its Hellos (TLV 132 for IPv4, 232 for IPv6), and the interface scope for an
-    /// IPv6 link-local one. `None` until a usable address is heard. IS-IS adjacencies
-    /// are over SNPA/MAC, so this is the only place a neighbour IP appears.
-    bfd_addr: Option<(IpAddr, u32)>,
+    /// The neighbour's addresses on this link, from the IP Interface Address TLVs of
+    /// its last Hello (TLV 132 for IPv4, 232 for IPv6): the next hops of the routes
+    /// through it, and its BFD peer address. IS-IS adjacencies are over SNPA/MAC, so
+    /// this is the only place where a neighbour's address on the link appears.
+    addrs: NbrAddrs,
     /// The neighbour's Extended Local Circuit ID from its RFC 5303 three-way TLV on
     /// a point-to-point link, cached so our next Hello can echo it back (letting the
     /// neighbour confirm the link is bidirectional). `None` on LAN circuits or until
@@ -206,7 +227,7 @@ impl Nbr {
             holding,
             adj: [None, None],
             lan_id: [None, None],
-            bfd_addr: None,
+            addrs: NbrAddrs::default(),
             p2p_neighbor_ext_id: None,
         }
     }
@@ -232,6 +253,8 @@ struct Iface {
     sock: Arc<PacketSock>,
     v4: Vec<Ipv4Addr>,
     v6: Vec<Ipv6Addr>,
+    /// The networks attached to this interface.
+    networks: Vec<Prefix>,
     neighbors: HashMap<SystemId, Nbr>,
     /// The elected LAN ID (DIS System ID + pseudonode) per level.
     dis: [Option<(SystemId, u8)>; 2],
@@ -239,6 +262,47 @@ struct Iface {
     is_dis: [bool; 2],
     /// The pseudonode LSP sequence number we have originated, per level.
     pn_seq: [u32; 2],
+}
+
+impl Iface {
+    /// The addresses to reach a neighbour at on this link, out of those its Hello
+    /// lists. IPv6 next hops are link-local (RFC 5308 §3). Otherwise an address on
+    /// one of our networks here is taken; on a point-to-point link, which may be
+    /// unnumbered, any will do.
+    fn neighbor_addrs(&self, tlvs: &[Tlv]) -> NbrAddrs {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for t in tlvs {
+            match t {
+                Tlv::Ipv4InterfaceAddresses(a) => v4.extend(
+                    a.iter()
+                        .copied()
+                        .filter(|a| usable_v4(a) && !self.v4.contains(a)),
+                ),
+                Tlv::Ipv6InterfaceAddresses(a) => v6.extend(
+                    a.iter()
+                        .copied()
+                        .filter(|a| usable_v6(a) && !self.v6.contains(a)),
+                ),
+                _ => {}
+            }
+        }
+        let attached = |a: IpAddr| self.networks.iter().any(|n| n.contains(a));
+        let any = self.iface_type == IfaceType::PointToPoint;
+        NbrAddrs {
+            v4: v4
+                .iter()
+                .find(|a| attached(IpAddr::V4(**a)))
+                .or(v4.first().filter(|_| any))
+                .copied(),
+            v6: v6
+                .iter()
+                .find(|a| is_link_local(a))
+                .or_else(|| v6.iter().find(|a| attached(IpAddr::V6(**a))))
+                .or(v6.first().filter(|_| any))
+                .copied(),
+        }
+    }
 }
 
 /// The central IS-IS state, owned by one task.
@@ -550,6 +614,7 @@ pub async fn run(
             sock: Arc::new(sock),
             v4,
             v6,
+            networks: Vec::new(),
             neighbors: HashMap::new(),
             dis: [None, None],
             is_dis: [false, false],
@@ -577,6 +642,9 @@ pub async fn run(
     let mut v6_reach = Vec::new();
     for net in connected::discover(&names) {
         info!(prefix = %net.prefix, interface = %net.ifname, "IS-IS advertising connected network");
+        if let Some(iface) = ifaces.iter_mut().find(|f| f.name == net.ifname) {
+            iface.networks.push(net.prefix);
+        }
         let route = Route::new(
             net.prefix,
             Protocol::Connected,
@@ -748,6 +816,30 @@ impl Isis {
             .any(|f| f.neighbors.values().any(|n| n.up(1)))
     }
 
+    /// Our Up adjacencies at `level`, as the first hops of the SPF.
+    fn first_hops(&self, level: IsLevel) -> Vec<spf::FirstHop> {
+        let li = lidx(level);
+        let mut out = Vec::new();
+        for iface in &self.ifaces {
+            let lan = match (iface.iface_type, iface.dis[li]) {
+                (IfaceType::PointToPoint, _) => None,
+                (IfaceType::Broadcast, Some((sys, pn))) => Some(node_id(sys, pn)),
+                // No LAN in our LSP yet, so no path over it.
+                (IfaceType::Broadcast, None) => continue,
+            };
+            let mut up: Vec<_> = iface.neighbors.iter().filter(|(_, n)| n.up(li)).collect();
+            up.sort_by_key(|(sys, _)| sys.0);
+            out.extend(up.into_iter().map(|(sys, n)| spf::FirstHop {
+                neighbor: *sys,
+                lan,
+                iface: iface.name.clone(),
+                v4: n.addrs.v4,
+                v6: n.addrs.v6,
+            }));
+        }
+        out
+    }
+
     // --- frame dispatch ----------------------------------------------------
 
     async fn handle_frame(&mut self, frame: RxFrame, now: u64) {
@@ -827,7 +919,7 @@ impl Isis {
         };
 
         let holding = h.holding_time;
-        let bfd_addr = neighbor_bfd_addr(&h.tlvs, self.ifaces[idx].ifindex);
+        let addrs = self.ifaces[idx].neighbor_addrs(&h.tlvs);
         let (up_changed, dis_input_changed) = {
             let iface = &mut self.ifaces[idx];
             // Bound the neighbour table: refuse a brand-new neighbour once it is
@@ -847,9 +939,7 @@ impl Isis {
             nbr.priority = h.priority;
             nbr.last_seen = now;
             nbr.holding = holding;
-            if bfd_addr.is_some() {
-                nbr.bfd_addr = bfd_addr;
-            }
+            nbr.addrs = addrs;
             let old_lan_id = nbr.lan_id[li].replace((h.lan_id.0, h.lan_id.1));
             let adj = nbr.adj[li].get_or_insert_with(|| Adjacency::new(h.source_id, level));
             let was_up = adj.is_up();
@@ -875,7 +965,7 @@ impl Isis {
 
     async fn process_p2p_hello(&mut self, idx: usize, h: P2pHello, src: [u8; 6], now: u64) {
         let holding = h.holding_time;
-        let bfd_addr = neighbor_bfd_addr(&h.tlvs, self.ifaces[idx].ifindex);
+        let addrs = self.ifaces[idx].neighbor_addrs(&h.tlvs);
         // RFC 5303 three-way handshake: the link is bidirectional only once the
         // neighbour's three-way TLV echoes OUR System ID + Extended Local Circuit
         // ID (proving it has heard us); until then it is one-way. A neighbour that
@@ -913,9 +1003,7 @@ impl Isis {
             nbr.snpa = src;
             nbr.last_seen = now;
             nbr.holding = holding;
-            if bfd_addr.is_some() {
-                nbr.bfd_addr = bfd_addr;
-            }
+            nbr.addrs = addrs;
             // Cache the neighbour's Extended Local Circuit ID so our next Hello can
             // echo it back and let it reach two-way.
             if let Some((their_ext, _)) = three_way {
@@ -1642,7 +1730,7 @@ impl Isis {
         for iface in &self.ifaces {
             for n in iface.neighbors.values() {
                 if n.up_any() {
-                    if let Some(addr) = n.bfd_addr {
+                    if let Some(addr) = n.addrs.bfd(iface.ifindex) {
                         want.insert(addr);
                     }
                 }
@@ -1685,13 +1773,15 @@ impl Isis {
         let mut dead_levels: Vec<IsLevel> = Vec::new();
         let mut redo_dis: Vec<(usize, IsLevel)> = Vec::new();
         for idx in 0..self.ifaces.len() {
-            let sys = self.ifaces[idx]
+            let iface = &self.ifaces[idx];
+            let is_down = |n: &Nbr| {
+                let addr = n.addrs.bfd(iface.ifindex);
+                addr.is_some_and(|(peer, scope)| down.is_neighbour(peer, scope))
+            };
+            let sys = iface
                 .neighbors
                 .iter()
-                .find(|(_, n)| {
-                    let addr = n.bfd_addr;
-                    addr.is_some_and(|(peer, scope)| down.is_neighbour(peer, scope))
-                })
+                .find(|(_, n)| is_down(n))
                 .map(|(s, _)| *s);
             let Some(sys) = sys else { continue };
             if let Some(nbr) = self.ifaces[idx].neighbors.remove(&sys) {
@@ -1727,18 +1817,12 @@ impl Isis {
         let mut per_level: [Vec<spf::SpfRoute>; 2] = [Vec::new(), Vec::new()];
         for level in self.active_levels() {
             let li = lidx(level);
-            let result = spf::compute(&self.dbs[li], self.cfg.system_id, level);
-            for sr in &result.routes {
-                let r = sr.to_route();
+            let hops = self.first_hops(level);
+            let result = spf::compute(&self.dbs[li], self.cfg.system_id, level, &hops);
+            let routes = result.routes.iter().chain(&result.attached_defaults);
+            for r in routes.filter_map(spf::SpfRoute::to_route) {
                 // Our own connected prefixes are announced as Connected already.
                 if self.v4_reach.contains(&r.prefix) || self.v6_reach.contains(&r.prefix) {
-                    continue;
-                }
-                // An on-link route with no resolvable interface can't be installed.
-                if r.nexthops
-                    .iter()
-                    .all(|nh| nh.gateway.is_none() && nh.iface.is_none())
-                {
                     continue;
                 }
                 match chosen.get(&r.prefix) {
@@ -1750,7 +1834,6 @@ impl Isis {
             }
             per_level[li] = result.routes;
         }
-
         // Recompute the leaked prefix sets and re-originate any changed LSP before
         // reconciling the RIB, so the LSDB and the announced routes stay in step.
         self.update_leaks(&per_level).await;
@@ -1891,28 +1974,19 @@ fn p2p_three_way(tlvs: &[Tlv]) -> Option<P2pThreeWayFields> {
     })
 }
 
-/// The neighbour's IP address for a BFD session, from the IP Interface Address TLVs
-/// of its Hello: prefer an IPv4 address (TLV 132, unscoped); otherwise an IPv6 one
-/// (TLV 232) — a link-local needs the interface scope, a global is unscoped. IS-IS
-/// runs over SNPA/MAC, so these TLVs are the only place a neighbour IP appears.
-fn neighbor_bfd_addr(tlvs: &[Tlv], ifindex: u32) -> Option<(IpAddr, u32)> {
-    for t in tlvs {
-        if let Tlv::Ipv4InterfaceAddresses(addrs) = t {
-            if let Some(a) = addrs.first() {
-                return Some((IpAddr::V4(*a), 0));
-            }
-        }
-    }
-    for t in tlvs {
-        if let Tlv::Ipv6InterfaceAddresses(addrs) = t {
-            if let Some(a) = addrs.first() {
-                let o = a.octets();
-                let link_local = o[0] == 0xfe && (o[1] & 0xc0) == 0x80;
-                return Some((IpAddr::V6(*a), if link_local { ifindex } else { 0 }));
-            }
-        }
-    }
-    None
+/// Whether an address in a Hello can be a next hop at all.
+fn usable_v4(a: &Ipv4Addr) -> bool {
+    !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+}
+
+/// As [`usable_v4`], for IPv6.
+fn usable_v6(a: &Ipv6Addr) -> bool {
+    !(a.is_unspecified() || a.is_loopback() || a.is_multicast())
+}
+
+/// Whether an address is an IPv6 link-local one (`fe80::/10`).
+fn is_link_local(a: &Ipv6Addr) -> bool {
+    (a.segments()[0] & 0xffc0) == 0xfe80
 }
 
 fn lsp_entries(tlvs: &[Tlv]) -> Vec<LspEntry> {
@@ -2282,8 +2356,8 @@ pub(crate) fn mac_str(mac: &[u8; 6]) -> String {
         .join(":")
 }
 
-/// Read an interface's IPv4 and IPv6 addresses, used as IS-IS interface addresses.
-/// IPv6 link-locals are kept.
+/// Read an interface's IPv4 and IPv6 addresses, used as IS-IS interface addresses in
+/// our Hellos and LSPs. IPv6 link-locals are kept.
 fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
@@ -2362,6 +2436,7 @@ mod tests {
             sock: Arc::new(PacketSock::for_tests()),
             v4: vec![],
             v6: vec![],
+            networks: vec![],
             neighbors: HashMap::new(),
             dis: [None, None],
             is_dis: [false, true],
@@ -2390,7 +2465,7 @@ mod tests {
     /// address is the same neighbour on both.
     #[tokio::test]
     async fn bfd_takes_down_the_neighbour_on_its_own_interface_only() {
-        for (peer, scoped) in [("fe80::2", true), ("2001:db8::2", false)] {
+        for (peer, scoped) in [("fe80::2", true), ("10.0.0.2", false)] {
             let peer: IpAddr = peer.parse().unwrap();
             let mut isis = dis_instance();
             let second = dis_instance().ifaces.remove(0);
@@ -2398,7 +2473,10 @@ mod tests {
             for (iface, ifindex) in isis.ifaces.iter_mut().zip(1..) {
                 iface.ifindex = ifindex;
                 let mut nbr = Nbr::new([2, 0, 0, 0, 0, 2], 30);
-                nbr.bfd_addr = Some((peer, if scoped { ifindex } else { 0 }));
+                match peer {
+                    IpAddr::V4(addr) => nbr.addrs.v4 = Some(addr),
+                    IpAddr::V6(addr) => nbr.addrs.v6 = Some(addr),
+                }
                 let sys = SystemId::new([2, 0, 0, 0, 0, 2]);
                 iface.neighbors.insert(sys, nbr);
             }
@@ -2411,6 +2489,173 @@ mod tests {
             let lost = isis.ifaces.iter().map(|i| i.neighbors.is_empty());
             assert_eq!(lost.collect::<Vec<_>>(), [!scoped, true], "{peer}");
         }
+    }
+
+    /// An LSP of router `n` in `area`, linked to these routers.
+    fn router_lsp(level: IsLevel, n: u8, area: u8, attached: bool, links: &[u8]) -> Lsp {
+        let reach = links
+            .iter()
+            .map(|l| ExtIsReach {
+                neighbor_id: node_id(SystemId::new([2, 0, 0, 0, 0, *l]), 0),
+                metric: 10,
+                sub_tlvs: vec![],
+            })
+            .collect();
+        Lsp {
+            level,
+            remaining_lifetime: LSP_LIFETIME,
+            lsp_id: LspId::new(SystemId::new([2, 0, 0, 0, 0, n]), 0, 0),
+            sequence_number: 1,
+            checksum: 0,
+            partition: false,
+            attached: u8::from(attached),
+            overload: false,
+            is_type: IsLevel::L1L2,
+            tlvs: vec![
+                Tlv::AreaAddresses(vec![AreaAddress(vec![area])]),
+                Tlv::ProtocolsSupported(vec![NLPID_IPV4, NLPID_IPV6]),
+                Tlv::ExtendedIsReachability(reach),
+                Tlv::ExtendedIpReachability(vec![ExtIpReach {
+                    metric: 10,
+                    up_down: false,
+                    prefix_len: 24,
+                    prefix: Ipv4Addr::new(192, 168, n, 0),
+                    sub_tlvs: None,
+                }]),
+                // Of the whole router, not of the link to us.
+                Tlv::Ipv4InterfaceAddresses(vec![Ipv4Addr::new(10, 255, 0, n)]),
+            ],
+        }
+    }
+
+    /// A router (number 1, area 0x49) at `level` with a point-to-point link to
+    /// router 2, Up at every level it runs, and the routes it announces.
+    fn linked_instance(level: IsLevel) -> (Isis, mpsc::Receiver<RouteUpdate>) {
+        let mut isis = dis_instance();
+        let (tx, rx) = mpsc::channel(16);
+        isis.updates = tx;
+        isis.cfg.level = level;
+        let iface = &mut isis.ifaces[0];
+        iface.iface_type = IfaceType::PointToPoint;
+        iface.is_dis = [false, false];
+        iface.v4 = vec![Ipv4Addr::new(10, 0, 0, 1)];
+        iface.networks = vec!["10.0.0.0/24".parse().unwrap()];
+        let two = SystemId::new([2, 0, 0, 0, 0, 2]);
+        let mut nbr = Nbr::new([2, 0, 0, 0, 0, 2], 30);
+        nbr.addrs = iface.neighbor_addrs(&[
+            Tlv::Ipv4InterfaceAddresses(vec![Ipv4Addr::new(10, 0, 0, 2)]),
+            Tlv::Ipv6InterfaceAddresses(vec!["fe80::2".parse().unwrap()]),
+        ]);
+        for l in [IsLevel::L1, IsLevel::L2] {
+            if level.level_active(l) {
+                let mut adj = Adjacency::new(two, l);
+                adj.handle(AdjEvent::HelloTwoWay);
+                assert!(adj.is_up());
+                nbr.adj[lidx(l)] = Some(adj);
+            }
+        }
+        iface.neighbors.insert(two, nbr);
+        (isis, rx)
+    }
+
+    async fn announced_by(isis: &mut Isis, rx: &mut mpsc::Receiver<RouteUpdate>) -> Vec<Route> {
+        for level in isis.active_levels() {
+            isis.reoriginate(level).await;
+        }
+        isis.run_spf_and_announce().await;
+        let mut out = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            if let RouteUpdate::Announce(r) = update {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    fn route<'a>(routes: &'a [Route], prefix: &str) -> Option<&'a Route> {
+        routes.iter().find(|r| r.prefix.to_string() == prefix)
+    }
+
+    #[tokio::test]
+    async fn routes_leave_by_the_interface_and_address_of_the_adjacency() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L2);
+        isis.dbs[1].install(router_lsp(IsLevel::L2, 2, 0x50, false, &[1]));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        let far = route(&routes, "192.168.2.0/24").unwrap();
+        assert_eq!(
+            far.nexthops,
+            vec![NextHop {
+                gateway: Some("10.0.0.2".parse().unwrap()),
+                iface: Some("isist-absent0".into()),
+                weight: 1
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_level_1_router_follows_the_attached_bit() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L1);
+        isis.dbs[0].install(router_lsp(IsLevel::L1, 2, 0x49, true, &[1]));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        for (default, gateway) in [("0.0.0.0/0", "10.0.0.2"), ("::/0", "fe80::2")] {
+            let r = route(&routes, default).unwrap();
+            assert_eq!(r.nexthops[0].gateway, Some(gateway.parse().unwrap()));
+            assert_eq!(r.nexthops[0].iface.as_deref(), Some("isist-absent0"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_hop_is_the_hello_address_on_our_network() {
+        let v4 = |list: &[&str]| {
+            Tlv::Ipv4InterfaceAddresses(list.iter().map(|a| a.parse().unwrap()).collect())
+        };
+        let v6 = |list: &[&str]| {
+            Tlv::Ipv6InterfaceAddresses(list.iter().map(|a| a.parse().unwrap()).collect())
+        };
+        let mut iface = dis_instance().ifaces.remove(0);
+        iface.v4 = vec![Ipv4Addr::new(10, 0, 0, 1)];
+        iface.networks = vec![
+            "10.0.0.0/24".parse().unwrap(),
+            "2001:db8::/64".parse().unwrap(),
+        ];
+        let got = |iface: &Iface, tlvs: &[Tlv]| {
+            let a = iface.neighbor_addrs(tlvs);
+            (
+                a.v4.map(|a| a.to_string()).unwrap_or_default(),
+                a.v6.map(|a| a.to_string()).unwrap_or_default(),
+            )
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        // Several addresses: ours is no next hop, one of another network neither.
+        let hello = [
+            v4(&["172.16.0.2", "10.0.0.1", "10.0.0.2", "10.0.0.3"]),
+            v6(&["2001:db8::2", "fe80::2"]),
+        ];
+        assert_eq!(got(&iface, &hello), pair("10.0.0.2", "fe80::2"));
+        // Without a link-local address, a global one on our network.
+        let hello = [v6(&["2001:db8:1::2", "2001:db8::2"])];
+        assert_eq!(got(&iface, &hello), pair("", "2001:db8::2"));
+        // Nothing on our network: no next hop on a LAN, the first address on a
+        // point-to-point link, which may be unnumbered.
+        let hello = [v4(&["127.0.0.1", "172.16.0.2"]), v6(&["2001:db8:1::2"])];
+        assert_eq!(got(&iface, &hello), pair("", ""));
+        iface.iface_type = IfaceType::PointToPoint;
+        assert_eq!(got(&iface, &hello), pair("172.16.0.2", "2001:db8:1::2"));
+        assert_eq!(got(&iface, &[]), pair("", ""));
+    }
+
+    #[test]
+    fn bfd_peers_at_the_next_hop_address() {
+        let v6: Ipv6Addr = "fe80::2".parse().unwrap();
+        let both = NbrAddrs {
+            v4: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            v6: Some(v6),
+        };
+        assert_eq!(both.bfd(7), Some(("10.0.0.2".parse().unwrap(), 0)));
+        let only_v6 = NbrAddrs { v4: None, ..both };
+        assert_eq!(only_v6.bfd(7), Some((IpAddr::V6(v6), 7)));
+        assert_eq!(NbrAddrs::default().bfd(7), None);
     }
 
     #[tokio::test]

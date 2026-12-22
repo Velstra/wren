@@ -118,7 +118,7 @@ smoke_ns bash -c '
   run_phase "$WORK/a2.toml" "2 (redistribute static)" > "$WORK/p2.out" 2>&1
   cat "$WORK/p2.out"
   grep -q "2001:db8:99::/64" "$WORK/p2.out"                 || { echo "FAIL: B missing redistributed route"; ok=0; }
-  grep -q "2001:db8:99::/64 via 2001:db8::1 dev" "$WORK/p2.out" || { echo "FAIL: route not installed proto isis on B"; ok=0; }
+  grep -q "2001:db8:99::/64 via fe80::[0-9a-f:]* dev" "$WORK/p2.out" || { echo "FAIL: route not installed proto isis on B"; ok=0; }
 
   if [[ $ok -ne 1 ]]; then echo "--- A log ---"; cat "$WORK/a.log"; echo "--- B log ---"; cat "$WORK/b.log"; fi
   kill $BPID 2>/dev/null || true

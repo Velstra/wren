@@ -44,3 +44,9 @@ The lab checks that `0000.0000.0002` reaches `Up` at level 1 and that `veth0` is
 ## Levels, redistribution, and authentication {#what-is-implemented}
 
 Use the [three-way handshake test](https://github.com/Velstra/wren/blob/main/scripts/isis-threeway-smoke.sh) for point-to-point adjacency and the [L1/L2 leak test](https://github.com/Velstra/wren/blob/main/scripts/isis-l1l2-leak-smoke.sh) for cross-level prefix policy. The [redistribution](https://github.com/Velstra/wren/blob/main/scripts/isis-redistribute-smoke.sh) and [authentication](https://github.com/Velstra/wren/blob/main/scripts/isis-auth-smoke.sh) fixtures include both endpoints.
+
+## Next hops {#next-hops}
+
+The next hop of an IS-IS route is the address the neighbour announces in its Hellos on the link between you, together with the outgoing interface: an IPv4 address on a network you share, and the IPv6 link-local address. The interface addresses in an LSP, such as a loopback, are not used. A neighbour that announces no address of a family gives no routes for that family. On a point-to-point link without a common IPv4 network, Wren uses the first address the neighbour announces; the kernel accepts it only if you also have a route to that address over the interface.
+
+Several links with the same neighbour, or several neighbours at the same distance, give one next hop each. The [next-hop test](https://github.com/Velstra/wren/blob/main/scripts/isis-nexthop-smoke.sh) checks this in the kernel with two parallel links.

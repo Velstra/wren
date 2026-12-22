@@ -21,19 +21,21 @@
 //! * **Prefixes are attached afterwards**, dual-stack: every settled node
 //!   contributes its Extended IP Reachability (TLV 135, IPv4) and IPv6 Reachability
 //!   (TLV 236) prefixes at `node_distance + prefix_metric`.
-//! * **The attached bit draws a default route** (RFC 1195 §3.2 / RFC 5308). When
-//!   the SPF is run for **Level 1**, every reachable L1L2 router that set the ATT
+//! * **The attached bit draws a default route** (ISO 10589 §7.2.9, RFC 1195 §3.2).
+//!   When the SPF is run for **Level 1**, every reachable router that set the ATT
 //!   bit in its LSP yields a default route (`0.0.0.0/0` and/or `::/0`, per the
-//!   address families it supports) towards the backbone. An L1L2 router computing
-//!   its own L1 SPF ignores these in favour of its real L2 routes.
+//!   address families it supports). Whether to use it depends on this router's own
+//!   attachment, which the Level 1 database does not tell, so these routes are kept
+//!   apart in [`SpfResult::attached_defaults`].
 //!
-//! Next hops are resolved best-effort from the LSDB alone: a node one hop from the
-//! root takes the first-hop router's interface addresses (TLV 132 for IPv4, 232 for
-//! IPv6, read out of *its* LSP), and anything deeper inherits the parent's. A
-//! directly-attached LAN or an unnumbered link yields an empty next-hop set — an
-//! on-link (connected) route whose outgoing interface the runner pins (IS-IS binds
-//! the next hop to the SNPA of the adjacency, which the database cannot name; the
-//! runner refines these with the addresses it learned in the Hello exchange).
+//! **Next hops are adjacencies, not addresses.** The first hop of a path is one of
+//! the root's own adjacencies ([`FirstHop`]), handed in by the caller with the
+//! outgoing interface and the addresses the neighbour announced in its Hellos on
+//! that interface. The interface addresses in an LSP (TLV 132, 232) are those of
+//! the whole system, a loopback or the far side of another link included, and must
+//! not be used: most of them are not on the link (RFC 5308 §3 even keeps the
+//! link-local addresses, the IPv6 next hops, out of LSPs). A path whose first hop
+//! has no address of a prefix's family gives no route for that prefix.
 //!
 //! This is the pure core: it reads an [`Lsdb`] and returns [`wren_core::Route`]s,
 //! with no sockets and no clock, so it is fully unit-testable from a hand-built
@@ -80,13 +82,33 @@ fn is_pseudonode(node: NodeId) -> bool {
 }
 
 /// What is known about a settled (or candidate) vertex: its distance from the
-/// root and the per-family next-hop gateways to reach it. An empty gateway set
-/// means the vertex is directly attached to the root (a connected/on-link hop).
+/// root and the first hops that lead to it.
 #[derive(Clone, Debug, Default)]
 struct VertexInfo {
     dist: u32,
-    v4: Vec<Ipv4Addr>,
-    v6: Vec<Ipv6Addr>,
+    /// Indices into [`Spf::first_hops`]. Empty for the root, for a LAN the root is
+    /// on, and for a node behind a first hop the root has no adjacency with.
+    hops: Vec<usize>,
+    /// Whether this is the pseudonode of a LAN the root itself is on, so that the
+    /// first hop is still to be chosen among the members.
+    on_link: bool,
+}
+
+/// One adjacency of the root, as a possible first hop of a path.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FirstHop {
+    /// The neighbour.
+    pub neighbor: SystemId,
+    /// The pseudonode of the LAN the adjacency is on; `None` on a point-to-point
+    /// link.
+    pub lan: Option<NodeId>,
+    /// The outgoing interface.
+    pub iface: String,
+    /// The neighbour's IPv4 address on that interface, from its Hellos.
+    pub v4: Option<Ipv4Addr>,
+    /// The neighbour's IPv6 address on that interface, from its Hellos (normally
+    /// link-local).
+    pub v6: Option<Ipv6Addr>,
 }
 
 /// One destination produced by the SPF.
@@ -96,27 +118,23 @@ pub struct SpfRoute {
     pub prefix: Prefix,
     /// The total IS-IS metric from the root.
     pub cost: u32,
-    /// The next-hop gateway addresses (matching the prefix's family). Empty means
-    /// the destination is directly attached (a connected/on-link route whose
-    /// outgoing interface the runner resolves).
-    pub gateways: Vec<IpAddr>,
+    /// The next hops, each with its gateway and interface. Empty means the prefix is
+    /// one the root advertises itself.
+    pub nexthops: Vec<NextHop>,
 }
 
 impl SpfRoute {
     /// Convert into a [`wren_core::Route`] tagged [`Protocol::Isis`], with the cost
-    /// as the metric. An empty gateway set becomes a single on-link next hop
-    /// (gateway and interface unset — the runner fills the interface in).
-    pub fn to_route(&self) -> Route {
-        let nexthops: Vec<NextHop> = if self.gateways.is_empty() {
-            vec![NextHop {
-                gateway: None,
-                iface: None,
-                weight: 1,
-            }]
-        } else {
-            self.gateways.iter().map(|g| NextHop::via(*g)).collect()
-        };
-        Route::new(self.prefix, Protocol::Isis, nexthops, self.cost)
+    /// as the metric; `None` for a prefix of the root's own.
+    pub fn to_route(&self) -> Option<Route> {
+        (!self.nexthops.is_empty()).then(|| {
+            Route::new(
+                self.prefix,
+                Protocol::Isis,
+                self.nexthops.clone(),
+                self.cost,
+            )
+        })
     }
 }
 
@@ -128,38 +146,31 @@ pub struct SpfResult {
     /// The distance to every reachable node (the root included, at cost 0). The
     /// inter-level (L1↔L2) leaking stage reads this to find the cost to a node.
     pub nodes: BTreeMap<NodeId, u32>,
-    /// The IPv4 next hops to reach each node (empty for the root and directly-
-    /// attached nodes). Leaked routes inherit these to reach the advertising node.
-    pub node_v4_nexthops: BTreeMap<NodeId, Vec<Ipv4Addr>>,
-    /// The IPv6 next hops to reach each node.
-    pub node_v6_nexthops: BTreeMap<NodeId, Vec<Ipv6Addr>>,
+    /// The default routes towards the nearest attached routers (Level 1 only), in
+    /// prefix order. For a router that is not attached itself, and only where no
+    /// advertised default route exists.
+    pub attached_defaults: Vec<SpfRoute>,
 }
 
 /// Run the SPF over `db` (one level's database) rooted at `root`, for `level`
-/// (which decides whether the attached-bit default route is generated — Level 1
-/// only). Returns the routes and the per-node distances.
-pub fn compute(db: &Lsdb, root: SystemId, level: IsLevel) -> SpfResult {
+/// (which decides whether the attached-bit default routes are generated — Level 1
+/// only). `first_hops` are the root's Up adjacencies at that level. Returns the
+/// routes and the per-node distances.
+pub fn compute(db: &Lsdb, root: SystemId, level: IsLevel, first_hops: &[FirstHop]) -> SpfResult {
     Spf {
         db,
         root: node_of(root, 0),
         level,
+        first_hops,
     }
     .run()
-}
-
-/// Convenience: run the SPF and hand back ready-to-announce [`wren_core::Route`]s.
-pub fn routes(db: &Lsdb, root: SystemId, level: IsLevel) -> Vec<Route> {
-    compute(db, root, level)
-        .routes
-        .iter()
-        .map(SpfRoute::to_route)
-        .collect()
 }
 
 struct Spf<'a> {
     db: &'a Lsdb,
     root: NodeId,
     level: IsLevel,
+    first_hops: &'a [FirstHop],
 }
 
 impl Spf<'_> {
@@ -177,26 +188,32 @@ impl Spf<'_> {
                     continue;
                 }
                 let dist = cur.dist.saturating_add(cost);
-                let (v4, v6) = self.initial_nexthops(&cur, w);
+                let (hops, on_link) = self.hops_to(current, &cur, w);
+                let new = VertexInfo {
+                    dist,
+                    hops,
+                    on_link,
+                };
                 match cand.get_mut(&w) {
                     None => {
-                        cand.insert(w, VertexInfo { dist, v4, v6 });
+                        cand.insert(w, new);
                     }
-                    Some(existing) => {
-                        if dist < existing.dist {
-                            *existing = VertexInfo { dist, v4, v6 };
-                        } else if dist == existing.dist {
-                            merge(&mut existing.v4, &v4);
-                            merge(&mut existing.v6, &v6);
-                        }
+                    Some(existing) if dist < existing.dist => *existing = new,
+                    Some(existing) if dist == existing.dist => {
+                        merge(&mut existing.hops, &new.hops);
+                        existing.on_link |= on_link;
                     }
+                    Some(_) => {}
                 }
             }
 
-            // Settle the nearest candidate; ties broken by node ID for determinism.
+            // Settle the nearest candidate. On a tie a pseudonode goes first (ISO
+            // 10589 §C.2.4): its members are no farther away than it is, so a member
+            // settled before it would miss the paths over that LAN. Then by node ID,
+            // for determinism.
             let next = cand
                 .iter()
-                .min_by(|a, b| a.1.dist.cmp(&b.1.dist).then_with(|| a.0.cmp(b.0)))
+                .min_by_key(|(v, info)| (info.dist, !is_pseudonode(**v), **v))
                 .map(|(v, _)| *v);
             let Some(w) = next else { break };
             let info = cand.remove(&w).expect("just selected");
@@ -230,83 +247,101 @@ impl Spf<'_> {
         out
     }
 
-    /// The next hops for child `w` reached from parent `cur` (§7.2.5 next-hop
-    /// resolution). A parent that already has next hops passes them down; a parent
-    /// at the root edge (no gateways) resolves fresh — a pseudonode child is an
-    /// on-link LAN (no gateway), a router child takes its own interface addresses.
-    fn initial_nexthops(&self, cur: &VertexInfo, w: NodeId) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
-        if !cur.v4.is_empty() || !cur.v6.is_empty() {
-            return (cur.v4.clone(), cur.v6.clone());
+    /// The first hops towards `w`, reached from `cur`, and whether `w` is a LAN the
+    /// root is on. They are the parent's, except where the path only now leaves the
+    /// root: over a point-to-point link, or over a LAN to one of its members.
+    fn hops_to(&self, current: NodeId, cur: &VertexInfo, w: NodeId) -> (Vec<usize>, bool) {
+        if current == self.root {
+            if is_pseudonode(w) {
+                return (Vec::new(), true);
+            }
+            return (self.adjacencies(None, w), false);
         }
-        if is_pseudonode(w) {
-            return (Vec::new(), Vec::new());
+        let mut hops = cur.hops.clone();
+        if cur.on_link {
+            merge(&mut hops, &self.adjacencies(Some(current), w));
         }
-        (self.iface_v4(w), self.iface_v6(w))
+        (hops, false)
+    }
+
+    /// The root's adjacencies with router `w` on `lan`, or on its point-to-point
+    /// links.
+    fn adjacencies(&self, lan: Option<NodeId>, w: NodeId) -> Vec<usize> {
+        self.first_hops
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.lan == lan && node_of(h.neighbor, 0) == w)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The next hops for one address family over the given first hops; those
+    /// without an address of the family are left out.
+    fn nexthops(&self, hops: &[usize], ipv4: bool) -> Vec<NextHop> {
+        hops.iter()
+            .filter_map(|&i| {
+                let h = &self.first_hops[i];
+                let gateway = if ipv4 {
+                    h.v4.map(IpAddr::V4)
+                } else {
+                    h.v6.map(IpAddr::V6)
+                }?;
+                Some(NextHop {
+                    gateway: Some(gateway),
+                    iface: Some(h.iface.clone()),
+                    weight: 1,
+                })
+            })
+            .collect()
     }
 
     /// Build the route set from the settled tree: every node's dual-stack IP
-    /// reachability, plus (for Level 1) the attached-bit default route.
+    /// reachability, plus (for Level 1) the attached-bit default routes.
     fn harvest(&self, tree: &BTreeMap<NodeId, VertexInfo>) -> SpfResult {
-        let mut by_prefix: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
+        let mut routes = RouteTable::default();
+        let mut defaults = RouteTable::default();
         let mut nodes = BTreeMap::new();
-        let mut node_v4 = BTreeMap::new();
-        let mut node_v6 = BTreeMap::new();
 
         for (node, info) in tree {
             nodes.insert(*node, info.dist);
-            node_v4.insert(*node, info.v4.clone());
-            node_v6.insert(*node, info.v6.clone());
+            let own = *node == self.root;
+            let v4 = self.nexthops(&info.hops, true);
+            let v6 = self.nexthops(&info.hops, false);
 
-            for frag in self.fragments(*node) {
-                for tlv in &frag.tlvs {
-                    match tlv {
-                        Tlv::ExtendedIpReachability(reaches) => {
-                            for r in reaches {
-                                if let Ok(prefix) = Prefix::new(IpAddr::V4(r.prefix), r.prefix_len)
-                                {
-                                    add_route(
-                                        &mut by_prefix,
-                                        prefix,
-                                        info.dist.saturating_add(r.metric),
-                                        &v4_hops(&info.v4),
-                                    );
-                                }
+            for tlv in self.fragments(*node).flat_map(|frag| &frag.tlvs) {
+                match tlv {
+                    Tlv::ExtendedIpReachability(reaches) => {
+                        for r in reaches {
+                            if let Ok(prefix) = Prefix::new(IpAddr::V4(r.prefix), r.prefix_len) {
+                                routes.add(prefix, info.dist.saturating_add(r.metric), &v4, own);
                             }
                         }
-                        Tlv::Ipv6Reachability(reaches) => {
-                            for r in reaches {
-                                if let Ok(prefix) = Prefix::new(IpAddr::V6(r.prefix), r.prefix_len)
-                                {
-                                    add_route(
-                                        &mut by_prefix,
-                                        prefix,
-                                        info.dist.saturating_add(r.metric),
-                                        &v6_hops(&info.v6),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {}
                     }
+                    Tlv::Ipv6Reachability(reaches) => {
+                        for r in reaches {
+                            if let Ok(prefix) = Prefix::new(IpAddr::V6(r.prefix), r.prefix_len) {
+                                routes.add(prefix, info.dist.saturating_add(r.metric), &v6, own);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
 
-            // The attached-bit default route (Level 1 only).
-            if self.level == IsLevel::L1 && *node != self.root && self.attached(*node) {
+            if self.level == IsLevel::L1 && !own && self.attached(*node) {
                 if self.supports(*node, NLPID_IPV4) {
-                    add_route(&mut by_prefix, default_v4(), info.dist, &v4_hops(&info.v4));
+                    defaults.add(default_v4(), info.dist, &v4, false);
                 }
                 if self.supports(*node, NLPID_IPV6) {
-                    add_route(&mut by_prefix, default_v6(), info.dist, &v6_hops(&info.v6));
+                    defaults.add(default_v6(), info.dist, &v6, false);
                 }
             }
         }
 
         SpfResult {
-            routes: by_prefix.into_values().collect(),
+            routes: routes.finish(),
             nodes,
-            node_v4_nexthops: node_v4,
-            node_v6_nexthops: node_v6,
+            attached_defaults: defaults.finish(),
         }
     }
 
@@ -369,32 +404,6 @@ impl Spf<'_> {
                 .any(|tlv| matches!(tlv, Tlv::ProtocolsSupported(ids) if ids.contains(&nlpid)))
         })
     }
-
-    /// `node`'s advertised IPv4 interface addresses (TLV 132).
-    fn iface_v4(&self, node: NodeId) -> Vec<Ipv4Addr> {
-        let mut out = Vec::new();
-        for frag in self.fragments(node) {
-            for tlv in &frag.tlvs {
-                if let Tlv::Ipv4InterfaceAddresses(addrs) = tlv {
-                    out.extend_from_slice(addrs);
-                }
-            }
-        }
-        out
-    }
-
-    /// `node`'s advertised IPv6 interface addresses (TLV 232).
-    fn iface_v6(&self, node: NodeId) -> Vec<Ipv6Addr> {
-        let mut out = Vec::new();
-        for frag in self.fragments(node) {
-            for tlv in &frag.tlvs {
-                if let Tlv::Ipv6InterfaceAddresses(addrs) = tlv {
-                    out.extend_from_slice(addrs);
-                }
-            }
-        }
-        out
-    }
 }
 
 /// The IPv4 default prefix `0.0.0.0/0`.
@@ -407,60 +416,50 @@ fn default_v6() -> Prefix {
     Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("valid default")
 }
 
-/// Widen an IPv4 next-hop list to the generic [`IpAddr`] form.
-fn v4_hops(v4: &[Ipv4Addr]) -> Vec<IpAddr> {
-    v4.iter().map(|a| IpAddr::V4(*a)).collect()
-}
+/// The routes by prefix while they are collected, with whether the root advertises
+/// the prefix itself.
+#[derive(Default)]
+struct RouteTable(BTreeMap<Prefix, (SpfRoute, bool)>);
 
-/// Widen an IPv6 next-hop list to the generic [`IpAddr`] form, preferring global
-/// addresses. A neighbour usually advertises both a link-local and a global
-/// interface address; only the global is installable in the kernel FIB without
-/// pinning the outgoing interface, so when any global is present the link-locals
-/// are dropped (this also avoids a broken global+link-local ECMP route). When
-/// only link-locals exist they are kept as-is.
-fn v6_hops(v6: &[Ipv6Addr]) -> Vec<IpAddr> {
-    let has_global = v6.iter().any(|a| !is_link_local(a));
-    v6.iter()
-        .filter(|a| !has_global || !is_link_local(a))
-        .map(|a| IpAddr::V6(*a))
-        .collect()
-}
-
-/// Whether an IPv6 address is in the link-local range `fe80::/10`.
-fn is_link_local(a: &Ipv6Addr) -> bool {
-    (a.segments()[0] & 0xffc0) == 0xfe80
-}
-
-/// Insert or fold a route into the by-prefix table: a strictly lower cost
-/// replaces, an equal cost merges next hops (ECMP), a higher cost is dropped.
-fn add_route(map: &mut BTreeMap<Prefix, SpfRoute>, prefix: Prefix, cost: u32, gateways: &[IpAddr]) {
-    match map.get_mut(&prefix) {
-        None => {
-            map.insert(
-                prefix,
-                SpfRoute {
-                    prefix,
-                    cost,
-                    gateways: gateways.to_vec(),
-                },
-            );
-        }
-        Some(existing) => {
-            if cost < existing.cost {
-                existing.cost = cost;
-                existing.gateways = gateways.to_vec();
-            } else if cost == existing.cost {
-                merge(&mut existing.gateways, gateways);
+impl RouteTable {
+    /// Insert or fold a route in: a strictly lower cost replaces, an equal cost
+    /// merges next hops (ECMP), a higher cost is dropped. A route without a usable
+    /// next hop takes part like any other: a longer path in its place could lead
+    /// through a router that sends the packets straight back here.
+    fn add(&mut self, prefix: Prefix, cost: u32, nexthops: &[NextHop], own: bool) {
+        let new = SpfRoute {
+            prefix,
+            cost,
+            nexthops: nexthops.to_vec(),
+        };
+        match self.0.get_mut(&prefix) {
+            None => {
+                self.0.insert(prefix, (new, own));
             }
+            Some(existing) if cost < existing.0.cost => *existing = (new, own),
+            Some(existing) if cost == existing.0.cost => {
+                merge(&mut existing.0.nexthops, nexthops);
+                existing.1 |= own;
+            }
+            Some(_) => {}
         }
+    }
+
+    /// The routes in prefix order, without those that have no usable next hop.
+    fn finish(self) -> Vec<SpfRoute> {
+        self.0
+            .into_values()
+            .filter(|(route, own)| *own || !route.nexthops.is_empty())
+            .map(|(route, _)| route)
+            .collect()
     }
 }
 
 /// Union `extra` into `into`, preserving order and dropping duplicates.
-fn merge<T: Copy + PartialEq>(into: &mut Vec<T>, extra: &[T]) {
+fn merge<T: Clone + PartialEq>(into: &mut Vec<T>, extra: &[T]) {
     for g in extra {
         if !into.contains(g) {
-            into.push(*g);
+            into.push(g.clone());
         }
     }
 }
@@ -518,6 +517,202 @@ mod tests {
         Tlv::Ipv4InterfaceAddresses(vec![Ipv4Addr::from(a)])
     }
 
+    /// The address the tests give router `n` on a link; its LSPs carry another one.
+    fn on_link4(n: u8) -> Ipv4Addr {
+        Ipv4Addr::new(10, 0, 0, n)
+    }
+
+    fn on_link6(n: u8) -> Ipv6Addr {
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, u16::from(n))
+    }
+
+    /// A dual-stack adjacency with router `n`.
+    fn hop(n: u8, lan: Option<NodeId>, iface: &str) -> FirstHop {
+        FirstHop {
+            neighbor: sid(n),
+            lan,
+            iface: iface.into(),
+            v4: Some(on_link4(n)),
+            v6: Some(on_link6(n)),
+        }
+    }
+
+    fn via4(n: u8, iface: &str) -> NextHop {
+        NextHop {
+            gateway: Some(IpAddr::V4(on_link4(n))),
+            iface: Some(iface.into()),
+            weight: 1,
+        }
+    }
+
+    fn via6(n: u8, iface: &str) -> NextHop {
+        NextHop {
+            gateway: Some(IpAddr::V6(on_link6(n))),
+            ..via4(n, iface)
+        }
+    }
+
+    fn ip6(net: [u16; 3], metric: u32) -> Tlv {
+        Tlv::Ipv6Reachability(vec![Ipv6Reach {
+            metric,
+            up_down: false,
+            external: false,
+            prefix_len: 64,
+            prefix: Ipv6Addr::new(net[0], net[1], net[2], 0, 0, 0, 0, 0),
+            sub_tlvs: None,
+        }])
+    }
+
+    /// Router `n` with these IS neighbours, `192.168.n.0/24` and
+    /// `2001:db8:n::/64` at metric 1, and interface addresses in its LSP that are
+    /// not on any link of the root.
+    fn router(n: u8, neighbors: &[(NodeId, u32)]) -> Lsp {
+        lsp(
+            sid(n),
+            0,
+            0,
+            vec![
+                Tlv::ExtendedIsReachability(
+                    neighbors.iter().map(|(id, m)| is_reach(*id, *m)).collect(),
+                ),
+                Tlv::ProtocolsSupported(vec![NLPID_IPV4, NLPID_IPV6]),
+                ip4([192, 168, n, 0], 24, 1),
+                ip6([0x2001, 0xdb8, u16::from(n)], 1),
+                Tlv::Ipv4InterfaceAddresses(vec![
+                    Ipv4Addr::new(10, 255, 0, n),
+                    Ipv4Addr::new(10, 0, 99, n),
+                ]),
+                Tlv::Ipv6InterfaceAddresses(vec![Ipv6Addr::new(
+                    0x2001,
+                    0xdb8,
+                    0xff,
+                    0,
+                    0,
+                    0,
+                    0,
+                    n.into(),
+                )]),
+            ],
+        )
+    }
+
+    fn pseudonode(dis: u8, pn: u8, members: &[u8]) -> Lsp {
+        let reach = members.iter().map(|n| is_reach(nid(*n, 0), 0)).collect();
+        lsp(sid(dis), pn, 0, vec![Tlv::ExtendedIsReachability(reach)])
+    }
+
+    fn database(lsps: Vec<Lsp>) -> Lsdb {
+        let mut db = Lsdb::new();
+        for l in lsps {
+            db.install(l);
+        }
+        db
+    }
+
+    fn has(res: &SpfResult, prefix: &str) -> bool {
+        res.routes.iter().any(|r| r.prefix.to_string() == prefix)
+    }
+
+    #[test]
+    fn next_hops_come_from_the_adjacency_not_from_the_lsp() {
+        // R1 -- R2 -- R3; every LSP carries only addresses R1 cannot reach.
+        let db = database(vec![
+            router(1, &[(nid(2, 0), 10)]),
+            router(2, &[(nid(1, 0), 10), (nid(3, 0), 10)]),
+            router(3, &[(nid(2, 0), 10)]),
+        ]);
+        let res = compute(&db, sid(1), IsLevel::L2, &[hop(2, None, "eth0")]);
+        for n in [2, 3] {
+            let v4 = find(&res, &format!("192.168.{n}.0/24"));
+            assert_eq!(v4.nexthops, vec![via4(2, "eth0")]);
+            let v6 = find(&res, &format!("2001:db8:{n}::/64"));
+            assert_eq!(v6.nexthops, vec![via6(2, "eth0")]);
+        }
+    }
+
+    #[test]
+    fn parallel_links_to_one_neighbour_are_ecmp() {
+        let db = database(vec![
+            router(1, &[(nid(2, 0), 10), (nid(2, 0), 10)]),
+            router(2, &[(nid(1, 0), 10), (nid(1, 0), 10), (nid(3, 0), 10)]),
+            router(3, &[(nid(2, 0), 10)]),
+        ]);
+        let hops = [hop(2, None, "eth0"), hop(2, None, "eth1")];
+        let both = vec![via4(2, "eth0"), via4(2, "eth1")];
+        let res = compute(&db, sid(1), IsLevel::L2, &hops);
+        assert_eq!(find(&res, "192.168.2.0/24").nexthops, both);
+        assert_eq!(find(&res, "192.168.3.0/24").nexthops, both);
+        // One of the adjacencies is gone: only the other link is used, even while
+        // the LSPs still list both.
+        let res = compute(&db, sid(1), IsLevel::L2, &hops[1..]);
+        assert_eq!(find(&res, "192.168.3.0/24").nexthops, both[1..]);
+    }
+
+    #[test]
+    fn a_lan_member_is_reached_over_that_lan() {
+        // R1, R2 and R3 on LAN A (DIS R2), R1 and R2 also on LAN B (DIS R1). R4 is
+        // behind R3.
+        let (a, b) = (nid(2, 1), nid(1, 2));
+        let db = database(vec![
+            router(1, &[(a, 10), (b, 10)]),
+            router(2, &[(a, 10), (b, 10)]),
+            router(3, &[(a, 10), (nid(4, 0), 10)]),
+            router(4, &[(nid(3, 0), 10)]),
+            pseudonode(2, 1, &[1, 2, 3]),
+            pseudonode(1, 2, &[1, 2]),
+        ]);
+        let hops = [
+            hop(2, Some(a), "eth0"),
+            hop(3, Some(a), "eth0"),
+            hop(2, Some(b), "eth1"),
+        ];
+        let res = compute(&db, sid(1), IsLevel::L2, &hops);
+        let mut two = find(&res, "192.168.2.0/24").nexthops.clone();
+        two.sort_by(|x, y| x.iface.cmp(&y.iface));
+        assert_eq!(two, vec![via4(2, "eth0"), via4(2, "eth1")]);
+        for n in [3, 4] {
+            let far = find(&res, &format!("192.168.{n}.0/24"));
+            assert_eq!(far.nexthops, vec![via4(3, "eth0")]);
+        }
+    }
+
+    #[test]
+    fn a_neighbour_without_an_address_gives_no_route_for_that_family() {
+        // R2 has no IPv4 address on the link. Neither its prefix nor the one of R3
+        // behind it can be reached over IPv4; R3 also hangs off R4, at a higher
+        // cost, which must not be used instead.
+        let db = database(vec![
+            router(1, &[(nid(2, 0), 10), (nid(4, 0), 10)]),
+            router(2, &[(nid(1, 0), 10), (nid(3, 0), 10)]),
+            router(3, &[(nid(2, 0), 10), (nid(4, 0), 50)]),
+            router(4, &[(nid(1, 0), 10), (nid(3, 0), 50)]),
+        ]);
+        let mut two = hop(2, None, "eth0");
+        two.v4 = None;
+        let res = compute(&db, sid(1), IsLevel::L2, &[two, hop(4, None, "eth1")]);
+        assert!(!has(&res, "192.168.2.0/24"));
+        assert!(!has(&res, "192.168.3.0/24"));
+        assert_eq!(
+            find(&res, "2001:db8:3::/64").nexthops,
+            vec![via6(2, "eth0")]
+        );
+        assert_eq!(find(&res, "192.168.4.0/24").nexthops, vec![via4(4, "eth1")]);
+    }
+
+    #[test]
+    fn a_lan_member_without_an_adjacency_gives_no_route() {
+        let lan = nid(2, 1);
+        let db = database(vec![
+            router(1, &[(lan, 10)]),
+            router(2, &[(lan, 10)]),
+            router(3, &[(lan, 10)]),
+            pseudonode(2, 1, &[1, 2, 3]),
+        ]);
+        let res = compute(&db, sid(1), IsLevel::L2, &[hop(2, Some(lan), "eth0")]);
+        assert!(has(&res, "192.168.2.0/24"));
+        assert!(!has(&res, "192.168.3.0/24"));
+    }
+
     fn find<'a>(res: &'a SpfResult, prefix: &str) -> &'a SpfRoute {
         let p: Prefix = prefix.parse().unwrap();
         res.routes
@@ -551,17 +746,17 @@ mod tests {
             ],
         ));
 
-        let res = compute(&db, sid(1), IsLevel::L1);
+        let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, None, "eth0")]);
 
         // The root's own prefix is connected (no gateway), at its own metric.
         let local = find(&res, "192.168.1.0/24");
         assert_eq!(local.cost, 1);
-        assert!(local.gateways.is_empty());
+        assert!(local.nexthops.is_empty());
 
-        // R2's prefix: 10 (link) + 1 (prefix metric), via R2's interface address.
+        // R2's prefix: 10 (link) + 1 (prefix metric), via the adjacency with R2.
         let far = find(&res, "192.168.2.0/24");
         assert_eq!(far.cost, 11);
-        assert_eq!(far.gateways, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2))]);
+        assert_eq!(far.nexthops, vec![via4(2, "eth0")]);
 
         assert_eq!(res.nodes.get(&nid(2, 0)), Some(&10));
         assert_eq!(res.nodes.get(&nid(1, 0)), Some(&0));
@@ -594,7 +789,7 @@ mod tests {
             ],
         ));
 
-        let res = compute(&db, sid(1), IsLevel::L1);
+        let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, None, "eth0")]);
 
         // The root's own prefix is still connected.
         assert_eq!(find(&res, "192.168.1.0/24").cost, 1);
@@ -641,16 +836,15 @@ mod tests {
             ])],
         ));
 
-        let res = compute(&db, sid(1), IsLevel::L1);
+        let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, Some(pn), "eth0")]);
 
         // R2's prefix: 10 (root->pseudonode) + 0 (pseudonode->R2) + 5 (prefix).
         let far = find(&res, "192.168.2.0/24");
         assert_eq!(far.cost, 15);
-        assert_eq!(far.gateways, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]);
+        assert_eq!(far.nexthops, vec![via4(2, "eth0")]);
         assert_eq!(res.nodes.get(&nid(2, 0)), Some(&10));
-        // The pseudonode is on the tree at the link cost, reached on-link.
+        // The pseudonode is on the tree at the link cost.
         assert_eq!(res.nodes.get(&pn), Some(&10));
-        assert!(res.node_v4_nexthops.get(&pn).unwrap().is_empty());
     }
 
     #[test]
@@ -665,7 +859,7 @@ mod tests {
         ));
         db.install(lsp(sid(2), 0, 0, vec![ip4([192, 168, 2, 0], 24, 1)]));
 
-        let res = compute(&db, sid(1), IsLevel::L1);
+        let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, None, "eth0")]);
         assert_eq!(res.nodes.get(&nid(2, 0)), None);
         assert!(res
             .routes
@@ -694,7 +888,7 @@ mod tests {
         dead.remaining_lifetime = 0; // a purge
         db.install(dead);
 
-        let res = compute(&db, sid(1), IsLevel::L1);
+        let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, None, "eth0")]);
         assert_eq!(res.nodes.get(&nid(2, 0)), None);
     }
 
@@ -734,7 +928,7 @@ mod tests {
             ],
         ));
 
-        let res = compute(&db, sid(1), IsLevel::L1);
+        let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, None, "eth0")]);
         // R2 itself and its prefix are reached.
         assert_eq!(res.nodes.get(&nid(2, 0)), Some(&10));
         assert_eq!(find(&res, "192.168.2.0/24").cost, 11);
@@ -772,20 +966,23 @@ mod tests {
         r2.attached = 0b0001;
         db.install(r2);
 
-        // In L1, the attached bit draws a default route towards R2.
-        let l1 = compute(&db, sid(1), IsLevel::L1);
-        let def = find(&l1, "0.0.0.0/0");
-        assert_eq!(def.cost, 10);
-        assert_eq!(def.gateways, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2))]);
-        // No IPv6 default — R2 did not advertise IPv6 support.
-        assert!(l1.routes.iter().all(|r| r.prefix.to_string() != "::/0"));
+        // In L1, the attached bit draws a default route towards R2, apart from the
+        // advertised routes. No IPv6 default: R2 did not advertise IPv6 support.
+        let hops = [hop(2, None, "eth0")];
+        let l1 = compute(&db, sid(1), IsLevel::L1, &hops);
+        assert_eq!(
+            l1.attached_defaults,
+            vec![SpfRoute {
+                prefix: default_v4(),
+                cost: 10,
+                nexthops: vec![via4(2, "eth0")],
+            }]
+        );
+        assert!(!has(&l1, "0.0.0.0/0"));
 
         // In L2, the attached bit is meaningless: no default route.
-        let l2 = compute(&db, sid(1), IsLevel::L2);
-        assert!(l2
-            .routes
-            .iter()
-            .all(|r| r.prefix.to_string() != "0.0.0.0/0"));
+        let l2 = compute(&db, sid(1), IsLevel::L2, &hops);
+        assert!(l2.attached_defaults.is_empty() && !has(&l2, "0.0.0.0/0"));
     }
 
     #[test]
@@ -818,13 +1015,10 @@ mod tests {
             ],
         ));
 
-        let res = compute(&db, sid(1), IsLevel::L2);
+        let res = compute(&db, sid(1), IsLevel::L2, &[hop(2, None, "eth0")]);
         let far = find(&res, "2001:db8:2::/64");
         assert_eq!(far.cost, 15);
-        assert_eq!(
-            far.gateways,
-            vec![IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2))]
-        );
+        assert_eq!(far.nexthops, vec![via6(2, "eth0")]);
     }
 
     #[test]
@@ -868,17 +1062,16 @@ mod tests {
             ],
         ));
 
-        let res = compute(&db, sid(1), IsLevel::L1);
+        let res = compute(
+            &db,
+            sid(1),
+            IsLevel::L1,
+            &[hop(2, None, "eth0"), hop(4, None, "eth1")],
+        );
         assert_eq!(res.nodes.get(&nid(3, 0)), Some(&15));
         let far = find(&res, "192.168.3.0/24");
         assert_eq!(far.cost, 16);
-        assert_eq!(far.gateways.len(), 2);
-        assert!(far
-            .gateways
-            .contains(&IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2))));
-        assert!(far
-            .gateways
-            .contains(&IpAddr::V4(Ipv4Addr::new(10, 0, 14, 4))));
+        assert_eq!(far.nexthops, vec![via4(2, "eth0"), via4(4, "eth1")]);
     }
 
     #[test]
@@ -905,31 +1098,14 @@ mod tests {
             ],
         ));
 
-        let routes = routes(&db, sid(1), IsLevel::L1);
-        let far = routes
-            .iter()
-            .find(|r| r.prefix.to_string() == "192.168.2.0/24")
-            .unwrap();
+        let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, None, "eth0")]);
+        let far = find(&res, "192.168.2.0/24").to_route().unwrap();
         assert_eq!(far.protocol, Protocol::Isis);
         assert_eq!(far.metric, 11);
         assert_eq!(far.preference, Protocol::Isis.default_preference());
-        assert_eq!(
-            far.nexthops,
-            vec![NextHop::via(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)))]
-        );
+        assert_eq!(far.nexthops, vec![via4(2, "eth0")]);
 
-        // The connected prefix maps to a single on-link next hop.
-        let local = routes
-            .iter()
-            .find(|r| r.prefix.to_string() == "192.168.1.0/24")
-            .unwrap();
-        assert_eq!(
-            local.nexthops,
-            vec![NextHop {
-                gateway: None,
-                iface: None,
-                weight: 1
-            }]
-        );
+        // Our own prefix is no route to install.
+        assert_eq!(find(&res, "192.168.1.0/24").to_route(), None);
     }
 }
