@@ -427,6 +427,7 @@ impl Runner {
     // --- timers ----------------------------------------------------------------
 
     pub(super) async fn housekeeping(&mut self) {
+        self.log_mismatches();
         self.check_links();
         self.open_ports();
         self.expire_neighbours().await;

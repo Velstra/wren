@@ -88,6 +88,7 @@ Equal-cost paths are split between B-VIDs by their ECT algorithms. In a square, 
 | `mcid-name` | `"IEEE802.1 SPB Default"` | The Configuration Name of the MCID (IEEE 802.1Q §13.8), at most 32 bytes. Identical on every bridge of the region. |
 | `mcid-revision` | `0` | The Revision Level of the MCID, `0`–`65535`. Identical on every bridge of the region. |
 | `spvid-pool` | `"3600-3999"` with SPBV, else empty | The region's SPVID pool: comma-separated VIDs and ranges (`"101-199"`, `"101-105,3600-3999"`; `""` is empty). Identical on every bridge of the region. It must not contain a `[[spb.bvid]]` VID and must contain every configured `spvid`. Unset, it is the 400 VIDs of the 802.1Q §13.8 SPB default, less any configured `vid` among them, when an SPBV `vid` is configured, and empty otherwise. |
+| `digest-convention` | `"loop-free-both"` | The loop-free forwarding rules of the [agreement protocol](#agreement) (IEEE 802.1Q §28.4.3): `"loop-free-both"` holds back multicast and unicast through a port until its neighbour agrees, `"loop-free-mcast-only"` only multicast, `"off"` nothing. The value is sent in the Agreement Digest; neighbours need not use the same one. |
 | `mcid-check` | `"strict"` | `"strict"` keeps a link whose neighbour advertises another MCID SPB operationally down (IEEE 802.1Q §28.2 c). `"ignore"` skips the MCID comparison; see [the MCID check](#mcid-check). |
 | `area` | `"00"` | The area address. A stand-alone SPB bridge uses area 0 (RFC 6329 §9). |
 | `hello-interval` | `10` | Seconds between Hellos. |
@@ -180,6 +181,69 @@ Changing the `ect` or `mode` of a Base VID whose Use-Flag is set is the error ch
 
 `mcid-check = "ignore"` skips check 1. The Base VID checks still apply. Some deployed bridges send an all-zero MCID and Aux MCID; with `"strict"` a link to such a bridge stays SPB operationally down, as the standard requires. `"ignore"` is not conformant: a neighbour with another VID allocation can then share SPB traffic with this bridge, with the duplicated or lost frames the MCID exists to prevent (§13.8). Use it only on links to such bridges, after checking their VID allocation by hand.
 
+## Loop prevention: the agreement protocol {#agreement}
+
+After a topology change, bridges recompute one after another. For a moment one bridge may forward on its new trees while its neighbour still forwards on the old ones, and a multicast frame can then loop or be duplicated. The agreement protocol (IEEE 802.1Q §13.17) closes that window: a port forwards traffic the change made unsafe only once its neighbour has computed from the same database.
+
+### The Agreement Digest {#agreement-digest}
+
+The Agreement Digest (§28.4) summarises the database in 32 bytes:
+
+| Bytes | Content |
+|---|---|
+| 0 | Format Identifier, high nibble: always 0. The low nibble is sent as 0 and ignored. |
+| 1 | Convention Identifier, high nibble: 1 `off`, 2 `loop-free-both`, 3 `loop-free-mcast-only` (`digest-convention`). The low nibble is sent as 0 and ignored. |
+| 2–3 | Edge Count: how many SPB-Metric advertisements the database holds. A link advertised by both ends is two edges. |
+| 4–11 | Zero. |
+| 12–31 | Computed Topology Digest: the sum, in 160 bits, of the MD5 signature of every edge. A signature covers both ends' Bridge IDs and the metric each advertises for the link, so both edges of a link have the same one. |
+
+Two digests match when both have Format 0 and their Edge Counts and Computed Topology Digests are equal; the convention does not take part. A digest of another format, or a field that is not 32 bytes long, never matches.
+
+Where §28.4 is not explicit, wren does the following:
+
+- An advertisement whose other end does not (yet) advertise the link back is one edge, with metric 0 for the missing direction. Edges advertised with SPB-Metric `16777215` (SPB operationally down), edges of overloaded bridges, and edges of bridges still allocating their SPSourceID count with the metric they advertise.
+- An edge to or from a bridge whose LSP carries no SPB-Inst for the topology is left out: the Bridge ID needs its bridge priority.
+- Parallel links between the same two bridges count as two edges each, one per SPB-Metric advertisement, as §28.4.5 counts them. An LSP entry names only the neighbour, so which advertisement of one end belongs to which of the other cannot be told: each end's metrics towards the other are sorted and paired in that order. With the same metric on every parallel link, the usual case, any pairing gives the same digest; with different ones, a bridge that pairs them otherwise computes another digest, and its ports to wren never reach a match (`show spb adjacency` then says `digest mismatch`).
+- The digest covers the instance's one topology (`mt-id`).
+
+`show spb` prints the digest that is sent and how many entries are withheld right now:
+
+```
+  agreement convention loop-free-both digest 0020000a0000000000000000000000046065095fbd5197676cd704db23ccff6a edges 10 withheld 0
+```
+
+### The handshake {#agreement-handshake}
+
+Every Hello carries the SPB-Digest sub-TLV (§28.12.3) in the MT-Port-Cap TLV of MTID 0, next to the MCID: the digest of the last computation and three fields of the port. **A**, the Agreement Number, counts the digests this port has offered, modulo 4. **D**, the Discarded Agreement Number, is the neighbour's A plus one once this bridge has computed the same digest. **V** says that this bridge's published forwarding conforms to the digest. When both ends have seen the other acknowledge their current A, a **topology match** is declared on the port. A and D let the exchange survive lost and duplicated Hellos. A change of what a port sends triggers a Hello within 100 ms (several changes in that time share one Hello), so a handshake normally takes a few Hellos each way, not a `hello-interval`.
+
+While a match is pending, the port's forwarding is held back where the change made it unsafe. A port forwards nothing before its first match. After that, on each tree, a port towards the root accepts frames only if, in every topology for which an agreement is still outstanding (and in the one of the last match), this bridge was no farther from the root than it is now and reached it through the same neighbour; a port towards a child replicates frames only if, in each of those topologies, the same neighbour was its child there and was farther from the root than this bridge is now. Positions are kept per neighbour, not per port: with parallel links to one neighbour, a tree that moves from one of them to another is not held back. What that means for the published forwarding database:
+
+- An SPBM or SPBV group tree whose ingress port may not forward is published with no replicate-to ports and `local no`, so that it neither loops nor delivers duplicates. The entry stays, so a data plane can tell it from a tree that is gone. An SPVID tree has no local flag; it is withheld instead, which drops its frames.
+- A replicate-to port that may not forward is left out of the tree's `out` set.
+- With `loop-free-both`, a unicast entry whose port may not forward on the tree rooted at the destination is withheld (not published); it returns with the match. With `loop-free-mcast-only` unicast entries are not held back; unicast then relies on the data plane's ingress check of §6.5.4.2.
+- With `off`, nothing is held back. The digest is still sent and answered, so a neighbour that does hold back still reaches its match.
+
+The changes of one computation reach `monitor spb` in one batch, multicast before unicast (§27.14.1 b). V is set on the ports once that batch has been queued for every subscriber, but only on a port whose gate has not narrowed since the batch was gated (a new agreement, the neighbour starting or stopping to send a digest, a constraint that binds more); such a port gets V from the next gating. Gating walks the whole computation (about 120 ms at the [limits](#how-it-runs), 200 000 I-SID trees), so it runs off the protocol task: after every computation, and after Hellos that change what a port may forward at most once per 100 ms, however many arrive. Until it is done, the previous publication stands.
+
+`show spb adjacency` adds the agreement of every up adjacency:
+
+```
+ab … spb-oper up agreement tx an 0 dan 1 v 1 rx an 0 dan 1 v 1 digest same match yes outstanding 0
+```
+
+`tx` is what this port sends, `rx` the neighbour's last Hello, `digest` whether the two digests match, `outstanding` how many offered digests the neighbour has not answered yet. When the neighbour's digest has differed from this bridge's for more than three `hello-interval`s, the line ends in `(digest mismatch since N s)` and a warning with both digests is logged once; an info line follows when they agree again. A lasting mismatch means the two bridges compute from different databases (an LSP that does not reach one of them, for example, or a peer that counts edges differently), and the port stays held back until it ends.
+
+Where §13.17 leaves room, wren does the following:
+
+- **Distances and roles.** A bridge's distance from a root is its path cost. A port must have had the same role on the tree in every topology it is checked against (an alternate port that becomes the port towards the root waits for the next match).
+- **Reordered Hellos.** A Hello whose A is one behind the neighbour's last one (A = last + 3, modulo 4) has been overtaken by a newer Hello. The standard takes its numbers anyway; its old D can then be read against a newer A of this bridge as an acknowledgement the neighbour never sent. Wren ignores such a Hello (it counts as lost, which the protocol survives) unless three in a row stay one behind, in which case the neighbour has gone back, for example by restarting. Two cases are detected neither by the standard nor by wren: two Hellos with the same A swapped, and a Hello two behind (A = last + 2, which reads the same as two ahead). The guarantee that reordering yields no false match holds between two wren bridges. Against a bridge that takes reordered Hellos' numbers as the standard says, wren may still, rarely, declare a false match when a Hello of its own is delayed across two recomputations; that, too, needs Hellos to be reordered.
+- **A new neighbour**, or an adjacency that goes down, starts the agreement on that end from the beginning. The other end may not have seen the adjacency go down and keeps its state; the exchange brings the two together again. If the other end's A was 3 at that moment, its Hellos read as overtaken ones until three have arrived, so the port may stay held back for up to about two `hello-interval`s.
+- **What the digest does not cover** is not held back. These change the trees or the forwarding without changing any edge: an overload bit; a bridge left out of the computation because it advertises SPSourceID 0, or taken in once its SPSourceID is allocated (routine with `sp-source-id = "auto"`); a change of I-SID membership or of an SPBV MAC.
+
+### Upgrading and mixed regions {#agreement-upgrade}
+
+A neighbour whose Hellos carry no SPB-Digest sub-TLV, such as an older wren, takes no part: nothing is held back on that port (RFC 6329 §13.2: digest loop prevention is not done when only one side supports it). The sub-TLV is still sent to it. So a rolling upgrade keeps forwarding on every link. Once both ends of a link run a release with the agreement protocol, a topology change holds back the affected entries on that link for the few Hellos the handshake takes. A neighbour that starts sending the sub-TLV holds back the port until the first match, and one that stops sending it releases the port; either takes effect with the next gating, within about 100 ms plus the gating itself.
+
 ## Identifier allocation {#allocation}
 
 Every bridge needs a region-wide unique SPSourceID, and every SPBV bridge an SPVID per Base VID. Wren follows IEEE 802.1Q-2022 §27.10 for both:
@@ -232,7 +296,7 @@ wren monitor spb                             # the forwarding database as a stre
 % end-of-dump
 ```
 
-A new port is announced before any entry names it, and a removed port after the last entry that named it. An entry whose neighbour has no adjacency for a moment is left out until it has one again. `show spb fdb` prints the same entry lines without the leading `+ spb `. The changes of one computation are queued for a subscriber as one item, however many lines they are. A subscriber falls behind when more than 1024 such items, or more than 262 144 lines, wait for it; one item always may, however large. It is then disconnected with `error: monitor fell behind; reconnect`, as for the other monitor streams, and gets a fresh snapshot when it reconnects. The stream is never resynchronised in place.
+A new port is announced before any entry names it, and a removed port after the last entry that named it. Within a batch and in the snapshot, multicast entries come before unicast ones. A tree or unicast entry held back by the [agreement protocol](#agreement) is published as the agreement allows: see there. An entry whose neighbour has no adjacency for a moment is left out until it has one again. `show spb fdb` prints the same entry lines without the leading `+ spb `. The changes of one computation are queued for a subscriber as one item, however many lines they are. A subscriber falls behind when more than 1024 such items, or more than 262 144 lines, wait for it; one item always may, however large. It is then disconnected with `error: monitor fell behind; reconnect`, as for the other monitor streams, and gets a fresh snapshot when it reconnects. The stream is never resynchronised in place.
 
 ## Lab
 
@@ -240,7 +304,7 @@ A new port is announced before any entry names it, and a removed port after the 
 bash scripts/spb-smoke.sh
 ```
 
-Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key and a sixth that runs one B-VID under another ECT algorithm, rootless in throwaway namespaces. The lab checks that all adjacencies of the square come up and are in SPB use, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. The sixth bridge's adjacency comes up, but its link is SPB operationally down on both ends and advertised with SPB-Metric `0xffffff`. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. One bridge runs with `sp-source-id = "auto"`; the lab checks that it allocates a value and sets the V bit. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item, including the MCID, byte for byte against a digest computed offline.
+Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key and a sixth that runs one B-VID under another ECT algorithm, rootless in throwaway namespaces. The lab checks that all adjacencies of the square come up and are in SPB use, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. The sixth bridge's adjacency comes up, but its link is SPB operationally down on both ends and advertised with SPB-Metric `0xffffff`. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. One bridge runs with `sp-source-id = "auto"`; the lab checks that it allocates a value and sets the V bit. It checks that every port of the square reaches a topology match with nothing withheld, and that when a link returns, a multicast tree is published without the returning port until the neighbour agrees and with it afterwards. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item, including the MCID, byte for byte against a digest computed offline, and the SPB-Digest in every Hello: at the end both ends send the same Agreement Digest with V set and each acknowledges the other's A.
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/spb-smoke.sh).
 
@@ -255,7 +319,10 @@ With authentication, the HMAC schemes of RFC 5304 and RFC 5310 do not cover an L
 
 ## Not yet implemented {#not-yet-implemented}
 
-- **Agreement protocol.** Hellos carry no SPB-Digest sub-TLV, and a received one is ignored. RFC 6329 §13.2 says that "when one peer supports this TLV and the other does not, loop prevention by Agreement Digest Must Not be done by either side". A placeholder digest would make a digest-capable neighbour treat wren as taking part, and since the digests would never agree, that neighbour could block forwarding on the link indefinitely. Leaving the sub-TLV out turns digest loop prevention off on both ends.
+- **Data-plane acknowledgement of the agreement.** V is set once a batch has been queued for the `monitor spb` subscribers, not once a data plane has programmed it; wren does not know when that happens.
+- **The full Clause 13 agreement machines.** Wren implements the §13.17 summary of the proposal and agreement machines, which holds for a bridge whose ports are all point-to-point and inside the SPT Region. There are no proposal/sync machines, no CIST and no ports at a region boundary taking part.
+- **Digests over several topologies.** The Agreement Digest covers the instance's one MT topology.
+- **SPT BPDUs.** The agreement runs only in IS-IS Hellos; wren sends no BPDUs (§13.17 also lets SPT BPDUs carry it).
 - **Hitless MCID migration.** The Aux MCID is always the MCID. A configuration change that changes the MCID makes every link to a bridge not yet changed a region boundary until that bridge is changed too. IEEE 802.1Q §27.4.1 lets a bridge keep advertising its previous MCID as the Aux MCID during such a change; wren does not.
 - **CST at region boundaries.** Wren has no CIST and sends no spanning-tree BPDUs. A link at a region boundary is simply not used for SPB traffic.
 - **MSTP and PBB-TE VIDs in the MCID.** The table maps only B-VIDs, Base VIDs and the SPVID pool. Every other VID maps to the CIST (0); MSTIs and the TE-MSTID (`0xFFE`) are never assigned.

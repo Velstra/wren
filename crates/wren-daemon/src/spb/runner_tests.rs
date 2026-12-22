@@ -885,3 +885,6 @@ fn a_retiring_runner_cannot_overwrite_its_successors_hello_tuples() {
     super::remember_hello_tuples(new, &[tuple(3)]);
     assert_eq!(super::last_hello_tuples().1, vec![tuple(3)]);
 }
+
+#[path = "runner_agree_tests.rs"]
+mod agree;

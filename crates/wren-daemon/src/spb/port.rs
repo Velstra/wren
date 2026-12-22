@@ -13,7 +13,8 @@ use wren_isis::tlv::Tlv;
 use wren_isis::{IsLevel, LspId, SystemId, ALL_L1_ISS};
 use wren_spb::region::{self, HelloSpb, OperDown};
 
-use super::show::AdjInfo;
+use super::agree::NbrAgreement;
+use super::show::{AdjInfo, AgreeInfo};
 use super::{hello, LogLimit, Runner};
 use crate::isis::{
     auth_tlv, mac_str, open_isis_socket, spawn_receiver, strip_llc, verify_pdu_auth, PacketSock,
@@ -43,6 +44,8 @@ pub(super) struct Nbr {
     /// Whether the link is "SPB Operationally up" (802.1Q §28.2); starts down
     /// (§28.2 b) and is decided on every Hello and every change of ours.
     pub(super) oper: Result<(), OperDown>,
+    /// The agreement protocol with this neighbour (802.1Q §13.17).
+    pub(super) agreement: NbrAgreement,
 }
 
 impl Nbr {
@@ -58,6 +61,7 @@ impl Nbr {
             spb: HelloSpb::default(),
             latched: None,
             oper: Err(OperDown::NoMcid),
+            agreement: NbrAgreement::default(),
         }
     }
 
@@ -118,6 +122,9 @@ pub(super) struct Port {
     send_failing: bool,
     /// LSPs the neighbour asked for (by CSNP or PSNP), sent at a bounded rate.
     pub(super) requested: BTreeSet<LspId>,
+    /// What the port's Hello says about the agreement changed: send one at
+    /// the next pace tick.
+    pub(super) hello_due: bool,
 }
 
 impl Port {
@@ -135,6 +142,7 @@ impl Port {
             refuse_log: LogLimit::default(),
             send_failing: false,
             requested: BTreeSet::new(),
+            hello_due: false,
         }
     }
 
@@ -372,7 +380,12 @@ impl Runner {
             // A latch lasts no longer than the adjacency it was found on.
             nbr.latched = None;
         }
+        if was_up && !up_now {
+            // Nor does an agreement: start again as at BEGIN.
+            nbr.agreement = NbrAgreement::default();
+        }
         let sys = nbr.system_id;
+        self.agreement_heard(idx, hello::hello_digest(&h.tlvs));
         let oper_changed = self.update_oper(idx);
         if was_up != up_now {
             self.adjacency_changed(idx, sys, up_now).await;
@@ -522,38 +535,58 @@ impl Runner {
         }
     }
 
+    /// Send every open port its Hello.
     pub(super) async fn send_hellos(&mut self) {
         for idx in 0..self.ports.len() {
-            let port = &self.ports[idx];
-            if port.link.is_none() {
-                continue;
-            }
-            let adj_state = match &port.nbr {
-                Some(n) if n.adj.is_up() => 0,
-                Some(_) => 1,
-                None => 2,
-            };
-            let mut tlvs = self.hello_base.clone();
-            tlvs.push(Tlv::P2pThreeWay {
-                adj_state,
-                ext_local_circuit_id: u32::from(port.circuit_id),
-                neighbor: port
-                    .nbr
-                    .as_ref()
-                    .and_then(|n| n.ext_id.map(|e| (n.system_id.0, e))),
-            });
-            let bytes = self.encode(Pdu {
-                max_area_addresses: 0,
-                body: PduBody::P2pHello(P2pHello {
-                    circuit_type: IsLevel::L1,
-                    source_id: self.me,
-                    holding_time: self.holding,
-                    local_circuit_id: port.circuit_id,
-                    tlvs,
-                }),
-            });
-            self.send_on(idx, &bytes).await;
+            self.send_hello(idx).await;
         }
+    }
+
+    /// Send a Hello on every port whose agreement fields changed since its
+    /// last one (802.1Q §13.29.32: a change requests a Hello). Called every
+    /// [`super::PACE_MILLIS`], which coalesces the changes in between.
+    pub(super) async fn send_due_hellos(&mut self) {
+        for idx in 0..self.ports.len() {
+            if self.ports[idx].hello_due {
+                self.send_hello(idx).await;
+            }
+        }
+    }
+
+    /// Send port `idx` its Hello: the common TLVs, the port's SPB-Digest and
+    /// its three-way TLV.
+    async fn send_hello(&mut self, idx: usize) {
+        self.ports[idx].hello_due = false;
+        let port = &self.ports[idx];
+        if port.link.is_none() {
+            return;
+        }
+        let adj_state = match &port.nbr {
+            Some(n) if n.adj.is_up() => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        let mut tlvs = self.hello_base.clone();
+        hello::set_digest(&mut tlvs, self.digest_to_send(idx));
+        tlvs.push(Tlv::P2pThreeWay {
+            adj_state,
+            ext_local_circuit_id: u32::from(port.circuit_id),
+            neighbor: port
+                .nbr
+                .as_ref()
+                .and_then(|n| n.ext_id.map(|e| (n.system_id.0, e))),
+        });
+        let bytes = self.encode(Pdu {
+            max_area_addresses: 0,
+            body: PduBody::P2pHello(P2pHello {
+                circuit_type: IsLevel::L1,
+                source_id: self.me,
+                holding_time: self.holding,
+                local_circuit_id: port.circuit_id,
+                tlvs,
+            }),
+        });
+        self.send_on(idx, &bytes).await;
     }
 
     /// The port → neighbour map of the up adjacencies whose link is SPB
@@ -571,7 +604,8 @@ impl Runner {
     pub(super) fn adj_infos(&self) -> Vec<AdjInfo> {
         self.ports
             .iter()
-            .map(|p| AdjInfo {
+            .enumerate()
+            .map(|(i, p)| AdjInfo {
                 port: p.name.clone(),
                 port_id: p.port_id,
                 metric: p.metric,
@@ -586,6 +620,14 @@ impl Runner {
                     .as_ref()
                     .filter(|n| n.adj.is_up())
                     .map(|n| n.oper.as_ref().map_err(ToString::to_string).copied()),
+                agreement: p.nbr.as_ref().map(|n| AgreeInfo {
+                    mismatch_secs: self.mismatch_for(i),
+                    peer_sends: n.agreement.peer_sends,
+                    sent: n.agreement.machine.sent_fields(),
+                    received: n.agreement.machine.received_fields(),
+                    matched: n.agreement.machine.topology_matched(),
+                    outstanding: n.agreement.machine.outstanding().len(),
+                }),
                 refused: p.refused.clone(),
             })
             .collect()

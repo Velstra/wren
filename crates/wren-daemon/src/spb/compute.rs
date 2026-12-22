@@ -5,8 +5,10 @@
 //! the next and a burst of changes costs one computation. The worker computes
 //! on the blocking pool, within hard [`Limits`] on what the database may ask
 //! of it, resolves the state to ports, diffs it against the previous one and
-//! sends the result back. The runner keeps it and streams the changes to
-//! `monitor spb` subscribers as one batch (see [`publish`]).
+//! sends the result back, with the Agreement Digest of the snapshot and where
+//! the bridge sits on every tree. The runner keeps it and streams the changes
+//! the agreement protocol allows to `monitor spb` subscribers as one batch
+//! (see [`publish`] and [`super::agree`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -17,7 +19,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, warn};
 use wren_isis::lsdb::Lsdb;
 use wren_isis::SystemId;
-use wren_spb::{ForwardingState, Issue, SpbTopology};
+use wren_spb::digest::{topology_digest, TopologyDigest};
+use wren_spb::{ForwardingState, Issue, SpbTopology, TreePositions};
 
 use super::feed::{self, FeedState, SpbEvent};
 use super::{Runner, SPB_MAX_PENDING_EVENTS, SPB_SUBSCRIBER_CAP};
@@ -57,8 +60,16 @@ pub(super) struct ComputeInput {
 pub(super) struct Computed {
     pub state: ForwardingState,
     pub feed: FeedState,
-    /// The changes from the previous result, in stream order.
+    /// The changes from the previous result, in stream order, before the
+    /// agreement protocol holds anything back (the runner streams its own;
+    /// these are for the tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub events: Vec<SpbEvent>,
+    /// Where the bridge sits on every tree of `state`.
+    pub trees: Arc<TreePositions>,
+    /// The topology digest of the database `state` was computed from
+    /// (802.1Q §28.4).
+    pub topology: TopologyDigest,
 }
 
 /// What the worker sends back for one snapshot.
@@ -87,16 +98,25 @@ pub(super) struct Previous {
     state: ForwardingState,
     feed: FeedState,
     issues: HashSet<Issue>,
+    trees: Arc<TreePositions>,
+    topology: TopologyDigest,
 }
 
 impl Previous {
-    /// Seed a (restarted) worker with the state the runner holds, so its first
-    /// difference is against what subscribers have already been sent.
-    pub(super) fn of(state: &ForwardingState, feed: &FeedState) -> Self {
+    /// Seed a (restarted) worker with the computation the runner holds, so
+    /// its first difference is against it.
+    pub(super) fn of(
+        state: &ForwardingState,
+        feed: &FeedState,
+        trees: &Arc<TreePositions>,
+        topology: TopologyDigest,
+    ) -> Self {
         Previous {
             state: state.clone(),
             feed: feed.clone(),
             issues: state.issues.iter().cloned().collect(),
+            trees: trees.clone(),
+            topology,
         }
     }
 }
@@ -187,7 +207,7 @@ fn failed(why: String) -> ComputeOutput {
     }
 }
 
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+pub(super) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = panic.downcast_ref::<String>() {
@@ -198,11 +218,12 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Compute one snapshot against what the previous computation produced.
-fn compute(job: &ComputeInput, prev: &mut Previous, limits: Limits) -> ComputeOutput {
+pub(super) fn compute(job: &ComputeInput, prev: &mut Previous, limits: Limits) -> ComputeOutput {
     let started = Instant::now();
     let topo = SpbTopology::from_lsdb(&job.db, job.mt_id);
     if let Some(why) = over_limit(&topo, job.me, limits) {
-        // Keep the last state, but only through ports that are still up.
+        // Keep the last state, but only through ports that are still up, and
+        // the digest it was computed from: the forwarding conforms to that.
         let feed = feed::resolve(&prev.state, &job.ports);
         let events = feed::events_between(&prev.feed, &feed);
         prev.feed = feed.clone();
@@ -211,6 +232,8 @@ fn compute(job: &ComputeInput, prev: &mut Previous, limits: Limits) -> ComputeOu
                 state: prev.state.clone(),
                 feed,
                 events,
+                trees: prev.trees.clone(),
+                topology: prev.topology,
             }),
             over_limit: Some(why),
             failed: None,
@@ -219,7 +242,9 @@ fn compute(job: &ComputeInput, prev: &mut Previous, limits: Limits) -> ComputeOu
             millis: started.elapsed().as_millis(),
         };
     }
-    let mut state = wren_spb::compute(&topo, job.me);
+    let (mut state, trees) = wren_spb::compute_with_trees(&topo, job.me);
+    let trees = Arc::new(trees);
+    let topology = topology_digest(&job.db, job.mt_id);
     let issues_dropped = state.issues.len().saturating_sub(limits.issues);
     state.issues.truncate(limits.issues);
     let issues: HashSet<Issue> = state.issues.iter().cloned().collect();
@@ -234,11 +259,15 @@ fn compute(job: &ComputeInput, prev: &mut Previous, limits: Limits) -> ComputeOu
     prev.state = state.clone();
     prev.feed = feed.clone();
     prev.issues = issues;
+    prev.trees = trees.clone();
+    prev.topology = topology;
     ComputeOutput {
         result: Some(Computed {
             state,
             feed,
             events,
+            trees,
+            topology,
         }),
         over_limit: None,
         failed: None,

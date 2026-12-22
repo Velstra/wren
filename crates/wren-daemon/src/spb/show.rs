@@ -6,6 +6,8 @@ use wren_config::spb::{SpbAuth, SpbBvidSettings, SpbMcidCheck, SpbMode, SpbRegio
 use wren_isis::adjacency::AdjState;
 use wren_isis::spb::Mcid;
 use wren_isis::SystemId;
+use wren_spb::agreement::Fields;
+use wren_spb::digest::{AgreementDigest, Convention};
 use wren_spb::mcid::hex;
 use wren_spb::{EctAlgorithm, Issue, SpbTopology, Spt};
 
@@ -88,8 +90,26 @@ pub(crate) struct AdjInfo {
     /// With the adjacency up: whether the link is SPB operationally up, or
     /// why it is down (IEEE 802.1Q-2022 §28.2).
     pub spb_oper: Option<Result<(), String>>,
+    /// The agreement protocol with the neighbour (802.1Q §13.17).
+    pub agreement: Option<AgreeInfo>,
     /// Why the last Hello on the port was refused, if it was.
     pub refused: Option<String>,
+}
+
+/// One port's agreement, for `show spb adjacency`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct AgreeInfo {
+    /// Whether the neighbour's Hellos carry an SPB-Digest.
+    pub peer_sends: bool,
+    /// What the port sends (V, AN, DAN, digest) and last received.
+    pub sent: Fields,
+    pub received: Fields,
+    /// A topology match is declared.
+    pub matched: bool,
+    /// Agreements sent and not yet discarded by the neighbour.
+    pub outstanding: usize,
+    /// How long the two digests have differed, once that is unusually long.
+    pub mismatch_secs: Option<u64>,
 }
 
 /// Everything `show spb` prints.
@@ -129,6 +149,11 @@ pub(crate) struct Summary<'a> {
     pub computations: u64,
     pub last_change_secs: Option<u64>,
     pub feed: &'a FeedState,
+    /// The Agreement Digest of the last computation and the convention.
+    pub digest: Option<AgreementDigest>,
+    pub convention: Convention,
+    /// Entries of the last computation the agreement protocol holds back.
+    pub withheld: usize,
     pub issues: &'a [Issue],
 }
 
@@ -234,6 +259,14 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
         s.feed.spbv_spvid.len(),
         s.feed.spbv_multicast.len(),
         s.feed.spbv_unicast.len()
+    );
+    let _ = writeln!(
+        out,
+        "  agreement convention {} digest {} edges {} withheld {}",
+        s.convention.name(),
+        s.digest.map_or_else(|| "-".into(), |d| d.hex()),
+        s.digest.map_or(0, |d| d.edge_count()),
+        s.withheld
     );
     let last = match s.last_change_secs {
         Some(secs) => format!("{secs}s ago"),
@@ -377,6 +410,9 @@ pub(crate) fn render_adjacencies(adjs: &[AdjInfo]) -> String {
             }
             None => {}
         }
+        if let Some(g) = &a.agreement {
+            out.push_str(&agreement_words(g));
+        }
         if !a.open {
             out.push_str(" not-open (retrying)");
         }
@@ -386,6 +422,31 @@ pub(crate) fn render_adjacencies(adjs: &[AdjInfo]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The agreement part of an adjacency line: what the port sends, what it
+/// last heard, and whether the topologies match.
+fn agreement_words(g: &AgreeInfo) -> String {
+    let fields = |f: &Fields| format!("an {} dan {} v {}", f.an, f.dan, u8::from(f.valid));
+    let sent = fields(&g.sent);
+    if !g.peer_sends {
+        return format!(" agreement tx {sent} rx none (neighbor sends no SPB-Digest: not gated)");
+    }
+    let digest = match (g.sent.digest, g.received.digest) {
+        (Some(a), Some(b)) if a.matches(&b) => "same",
+        (_, None) => "unusable",
+        _ => "differs",
+    };
+    let mismatch = g
+        .mismatch_secs
+        .map(|s| format!(" (digest mismatch since {s} s)"))
+        .unwrap_or_default();
+    format!(
+        " agreement tx {sent} rx {} digest {digest} match {} outstanding {}{mismatch}",
+        fields(&g.received),
+        if g.matched { "yes" } else { "no" },
+        g.outstanding
+    )
 }
 
 /// `show spb fdb`: the same lines `monitor spb` installs, without the `+ spb`.
@@ -524,6 +585,9 @@ impl super::Runner {
                 computations: self.computations,
                 last_change_secs: self.last_change.map(|t| self.now.saturating_sub(t)),
                 feed: &self.feed,
+                digest: self.agreement_digest(),
+                convention: self.convention,
+                withheld: self.withheld,
                 issues: &self.state.issues,
             }),
             SpbQuery::Adjacency => render_adjacencies(&self.adj_infos()),
@@ -682,6 +746,7 @@ mod tests {
                     3,
                 )),
                 spb_oper: Some(Ok(())),
+                agreement: None,
                 refused: None,
             },
             AdjInfo {
@@ -696,6 +761,7 @@ mod tests {
                     2,
                 )),
                 spb_oper: Some(Err("no SPB-MCID in the neighbour's Hello".into())),
+                agreement: None,
                 refused: None,
             },
             AdjInfo {
@@ -705,6 +771,7 @@ mod tests {
                 open: false,
                 neighbor: None,
                 spb_oper: None,
+                agreement: None,
                 refused: Some("no NLPID 0xC1 (not an SPB bridge)".into()),
             },
         ]);

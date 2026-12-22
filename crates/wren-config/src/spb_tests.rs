@@ -449,6 +449,10 @@ fn region_defaults_follow_the_802_1q_spb_default() {
     assert_eq!(s.region.mcid_name, "IEEE802.1 SPB Default");
     assert_eq!(s.region.mcid_revision, 0);
     assert_eq!(s.region.mcid_check, SpbMcidCheck::Strict);
+    assert_eq!(
+        s.region.digest_convention,
+        SpbDigestConvention::LoopFreeBoth
+    );
     // SPBV is configured: the §13.8 default pool, not written by the operator.
     assert_eq!(s.region.spvid_pool, vec![(3600, 3999)]);
     assert!(!s.region.spvid_pool_configured);
@@ -536,6 +540,25 @@ fn auto_spvids_need_a_pool() {
         resolve(&auto).unwrap().region.spvid_pool,
         vec![(3600, 3999)]
     );
+}
+
+#[test]
+fn digest_convention() {
+    for (text, want) in [
+        ("loop-free-both", SpbDigestConvention::LoopFreeBoth),
+        (
+            "loop-free-mcast-only",
+            SpbDigestConvention::LoopFreeMcastOnly,
+        ),
+        ("off", SpbDigestConvention::Off),
+    ] {
+        let s = resolve(&spb_with(&format!("digest-convention = \"{text}\""))).unwrap();
+        assert_eq!(s.region.digest_convention, want, "{text}");
+    }
+    for bad in ["\"loop-free\"", "\"LoopFreeBoth\"", "2", "true"] {
+        let e = err(&spb_with(&format!("digest-convention = {bad}")));
+        assert!(e.contains("digest-convention"), "{bad}: {e}");
+    }
 }
 
 #[test]

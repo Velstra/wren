@@ -32,16 +32,26 @@
 //! Region (IEEE 802.1Q-2022 §13.8): the VID-to-MSTID table of the configured
 //! B-VIDs, Base VIDs and SPVID pool, and its HMAC-MD5 digest.
 //!
+//! [`digest`] computes the Agreement Digest of IEEE 802.1Q-2022 §28.4: an
+//! edge count and a sum of MD5 edge signatures over the whole SPB database,
+//! which neighbours compare to learn they computed from the same topology.
+//! [`agreement`] is the per-port agreement protocol of §13.17 that exchanges
+//! it (Agreement Number, Discarded Agreement Number, topology match) and the
+//! checks that hold a port's forwarding on a tree back until the neighbour
+//! agreed; [`compute_with_trees`] supplies where the bridge sits on every
+//! tree, the input of those checks.
+//!
 //! The daemon runner (the SPB IS-IS instance on the network-to-network ports,
-//! configuration, show commands) and the data plane (802.1ah encapsulation,
-//! SPVID translation) build on this; the agreement protocol of IEEE 802.1Q
-//! §13.17 (digest exchange before forwarding) is not part of the computation.
+//! configuration, show commands, the Hellos that carry the digest) and the
+//! data plane (802.1ah encapsulation, SPVID translation) build on this.
 
 #![forbid(unsafe_code)]
 
+pub mod agreement;
 pub mod allocation;
 pub mod compute;
 pub mod diff;
+pub mod digest;
 pub mod ect;
 pub mod mcid;
 pub mod region;
@@ -49,13 +59,14 @@ pub mod spt;
 pub mod state;
 pub mod topology;
 
-pub use compute::compute;
+pub use compute::{compute, compute_with_trees};
 pub use diff::{Change, ForwardingDiff};
 pub use ect::{BridgeId, EctAlgorithm};
 pub use spt::Spt;
 pub use state::{
     spbm_multicast_da, ForwardingState, Issue, Mac, SpbmMulticastEntry, SpbmMulticastKey,
-    SpbvMulticastEntry, SpbvMulticastKey, SpvidEntry, UnicastEntry, UnicastKey,
+    SpbvMulticastEntry, SpbvMulticastKey, SpvidEntry, TreeKey, TreePosition, TreePositions,
+    UnicastEntry, UnicastKey,
 };
 pub use topology::{SpbNode, SpbTopology};
 

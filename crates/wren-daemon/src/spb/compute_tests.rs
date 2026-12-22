@@ -240,7 +240,7 @@ async fn a_restarted_worker_continues_from_the_state_subscribers_have() {
     let done = compute(&input(line(3, false, 1)), &mut prev, Limits::default())
         .result
         .unwrap();
-    let seed = Previous::of(&done.state, &done.feed);
+    let seed = Previous::of(&done.state, &done.feed, &done.trees, done.topology);
     let (tx, mut out) = start(Limits::default(), seed, Duration::ZERO);
     tx.send_replace(Some(Arc::new(input(line(3, false, 1)))));
     let again = out.recv().await.unwrap().result.unwrap();

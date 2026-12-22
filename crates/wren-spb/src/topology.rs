@@ -86,27 +86,36 @@ pub struct SpbTopology {
 }
 
 /// What one bridge's LSP fragments say about it.
-struct Advert {
-    node: SpbNode,
+pub(crate) struct Advert {
+    pub(crate) node: SpbNode,
     /// Advertised SPB metric towards each neighbour (highest of duplicates).
-    metrics: BTreeMap<SystemId, u32>,
+    pub(crate) metrics: BTreeMap<SystemId, u32>,
+    /// Every advertised SPB metric towards each neighbour, one per adjacency
+    /// (parallel links give several), for the Agreement Digest.
+    pub(crate) all_metrics: BTreeMap<SystemId, Vec<u32>>,
+}
+
+/// Every bridge of SPB instance `mt_id` in `db` with what it advertises,
+/// ascending by System ID: the bridges with an SPB-Inst in their (alive)
+/// fragment zero, the ones that advertise SPSourceID 0 included.
+pub(crate) fn adverts(db: &Lsdb, mt_id: u16) -> Vec<Advert> {
+    let mut by_system: BTreeMap<SystemId, Vec<&Lsp>> = BTreeMap::new();
+    for lsp in db.iter() {
+        if lsp.remaining_lifetime > 0 && lsp.lsp_id.pseudonode == 0 {
+            by_system.entry(lsp.lsp_id.system_id).or_default().push(lsp);
+        }
+    }
+    by_system
+        .into_iter()
+        .filter_map(|(sys, frags)| advert(sys, &frags, mt_id))
+        .collect()
 }
 
 impl SpbTopology {
     /// Read the SPB instance with MT ID `mt_id` out of `db` (one level's
     /// database; SPB runs in level 1).
     pub fn from_lsdb(db: &Lsdb, mt_id: u16) -> Self {
-        let mut by_system: BTreeMap<SystemId, Vec<&Lsp>> = BTreeMap::new();
-        for lsp in db.iter() {
-            if lsp.remaining_lifetime > 0 && lsp.lsp_id.pseudonode == 0 {
-                by_system.entry(lsp.lsp_id.system_id).or_default().push(lsp);
-            }
-        }
-        let adverts: Vec<Advert> = by_system
-            .into_iter()
-            .filter_map(|(sys, frags)| advert(sys, &frags, mt_id))
-            .collect();
-        Self::from_adverts(mt_id, adverts)
+        Self::from_adverts(mt_id, adverts(db, mt_id))
     }
 
     fn from_adverts(mt_id: u16, adverts: Vec<Advert>) -> Self {
@@ -235,6 +244,7 @@ fn advert(sys: SystemId, frags: &[&Lsp], mt_id: u16) -> Option<Advert> {
     let mut services = Vec::new();
     let mut spbv_addrs = Vec::new();
     let mut metrics: BTreeMap<SystemId, u32> = BTreeMap::new();
+    let mut all_metrics: BTreeMap<SystemId, Vec<u32>> = BTreeMap::new();
     for frag in frags {
         for cap in mt_caps(frag, mt_id) {
             for sub in &cap.sub_tlvs {
@@ -256,6 +266,7 @@ fn advert(sys: SystemId, frags: &[&Lsp], mt_id: u16) -> Option<Advert> {
             nbr.copy_from_slice(&r.neighbor_id[..6]);
             let slot = metrics.entry(SystemId(nbr)).or_insert(m.metric);
             *slot = (*slot).max(m.metric);
+            all_metrics.entry(SystemId(nbr)).or_default().push(m.metric);
         }
     }
     Some(Advert {
@@ -268,6 +279,7 @@ fn advert(sys: SystemId, frags: &[&Lsp], mt_id: u16) -> Option<Advert> {
             spbv_addrs,
         },
         metrics,
+        all_metrics,
     })
 }
 
