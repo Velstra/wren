@@ -206,6 +206,25 @@ pub fn altered_in_use(
     })
 }
 
+/// §28.2 e, seen from our own side: every Base VID that `before` (the Hello
+/// tuples we sent until now) lists with a Use-Flag set and `after` (the
+/// tuples of a new configuration) lists with another ECT-ALGORITHM or mode.
+/// Changing those is the alteration our neighbours take the link down for
+/// (§28.2 f).
+pub fn reassigned_in_use(before: &[BvidTuple], after: &[BvidTuple]) -> Vec<u16> {
+    let (before, after) = (by_vid(before), by_vid(after));
+    before
+        .iter()
+        .filter(|(vid, b)| {
+            any_use(b)
+                && after
+                    .get(*vid)
+                    .is_some_and(|a| assignment(a) != assignment(b))
+        })
+        .map(|(vid, _)| *vid)
+        .collect()
+}
+
 /// Whether the latch of [`altered_in_use`] on `vid` may be released: the
 /// neighbour lists `vid` with exactly our ECT-ALGORITHM and mode again, or
 /// both ends' Use-Flags for it are clear now. (The runner also drops the

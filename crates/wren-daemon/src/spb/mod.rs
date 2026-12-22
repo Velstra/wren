@@ -107,6 +107,41 @@ const MAX_WORKER_RESTART_BACKOFF: u64 = 60;
 /// someone keeps forcing them.
 const HOLDS_BEFORE_ALARM: u32 = 3;
 
+/// The Hello Base VID tuples (with their Use-Flags) the running SPB instance
+/// last sent. A configuration reload stops the runner and starts a new one;
+/// the new one reads this to warn about a Base VID it moves to another
+/// ECT-ALGORITHM or mode while that VID is in use (§28.2 e). A daemon runs at
+/// most one SPB instance, and the supervisor stops a generation before it
+/// starts the next, so one slot is enough.
+static LAST_HELLO_TUPLES: std::sync::Mutex<Vec<BvidTuple>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_hello_tuples(tuples: &[BvidTuple]) {
+    let mut last = LAST_HELLO_TUPLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_slice() != tuples {
+        *last = tuples.to_vec();
+    }
+}
+
+/// Warn, without refusing anything, about each Base VID the new configuration
+/// gives another ECT-ALGORITHM or mode while the Use-Flag the previous runner
+/// sent for it was set: §28.2 e forbids that, and every neighbour that sees it
+/// takes its link to this bridge out of SPB use (§28.2 f) until the change is
+/// undone or the VID is unused on both ends.
+fn warn_reassigned_in_use(tuples: &[BvidTuple]) {
+    let last = LAST_HELLO_TUPLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vids = wren_spb::region::reassigned_in_use(&last, tuples);
+    if !vids.is_empty() {
+        warn!(base_vids = ?vids,
+            "SPB: ECT-ALGORITHM or mode of a Base VID changed while its Use-Flag is set \
+             (IEEE 802.1Q §28.2 e); neighbours take their links to this bridge out of SPB \
+             use until it is changed back or the VID is unused on both ends");
+    }
+}
+
 /// A `show spb …` request.
 pub(crate) type SpbQueryRequest = crate::query::QueryRequest<SpbQuery>;
 
@@ -397,6 +432,8 @@ pub(crate) async fn run(
             "SPB: SPVIDs outside the SPVID pool (IEEE 802.1Q §12.25.4.1.2); set spvid-pool \
              to the same range on every bridge of the region");
     }
+    warn_reassigned_in_use(&r.tuples);
+    remember_hello_tuples(&r.tuples);
     r.open_ports();
     r.reoriginate().await;
     r.send_hellos().await;
@@ -415,6 +452,7 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
+                remember_hello_tuples(&r.tuples);
                 info!("SPB shutting down");
                 return Ok(());
             }
@@ -428,6 +466,7 @@ pub(crate) async fn run(
             _ = house.tick() => {
                 r.now = start.elapsed().as_secs();
                 r.housekeeping().await;
+                remember_hello_tuples(&r.tuples);
                 r.request_compute();
             }
             out = results.recv() => {

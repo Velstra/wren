@@ -289,6 +289,25 @@ fn a_latched_alteration_keeps_the_link_down_until_undone_or_unused() {
     assert!(latch_released(100, &[], &[t(200, 1, true, true)]));
 }
 
+#[test]
+fn a_local_reassignment_in_use_is_found() {
+    let before = [
+        t(100, 1, false, true),
+        t(200, 1, false, false),
+        t(4051, 1, true, true),
+        t(4052, 1, true, true),
+    ];
+    let after = [
+        t(100, 2, false, true),  // ECT changed in use
+        t(200, 2, false, false), // ECT changed, unused: §28.9 allows it
+        t(4051, 1, false, true), // mode changed in use
+        // 4052 removed: not an alteration
+        t(300, 1, true, true), // added: not an alteration
+    ];
+    assert_eq!(reassigned_in_use(&before, &after), vec![100, 4051]);
+    assert!(reassigned_in_use(&before, &before).is_empty());
+}
+
 // --- §28.12.4 e: the Use-Flag is the region's OR of U bits ----------------------
 
 fn inst_lsp(sys: u8, frag: u8, mt: u16, lifetime: u16, trees: Vec<(u16, u8, bool)>) -> Lsp {
