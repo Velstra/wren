@@ -55,6 +55,8 @@ The fixture waits for BFD `Up` and BGP `Established`, then checks that loss of B
 
 A neighbor that takes BFD **administratively** down (`shutdown` on its BFD session) says nothing about the path. Wren shows the session `Down` with the reason `neighbor-down`, keeps the routing adjacency, and leaves failure detection to the protocol's own timers until BFD is back (RFC 5882 §4.2).
 
+Wren tells its peer the same when it removes a session that is up while the protocol keeps running, for example because no RIP route uses the gateway any more. It sends three packets with the state `AdminDown`. When Wren itself stops, it sends nothing, and the peer detects a failure.
+
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/bgp-bfd-smoke.sh).
 
 ## Packets from beyond the link {#single-hop}

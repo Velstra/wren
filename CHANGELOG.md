@@ -317,6 +317,9 @@ follows [Semantic Versioning](https://semver.org/).
   when it can no longer send, so that a new route, source address or VRF device is
   used. The first packet no longer waits for a
   second, and the source port is one of those RFC 5881 §4 reserves (49152 and up).
+- **Removing a BFD session no longer looks like a failure to the peer.** Wren stopped
+  sending without a word, so the peer ran into its detection time and took down
+  whatever used the session. It now gets the state `AdminDown` (RFC 5880 §6.8.16).
 - **A BFD failure takes down the neighbour on its own link only.** Two links can have
   a neighbour with the same link-local address. OSPFv3, IS-IS and Babel were told the
   address only and dropped the neighbour on both links when one failed.
