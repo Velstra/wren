@@ -269,6 +269,9 @@ follows [Semantic Versioning](https://semver.org/).
   an unknown LSP with zero lifetime, checksum or sequence number was answered
   with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
   purge back into the database.
+- **OSPFv3 describes its own LSAs with their real length and checksum.** Both were
+  0 in the LSA headers of Database Description packets. FRR rejects such a packet
+  as malformed, so no OSPFv3 adjacency with it reached Full.
 
 ## [0.6.0] — 2026-12-17
 

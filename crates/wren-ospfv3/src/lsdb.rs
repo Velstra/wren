@@ -106,7 +106,12 @@ impl Lsdb {
     /// as any instance already held (RFC 2328 §13.1). Returns the [`Install`]
     /// outcome; the caller uses [`Install::changed`] to decide whether to flood
     /// it on and re-run SPF.
-    pub fn install(&mut self, lsa: Lsa) -> Install {
+    pub fn install(&mut self, mut lsa: Lsa) -> Install {
+        // One we built ourselves arrives with length and checksum still unset; the
+        // database holds what the wire would carry (see [`Lsa::stamp`]).
+        if lsa.header.length == 0 {
+            lsa.stamp();
+        }
         let key = lsa.key();
         match self.entries.get(&key) {
             None => {
@@ -189,6 +194,21 @@ mod tests {
                 prefixes: vec![],
             }),
         }
+    }
+
+    /// A Database Description sends the stored header as it is.
+    #[test]
+    fn an_originated_lsa_is_stored_with_the_length_and_checksum_of_the_wire() {
+        let mut lsa = router_lsa([10, 0, 0, 1], 5, 0);
+        lsa.header.length = 0;
+        let wire = lsa.encode();
+        let (sent, _) = Lsa::decode(&wire).unwrap();
+        let mut db = Lsdb::new();
+        db.install(lsa.clone());
+        let stored = db.header(&lsa.key()).unwrap();
+        assert_eq!(*stored, sent.header);
+        assert_eq!(usize::from(stored.length), wire.len());
+        assert_ne!(stored.ls_checksum, 0);
     }
 
     #[test]
