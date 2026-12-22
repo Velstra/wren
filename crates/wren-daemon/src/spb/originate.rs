@@ -131,7 +131,13 @@ fn service_sub_tlvs(cfg: &SpbSettings) -> Vec<MtCapSubTlv> {
             }));
         }
     }
-    for b in cfg.bvids.iter().filter(|b| b.mode == SpbMode::Spbv) {
+    // An auto SPVID not allocated yet has no SPBV-ADDR: under SPVID 0 no
+    // bridge could tie it to the Base VID.
+    for b in cfg
+        .bvids
+        .iter()
+        .filter(|b| b.mode == SpbMode::Spbv && b.spvid.is_some())
+    {
         let macs: Vec<SpbvMac> = cfg
             .spbv_macs
             .iter()

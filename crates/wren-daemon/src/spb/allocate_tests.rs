@@ -310,3 +310,37 @@ async fn auto_spvids_take_successive_candidates_and_yield_to_configured_ones() {
     let got = spvids(&r)[0].1;
     assert!(got != FIRST_SPVID && got != 3601 && got != 0);
 }
+
+#[tokio::test]
+async fn spbv_addresses_wait_for_their_auto_spvid() {
+    // An SPBV-ADDR is tied to its Base VID by the SPVID; under SPVID 0 the
+    // other bridges could not place it, so it is held back until allocated.
+    let mut cfg = settings(false, &[100]);
+    cfg.spbv_macs = vec![wren_config::spb::SpbvMacSettings {
+        vid: 100,
+        mac: [0x01, 0x00, 0x5e, 0, 0, 1],
+        transmit: true,
+        receive: true,
+    }];
+    let mut r = runner(cfg);
+    r.reoriginate().await;
+    let addrs = |r: &Runner| -> Vec<u16> {
+        r.db.iter()
+            .filter(|l| l.lsp_id.system_id == SystemId(ME))
+            .flat_map(|l| l.tlvs.iter())
+            .filter_map(|t| match t {
+                Tlv::MtCapability(cap) => Some(cap.sub_tlvs.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|s| match s {
+                MtCapSubTlv::SpbvAddr(a) => Some(a.spvid),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(addrs(&r).is_empty());
+    r.now = 10;
+    r.allocate().await;
+    assert_eq!(addrs(&r), [FIRST_SPVID]);
+}
