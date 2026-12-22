@@ -341,3 +341,14 @@ async fn old_copies_from_before_a_restart_are_replaced() {
         }
     }
 }
+
+/// A neighbour that helps us through a graceful restart stops when one of our LSAs changes
+/// (RFC 3623 §3.2).
+#[tokio::test]
+async fn a_graceful_restart_withdraws_no_summary_before_the_grace_period_is_over() {
+    let mut link = Link::border_routers().await;
+    link.restart(0).await;
+    link.sides[0].cfg.graceful_restart = true;
+    link.sides[0].cfg.grace_period = 90;
+    assert_eq!(link.leftover_withdrawn_at().await, 100);
+}

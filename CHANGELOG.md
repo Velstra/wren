@@ -673,7 +673,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **Summaries from before a restart are withdrawn.** If a border router came back with
   fewer networks, its neighbours used the old summaries for up to an hour and sent the
   traffic there. OSPFv2 and OSPFv3 now age out a summary, and OSPFv2 a type-7 LSA, that
-  they have not originated again 10 seconds after a neighbour returned it.
+  they have not originated again 10 seconds after a neighbour returned it. The 10 seconds
+  start when every link has a Full neighbour or the dead interval is over. With
+  `graceful-restart` they start after the grace period.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
 

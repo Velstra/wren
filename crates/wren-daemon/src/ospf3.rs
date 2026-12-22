@@ -411,6 +411,9 @@ struct Ospf {
     /// Whether the last SPF run looked a forwarding address up. Only then does a change
     /// of `local` concern the routes.
     uses_forwarding: bool,
+    /// Since when we know what the neighbours know after our start: see
+    /// [`Self::routes_known_since`].
+    routes_known_at: Option<u64>,
 }
 
 /// Run OSPFv3 on the configured interfaces, announcing SPF routes to `updates`.
@@ -647,6 +650,7 @@ pub async fn run(
         seq_store,
         local,
         uses_forwarding: false,
+        routes_known_at: None,
     };
     ospf.originate_externals().await;
     ospf.reoriginate_and_flood().await;
@@ -1834,6 +1838,9 @@ impl Ospf {
     /// early: the routes from other neighbours are not there yet, and an LSA that is aged
     /// out and comes back within a second is ignored at first (MinLSArrival).
     async fn flush_leftovers(&mut self, now: u64) {
+        let Some(known_at) = self.routes_known_since(now) else {
+            return;
+        };
         let mut due = Vec::new();
         for (area, state) in &self.areas {
             for lsa in state.lsdb.iter() {
@@ -1843,7 +1850,9 @@ impl Ospf {
                     && lsa.header.ls_age < MAX_AGE
                     && !state.originated_summaries.contains(&key);
                 let since = self.lsa_installed_at.get(&(*area, key));
-                if is_leftover && since.is_none_or(|at| now >= at + LEFTOVER_SECS) {
+                if is_leftover
+                    && now >= since.map_or(known_at, |at| known_at.max(*at)) + LEFTOVER_SECS
+                {
                     due.push((*area, lsa.clone()));
                 }
             }
@@ -1855,6 +1864,19 @@ impl Ospf {
                 self.flood_lsa(area, &lsa).await;
             }
         }
+    }
+
+    /// Since when, after our start, the neighbours have told us what they know: every link
+    /// has a Full one, or the time to find one is over.
+    fn routes_known_since(&mut self, now: u64) -> Option<u64> {
+        let latest = u64::from(self.cfg.dead_interval);
+        let is_full = |n: &Ospf3Neighbor| n.fsm.state == NeighborState::Full;
+        let mut links = self.ifaces.iter();
+        let all_full = links.all(|i| i.neighbors.values().any(is_full));
+        if self.routes_known_at.is_none() && (all_full || now >= latest) {
+            self.routes_known_at = Some(now.min(latest));
+        }
+        self.routes_known_at
     }
 
     /// Originate all our LSAs anew, before the neighbours age them out (RFC 2328 §12.4).
@@ -3370,6 +3392,7 @@ mod tests {
             seq_store: SeqStore::default(),
             local: LocalAddrs::fixed(&[], &["test0", "test1"]),
             uses_forwarding: false,
+            routes_known_at: None,
         }
     }
 

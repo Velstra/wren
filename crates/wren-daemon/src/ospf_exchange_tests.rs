@@ -628,7 +628,7 @@ fn changes(
 impl Link {
     /// Two area border routers, Full on the backbone, each with a network in area 1 and
     /// the second one with another in the backbone.
-    async fn border_routers() -> Self {
+    pub(super) async fn border_routers() -> Self {
         let mut link = Link::new(1500, [0, 0]).await;
         attach(&mut link.sides[0], AREA_1, 1);
         attach(&mut link.sides[1], AREA_1, 2);
@@ -902,6 +902,16 @@ async fn a_new_neighbour_is_sent_our_own_lsas() {
     assert!((1..=own.len()).contains(&updates), "{updates}");
 }
 
+/// How many summaries of the first border router a speaker holds.
+pub(super) fn summaries(speaker: &Ospf) -> usize {
+    let ours = |l: &&Lsa| l.header.advertising_router == LOW && l.key().0 == SUMMARY;
+    lsdbs(speaker)
+        .into_iter()
+        .flat_map(|db| db.iter().filter(ours))
+        .filter(|l| l.header.ls_age < MAX_AGE)
+        .count()
+}
+
 /// After a restart with fewer networks the neighbour still has our summaries from before.
 /// Those we no longer originate are aged out (RFC 2328 §13.4), but only after a while: a
 /// network that is slow to return gets its LSA back without a gap.
@@ -913,14 +923,6 @@ async fn a_summary_from_before_a_restart_is_aged_out() {
     link.sides[0].reoriginate_and_flood().await;
     link.collect(0);
     link.run_spf().await;
-    let summaries = |speaker: &Ospf| {
-        let ours = |l: &&Lsa| l.header.advertising_router == LOW && l.key().0 == SUMMARY;
-        lsdbs(speaker)
-            .into_iter()
-            .flat_map(|db| db.iter().filter(ours))
-            .filter(|l| l.header.ls_age < MAX_AGE)
-            .count()
-    };
     assert_eq!(summaries(&link.sides[1]), 3);
 
     // The first network of area 1 is missing at first, the last one for good.
@@ -945,4 +947,39 @@ async fn a_summary_from_before_a_restart_is_aged_out() {
     link.run_spf().await;
     assert_eq!(summaries(&link.sides[1]), 2);
     assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+}
+
+impl Link {
+    /// The second after its start in which `sides[0]` withdraws a summary from before. The
+    /// exchange is over in second 8.
+    pub(super) async fn leftover_withdrawn_at(&mut self) -> u64 {
+        self.now = 3;
+        self.sides[1].lsa_installed_at.clear();
+        assert!(self.run(2, |_| 1).await, "{}", self.describe());
+        assert_eq!(summaries(&self.sides[1]), 1);
+        for now in self.now..300 {
+            self.sides[0].flush_leftovers(now).await;
+            self.collect(0);
+            if !self.wire.is_empty() {
+                self.run_spf().await;
+                assert_eq!(summaries(&self.sides[1]), 0);
+                return now;
+            }
+        }
+        panic!("not withdrawn");
+    }
+}
+
+/// What a summary stands for can still be missing as long as another link has no neighbour
+/// yet. On a broadcast link that takes until the wait timer is over (RFC 2328 §9.4).
+#[tokio::test]
+async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
+    for (other_link, expected) in [(false, 18), (true, 50)] {
+        let mut link = Link::border_routers().await;
+        link.restart(0).await;
+        if other_link {
+            attach(&mut link.sides[0], BACKBONE, 7);
+        }
+        assert_eq!(link.leftover_withdrawn_at().await, expected);
+    }
 }
