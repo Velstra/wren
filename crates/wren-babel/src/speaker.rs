@@ -35,6 +35,9 @@ const UPDATE_INTERVAL_CS: u16 = 4 * HELLO_INTERVAL_CS;
 pub const BATCH_MS: u64 = 100;
 /// How often timers other than those for sending are looked at (milliseconds).
 const HOUSEKEEPING_MS: u64 = 1000;
+/// How often everything is retracted when an interface starts, [`BATCH_MS`] apart, before
+/// the first route is announced there.
+const START_RETRACTIONS: u8 = 3;
 /// A second copy of an update that matters follows after this long (milliseconds).
 const REPEAT_MS: u64 = 1000;
 /// The shortest time between two full dumps on an interface (milliseconds), for those
@@ -135,6 +138,10 @@ struct Iface {
     dump_due: Option<u64>,
     last_dump: Option<u64>,
     dumps: Budget,
+    /// How many retractions of everything are left to send, and when. Until then no
+    /// route is announced here.
+    retractions: u8,
+    retraction_due: u64,
     /// Prefixes a neighbour asked for.
     replies: BTreeSet<Prefix>,
 }
@@ -147,6 +154,8 @@ impl Default for Iface {
             dump_due: None,
             last_dump: None,
             dumps: Budget::new(DUMP_BURST, DUMP_REFILL_MS),
+            retractions: 0,
+            retraction_due: 0,
             replies: BTreeSet::new(),
         }
     }
@@ -292,7 +301,10 @@ impl Speaker {
     }
 
     /// Add an interface, or tell the addresses of a known one. A new one solicits its
-    /// neighbours' routes. `ipv4` is the next hop announced for IPv4 routes; without
+    /// neighbours' routes, and first of all retracts everything: if we were there before
+    /// a crash, they still have our routes from then, and nobody else would take them
+    /// back. They may even offer them to us, as routes that lead through ourselves.
+    /// `ipv4` is the next hop announced for IPv4 routes; without
     /// one they are announced as v4-via-v6 (RFC 9229).
     pub fn set_interface(
         &mut self,
@@ -303,9 +315,16 @@ impl Speaker {
     ) {
         let is_new = !self.ifaces.contains_key(&iface);
         let entry = self.ifaces.entry(iface).or_default();
+        // Nothing can be sent without an address.
+        let is_ready = entry.link_local.is_none() && link_local.is_some();
         entry.link_local = link_local;
         let next_hop_changed = entry.ipv4 != ipv4;
         entry.ipv4 = ipv4;
+        if is_new || is_ready {
+            entry.retractions = START_RETRACTIONS;
+            entry.retraction_due = now;
+            self.flush_by(now);
+        }
         if is_new {
             self.enqueue(iface, None, Tlv::RouteRequest { prefix: None }, now);
         } else if next_hop_changed {
@@ -1109,8 +1128,10 @@ impl Speaker {
         let all = self.full_dump();
         let ifaces: Vec<u32> = self.ifaces.keys().copied().collect();
         for iface in ifaces {
-            self.send_updates(iface, &all, now);
-            self.on_dump_sent(iface, now);
+            if self.ifaces[&iface].retractions == 0 {
+                self.send_updates(iface, &all, now);
+                self.on_dump_sent(iface, now);
+            }
         }
         self.note_advertised(&all);
         self.triggered.retain(|_, t| t.copies > 1);
@@ -1133,6 +1154,27 @@ impl Speaker {
                 None => self.advertised.remove(prefix),
             };
         }
+    }
+
+    /// Retract everything on `iface` if it has just started and that is due. Returns
+    /// whether that was the last time, so that all the routes can follow.
+    fn retract_all(&mut self, iface: u32, now: u64) -> bool {
+        let Some(i) = self.ifaces.get_mut(&iface) else {
+            return false;
+        };
+        if i.retractions == 0 || now < i.retraction_due {
+            return false;
+        }
+        i.retractions -= 1;
+        i.retraction_due = now + BATCH_MS;
+        let is_last = i.retractions == 0;
+        let mut writer = PacketWriter::default();
+        writer.push(&Tlv::RetractAll {
+            interval: UPDATE_INTERVAL_CS,
+            seqno: self.seqno,
+        });
+        send(&mut self.outputs, iface, None, writer);
+        is_last
     }
 
     /// Send what is waiting in the queue for `to`.
@@ -1163,11 +1205,18 @@ impl Speaker {
         });
         let ifaces: Vec<u32> = self.ifaces.keys().copied().collect();
         for iface in ifaces {
+            let has_started = self.retract_all(iface, now);
             let Some(i) = self.ifaces.get_mut(&iface) else {
                 continue;
             };
-            if i.dump_due.is_some_and(|due| due <= now) {
-                i.dumps.spend(1, now);
+            if i.retractions > 0 {
+                continue;
+            }
+            let is_asked_for = i.dump_due.is_some_and(|due| due <= now);
+            if has_started || is_asked_for {
+                if is_asked_for {
+                    i.dumps.spend(1, now);
+                }
                 let mut all = self.full_dump();
                 all.extend(&triggered);
                 self.send_updates(iface, &all, now);
@@ -1185,9 +1234,14 @@ impl Speaker {
         }
 
         let repeats = self.triggered.values().map(|t| t.due);
-        let dumps = self.ifaces.values().filter_map(|i| i.dump_due);
+        // An interface that is starting sends a full dump when it is done.
+        let next = |i: &Iface| match i.retractions {
+            0 => i.dump_due,
+            _ => Some(i.retraction_due),
+        };
+        let ifaces = self.ifaces.values().filter_map(next);
         let holds = self.holds.next_due();
-        self.flush_due = repeats.chain(dumps).chain(holds).min();
+        self.flush_due = repeats.chain(ifaces).chain(holds).min();
     }
 
     /// Retract `prefixes` once more to one neighbour, and ask for an acknowledgment.

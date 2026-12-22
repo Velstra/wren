@@ -536,6 +536,9 @@ follows [Semantic Versioning](https://semver.org/).
     default route at once and could loop. `show routes` marks it `hold-down`. A
     route of another protocol to the same prefix is used, and nothing is
     redistributed.
+  - Wren retracts everything at start (§4.6.9). After a crash its neighbours kept
+    the prefixes it no longer announced for up to two minutes, and could offer it
+    routes that led back through itself.
   - The tables are limited: `max-neighbors` (1024), `max-routes` (400,000) and
     `max-routes-per-neighbor` (100,000) in `[babel]`. Wren logs when a limit is
     reached. Updates of senders without Hellos are ignored. What a neighbour can
