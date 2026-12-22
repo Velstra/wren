@@ -22,7 +22,7 @@ use wren_isis::SystemId;
 use wren_spb::digest::{topology_digest, TopologyDigest};
 use wren_spb::{ForwardingState, Issue, SpbTopology, TreePositions};
 
-use super::feed::{self, FeedState, SpbEvent};
+use super::feed::{self, FeedState, LocalInfo, SpbEvent};
 use super::{Runner, SPB_MAX_PENDING_EVENTS, SPB_SUBSCRIBER_CAP};
 use crate::monitor::{fanout, Subscriber};
 
@@ -54,6 +54,22 @@ pub(super) struct ComputeInput {
     pub ports: BTreeMap<String, SystemId>,
     pub mt_id: u16,
     pub me: SystemId,
+    /// The SPSourceID held when the snapshot was taken (0: none), for a `db`
+    /// that does not say.
+    pub sp_source_id: u32,
+}
+
+impl ComputeInput {
+    /// This bridge as `topo` (this snapshot's) has it: the SPSourceID its
+    /// trees are computed with.
+    fn local(&self, topo: &SpbTopology) -> LocalInfo {
+        let own = topo.index_of(self.me).map(|i| topo.node(i));
+        LocalInfo {
+            system_id: self.me,
+            sp_source_id: own.map_or(self.sp_source_id, |n| n.instance.sp_source_id),
+            mt_id: self.mt_id,
+        }
+    }
 }
 
 /// A computation that was not refused.
@@ -224,7 +240,9 @@ pub(super) fn compute(job: &ComputeInput, prev: &mut Previous, limits: Limits) -
     if let Some(why) = over_limit(&topo, job.me, limits) {
         // Keep the last state, but only through ports that are still up, and
         // the digest it was computed from: the forwarding conforms to that.
-        let feed = feed::resolve(&prev.state, &job.ports);
+        let mut feed = feed::resolve(&prev.state, &job.ports);
+        // The kept trees carry the SPSourceID they were computed with.
+        feed.local = prev.feed.local.or_else(|| Some(job.local(&topo)));
         let events = feed::events_between(&prev.feed, &feed);
         prev.feed = feed.clone();
         return ComputeOutput {
@@ -254,7 +272,8 @@ pub(super) fn compute(job: &ComputeInput, prev: &mut Previous, limits: Limits) -
         .filter(|i| !prev.issues.contains(*i))
         .cloned()
         .collect();
-    let feed = feed::resolve(&state, &job.ports);
+    let mut feed = feed::resolve(&state, &job.ports);
+    feed.local = Some(job.local(&topo));
     let events = feed::events_between(&prev.feed, &feed);
     prev.state = state.clone();
     prev.feed = feed.clone();

@@ -19,7 +19,7 @@ use wren_spb::BridgeId;
 
 use tokio::sync::{mpsc, watch};
 
-use super::feed::{self, LocalInfo};
+use super::feed;
 use super::originate::{lsp_fragments, AdjAdvert};
 use super::show::{render_fdb, FdbTable};
 use super::Runner;
@@ -174,13 +174,8 @@ fn expected_fdb() -> String {
         let state = wren_spb::compute_from_lsdb(&db, cfg.mt_id, me);
         assert!(state.issues.is_empty(), "{name}: {:?}", state.issues);
         let resolved = feed::resolve(&state, &ports[name]);
-        let local = LocalInfo {
-            system_id: me,
-            sp_source_id: cfg.sp_source_id,
-            mt_id: cfg.mt_id,
-        };
         out.push_str(&format!("## {name}\n"));
-        out.push_str(&render_fdb(&local, &resolved, FdbTable::All));
+        out.push_str(&render_fdb(&resolved, FdbTable::All));
     }
     out
 }

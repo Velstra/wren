@@ -86,6 +86,7 @@ fn input(db: Lsdb) -> ComputeInput {
         ports: BTreeMap::from([("p2".to_string(), sys(2))]),
         mt_id: 0,
         me: sys(1),
+        sp_source_id: 1,
     }
 }
 

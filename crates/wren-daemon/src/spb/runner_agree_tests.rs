@@ -31,6 +31,7 @@ fn compute_now(a: &mut Runner, prev: &mut compute::Previous) {
         ports: a.up_ports(),
         mt_id: a.cfg.mt_id,
         me: a.me,
+        sp_source_id: a.cfg.sp_source_id,
     };
     let out = compute::compute(&job, prev, compute::Limits::default());
     a.computed(out);
@@ -68,6 +69,7 @@ fn compute_only(a: &mut Runner, prev: &mut compute::Previous) {
         ports: a.up_ports(),
         mt_id: a.cfg.mt_id,
         me: a.me,
+        sp_source_id: a.cfg.sp_source_id,
     };
     a.computed(compute::compute(&job, prev, compute::Limits::default()));
 }
@@ -520,4 +522,60 @@ async fn a_computation_that_arrives_during_a_gating_waits_for_its_own() {
     assert_eq!(a.published_digest, Some(d2));
     assert_eq!(a.feed, a.computed_feed);
     assert!(v(&a));
+}
+
+#[tokio::test]
+async fn an_allocated_sp_source_id_reaches_subscribers_with_the_trees_it_names() {
+    // A data plane builds the DA of the trees this bridge roots from the
+    // `local` line, so a subscriber from before the allocation needs it again.
+    let mut cfg = bridge(ME, 1, true);
+    cfg.region.digest_convention = SpbDigestConvention::Off;
+    cfg.sp_source_id = 0;
+    cfg.sp_source_id_auto = true;
+    let mut b_cfg = bridge(PEER.0, 1, true);
+    b_cfg.sp_source_id = 2;
+    let mut a = runner(cfg);
+    a.reoriginate().await;
+    install_peer_lsp(&mut a, &b_cfg);
+    let mut prev = compute::Previous::default();
+    compute_now(&mut a, &mut prev);
+    let said = |events: &[SpbEvent]| -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SpbEvent::Local(l) => Some(l.sp_source_id),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(said(&feed::snapshot(&a.feed)), [0]);
+
+    a.allocate().await; // the wait for the database starts
+    assert_eq!(a.cfg.sp_source_id, 0);
+    a.now = 1000; // and is over
+    a.allocate().await;
+    let id = a.cfg.sp_source_id;
+    assert_ne!(id, 0);
+    compute_only(&mut a, &mut prev);
+    let job = take_job(&mut a).expect("the computation asks for gating");
+    let events = crate::spb::agree::prepare(&job, &a.feed).events;
+    assert!(matches!(&events[0], SpbEvent::Local(l) if l.sp_source_id == id));
+    assert_eq!(said(&events), [id]);
+    let own_das: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            SpbEvent::SpbmMcast(Change::Add(k, t) | Change::Replace(k, t)) => {
+                (k.source == a.me).then_some(t.da)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(own_das, [wren_spb::spbm_multicast_da(id, 10_000)]);
+    finish_job(&mut a, &job);
+    assert_eq!(said(&feed::snapshot(&a.feed)), [id]);
+
+    // Nothing changed: the line is not repeated.
+    compute_only(&mut a, &mut prev);
+    let job = take_job(&mut a).expect("the computation asks for gating");
+    assert!(crate::spb::agree::prepare(&job, &a.feed).events.is_empty());
 }

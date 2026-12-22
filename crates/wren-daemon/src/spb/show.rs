@@ -450,9 +450,9 @@ fn agreement_words(g: &AgreeInfo) -> String {
 }
 
 /// `show spb fdb`: the same lines `monitor spb` installs, without the `+ spb`.
-pub(crate) fn render_fdb(local: &LocalInfo, feed: &FeedState, table: FdbTable) -> String {
+pub(crate) fn render_fdb(feed: &FeedState, table: FdbTable) -> String {
     let mut out = String::new();
-    for e in snapshot(local, feed) {
+    for e in snapshot(feed) {
         let wanted = match (&e, table) {
             (SpbEvent::Local(_) | SpbEvent::Port(_) | SpbEvent::EndOfDump, _) => false,
             (_, FdbTable::All) => true,
@@ -591,7 +591,7 @@ impl super::Runner {
                 issues: &self.state.issues,
             }),
             SpbQuery::Adjacency => render_adjacencies(&self.adj_infos()),
-            SpbQuery::Fdb(table) => render_fdb(&self.local(), &self.feed, table),
+            SpbQuery::Fdb(table) => render_fdb(&self.feed, table),
             SpbQuery::Path { to, ect } => render_path(
                 &SpbTopology::from_lsdb(&self.db, self.cfg.mt_id),
                 self.me,

@@ -262,7 +262,7 @@ Where §27.10 leaves the choice open, wren does the following:
 - Allocations are not kept across a restart (§27.10 makes reusing them optional).
 - An SPVID is allocated for every Base VID with `spvid = "auto"`; wren treats itself as a potential source on each.
 
-`show spb` prints an auto-allocated value with `(auto)`, or `- (auto, waiting for the database)` before it has one. The `+ spb local` line of a `monitor spb` snapshot carries the SPSourceID current at that moment (`0x00000` before allocation) and is not repeated when it changes. The multicast entries carry their DA and SPSourceID themselves, and are replaced when it changes.
+`show spb` prints an auto-allocated value with `(auto)`, or `- (auto, waiting for the database)` before it has one. The `+ spb local` line of `monitor spb` carries the SPSourceID the entries were computed with (`0x00000` before allocation). When it changes, the line is sent again, first in the batch that also replaces the multicast entries with the new DA and SPSourceID; a data plane that builds the group B-DA of its own trees from it must take the new value.
 
 ## Observe the result {#inspecting-it}
 
@@ -296,7 +296,7 @@ wren monitor spb                             # the forwarding database as a stre
 % end-of-dump
 ```
 
-A new port is announced before any entry names it, and a removed port after the last entry that named it. Within a batch and in the snapshot, multicast entries come before unicast ones. A tree or unicast entry held back by the [agreement protocol](#agreement) is published as the agreement allows: see there. An entry whose neighbour has no adjacency for a moment is left out until it has one again. `show spb fdb` prints the same entry lines without the leading `+ spb `. The changes of one computation are queued for a subscriber as one item, however many lines they are. A subscriber falls behind when more than 1024 such items, or more than 262 144 lines, wait for it; one item always may, however large. It is then disconnected with `error: monitor fell behind; reconnect`, as for the other monitor streams, and gets a fresh snapshot when it reconnects. The stream is never resynchronised in place.
+The `local` line leads the snapshot, and leads a batch in which this bridge's SPSourceID changed. A new port is announced before any entry names it, and a removed port after the last entry that named it. Within a batch and in the snapshot, multicast entries come before unicast ones. A tree or unicast entry held back by the [agreement protocol](#agreement) is published as the agreement allows: see there. An entry whose neighbour has no adjacency for a moment is left out until it has one again. `show spb fdb` prints the same entry lines without the leading `+ spb `. The changes of one computation are queued for a subscriber as one item, however many lines they are. A subscriber falls behind when more than 1024 such items, or more than 262 144 lines, wait for it; one item always may, however large. It is then disconnected with `error: monitor fell behind; reconnect`, as for the other monitor streams, and gets a fresh snapshot when it reconnects. The stream is never resynchronised in place.
 
 ## Lab
 

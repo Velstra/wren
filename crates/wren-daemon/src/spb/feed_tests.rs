@@ -101,15 +101,47 @@ fn parallel_links_use_the_first_port_by_name() {
     assert_eq!(f.spbm_unicast.values().next().unwrap().port, "ab1");
 }
 
+fn local(sp_source_id: u32) -> LocalInfo {
+    LocalInfo {
+        system_id: sys(1),
+        sp_source_id,
+        mt_id: 0,
+    }
+}
+
+#[test]
+fn a_changed_sp_source_id_leads_the_batch_and_an_unchanged_one_is_silent() {
+    let mut before = resolve(&state(), &ports(&[("ab", 2)]));
+    before.local = Some(local(0));
+    // Allocated: the trees this bridge roots get another DA with it.
+    let mut after = resolve(&state(), &ports(&[("ab", 2), ("ad", 4)]));
+    after.local = Some(local(0x2183));
+    let lines: Vec<String> = events_between(&before, &after)
+        .iter()
+        .map(format_spb_event)
+        .collect();
+    assert_eq!(
+        lines[0],
+        "+ spb local system-id 02:00:5e:00:00:01 sp-source-id 0x02183 mt 0\n"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("local system-id"))
+            .count(),
+        1
+    );
+    before.local = after.local;
+    assert!(!events_between(&before, &after)
+        .iter()
+        .any(|e| matches!(e, SpbEvent::Local(_))));
+}
+
 #[test]
 fn a_snapshot_lists_everything_between_local_and_end_of_dump() {
-    let local = LocalInfo {
-        system_id: sys(1),
-        sp_source_id: 1,
-        mt_id: 0,
-    };
-    let f = resolve(&state(), &ports(&[("ab", 2), ("ad", 4)]));
-    let lines: Vec<String> = snapshot(&local, &f).iter().map(format_spb_event).collect();
+    let mut f = resolve(&state(), &ports(&[("ab", 2), ("ad", 4)]));
+    f.local = Some(local(1));
+    let lines: Vec<String> = snapshot(&f).iter().map(format_spb_event).collect();
     assert_eq!(
         lines,
         vec![

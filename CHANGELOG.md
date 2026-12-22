@@ -186,6 +186,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`monitor spb` says when the SPSourceID changes.** The `+ spb local` line
+  was sent in the snapshot only. With `sp-source-id = "auto"`, a subscriber
+  from before the allocation kept `0x00000`, and a data plane that builds the
+  group B-DA of its own trees from it found no tree for them. The line is now
+  sent again when the value changes, first in the batch that replaces the
+  trees. With a configured `sp-source-id` the stream is unchanged.
 - **A PSNP that acknowledges an LSP no longer makes wren resend it.** Both the
   IS-IS and the SPB runner treated every entry of a received PSNP as a request
   and sent the listed LSP back, even when the entry was equal to the stored
