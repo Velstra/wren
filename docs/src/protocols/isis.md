@@ -50,3 +50,9 @@ Use the [three-way handshake test](https://github.com/Velstra/wren/blob/main/scr
 The next hop of an IS-IS route is the address the neighbour announces in its Hellos on the link between you, together with the outgoing interface: an IPv4 address on a network you share, and the IPv6 link-local address. The interface addresses in an LSP, such as a loopback, are not used. A neighbour that announces no address of a family gives no routes for that family. On a point-to-point link without a common IPv4 network, Wren uses the first address the neighbour announces; the kernel accepts it only if you also have a route to that address over the interface.
 
 Several links with the same neighbour, or several neighbours at the same distance, give one next hop each. The [next-hop test](https://github.com/Velstra/wren/blob/main/scripts/isis-nexthop-smoke.sh) checks this in the kernel with two parallel links.
+
+## Default route of a level-1 router {#attached-bit}
+
+A level-1-2 router sets the attached bit in its level-1 LSP while its level 2 reaches a router in another `area`. A router without a level-2 adjacency installs a default route to the nearest router that sets the bit, for each address family that router supports, unless a default route is advertised. A router with a level-2 adjacency never does.
+
+If all routers have the same `area`, Wren does not set the bit. Some other implementations set it for any level-2 adjacency.

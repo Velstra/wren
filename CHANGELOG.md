@@ -346,6 +346,16 @@ follows [Semantic Versioning](https://semver.org/).
   (RFC 5882 §4.2). A peer heard while the session was Down that then fell silent
   left an elapsed detection timer armed, and the BFD task busy-looped until the
   next packet.
+- **IS-IS: a router with a working level 2 no longer takes a default route from the
+  attached bit.** Two level-1-2 routers in one area sent each other everything
+  neither had a route for, and passed the default route on into level 2. Only a
+  router without a level-2 adjacency follows the bit now, and an advertised default
+  route comes before it (ISO 10589 §7.2.9).
+- **IS-IS sets the attached bit when level 2 reaches another area, and takes it
+  back.** It was set for any level-2 adjacency, but the level-1 LSP was not sent
+  again when that changed, so level-1 routers learned of it up to 15 minutes late.
+  If all your routers are in one area, level-1-only routers no longer get a default
+  route from it: give the backbone its own `area`, or redistribute a default route.
 - **IS-IS routes reach the kernel when a neighbour has more than one address.**
   Wren took the next hops of a neighbour from the interface addresses in its LSP,
   which are those of the whole router: a loopback address, or the address of

@@ -167,6 +167,13 @@ fn level_mac(level: IsLevel) -> [u8; 6] {
     }
 }
 
+/// The System ID in a node ID.
+fn system_of(node: &spf::NodeId) -> SystemId {
+    let mut sys = [0u8; 6];
+    sys.copy_from_slice(&node[..6]);
+    SystemId(sys)
+}
+
 /// Build the 7-byte node ID (System ID + pseudonode number) used in TLV 22.
 fn node_id(sys: SystemId, pseudonode: u8) -> [u8; 7] {
     let mut n = [0u8; 7];
@@ -329,6 +336,9 @@ struct Isis {
     /// prefix → best metric.
     leaked_into_l2: BTreeMap<Prefix, u32>,
     leaked_into_l1: BTreeMap<Prefix, u32>,
+    /// Whether the last Level-2 SPF reached another area: the attached bit of our
+    /// Level-1 LSP (ISO 10589 §7.2.9.2).
+    attached: bool,
     /// The prefixes currently announced to the router, for withdraw reconciliation.
     announced: HashSet<Prefix>,
     updates: mpsc::Sender<RouteUpdate>,
@@ -671,6 +681,7 @@ pub async fn run(
         ext_v6: BTreeMap::new(),
         leaked_into_l2: BTreeMap::new(),
         leaked_into_l1: BTreeMap::new(),
+        attached: false,
         announced: HashSet::new(),
         updates,
         bfd_register,
@@ -809,11 +820,24 @@ impl Isis {
         }
     }
 
-    /// Whether we have at least one Up Level-2 adjacency (drives the ATT bit).
+    /// Whether we have at least one Up Level-2 adjacency.
     fn have_l2_adjacency(&self) -> bool {
         self.ifaces
             .iter()
             .any(|f| f.neighbors.values().any(|n| n.up(1)))
+    }
+
+    /// Whether a Level-2 SPF reached a router of another area. Ours alone does not
+    /// make us attached: the routers of our area have no use for a default route to
+    /// a backbone that leads nowhere else.
+    fn reaches_other_area(&self, level2: &spf::SpfResult) -> bool {
+        level2.nodes.keys().any(|node| {
+            let id = LspId::new(system_of(node), node[6], 0);
+            self.dbs[lidx(IsLevel::L2)].get(&id).is_some_and(|lsp| {
+                let areas = area_addresses(&lsp.tlvs);
+                !areas.is_empty() && !areas.contains(&self.cfg.area)
+            })
+        })
     }
 
     /// Our Up adjacencies at `level`, as the first hops of the SPF.
@@ -1379,12 +1403,7 @@ impl Isis {
         }
 
         // An L1L2 router with backbone reach sets the attached bit in its L1 LSP.
-        let attached =
-            if level == IsLevel::L1 && self.cfg.level.has_l2() && self.have_l2_adjacency() {
-                0b0001
-            } else {
-                0
-            };
+        let attached = u8::from(level == IsLevel::L1 && self.attached);
 
         Lsp {
             level,
@@ -1815,12 +1834,14 @@ impl Isis {
         // Keep each level's SPF route set so the inter-level leaking stage can
         // re-advertise one level's learned prefixes into the other (RFC 5302).
         let mut per_level: [Vec<spf::SpfRoute>; 2] = [Vec::new(), Vec::new()];
+        // The default routes to the attached routers of our area, for want of a better.
+        let mut attached_defaults = Vec::new();
+        let mut attached = false;
         for level in self.active_levels() {
             let li = lidx(level);
             let hops = self.first_hops(level);
             let result = spf::compute(&self.dbs[li], self.cfg.system_id, level, &hops);
-            let routes = result.routes.iter().chain(&result.attached_defaults);
-            for r in routes.filter_map(spf::SpfRoute::to_route) {
+            for r in result.routes.iter().filter_map(spf::SpfRoute::to_route) {
                 // Our own connected prefixes are announced as Connected already.
                 if self.v4_reach.contains(&r.prefix) || self.v6_reach.contains(&r.prefix) {
                     continue;
@@ -1832,8 +1853,27 @@ impl Isis {
                     }
                 }
             }
+            if level == IsLevel::L2 {
+                attached = self.cfg.level.has_l1() && self.reaches_other_area(&result);
+            }
+            attached_defaults.extend(result.attached_defaults);
             per_level[li] = result.routes;
         }
+        // Only a router that has no working Level 2 follows the attached bit (ISO
+        // 10589 §7.2.9): two that have one would send each other what neither knows.
+        // An adjacency is enough here, since other implementations set the bit for
+        // that alone, also where all routers are in one area.
+        if !self.have_l2_adjacency() {
+            for r in attached_defaults.iter().filter_map(spf::SpfRoute::to_route) {
+                chosen.entry(r.prefix).or_insert(r);
+            }
+        }
+        if attached != self.attached {
+            info!(attached, "IS-IS attachment to other areas changed");
+            self.attached = attached;
+            self.reoriginate(IsLevel::L1).await;
+        }
+
         // Recompute the leaked prefix sets and re-originate any changed LSP before
         // reconciling the RIB, so the LSDB and the announced routes stay in step.
         self.update_leaks(&per_level).await;
@@ -2453,6 +2493,7 @@ mod tests {
             ext_v6: BTreeMap::new(),
             leaked_into_l2: BTreeMap::new(),
             leaked_into_l1: BTreeMap::new(),
+            attached: false,
             announced: HashSet::new(),
             updates: mpsc::channel(1).0,
             bfd_register: mpsc::channel(1).0,
@@ -2576,6 +2617,11 @@ mod tests {
         routes.iter().find(|r| r.prefix.to_string() == prefix)
     }
 
+    fn attached_in_own_l1_lsp(isis: &Isis) -> bool {
+        let id = LspId::new(isis.cfg.system_id, 0, 0);
+        isis.dbs[0].get(&id).unwrap().attached != 0
+    }
+
     #[tokio::test]
     async fn routes_leave_by_the_interface_and_address_of_the_adjacency() {
         let (mut isis, mut rx) = linked_instance(IsLevel::L2);
@@ -2601,6 +2647,32 @@ mod tests {
             let r = route(&routes, default).unwrap();
             assert_eq!(r.nexthops[0].gateway, Some(gateway.parse().unwrap()));
             assert_eq!(r.nexthops[0].iface.as_deref(), Some("isist-absent0"));
+        }
+        assert!(!attached_in_own_l1_lsp(&isis));
+    }
+
+    #[tokio::test]
+    async fn a_router_with_a_working_level_2_does_not_follow_the_attached_bit() {
+        // Router 2 sets the bit in both cases; we do if level 2 leads to another area.
+        for (area, attached) in [(0x50, true), (0x49, false)] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.dbs[0].install(router_lsp(IsLevel::L1, 2, 0x49, true, &[1]));
+            isis.dbs[1].install(router_lsp(IsLevel::L2, 2, 0x49, false, &[1, 3]));
+            isis.dbs[1].install(router_lsp(IsLevel::L2, 3, area, false, &[2]));
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert!(routes.iter().all(|r| r.prefix.len() != 0));
+            assert!(route(&routes, "192.168.3.0/24").is_some());
+            assert_eq!(attached_in_own_l1_lsp(&isis), attached);
+
+            // Level 2 is gone: now the bit counts, and ours is taken back. The
+            // default route is not passed on as if it were a prefix of our area.
+            for nbr in isis.ifaces[0].neighbors.values_mut() {
+                nbr.adj[1] = None;
+            }
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert!(route(&routes, "0.0.0.0/0").is_some());
+            assert!(!attached_in_own_l1_lsp(&isis));
+            assert!(isis.leaked_into_l2.keys().all(|p| p.len() != 0));
         }
     }
 
