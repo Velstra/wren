@@ -9,7 +9,7 @@
 //! # `monitor spb` line format
 //!
 //! ```text
-//! + spb local system-id <mac> sp-source-id <hex> mt <id>          (snapshot only)
+//! + spb local system-id <mac> sp-source-id <hex> mt <id>
 //! + spb port <if> neighbor <mac>                                 (adjacency up)
 //! - spb port <if>                                                (adjacency down)
 //! + spb unicast bvid <vid> mac <mac> port <if> nexthop <mac> owner <mac>
@@ -93,6 +93,9 @@ pub(crate) struct SpbvMcTree {
 /// The forwarding state with ports instead of neighbours.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct FeedState {
+    /// This bridge as the entries below were computed for it; `None` only for
+    /// a state no computation or runner made.
+    pub local: Option<LocalInfo>,
     /// Each port with an up adjacency, and its neighbour.
     pub ports: BTreeMap<String, SystemId>,
     pub spbm_unicast: BTreeMap<UnicastKey, Hop>,
@@ -102,8 +105,10 @@ pub(crate) struct FeedState {
     pub spbv_unicast: BTreeMap<UnicastKey, Hop>,
 }
 
-/// What this bridge is, sent first in every snapshot.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// What this bridge is: first in every snapshot, and first in a batch that
+/// changes it (an auto-allocated SPSourceID). A data plane builds the group
+/// B-DA of the trees this bridge roots from it, so it must not go stale.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct LocalInfo {
     pub system_id: SystemId,
     pub sp_source_id: u32,
@@ -166,7 +171,8 @@ fn egress(outgoing: &BTreeSet<SystemId>, by_nbr: &BTreeMap<SystemId, String>) ->
         .collect()
 }
 
-/// Resolve `state` against the up adjacencies `ports` (port → neighbour).
+/// Resolve `state` against the up adjacencies `ports` (port → neighbour). The
+/// caller sets [`FeedState::local`].
 pub(crate) fn resolve(state: &ForwardingState, ports: &BTreeMap<String, SystemId>) -> FeedState {
     let by_nbr = port_of(ports);
     let unicast = |t: &BTreeMap<UnicastKey, UnicastEntry>| {
@@ -224,6 +230,7 @@ pub(crate) fn resolve(state: &ForwardingState, ports: &BTreeMap<String, SystemId
         })
         .collect();
     FeedState {
+        local: None,
         ports: ports.clone(),
         spbm_unicast: unicast(&state.spbm_unicast),
         spbm_multicast,
@@ -233,13 +240,17 @@ pub(crate) fn resolve(state: &ForwardingState, ports: &BTreeMap<String, SystemId
     }
 }
 
-/// The events that turn `old` into `new`: ports first (so a consumer knows a
-/// port before an entry names it), then the multicast tables, then the
+/// The events that turn `old` into `new`: this bridge if it changed, then
+/// ports (so a consumer knows a port before an entry names it), then the
+/// multicast tables, then the
 /// unicast ones, each in key order. Multicast leads so that, within one batch,
 /// a multicast tree is cut back before a unicast path that could loop with
 /// it changes (IEEE 802.1Q-2022 §27.14.1 b).
 pub(crate) fn events_between(old: &FeedState, new: &FeedState) -> Vec<SpbEvent> {
     let mut out: Vec<SpbEvent> = Vec::new();
+    if let Some(local) = new.local.filter(|_| new.local != old.local) {
+        out.push(SpbEvent::Local(local));
+    }
     let ports = diff_map(&old.ports, &new.ports);
     // Port additions lead, port removals trail: entries never name a port the
     // consumer does not know.
@@ -277,9 +288,8 @@ pub(crate) fn events_between(old: &FeedState, new: &FeedState) -> Vec<SpbEvent> 
 }
 
 /// A full snapshot: this bridge, every port and entry, then end-of-dump.
-pub(crate) fn snapshot(local: &LocalInfo, state: &FeedState) -> Vec<SpbEvent> {
-    let mut out = vec![SpbEvent::Local(local.clone())];
-    out.extend(events_between(&FeedState::default(), state));
+pub(crate) fn snapshot(state: &FeedState) -> Vec<SpbEvent> {
+    let mut out = events_between(&FeedState::default(), state);
     out.push(SpbEvent::EndOfDump);
     out
 }

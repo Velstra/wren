@@ -330,6 +330,15 @@ struct Runner {
     now: u64,
 }
 
+/// This bridge as `cfg` (with what was allocated so far) has it.
+fn local_info(cfg: &SpbSettings) -> LocalInfo {
+    LocalInfo {
+        system_id: SystemId(cfg.system_id),
+        sp_source_id: cfg.sp_source_id,
+        mt_id: cfg.mt_id,
+    }
+}
+
 impl Runner {
     /// A runner with no port open yet. `frames` is where receivers deliver;
     /// `compute` where snapshots for the computation go.
@@ -342,6 +351,11 @@ impl Runner {
         let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg, &use_flags);
         let mcid = hello::local_mcid(&cfg);
         let (gate_jobs, gate_worker) = watch::channel(None);
+        // Subscribers learn this bridge before the first computation.
+        let feed = Arc::new(FeedState {
+            local: Some(local_info(&cfg)),
+            ..FeedState::default()
+        });
         Runner {
             me: SystemId(cfg.system_id),
             hello_base: hello::hello_tlvs(&cfg, &mcid, &tuples),
@@ -371,10 +385,10 @@ impl Runner {
             dirty: true,
             compute,
             state: ForwardingState::default(),
-            computed_feed: Arc::default(),
+            computed_feed: feed.clone(),
             trees: agree::Snapshot::default(),
             topology: None,
-            feed: Arc::default(),
+            feed,
             withheld: 0,
             published_digest: None,
             published_epochs: BTreeMap::new(),
@@ -395,11 +409,7 @@ impl Runner {
     }
 
     fn local(&self) -> LocalInfo {
-        LocalInfo {
-            system_id: self.me,
-            sp_source_id: self.cfg.sp_source_id,
-            mt_id: self.cfg.mt_id,
-        }
+        local_info(&self.cfg)
     }
 
     fn own_id(&self, fragment: u8) -> LspId {
@@ -419,6 +429,7 @@ impl Runner {
             ports: self.up_ports(),
             mt_id: self.cfg.mt_id,
             me: self.me,
+            sp_source_id: self.cfg.sp_source_id,
         };
         self.compute.send_replace(Some(Arc::new(input)));
     }
@@ -556,7 +567,7 @@ pub(crate) async fn run(
                 let _ = req.respond.send(r.answer(req.query));
             }
             Some(sub) = subscribes.recv() => {
-                let snap = feed::snapshot(&r.local(), &r.feed);
+                let snap = feed::snapshot(&r.feed);
                 r.subscribers.push(compute::subscribe(snap, sub.events));
             }
         }

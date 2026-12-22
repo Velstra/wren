@@ -86,6 +86,7 @@ fn input(db: Lsdb) -> ComputeInput {
         ports: BTreeMap::from([("p2".to_string(), sys(2))]),
         mt_id: 0,
         me: sys(1),
+        sp_source_id: 1,
     }
 }
 
@@ -109,6 +110,25 @@ fn a_snapshot_beyond_the_bridge_limit_is_refused() {
     let out = compute(&input(line(3, false, 1)), &mut prev, limits(3, 1000, 64));
     assert!(out.over_limit.is_none());
     assert!(!out.result.unwrap().events.is_empty());
+}
+
+#[test]
+fn a_refused_snapshot_keeps_the_identity_its_trees_were_computed_with() {
+    // Refused before anything was computed: the bridge is still named.
+    let mut prev = Previous::default();
+    let out = compute(&input(line(5, false, 1)), &mut prev, limits(3, 1000, 64));
+    let local = out.result.unwrap().feed.local.expect("always named");
+    assert_eq!((local.system_id, local.sp_source_id), (sys(1), 1));
+    // Refused later: the kept trees carry the SPSourceID held back then, not
+    // the one the refused snapshot has.
+    let kept = LocalInfo {
+        sp_source_id: 7,
+        ..local
+    };
+    prev.feed.local = Some(kept);
+    let out = compute(&input(line(5, false, 1)), &mut prev, limits(3, 1000, 64));
+    assert!(out.over_limit.is_some());
+    assert_eq!(out.result.unwrap().feed.local, Some(kept));
 }
 
 #[test]
