@@ -45,7 +45,8 @@ use crate::ect::EctAlgorithm;
 use crate::spt::Spt;
 use crate::state::{
     is_group, spbm_multicast_da, ForwardingState, Issue, Mac, SpbmMulticastEntry, SpbmMulticastKey,
-    SpbvMulticastEntry, SpbvMulticastKey, SpvidEntry, UnicastEntry, UnicastKey,
+    SpbvMulticastEntry, SpbvMulticastKey, SpvidEntry, TreeKey, TreePosition, TreePositions,
+    UnicastEntry, UnicastKey,
 };
 use crate::topology::SpbTopology;
 
@@ -53,16 +54,28 @@ use crate::topology::SpbTopology;
 /// is not part of the topology (no SPB-Inst, or no SPSourceID yet, see
 /// [`SpbTopology::left_out`]) gets an empty state.
 pub fn compute(topo: &SpbTopology, me: SystemId) -> ForwardingState {
+    compute_with_trees(topo, me).0
+}
+
+/// [`compute()`], and where the bridge sits on every tree it got an entry
+/// for: the input of the agreement protocol ([`crate::agreement`]). A tree
+/// with a multicast or SPVID entry is described from its root's computation
+/// (children included); a tree known only from unicast entries from the
+/// bridge's own tree, which by symmetry gives the same distance and the same
+/// neighbour towards the root.
+pub fn compute_with_trees(topo: &SpbTopology, me: SystemId) -> (ForwardingState, TreePositions) {
+    let mut positions = TreePositions::new();
     let mut issues: Vec<Issue> = topo
         .left_out()
         .iter()
         .map(|&bridge| Issue::SpSourceIdUnassigned { bridge })
         .collect();
     let Some(me) = topo.index_of(me) else {
-        return ForwardingState {
+        let state = ForwardingState {
             issues,
             ..ForwardingState::default()
         };
+        return (state, positions);
     };
     let sp_source = usable_sp_source_ids(topo, &mut issues);
     let spvid_owner = spvid_owners(topo, &mut issues);
@@ -89,6 +102,7 @@ pub fn compute(topo: &SpbTopology, me: SystemId) -> ForwardingState {
         } else {
             spbv(&mut trees, me, &spvid_owner, &mut state, &mut issues);
         }
+        positions.append(&mut trees.positions);
     }
     let mut unique = Vec::with_capacity(issues.len());
     for issue in issues {
@@ -97,7 +111,7 @@ pub fn compute(topo: &SpbTopology, me: SystemId) -> ForwardingState {
         }
     }
     state.issues = unique;
-    state
+    (state, positions)
 }
 
 /// The trees of one VID, computed on demand and kept for reuse.
@@ -112,6 +126,8 @@ struct Trees<'a> {
     /// Per root: its tree and, for every bridge, the child of the computing
     /// bridge whose subtree holds it (see [`Spt::branches_below`]).
     cache: Vec<Option<(Spt, Vec<Option<usize>>)>>,
+    /// Where the computing bridge sits on the trees it got entries for.
+    positions: TreePositions,
 }
 
 impl<'a> Trees<'a> {
@@ -133,7 +149,27 @@ impl<'a> Trees<'a> {
             spbm,
             active,
             cache: vec![None; topo.len()],
+            positions: TreePositions::new(),
         }
+    }
+
+    /// Record where the computing bridge sits on the tree rooted at `root`,
+    /// from that tree.
+    fn place(&mut self, root: usize) {
+        let (topo, me, vid) = (self.topo, self.me, self.vid);
+        let tree = self.get(root);
+        let Some(cost) = tree.cost(me) else { return };
+        let pos = TreePosition {
+            cost,
+            parent: tree.parent(me).map(|p| topo.node(p).system_id),
+            children: tree
+                .children(me)
+                .iter()
+                .filter_map(|&c| Some((topo.node(c).system_id, tree.cost(c)?)))
+                .collect(),
+        };
+        let root = topo.node(root).system_id;
+        self.positions.insert(TreeKey { vid, root }, pos);
     }
 
     /// The tree rooted at `root`, and its branches below the computing bridge.
@@ -239,18 +275,35 @@ fn unicast(
     let vid = trees.vid;
     let topo = trees.topo;
     let mine = trees.get(me);
-    owners
+    let entries: Vec<(UnicastKey, UnicastEntry, u64)> = owners
         .iter()
         .filter(|(_, &o)| o != me)
         .filter_map(|(&mac, &o)| {
             let hop = mine.first_hop(o)?;
-            Some((
-                UnicastKey { vid, mac },
-                UnicastEntry {
-                    next_hop: topo.node(hop).system_id,
-                    owner: topo.node(o).system_id,
-                },
-            ))
+            let entry = UnicastEntry {
+                next_hop: topo.node(hop).system_id,
+                owner: topo.node(o).system_id,
+            };
+            Some((UnicastKey { vid, mac }, entry, mine.cost(o)?))
+        })
+        .collect();
+    // By symmetry the owner's tree reaches this bridge at the same cost, with
+    // the first hop towards the owner as the parent. A multicast or SPVID
+    // entry of the same tree describes it from the tree itself (children
+    // included) and takes precedence.
+    entries
+        .into_iter()
+        .map(|(key, entry, cost)| {
+            let tree = TreeKey {
+                vid,
+                root: entry.owner,
+            };
+            trees.positions.entry(tree).or_insert_with(|| TreePosition {
+                cost,
+                parent: Some(entry.next_hop),
+                children: BTreeMap::new(),
+            });
+            (key, entry)
         })
         .collect()
 }
@@ -298,20 +351,20 @@ fn spbm(
                 continue;
             }
             let incoming = tree.parent(me);
-            state.spbm_multicast.insert(
-                SpbmMulticastKey {
-                    bvid,
-                    isid: *isid,
-                    source: trees.sys(s),
-                },
-                SpbmMulticastEntry {
-                    sp_source_id,
-                    da: spbm_multicast_da(sp_source_id, *isid),
-                    incoming: incoming.map(|p| trees.sys(p)),
-                    outgoing: outgoing.into_iter().map(|c| trees.sys(c)).collect(),
-                    local,
-                },
-            );
+            let key = SpbmMulticastKey {
+                bvid,
+                isid: *isid,
+                source: trees.sys(s),
+            };
+            let entry = SpbmMulticastEntry {
+                sp_source_id,
+                da: spbm_multicast_da(sp_source_id, *isid),
+                incoming: incoming.map(|p| trees.sys(p)),
+                outgoing: outgoing.into_iter().map(|c| trees.sys(c)).collect(),
+                local,
+            };
+            trees.place(s);
+            state.spbm_multicast.insert(key, entry);
         }
     }
 }
@@ -353,6 +406,7 @@ fn spbv(
                     .collect(),
             };
             state.spbv_spvid.insert(spvid, entry);
+            trees.place(i);
         }
         for addr in topo.node(i).spbv_addrs.iter().filter(|a| a.spvid == spvid) {
             for m in &addr.macs {
@@ -397,6 +451,7 @@ fn spbv(
                     local,
                 },
             );
+            trees.place(s);
         }
     }
 }

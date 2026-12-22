@@ -50,13 +50,14 @@ pub mod spt;
 pub mod state;
 pub mod topology;
 
-pub use compute::compute;
+pub use compute::{compute, compute_with_trees};
 pub use diff::{Change, ForwardingDiff};
 pub use ect::{BridgeId, EctAlgorithm};
 pub use spt::Spt;
 pub use state::{
     spbm_multicast_da, ForwardingState, Issue, Mac, SpbmMulticastEntry, SpbmMulticastKey,
-    SpbvMulticastEntry, SpbvMulticastKey, SpvidEntry, UnicastEntry, UnicastKey,
+    SpbvMulticastEntry, SpbvMulticastKey, SpvidEntry, TreeKey, TreePosition, TreePositions,
+    UnicastEntry, UnicastKey,
 };
 pub use topology::{SpbNode, SpbTopology};
 

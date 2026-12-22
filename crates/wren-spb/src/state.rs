@@ -177,6 +177,35 @@ pub enum Issue {
     SpvidUnassigned { bridge: SystemId, base_vid: u16 },
 }
 
+/// One shortest-path tree of one VID: the B-VID (SPBM) or Base VID (SPBV)
+/// and the bridge it is rooted at. SPBM multicast trees of all I-SIDs of a
+/// source share one, as do an SPBV bridge's SPVID tree and its group trees;
+/// unicast to a bridge's MACs follows the same tree backwards.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct TreeKey {
+    /// The B-VID or Base VID.
+    pub vid: u16,
+    /// The root bridge.
+    pub root: SystemId,
+}
+
+/// Where the computing bridge sits on one tree: what the agreement protocol
+/// (IEEE 802.1Q-2022 §13.17) compares between topologies.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TreePosition {
+    /// The path cost from the root to this bridge (its distance).
+    pub cost: u64,
+    /// The neighbour towards the root (the Root Port's); `None` at the root.
+    pub parent: Option<SystemId>,
+    /// The neighbours this bridge is the parent of on the tree (its
+    /// Designated Ports' that lead on), each with its own path cost. Empty
+    /// for a tree known from unicast only (the children are not computed).
+    pub children: BTreeMap<SystemId, u64>,
+}
+
+/// Every tree this bridge has an FDB entry for, by [`TreeKey`].
+pub type TreePositions = BTreeMap<TreeKey, TreePosition>;
+
 /// Everything one bridge installs for one SPB instance.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct ForwardingState {
