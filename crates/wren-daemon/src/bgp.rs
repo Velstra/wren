@@ -21,15 +21,14 @@
 //! the listener on port 179 needs `CAP_NET_BIND_SERVICE` (the `unshare -Urn` netns
 //! used to smoke-test the other runners grants it); active-connect works without.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use anyhow::Result;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -85,7 +84,9 @@ mod announced;
 use announced::{Announced, RouteSource};
 // Splitting a session's byte stream into messages.
 mod reader;
+mod writer;
 use reader::MessageReader;
+use writer::MessageWriter;
 // What the log says about an UPDATE with an error.
 mod malformed;
 use malformed::{hex, MalformedLog};
@@ -6072,20 +6073,6 @@ fn write_deadline(hold: u16) -> Duration {
     }
 }
 
-/// Write `buf` in full, or fail once `deadline` passes without the peer draining
-/// enough of its socket to take it. A timed-out write leaves a partial message on the
-/// wire, so the caller must end the session.
-async fn write_with_deadline<W: AsyncWrite + Unpin>(
-    wr: &mut W,
-    buf: &[u8],
-    deadline: Duration,
-) -> Result<()> {
-    match timeout(deadline, wr.write_all(buf)).await {
-        Ok(r) => r.context("writing BGP message"),
-        Err(_) => anyhow::bail!("peer has not drained its socket for {deadline:?}"),
-    }
-}
-
 /// Have the kernel abort the connection when sent data stays unacknowledged — or
 /// stuck behind a zero receive window — for longer than [`write_deadline`]`(hold)`
 /// (`TCP_USER_TIMEOUT`, RFC 5482). It backs the session's own write deadline at the
@@ -6172,7 +6159,10 @@ async fn drive_session(
 
     let mut fsm = BgpFsm::new();
     let mut sess = Session {
-        wr,
+        out: MessageWriter::new(wr),
+        to_central: VecDeque::new(),
+        ended: false,
+        retain: true,
         local,
         peer,
         export: local.exports.get(&peer.addr).cloned(),
@@ -6233,23 +6223,50 @@ async fn drive_session(
     // straight to OpenSent (SendOpen, arm the Hold timer).
     let _ = fsm.handle(Event::ManualStart);
     let acts = fsm.handle(Event::TcpConnected);
-    if sess.apply(&acts).await? {
-        return Ok(());
-    }
-
     let mut malformed_log = MalformedLog::new(sess.peer.addr);
-    loop {
-        if fsm.state() == State::Idle {
-            break;
-        }
-        let hold = sleep_until(sess.hold_deadline);
-        let ka = sleep_until(sess.ka_deadline);
-        tokio::pin!(hold, ka);
+    sess.apply(&acts);
 
+    // Reading, writing, the timers and the hand-over to the central task all wait side
+    // by side, so none of them holds up another: a peer that does not read is still
+    // listened to, and KEEPALIVEs go out while the central task is busy.
+    let mut result = Ok(());
+    while fsm.state() != State::Idle {
         let four = sess.four_octet;
         let ap_recv = AddPath::ipv4(sess.add_path_recv);
+        let write_limit = write_deadline(sess.neg_hold);
+        // Nothing more is read while the central task has not taken what came before.
+        // The peer is not silent then, we are not listening: the Hold Timer stands
+        // still and starts again with the next read.
+        let reading = sess.to_central.is_empty();
+        // A KEEPALIVE that is due goes first, so it waits for one message at most. Among
+        // the rest `select!` is fair: neither a peer that keeps sending nor one that
+        // takes everything at once keeps the other direction waiting.
+        let keepalive_due = Instant::now() >= sess.ka_deadline;
         let step = tokio::select! {
-            r = rd.next(four, ap_recv) => match r {
+            () = sleep_until(sess.ka_deadline) => Step::Event(Event::KeepaliveTimerExpires),
+            permit = sess.tx.reserve(), if !reading && !keepalive_due => match permit {
+                Ok(permit) => {
+                    if let Some(msg) = sess.to_central.pop_front() {
+                        permit.send(msg);
+                    }
+                    if sess.to_central.is_empty() {
+                        sess.hold_deadline = sess.next_hold();
+                    }
+                    Step::Handled
+                }
+                // The central task is gone: the daemon is shutting down.
+                Err(_) => break,
+            },
+            r = sess.out.write(write_limit), if !sess.out.is_idle() && !keepalive_due => match r {
+                Ok(()) => Step::Handled,
+                Err(e) => {
+                    warn!(peer = %sess.peer.addr, error = %e, "BGP write failed; session down");
+                    sess.ended = true;
+                    result = Err(e);
+                    break;
+                }
+            },
+            r = rd.next(four, ap_recv), if reading && !keepalive_due => match r {
                 Ok(msg) => match &msg {
                     Message::Open(o) => {
                         let peer_as = o.effective_as();
@@ -6332,7 +6349,7 @@ async fn drive_session(
                             sess.peer_gr = PeerGr::from_open(o);
                             sess.neg_hold = sess.local_hold.min(o.hold_time);
                             sess.keepalive_int = (sess.neg_hold / 3).max(1);
-                            apply_user_timeout(sess.wr.as_ref(), sess.neg_hold);
+                            apply_user_timeout(sess.out.get_ref().as_ref(), sess.neg_hold);
                             Step::Event(Event::OpenReceived)
                         }
                     }
@@ -6346,14 +6363,14 @@ async fn drive_session(
                                 // central task so it can finalise that family of a
                                 // graceful restart, rather than feeding an empty
                                 // UPDATE into the RIB.
-                                let _ = sess.tx.send(PeerMsg::EndOfRib {
+                                sess.tell_central(PeerMsg::EndOfRib {
                                     peer: sess.peer.addr,
                                     conn_id: sess.conn_id,
                                     afi,
                                     safi,
-                                }).await;
+                                });
                             } else {
-                                let _ = sess.tx.send(PeerMsg::Update {
+                                sess.tell_central(PeerMsg::Update {
                                     peer: sess.peer.addr,
                                     peer_as: sess.peer.remote_as,
                                     peer_id: sess.peer_id,
@@ -6362,7 +6379,7 @@ async fn drive_session(
                                     from_client: sess.peer.rr_client,
                                     ingress_iface: sess.link.as_ref().map(|(n, _)| n.clone()),
                                     update: u.clone(),
-                                }).await;
+                                });
                             }
                         }
                         Step::Event(Event::UpdateReceived)
@@ -6378,10 +6395,10 @@ async fn drive_session(
                     Message::RouteRefresh { afi, safi } => {
                         if fsm.is_established() {
                             debug!(peer = %sess.peer.addr, afi, safi, "BGP ROUTE-REFRESH received");
-                            let _ = sess.tx.send(PeerMsg::RefreshRequest {
+                            sess.tell_central(PeerMsg::RefreshRequest {
                                 peer: sess.peer.addr,
                                 conn_id: sess.conn_id,
-                            }).await;
+                            });
                         }
                         Step::Handled
                     }
@@ -6402,9 +6419,11 @@ async fn drive_session(
                     }
                 },
             },
-            () = &mut hold => Step::Event(Event::HoldTimerExpires),
-            () = &mut ka => Step::Event(Event::KeepaliveTimerExpires),
-            cmd = cmd_rx.recv() => match cmd {
+            () = sleep_until(sess.hold_deadline), if reading => {
+                Step::Event(Event::HoldTimerExpires)
+            }
+            // What the last command put into the writer goes out before the next one.
+            cmd = cmd_rx.recv(), if sess.out.is_idle() && !keepalive_due => match cmd {
                 // The central task dropped its Sender (evicted us, or handed us a final
                 // Cease) while commands were still queued.
                 Some(c) if cmd_rx.is_closed() => closed_queue_step(c, &mut cmd_rx),
@@ -6416,7 +6435,7 @@ async fn drive_session(
         match step {
             Step::Event(event) => {
                 let acts = fsm.handle(event);
-                if sess.apply(&acts).await? {
+                if sess.apply(&acts) {
                     break;
                 }
             }
@@ -6424,92 +6443,90 @@ async fn drive_session(
             // central task has not yet been handed our channel anyway.
             Step::Cmd(SessionCmd::Advertise(routes)) => {
                 if sess.established {
-                    sess.advertise(&routes).await?;
+                    sess.advertise(&routes);
                 }
             }
             Step::Cmd(SessionCmd::Withdraw(prefixes)) => {
                 if sess.established {
-                    sess.retract(RouteSource::Originated, &prefixes).await?;
+                    sess.retract(RouteSource::Originated, &prefixes);
                 }
             }
             Step::Cmd(SessionCmd::Propagate(routes)) => {
                 // ADD-PATH (RFC 7911) sessions are driven by AdvertiseAddPath, not the
                 // single-best propagation; ignore the best-path broadcast for them.
                 if sess.established && !sess.add_path_send {
-                    sess.propagate_routes(&routes).await?;
+                    sess.propagate_routes(&routes);
                 }
             }
             Step::Cmd(SessionCmd::WithdrawPropagated(prefixes)) => {
                 if sess.established && !sess.add_path_send {
-                    sess.retract(RouteSource::Learned, &prefixes).await?;
+                    sess.retract(RouteSource::Learned, &prefixes);
                 }
             }
             Step::Cmd(SessionCmd::AdvertiseAddPath(routes)) => {
                 if sess.established {
-                    sess.advertise_add_path(&routes).await?;
+                    sess.advertise_add_path(&routes);
                 }
             }
             Step::Cmd(SessionCmd::WithdrawAddPath(prefix, ids)) => {
                 if sess.established {
-                    sess.withdraw_add_path(prefix, &ids).await?;
+                    sess.withdraw_add_path(prefix, &ids);
                 }
             }
             // EVPN (RFC 7432): only act once Established and the family is negotiated.
             Step::Cmd(SessionCmd::AdvertiseEvpn(routes)) => {
                 if sess.established && sess.mp_evpn {
-                    sess.advertise_evpn(&routes).await?;
+                    sess.advertise_evpn(&routes);
                 }
             }
             Step::Cmd(SessionCmd::PropagateEvpn(routes)) => {
                 if sess.established && sess.mp_evpn {
-                    sess.propagate_evpn(&routes).await?;
+                    sess.propagate_evpn(&routes);
                 }
             }
             Step::Cmd(SessionCmd::WithdrawEvpn(source, nlris)) => {
                 if sess.established && sess.mp_evpn {
-                    sess.retract_evpn(source, &nlris).await?;
+                    sess.retract_evpn(source, &nlris);
                 }
             }
             // FlowSpec (RFC 8955): only act once Established and the family negotiated.
             Step::Cmd(SessionCmd::AdvertiseFlowSpec(rules)) => {
                 if sess.established && sess.mp_flowspec {
-                    sess.advertise_flowspec(&rules).await?;
+                    sess.advertise_flowspec(&rules);
                 }
             }
             // SR Policy (RFC 9256): only act once Established and the family negotiated.
             Step::Cmd(SessionCmd::AdvertiseSrPolicy(policies)) => {
                 if sess.established && sess.mp_srpolicy {
-                    sess.advertise_srpolicy(&policies).await?;
+                    sess.advertise_srpolicy(&policies);
                 }
             }
             // BGP-LS (RFC 7752): only act once Established and the family negotiated.
             Step::Cmd(SessionCmd::AdvertiseLinkState(objects)) => {
                 if sess.established && sess.mp_link_state {
-                    sess.advertise_link_state(&objects).await?;
+                    sess.advertise_link_state(&objects);
                 }
             }
             // VPN-IPv4 (RFC 4364): only act once Established and the family negotiated.
             Step::Cmd(SessionCmd::AdvertiseVpn(routes)) => {
                 if sess.established && sess.mp_vpnv4 {
-                    sess.advertise_vpn(&routes).await?;
+                    sess.advertise_vpn(&routes);
                 }
             }
             Step::Cmd(SessionCmd::WithdrawVpn(nlris)) => {
                 if sess.established && sess.mp_vpnv4 {
-                    sess.retract_vpn(&nlris).await?;
+                    sess.retract_vpn(&nlris);
                 }
             }
             Step::Handled => {}
             Step::RoleMismatch => {
                 // RFC 9234 §4.2: refuse the session with an OPEN Message Error
                 // "Role Mismatch" and close. We are not Established, so no Down.
-                let _ = sess
-                    .send(&Message::Notification(Notification {
-                        code: CODE_OPEN_MESSAGE,
-                        subcode: OPEN_ROLE_MISMATCH,
-                        data: vec![],
-                    }))
-                    .await;
+                sess.send_urgent(&Message::Notification(Notification {
+                    code: CODE_OPEN_MESSAGE,
+                    subcode: OPEN_ROLE_MISMATCH,
+                    data: vec![],
+                }));
                 break;
             }
             // The central task asks us to send a ROUTE-REFRESH to the peer (the
@@ -6518,20 +6535,16 @@ async fn drive_session(
             Step::Cmd(SessionCmd::SendRefresh) => {
                 if sess.established && sess.peer_route_refresh {
                     if sess.mp_ipv4 {
-                        let _ = sess
-                            .send(&Message::RouteRefresh {
-                                afi: AFI_IPV4,
-                                safi: SAFI_UNICAST,
-                            })
-                            .await;
+                        sess.send_urgent(&Message::RouteRefresh {
+                            afi: AFI_IPV4,
+                            safi: SAFI_UNICAST,
+                        });
                     }
                     if sess.mp_ipv6 {
-                        let _ = sess
-                            .send(&Message::RouteRefresh {
-                                afi: AFI_IPV6,
-                                safi: SAFI_UNICAST,
-                            })
-                            .await;
+                        sess.send_urgent(&Message::RouteRefresh {
+                            afi: AFI_IPV6,
+                            safi: SAFI_UNICAST,
+                        });
                     }
                 }
             }
@@ -6541,55 +6554,43 @@ async fn drive_session(
             Step::Cmd(SessionCmd::SendEndOfRib) => {
                 if sess.established {
                     if sess.mp_ipv4 {
-                        let _ = sess
-                            .send(&Message::Update(Update::end_of_rib_marker(
-                                AFI_IPV4,
-                                SAFI_UNICAST,
-                            )))
-                            .await;
+                        sess.send(&Message::Update(Update::end_of_rib_marker(
+                            AFI_IPV4,
+                            SAFI_UNICAST,
+                        )));
                     }
                     if sess.mp_ipv6 {
-                        let _ = sess
-                            .send(&Message::Update(Update::end_of_rib_marker(
-                                AFI_IPV6,
-                                SAFI_UNICAST,
-                            )))
-                            .await;
+                        sess.send(&Message::Update(Update::end_of_rib_marker(
+                            AFI_IPV6,
+                            SAFI_UNICAST,
+                        )));
                     }
                     // EVPN End-of-RIB (RFC 7432 / RFC 4724 §2): an empty EVPN
                     // MP_UNREACH_NLRI — the shape `Update::end_of_rib()` recognises.
                     if sess.mp_evpn {
-                        let _ = sess
-                            .send(&Message::Update(Update {
-                                attributes: vec![PathAttribute::MpUnreachEvpn {
-                                    withdrawn: vec![],
-                                }],
-                                ..Default::default()
-                            }))
-                            .await;
+                        sess.send(&Message::Update(Update {
+                            attributes: vec![PathAttribute::MpUnreachEvpn { withdrawn: vec![] }],
+                            ..Default::default()
+                        }));
                     }
                     // FlowSpec End-of-RIB (RFC 8955 / RFC 4724 §2): an empty FlowSpec
                     // MP_UNREACH_NLRI for IPv4 (AFI 1 · SAFI 133).
                     if sess.mp_flowspec {
-                        let _ = sess
-                            .send(&Message::Update(Update {
-                                attributes: vec![PathAttribute::MpUnreachFlowSpec {
-                                    afi: AFI_IPV4,
-                                    withdrawn: vec![],
-                                }],
-                                ..Default::default()
-                            }))
-                            .await;
+                        sess.send(&Message::Update(Update {
+                            attributes: vec![PathAttribute::MpUnreachFlowSpec {
+                                afi: AFI_IPV4,
+                                withdrawn: vec![],
+                            }],
+                            ..Default::default()
+                        }));
                     }
                     // VPN-IPv4 End-of-RIB (RFC 4364 / RFC 4724 §2): an empty
                     // MP_UNREACH_NLRI for AFI 1 · SAFI 128.
                     if sess.mp_vpnv4 {
-                        let _ = sess
-                            .send(&Message::Update(Update {
-                                attributes: vec![PathAttribute::MpUnreachVpn { withdrawn: vec![] }],
-                                ..Default::default()
-                            }))
-                            .await;
+                        sess.send(&Message::Update(Update {
+                            attributes: vec![PathAttribute::MpUnreachVpn { withdrawn: vec![] }],
+                            ..Default::default()
+                        }));
                     }
                 }
             }
@@ -6598,41 +6599,35 @@ async fn drive_session(
                 // (Connection Collision Resolution) and close, but do NOT report
                 // Down — the winning connection owns this peer's slot in the
                 // central task, and a Down would evict it.
-                let _ = sess
-                    .send(&Message::Notification(Notification {
-                        code: CODE_CEASE,
-                        subcode: CEASE_COLLISION,
-                        data: vec![],
-                    }))
-                    .await;
-                return Ok(());
+                sess.send_urgent(&Message::Notification(Notification {
+                    code: CODE_CEASE,
+                    subcode: CEASE_COLLISION,
+                    data: vec![],
+                }));
+                break;
             }
             Step::Cmd(SessionCmd::CeaseAdmin) => {
                 // Graceful daemon shutdown (M10): tell the peer with a Cease
                 // "Administrative Shutdown" and close. Like Shutdown we do NOT
                 // report Down — the process is exiting, there is no slot to evict.
-                let _ = sess
-                    .send(&Message::Notification(Notification {
-                        code: CODE_CEASE,
-                        subcode: CEASE_ADMIN,
-                        data: vec![],
-                    }))
-                    .await;
-                return Ok(());
+                sess.send_urgent(&Message::Notification(Notification {
+                    code: CODE_CEASE,
+                    subcode: CEASE_ADMIN,
+                    data: vec![],
+                }));
+                break;
             }
             Step::Cmd(SessionCmd::CeaseDeconfigured) => {
                 // The neighbour was removed by a live config reload (SIGHUP): tell the
                 // peer with a Cease "Peer De-configured" and close. Like CeaseAdmin we
                 // do NOT report Down — the central task already withdrew this peer's
                 // routes and dropped its state, and cancelled its connector.
-                let _ = sess
-                    .send(&Message::Notification(Notification {
-                        code: CODE_CEASE,
-                        subcode: CEASE_DECONFIGURED,
-                        data: vec![],
-                    }))
-                    .await;
-                return Ok(());
+                sess.send_urgent(&Message::Notification(Notification {
+                    code: CODE_CEASE,
+                    subcode: CEASE_DECONFIGURED,
+                    data: vec![],
+                }));
+                break;
             }
             Step::Cmd(SessionCmd::BfdDown) => {
                 // The forwarding path failed (BFD). Notify the peer with a Cease and
@@ -6640,29 +6635,25 @@ async fn drive_session(
                 // peer's routes and the connector re-establishes when the path is
                 // back. The Cease send may not reach the peer over the dead path;
                 // that's fine, reporting Down is what matters.
-                let _ = sess
-                    .send(&Message::Notification(Notification {
-                        code: CODE_CEASE,
-                        subcode: 0,
-                        data: vec![],
-                    }))
-                    .await;
-                sess.report_down().await;
-                return Ok(());
+                sess.send_urgent(&Message::Notification(Notification {
+                    code: CODE_CEASE,
+                    subcode: 0,
+                    data: vec![],
+                }));
+                sess.ended = true;
+                break;
             }
             Step::Cmd(SessionCmd::CeaseOverLimit) => {
                 // The peer blew its max-prefix limit: send a Cease "Maximum Number of
                 // Prefixes Reached" and close. Report Down, so the central task drops
                 // everything the peer taught us; it stays damped.
-                let _ = sess
-                    .send(&Message::Notification(Notification {
-                        code: CODE_CEASE,
-                        subcode: CEASE_MAXPREFIX,
-                        data: vec![],
-                    }))
-                    .await;
-                sess.report_down().await;
-                return Ok(());
+                sess.send_urgent(&Message::Notification(Notification {
+                    code: CODE_CEASE,
+                    subcode: CEASE_MAXPREFIX,
+                    data: vec![],
+                }));
+                sess.ended = true;
+                break;
             }
             Step::Evicted => {
                 // The central task evicted this session — its command queue overflowed,
@@ -6671,32 +6662,36 @@ async fn drive_session(
                 // so the central task withdraws the peer's routes and the connector
                 // re-establishes a clean, fully resynchronised session.
                 warn!(peer = %sess.peer.addr, "BGP session evicted by the central task; resetting");
-                let _ = sess
-                    .send(&Message::Notification(Notification {
-                        code: CODE_CEASE,
-                        subcode: CEASE_OUT_OF_RESOURCES,
-                        data: vec![],
-                    }))
-                    .await;
-                sess.report_down().await;
-                return Ok(());
+                sess.send_urgent(&Message::Notification(Notification {
+                    code: CODE_CEASE,
+                    subcode: CEASE_OUT_OF_RESOURCES,
+                    data: vec![],
+                }));
+                sess.ended = true;
+                break;
             }
             Step::Unreadable(notification) => {
                 // The routes that the UPDATE replaces or withdraws are not known, so none
                 // of this peer's may stay, not even as a graceful-restart helper: that is
                 // for sessions that end without a NOTIFICATION (RFC 4724 §4.2).
-                let _ = sess.send(&Message::Notification(notification)).await;
-                sess.report_down_with(false).await;
-                return Ok(());
+                sess.send_urgent(&Message::Notification(notification));
+                (sess.ended, sess.retain) = (true, false);
+                break;
             }
             Step::ReadFailed => {
                 let acts = fsm.handle(Event::TcpConnectionFails);
-                let _ = sess.apply(&acts).await;
+                sess.apply(&acts);
                 break;
             }
         }
     }
-    Ok(())
+    // The NOTIFICATION that says why, then Down: the central task drops the peer's
+    // routes and the connector dials again.
+    sess.out.close().await;
+    if sess.ended {
+        sess.report_down().await;
+    }
+    result
 }
 
 /// The step for a session whose command channel the central task has closed while
@@ -6740,9 +6735,16 @@ enum Step {
     ReadFailed,
 }
 
-/// The mutable per-session state plus the write half of the socket.
+/// The mutable per-session state plus the write side of the socket.
 struct Session<'a> {
-    wr: OwnedWriteHalf,
+    /// The messages on their way to the peer.
+    out: MessageWriter<OwnedWriteHalf>,
+    /// What the central task has yet to be told, in order; see [`Self::tell_central`].
+    to_central: VecDeque<PeerMsg>,
+    /// The session is over, and the central task has to hear it as Down.
+    ended: bool,
+    /// Whether that Down lets a graceful-restart helper keep the peer's routes.
+    retain: bool,
     local: &'a Local,
     peer: PeerInfo,
     /// This peer's outbound export filter (RFC-style export route-map), applied to
@@ -6891,7 +6893,7 @@ impl Session<'_> {
 
     /// Carry out the FSM's actions; returns `true` if the TCP connection must be
     /// torn down (the caller then ends the session).
-    async fn apply(&mut self, acts: &[Action]) -> Result<bool> {
+    fn apply(&mut self, acts: &[Action]) -> bool {
         let mut drop_tcp = false;
         for a in acts {
             match a {
@@ -6978,19 +6980,18 @@ impl Session<'_> {
                     // Keep the encoded OPEN for the BMP Peer Up (RFC 7854 §4.10).
                     let open_msg = Message::Open(open);
                     self.sent_open = open_msg.encode(true, AddPath::ipv4(false));
-                    self.send(&open_msg).await?;
+                    self.send_urgent(&open_msg);
                 }
                 Action::SendKeepalive => {
-                    self.send(&Message::Keepalive).await?;
+                    self.send_urgent(&Message::Keepalive);
                     self.ka_deadline = self.next_keepalive();
                 }
                 Action::SendNotification { code, subcode } => {
-                    self.send(&Message::Notification(Notification {
+                    self.send_urgent(&Message::Notification(Notification {
                         code: *code,
                         subcode: *subcode,
                         data: vec![],
-                    }))
-                    .await?;
+                    }));
                 }
                 Action::StartHoldTimer | Action::RestartHoldTimer => {
                     self.hold_deadline = self.next_hold();
@@ -7005,26 +7006,23 @@ impl Session<'_> {
                     let Some(cmd_tx) = self.cmd_tx.take() else {
                         continue;
                     };
-                    let _ = self
-                        .tx
-                        .send(PeerMsg::Established {
-                            peer: self.peer.addr,
-                            peer_id: self.peer_id,
-                            inbound: self.inbound,
-                            conn_id: self.conn_id,
-                            gr: self.peer_gr,
-                            add_path_send: self.add_path_send,
-                            cmd_tx,
-                            local_addr: self.local_addr,
-                            local_port: self.local_port,
-                            remote_port: self.remote_port,
-                            sent_open: self.sent_open.clone(),
-                            received_open: self.received_open.clone(),
-                            neg_hold: self.neg_hold,
-                        })
-                        .await;
+                    self.tell_central(PeerMsg::Established {
+                        peer: self.peer.addr,
+                        peer_id: self.peer_id,
+                        inbound: self.inbound,
+                        conn_id: self.conn_id,
+                        gr: self.peer_gr,
+                        add_path_send: self.add_path_send,
+                        cmd_tx,
+                        local_addr: self.local_addr,
+                        local_port: self.local_port,
+                        remote_port: self.remote_port,
+                        sent_open: self.sent_open.clone(),
+                        received_open: self.received_open.clone(),
+                        neg_hold: self.neg_hold,
+                    });
                 }
-                Action::SessionDown => self.report_down().await,
+                Action::SessionDown => self.ended = true,
                 Action::DropTcp => drop_tcp = true,
                 // The connector owns connection retries; nothing to do here.
                 Action::ConnectTcp
@@ -7032,7 +7030,7 @@ impl Session<'_> {
                 | Action::StopConnectRetryTimer => {}
             }
         }
-        Ok(drop_tcp)
+        drop_tcp
     }
 
     /// The next Hold-timer deadline (disabled when the negotiated Hold Time is 0).
@@ -7115,7 +7113,7 @@ impl Session<'_> {
     /// LARGE_COMMUNITY attribute. A route the export filter rejects or whose
     /// well-known communities forbid this peer (RFC 1997) is not announced, and
     /// withdrawn if the peer holds an earlier version of it.
-    async fn advertise(&mut self, routes: &[OriginRoute]) -> Result<()> {
+    fn advertise(&mut self, routes: &[OriginRoute]) {
         // RFC 8212 default-deny: a true-eBGP peer with no export policy is told nothing,
         // and that includes the routes this speaker originates itself. `default-originate`
         // reaches the session through here too, so an operator who asked for a default
@@ -7123,7 +7121,7 @@ impl Session<'_> {
         // establishment log below names the peer so the silence is explained, not
         // mysterious.
         if self.export_deny_all() {
-            return Ok(());
+            return;
         }
         // Per-neighbour outbound export policy: drop or re-tag originated routes before
         // they are grouped into UPDATEs. The well-known communities count as the route has
@@ -7138,7 +7136,7 @@ impl Session<'_> {
                 None => refused.push(r.prefix),
             }
         }
-        self.retract(RouteSource::Originated, &refused).await?;
+        self.retract(RouteSource::Originated, &refused);
         let routes = &allowed[..];
         type TagKey = (Vec<u32>, Vec<(u32, u32, u32)>, Vec<[u8; 8]>);
         let mut groups: BTreeMap<TagKey, Vec<Prefix>> = BTreeMap::new();
@@ -7173,7 +7171,7 @@ impl Session<'_> {
             }
 
             let (v4, v6): (Vec<Prefix>, Vec<Prefix>) = nlri.into_iter().partition(|p| p.is_ipv4());
-            self.send_originated_update(base, v4, v6).await?;
+            self.send_originated_update(base, v4, v6);
         }
 
         // Address aggregates (RFC 4271 §9.2.2.2): each carries ATOMIC_AGGREGATE and
@@ -7214,14 +7212,13 @@ impl Session<'_> {
             } else {
                 (vec![], vec![r.prefix])
             };
-            self.send_originated_update(base, v4, v6).await?;
+            self.send_originated_update(base, v4, v6);
         }
         for r in routes {
             if self.can_originate(&r.prefix) {
                 self.out_unicast.insert(r.prefix, RouteSource::Originated);
             }
         }
-        Ok(())
     }
 
     /// Whether [`Self::send_originated_update`] can announce `prefix` to this peer: its
@@ -7236,13 +7233,13 @@ impl Session<'_> {
 
     /// Withdraw the routes of `source` for `prefixes` from this peer, as far as it
     /// holds them.
-    async fn retract(&mut self, source: RouteSource, prefixes: &[Prefix]) -> Result<()> {
+    fn retract(&mut self, source: RouteSource, prefixes: &[Prefix]) {
         let held: Vec<Prefix> = prefixes
             .iter()
             .filter(|p| self.out_unicast.remove(p, source))
             .copied()
             .collect();
-        self.withdraw(&held).await
+        self.withdraw(&held);
     }
 
     /// The path attributes shared by every originated UPDATE to this peer (everything
@@ -7294,12 +7291,12 @@ impl Session<'_> {
     /// Send an originated UPDATE carrying `base` attributes: IPv4 NLRI with the IPv4
     /// NEXT_HOP (next-hop-self), and/or IPv6 NLRI via MP_REACH_NLRI (RFC 4760) — the
     /// latter only if the peer negotiated IPv6 and a next-hop6 is configured.
-    async fn send_originated_update(
+    fn send_originated_update(
         &mut self,
         base: Vec<PathAttribute>,
         v4: Vec<Prefix>,
         v6: Vec<Prefix>,
-    ) -> Result<()> {
+    ) {
         // IPv4 unicast, if the peer negotiated it. Normally base NLRI with the IPv4
         // NEXT_HOP (next-hop-self). With Extended Next Hop (RFC 5549) negotiated and a
         // next-hop6 configured, advertise the IPv4 prefixes in MP_REACH_NLRI (AFI
@@ -7331,7 +7328,7 @@ impl Session<'_> {
                         nlri: vec![],
                         ..Default::default()
                     }) {
-                        self.send(&msg).await?;
+                        self.send(&msg);
                     }
                 }
                 _ => {
@@ -7353,7 +7350,7 @@ impl Session<'_> {
                             }
                         })
                     {
-                        self.send(&msg).await?;
+                        self.send(&msg);
                     }
                 }
             }
@@ -7382,7 +7379,7 @@ impl Session<'_> {
                         nlri: vec![],
                         ..Default::default()
                     }) {
-                        self.send(&msg).await?;
+                        self.send(&msg);
                     }
                 }
                 (false, _) => {
@@ -7393,7 +7390,6 @@ impl Session<'_> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Split `prefixes` into as few UPDATEs as RFC 4271's 4096-octet ceiling
@@ -7459,7 +7455,7 @@ impl Session<'_> {
 
     /// Send the withdrawal of `prefixes`: IPv4 in the base Withdrawn Routes field, IPv6
     /// in MP_UNREACH_NLRI (RFC 4760 §4), in as many UPDATEs as the message size needs.
-    async fn withdraw(&mut self, prefixes: &[Prefix]) -> Result<()> {
+    fn withdraw(&mut self, prefixes: &[Prefix]) {
         let (v4, v6): (Vec<Prefix>, Vec<Prefix>) =
             prefixes.iter().copied().partition(|p| p.is_ipv4());
         let mut messages = Vec::new();
@@ -7491,32 +7487,31 @@ impl Session<'_> {
             ));
         }
         for msg in messages {
-            self.send(&msg).await?;
+            self.send(&msg);
         }
-        Ok(())
     }
 
     /// Re-advertise learned Loc-RIB routes to this peer (the Adj-RIB-Out). A route the
     /// peer must not get ([`Self::propagated_update`]) is withdrawn if it holds an
     /// earlier version of it: RFC 4271 §9.1.3 has the Adj-RIB-Out follow the Loc-RIB,
     /// so what stops being exportable leaves it.
-    async fn propagate_routes(&mut self, routes: &[PropRoute]) -> Result<()> {
+    fn propagate_routes(&mut self, routes: &[PropRoute]) {
         // RFC 8212 strict default-deny: a true-eBGP peer with no export policy
         // re-advertises no transit routes at all.
         if self.export_deny_all() {
-            return Ok(());
+            return;
         }
         let mut refused: Vec<Prefix> = Vec::new();
         for r in routes {
             match self.propagated_update(r) {
                 Some(update) => {
-                    self.send(&Message::Update(update)).await?;
+                    self.send(&Message::Update(update));
                     self.out_unicast.insert(r.prefix, RouteSource::Learned);
                 }
                 None => refused.push(r.prefix),
             }
         }
-        self.retract(RouteSource::Learned, &refused).await
+        self.retract(RouteSource::Learned, &refused);
     }
 
     /// The UPDATE that re-advertises the learned route `r` to this peer, or `None` if
@@ -7615,7 +7610,7 @@ impl Session<'_> {
     /// next hop here. A path that gets none is withdrawn instead, because the central
     /// task counts it as announced and the peer may hold an earlier version under the
     /// same Path Identifier.
-    async fn advertise_add_path(&mut self, routes: &[AddPathRoute]) -> Result<()> {
+    fn advertise_add_path(&mut self, routes: &[AddPathRoute]) {
         for r in routes {
             if !r.prefix.is_ipv4() {
                 continue; // ADD-PATH is negotiated for IPv4 unicast only
@@ -7624,7 +7619,7 @@ impl Session<'_> {
                 self.propagated_attrs(&r.path),
                 self.propagated_next_hop4(&r.path),
             ) else {
-                self.withdraw_add_path(r.prefix, &[r.path_id]).await?;
+                self.withdraw_add_path(r.prefix, &[r.path_id]);
                 continue;
             };
             attributes.push(PathAttribute::NextHop(nh));
@@ -7634,31 +7629,27 @@ impl Session<'_> {
                 nlri: vec![r.prefix],
                 nlri_path_ids: vec![r.path_id],
                 ..Default::default()
-            }))
-            .await?;
+            }));
         }
-        Ok(())
     }
 
     /// ADD-PATH withdraw: remove the given Path Identifiers for `prefix` from this
     /// peer — one Withdrawn Route per id, each carrying its Path Identifier (RFC 7911).
-    async fn withdraw_add_path(&mut self, prefix: Prefix, ids: &[u32]) -> Result<()> {
+    fn withdraw_add_path(&mut self, prefix: Prefix, ids: &[u32]) {
         if ids.is_empty() || !prefix.is_ipv4() {
-            return Ok(());
+            return;
         }
         self.send(&Message::Update(Update {
             withdrawn: vec![prefix; ids.len()],
             withdrawn_path_ids: ids.to_vec(),
             ..Default::default()
-        }))
-        .await?;
-        Ok(())
+        }));
     }
 
     /// Advertise locally-originated EVPN routes (IMET + static MAC/IP, RFC 7432 §7)
     /// to this EVPN-activated peer. Routes are grouped by their ext-community set and
     /// next hop — one MP_REACH_NLRI UPDATE per group, next hop = our VTEP.
-    async fn advertise_evpn(&mut self, routes: &[EvpnOriginRoute]) -> Result<()> {
+    fn advertise_evpn(&mut self, routes: &[EvpnOriginRoute]) {
         // The PMSI Tunnel attribute is per IMET route (its VNI and endpoint), so an
         // IMET never shares an UPDATE with a route of another VNI or another type.
         type Key = (
@@ -7701,13 +7692,11 @@ impl Session<'_> {
             self.send(&Message::Update(Update {
                 attributes,
                 ..Default::default()
-            }))
-            .await?;
+            }));
         }
         for r in routes {
             self.out_evpn.insert(r.nlri.key(), RouteSource::Originated);
         }
-        Ok(())
     }
 
     /// Re-advertise learned EVPN best routes to this peer (the Adj-RIB-Out). Applies
@@ -7717,7 +7706,7 @@ impl Session<'_> {
     /// (RFC 7432 §7.7 — a route reflector does not rewrite the EVPN next hop). The
     /// Route Targets ride in the path's ext-communities, re-added by
     /// [`Self::propagated_base_attrs`].
-    async fn propagate_evpn(&mut self, routes: &[EvpnPropRoute]) -> Result<()> {
+    fn propagate_evpn(&mut self, routes: &[EvpnPropRoute]) {
         let mut refused: Vec<EvpnNlri> = Vec::new();
         for r in routes {
             if !should_propagate(&r.path, self.peer_type, self.peer.rr_client, self.peer.addr) {
@@ -7743,11 +7732,10 @@ impl Session<'_> {
             self.send(&Message::Update(Update {
                 attributes,
                 ..Default::default()
-            }))
-            .await?;
+            }));
             self.out_evpn.insert(r.nlri.key(), RouteSource::Learned);
         }
-        self.retract_evpn(RouteSource::Learned, &refused).await
+        self.retract_evpn(RouteSource::Learned, &refused);
     }
 
     /// Advertise VPN-IPv4 routes exported from local VRFs (RFC 4364 §4.3.4) to this
@@ -7756,9 +7744,9 @@ impl Session<'_> {
     /// VPN form (zero RD + our IPv4 address, §4.3.2). RFC 8212 default-deny toward a
     /// policy-less eBGP peer applies, as for every other originated route. A route whose
     /// communities have come to forbid this peer is withdrawn if it holds it.
-    async fn advertise_vpn(&mut self, routes: &[VpnAdvert]) -> Result<()> {
+    fn advertise_vpn(&mut self, routes: &[VpnAdvert]) {
         if self.export_deny_all() {
-            return Ok(());
+            return;
         }
         type TagKey = (Vec<u32>, Vec<(u32, u32, u32)>, Vec<[u8; 8]>);
         let mut groups: BTreeMap<TagKey, Vec<VpnNlri>> = BTreeMap::new();
@@ -7778,7 +7766,7 @@ impl Session<'_> {
                 .or_default()
                 .push(r.nlri);
         }
-        self.retract_vpn(&refused).await?;
+        self.retract_vpn(&refused);
         let next_hop = encode_vpn_next_hop(self.local_ip);
         for ((communities, large_communities, ext_communities), nlri) in groups {
             let mut base = self.base_path_attrs();
@@ -7803,16 +7791,15 @@ impl Session<'_> {
                 }
             });
             for msg in messages {
-                self.send(&msg).await?;
+                self.send(&msg);
             }
         }
-        Ok(())
     }
 
     /// Withdraw VPN-IPv4 routes from this peer (MP_UNREACH_NLRI, AFI 1 / SAFI 128,
     /// with the RFC 8277 §2.4 compatibility label), as far as it holds them, split to
     /// the message size.
-    async fn retract_vpn(&mut self, nlris: &[VpnNlri]) -> Result<()> {
+    fn retract_vpn(&mut self, nlris: &[VpnNlri]) {
         let held: Vec<VpnNlri> = nlris
             .iter()
             .filter(|n| self.out_vpn.remove(&n.key(), RouteSource::Originated))
@@ -7823,28 +7810,25 @@ impl Session<'_> {
             ..Default::default()
         });
         for msg in messages {
-            self.send(&msg).await?;
+            self.send(&msg);
         }
-        Ok(())
     }
 
     /// Withdraw the EVPN routes of `source` from this peer (MP_UNREACH_NLRI, AFI 25 /
     /// SAFI 70), as far as it holds them.
-    async fn retract_evpn(&mut self, source: RouteSource, nlris: &[EvpnNlri]) -> Result<()> {
+    fn retract_evpn(&mut self, source: RouteSource, nlris: &[EvpnNlri]) {
         let withdrawn: Vec<EvpnNlri> = nlris
             .iter()
             .filter(|n| self.out_evpn.remove(&n.key(), source))
             .cloned()
             .collect();
         if withdrawn.is_empty() {
-            return Ok(());
+            return;
         }
         self.send(&Message::Update(Update {
             attributes: vec![PathAttribute::MpUnreachEvpn { withdrawn }],
             ..Default::default()
-        }))
-        .await?;
-        Ok(())
+        }));
     }
 
     /// Advertise locally-originated FlowSpec rules (RFC 8955 §4) to this
@@ -7852,7 +7836,7 @@ impl Session<'_> {
     /// MP_REACH_NLRI UPDATE per group, carrying the action as a traffic-filtering
     /// extended community (§7) shared by every NLRI in the group. FlowSpec has no
     /// next hop (§4), so the MP_REACH next-hop field is sent empty.
-    async fn advertise_flowspec(&mut self, rules: &[FlowSpecRuleCfg]) -> Result<()> {
+    fn advertise_flowspec(&mut self, rules: &[FlowSpecRuleCfg]) {
         let mut groups: BTreeMap<(u16, [u8; 8]), Vec<FlowSpec>> = BTreeMap::new();
         for r in rules {
             groups
@@ -7871,19 +7855,14 @@ impl Session<'_> {
             self.send(&Message::Update(Update {
                 attributes,
                 ..Default::default()
-            }))
-            .await?;
+            }));
         }
-        Ok(())
     }
 
     /// Advertise locally-originated SR Policies (RFC 9256, SAFI 73) to this peer.
     /// Each candidate is one UPDATE: an MP_REACH_NLRI (SAFI 73) with the candidate's
     /// NLRI, plus a Tunnel Encapsulation attribute (type 23) carrying its contents.
-    async fn advertise_srpolicy(
-        &mut self,
-        policies: &[(SrPolicyNlri, SrPolicyEncoding)],
-    ) -> Result<()> {
+    fn advertise_srpolicy(&mut self, policies: &[(SrPolicyNlri, SrPolicyEncoding)]) {
         for (nlri, encoding) in policies {
             // The endpoint's family fixes the AFI (RFC 9256 §2.1).
             let afi = if nlri.endpoint.is_ipv6() {
@@ -7903,20 +7882,15 @@ impl Session<'_> {
             self.send(&Message::Update(Update {
                 attributes,
                 ..Default::default()
-            }))
-            .await?;
+            }));
         }
-        Ok(())
     }
 
     /// Advertise static BGP-LS objects (RFC 7752, SAFI 71) to this peer. Each object
     /// is one UPDATE: an MP_REACH_NLRI (AFI 16388 / SAFI 71) with the Link-State NLRI,
     /// plus a BGP-LS Attribute (type 29) carrying its attribute TLVs. BGP-LS has no
     /// forwarding next hop, so the MP_REACH next-hop field carries our router-id.
-    async fn advertise_link_state(
-        &mut self,
-        objects: &[(LinkStateNlri, BgpLsAttribute)],
-    ) -> Result<()> {
+    fn advertise_link_state(&mut self, objects: &[(LinkStateNlri, BgpLsAttribute)]) {
         for (nlri, attr) in objects {
             let mut attributes = self.base_path_attrs();
             if !attr.tlvs.is_empty() {
@@ -7929,10 +7903,8 @@ impl Session<'_> {
             self.send(&Message::Update(Update {
                 attributes,
                 ..Default::default()
-            }))
-            .await?;
+            }));
         }
-        Ok(())
     }
 
     /// Build the family-agnostic path attributes for re-advertising a learned
@@ -8004,42 +7976,53 @@ impl Session<'_> {
         attrs
     }
 
-    /// Tell the central task an Established session is gone, once: it withdraws the
-    /// peer's routes and the connector re-dials. A no-op before Established or after
-    /// Down was already reported.
+    /// Hand the central task `msg`, after everything it was handed before. When its
+    /// queue is full the session keeps the message and stops reading, which slows the
+    /// peer down, but goes on with its timers and with writing.
+    fn tell_central(&mut self, msg: PeerMsg) {
+        if self.to_central.is_empty() {
+            match self.tx.try_send(msg) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(msg)) => self.to_central.push_back(msg),
+            }
+        } else {
+            self.to_central.push_back(msg);
+        }
+    }
+
+    /// Tell the central task an Established session is gone: it withdraws the peer's
+    /// routes and the connector re-dials. A no-op before Established.
     async fn report_down(&mut self) {
-        self.report_down_with(true).await;
-    }
-
-    /// `retain`: see [`PeerMsg::Down`].
-    async fn report_down_with(&mut self, retain: bool) {
-        if self.established {
-            let _ = self
-                .tx
-                .send(PeerMsg::Down {
-                    peer: self.peer.addr,
-                    conn_id: self.conn_id,
-                    retain,
-                })
-                .await;
-            self.established = false;
+        if !self.established {
+            return;
+        }
+        self.established = false;
+        self.to_central.push_back(PeerMsg::Down {
+            peer: self.peer.addr,
+            conn_id: self.conn_id,
+            retain: self.retain,
+        });
+        for msg in std::mem::take(&mut self.to_central) {
+            if self.tx.send(msg).await.is_err() {
+                return;
+            }
         }
     }
 
-    /// Frame and write one BGP message at the session's negotiated AS width, within the
-    /// hold-time [`write_deadline`]. A peer that stops reading must not wedge the
-    /// session (and with it its hold timer and command queue) in a write forever. A
-    /// write that times out or fails ends the session, so it reports Down first —
-    /// otherwise the session task would exit with the peer's routes still installed.
-    async fn send(&mut self, msg: &Message) -> Result<()> {
-        let buf = msg.encode(self.four_octet, AddPath::ipv4(self.add_path_send));
-        let r = write_with_deadline(&mut self.wr, &buf, write_deadline(self.neg_hold)).await;
-        if let Err(e) = r {
-            warn!(peer = %self.peer.addr, error = %e, "BGP write failed; session down");
-            self.report_down().await;
-            return Err(e);
-        }
-        Ok(())
+    /// Queue an UPDATE for the peer, encoded as the session negotiated.
+    fn send(&mut self, msg: &Message) {
+        let wire = self.encode(msg);
+        self.out.push_update(wire);
+    }
+
+    /// Queue a message that is not to wait behind UPDATEs.
+    fn send_urgent(&mut self, msg: &Message) {
+        let wire = self.encode(msg);
+        self.out.push_urgent(wire);
+    }
+
+    fn encode(&self, msg: &Message) -> Vec<u8> {
+        msg.encode(self.four_octet, AddPath::ipv4(self.add_path_send))
     }
 }
 
@@ -8050,6 +8033,7 @@ mod tests {
     mod withdraw;
 
     use super::*;
+    use tokio::io::AsyncWriteExt as _;
     use wren_bgp::community::{NO_ADVERTISE, NO_EXPORT};
     use wren_bgp::decision::Path;
     use wren_core::Prefix;
@@ -9555,6 +9539,88 @@ mod tests {
         }
     }
 
+    /// An UPDATE withdrawing `count` prefixes of 10.0.0.0/8 from number `first` on.
+    fn withdrawals(first: u32, count: u32) -> Update {
+        let prefix = |k| Prefix::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | k)), 32).unwrap();
+        Update {
+            withdrawn: (first..first + count).map(prefix).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalives_go_out_while_the_central_task_is_busy() {
+        // The central task takes nothing for longer than the hold time, while the peer
+        // sends more than fits into its queue. The peer still gets its KEEPALIVEs, and
+        // is not taken for silent, because it is the session that does not listen.
+        let (mut rd, mut wr, mut rx, _cmd_tx, _, _) = quiet_established_session(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
+        let count = 4 * PEER_QUEUE as u32;
+        let sender = tokio::spawn(async move {
+            for k in 0..count {
+                peer_send(&mut wr, &Message::Update(withdrawals(k, 1))).await;
+            }
+            wr
+        });
+        let start = Instant::now();
+        let mut last = start;
+        while start.elapsed() < Duration::from_secs(5) {
+            let msg = timeout(Duration::from_secs(2), rd.next(true, AddPath::ipv4(false)));
+            match msg.await.expect("a KEEPALIVE every second").unwrap() {
+                Message::Keepalive => last = Instant::now(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(last > start);
+        // Nothing the peer sent is lost, and its order is kept.
+        for k in 0..count {
+            match timeout(Duration::from_secs(2), rx.recv()).await.unwrap() {
+                Some(PeerMsg::Update { update, .. }) => assert_eq!(update, withdrawals(k, 1)),
+                Some(PeerMsg::Down { .. }) => panic!("the session ended"),
+                _ => panic!("expected an UPDATE"),
+            }
+        }
+        // Then it is listened to again: silence ends the session after the hold time.
+        let _wr = sender.await.unwrap();
+        let down = timeout(Duration::from_secs(4), rx.recv()).await.unwrap();
+        assert!(matches!(down, Some(PeerMsg::Down { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_read_is_still_heard() {
+        // Our UPDATEs back up in front of the peer. What it announces meanwhile must
+        // reach the central task at once, not when the write is through or given up.
+        let (_rd, mut wr, mut rx, cmd_tx, _, _) = quiet_established_session(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
+        let routes = (0..64 * 1024u32)
+            .map(|k| OriginRoute {
+                prefix: Prefix::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | k)), 32).unwrap(),
+                communities: vec![],
+                large_communities: vec![],
+                ext_communities: vec![],
+                atomic_aggregate: false,
+            })
+            .collect();
+        cmd_tx.try_send(SessionCmd::Advertise(routes)).unwrap();
+        sleep(Duration::from_millis(500)).await;
+        for k in 0..10 {
+            peer_send(&mut wr, &Message::Update(withdrawals(k, 1))).await;
+            let heard = timeout(Duration::from_millis(500), rx.recv()).await;
+            match heard.expect("the UPDATE is passed on") {
+                Some(PeerMsg::Update { update, .. }) => assert_eq!(update, withdrawals(k, 1)),
+                _ => panic!("expected an UPDATE"),
+            }
+        }
+    }
+
     /// The next UPDATE the session sends (skipping KEEPALIVEs), or the first other
     /// non-KEEPALIVE message as `Err`.
     async fn next_update(rd: &mut PeerReader) -> std::result::Result<Update, Box<Message>> {
@@ -9948,24 +10014,6 @@ mod tests {
         assert_eq!(write_deadline(3), Duration::from_secs(3));
         // Hold time 0 disables keepalives, not the bound on a stuck write.
         assert_eq!(write_deadline(0), WRITE_DEADLINE_NO_HOLD);
-    }
-
-    #[tokio::test]
-    async fn a_write_the_peer_never_drains_fails_at_the_deadline() {
-        // The far end of a 64-byte pipe never reads: a 4 KiB message cannot complete.
-        let (mut ours, _theirs) = tokio::io::duplex(64);
-        let deadline = Duration::from_millis(200);
-        let start = Instant::now();
-        let r = write_with_deadline(&mut ours, &[0u8; 4096], deadline).await;
-        assert!(r.is_err());
-        assert!(start.elapsed() >= deadline);
-        assert!(start.elapsed() < Duration::from_secs(2));
-
-        // A write the peer can take is unaffected.
-        let (mut ours, _theirs) = tokio::io::duplex(8192);
-        write_with_deadline(&mut ours, &[0u8; 4096], deadline)
-            .await
-            .unwrap();
     }
 
     #[tokio::test]

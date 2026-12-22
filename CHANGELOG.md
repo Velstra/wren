@@ -389,6 +389,13 @@ follows [Semantic Versioning](https://semver.org/).
   minute. wren has no multihop BFD (RFC 5883): `bfd = true` on a BGP neighbour behind
   another router worked by accident, stays down now, and is warned about where the
   configuration shows it.
+- **BGP: a session reads, writes and keeps its timers independently.** It used to do
+  one at a time. While the central BGP task was busy with a large table, no
+  KEEPALIVE went out, and while a peer was slow to read, wren did not listen to it.
+  Now a KEEPALIVE waits for the message being written and for no other, a peer that
+  does not read is still heard, and the Hold Timer of a peer stands still while it is
+  wren that is not reading. A peer that takes no data for the hold time is still
+  reset.
 - **BGP: a session no longer resets itself with "bad BGP marker" under load.** The
   session waits for the next message beside its timers and its command queue. When
   one of those was ready first, the part of a message already read was thrown away,
