@@ -196,7 +196,7 @@ snapshot 3-peer-reannounced
 # --- 4. Wren withdraws --------------------------------------------------------------
 est_before=$(established_count)
 wren_conf
-wren_cli reload >"$CASE_DIR/wren-reload.txt"
+wren_reload
 check_within 10 ww-peer4 "Wren withdrew: 10.11.5.0/24 gone from the peer" not_in_peer_rib ipv4 10.11.5.0/24
 check_within 10 ww-peer6 "Wren withdrew: 2001:db8:11:5::/64 gone from the peer" not_in_peer_rib ipv6 2001:db8:11:5::/64
 check ww-keep4 "Wren withdrew: 10.11.0.1/32 still at the peer" in_peer_rib ipv4 10.11.0.1/32

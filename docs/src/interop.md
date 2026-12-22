@@ -4,13 +4,17 @@ Wren is tested against independent routing implementations, not only against its
 
 A case does not pass on an Established session alone. Each one checks what Wren did with the peer's routes in three places:
 
-- its BGP RIB (`wren show bgp`);
-- the Linux FIB in its namespace (`ip route`, `proto bgp`, the right next hop and device);
-- real packets: a ping from Wren's loopback to the peer's loopback, which returns only if both sides installed each other's routes.
+- its RIB (`wren show bgp`, or `wren show routes` for the interior protocols);
+- the Linux FIB in its namespace (`ip route`, the right protocol, next hop and device);
+- real packets: pings between an address behind Wren and one behind the peer, which return only if both sides installed each other's routes.
 
 Where it matters, the peer's own table and kernel are checked as well. Unauthorized prefixes are checked over a time window, so "not there yet" does not count as "never there". A withdrawn route has to leave the RIB, the FIB and the forwarding path.
 
 ## The matrix {#matrix}
+
+The results are those of the pinned FRR and BIRD 3. BIRD 2 gives the same result as BIRD 3 in every cell. `XFAIL` is a known Wren defect; see [Open defects](#open).
+
+### BGP {#matrix-bgp}
 
 | Case | What is checked | FRR | BIRD |
 | --- | --- | --- | --- |
@@ -22,14 +26,45 @@ Where it matters, the peer's own table and kernel are checked as well. Unauthori
 | `evpn` | iBGP L2VPN EVPN with FRR as the VTEP control plane. Type 2 (MAC and MAC/IP), type 3 (IMET) and type 5 (IP prefix) are checked in both directions. Wren's MAC-VRF, IP-VRF and `monitor evpn` stream are checked. So are FRR's kernel FDB entries for Wren's MAC, its flood entry toward Wren's VTEP (from Wren's PMSI Tunnel attribute), and its tenant VRF route with Wren's router MAC. | PASS | N/A |
 | `withdraw` | The peer withdraws and re-announces one prefix per family, over sessions that stay up. Wren removes its redistributed statics with a live reload. Each direction is checked in the RIB, the FIB and the forwarding path, with no session reset. | PASS | PASS |
 | `restart` | The peer's BGP process is killed. Without graceful restart, Wren withdraws at once and relearns after the restart. With graceful restart (RFC 4724), Wren keeps both families in its RIB and FIB while the peer is away, and the restart completes on End-of-RIB. | PASS | PASS |
+| `bgp-bfd-flap` | BGP with BFD at 200 ms × 3 over one IPv4 and one IPv6 session. The link goes down for 3 s, three times at each end. Each time every BFD session comes Up once and stays Up, and the routes return. | PASS | PASS |
 
-The full run against both peers takes about two and a half minutes on a laptop, once Nix has fetched the peers. `N/A` means the case does not apply to that peer by design. The EVPN case is defined against FRR only.
+### Interior protocols {#matrix-igp}
+
+Each side has a network behind it, and in most cases a redistributed static route as well. "Life cycle" means: the routes of both sides are exchanged; a prefix is withdrawn at either end and announced again; the link goes down for 3 s at either end; the peer restarts; Wren restarts.
+
+| Case | What is checked | FRR | BIRD |
+| --- | --- | --- | --- |
+| `ospf-p2p` | OSPFv2 on a point-to-point link: life cycle, with external routes. | PASS | PASS |
+| `ospf-broadcast` | OSPFv2 on a broadcast link: the life cycle, once with Wren and once with the peer as designated router. Both sides name the same router. | PASS | PASS |
+| `ospf-mtu9000` | OSPFv2 at MTU 9000: adjacency, routes, and a 9000-byte packet that may not be fragmented. | PASS | PASS |
+| `ospf-rid-order` | OSPFv2 when the router with the lower address has the higher Router ID. | PASS | PASS |
+| `ospf-auth-text`, `ospf-auth-md5` | OSPFv2 with a password or an MD5 key. A wrong key keeps the adjacency and the routes away, and the right one brings them back. | PASS, XFAIL | PASS, PASS |
+| `ospf-stub` | A stub area: the default route arrives, external routes do not. | PASS | PASS |
+| `ospf-nssa` | An NSSA: external routes of either side as type-7 LSAs, and their translation for the backbone. | XFAIL | XFAIL |
+| `ospf-forward-addr`, `ospf3-forward-addr` | An AS-external LSA whose forwarding address is not zero. | XFAIL | XFAIL |
+| `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | PASS | PASS |
+| `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | XFAIL | XFAIL |
+| `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
+| `ospf3-mtu9000` | OSPFv3 at MTU 9000. | PASS | PASS |
+| `ospf3-auth` | OSPFv3 with the authentication trailer (RFC 7166, HMAC-SHA-256), right and wrong key. | XFAIL | XFAIL |
+| `rip`, `ripng` | RIPv2 and RIPng: life cycle, with external routes. | PASS | PASS |
+| `babel` | Babel with IPv6 routes: exchange, restart of Wren and of BIRD. | PASS | XFAIL |
+| `babel-dual` | Babel with IPv4 and IPv6 routes on one link. | XFAIL | XFAIL |
+| `babel-withdraw` | A prefix is withdrawn at either end and announced again. BIRD sends a retraction; FRR stops announcing, so the route has to expire. | XFAIL | XFAIL |
+| `babel-flap` | The link goes down for 3 s at either end, and for 20 s. | XFAIL | XFAIL |
+| `isis` | IS-IS level 2 on a point-to-point link, IPv4 and IPv6: life cycle. BIRD has no IS-IS. | XFAIL | N/A |
+| `isis-v6` | The same with IPv6 only. | XFAIL | N/A |
+| `reinstall` | After the link was down for 3 s, the routes are back in the kernel within 3 s. | PASS | PASS |
+
+`N/A` means the case does not apply to that peer by design. The EVPN case is defined against FRR only. Neither peer has Shortest Path Bridging, so there is no case for it.
 
 ## Run it {#run}
 
 ```sh
 bash scripts/interop-matrix.sh                       # every case, both peers
+bash scripts/interop-matrix.sh --jobs 8              # eight cells at a time
 bash scripts/interop-matrix.sh --case bfd,evpn --peer frr
+WREN_INTEROP_BIRD_ATTR=bird2 bash scripts/interop-matrix.sh --peer bird
 bash scripts/interop/dual-stack.sh bird              # one cell, by hand
 ```
 
@@ -39,6 +74,8 @@ Requirements:
 - The `veth`, `vrf`, `vxlan` and `bridge` kernel modules, plus `nf_tables` with the `nft` tool (or `tc` with flower). The EVPN and BFD cases need them.
 - Nix with flakes, to fetch the pinned peers. Without it, point `WREN_INTEROP_FRR`, `WREN_INTEROP_BIRD` and `WREN_INTEROP_TCPDUMP` at local installations.
 
+A cell takes between a few seconds and 3 minutes, nearly all of it spent waiting for protocol timers. `--jobs` therefore pays off beyond the number of cores.
+
 The runner builds `target/debug/wren` if it is missing, or tests the binary named by `WREN`. It writes the evidence to `WREN_INTEROP_OUT`, which defaults to `target/interop/<timestamp>`. A hung case is killed after `WREN_INTEROP_CASE_TIMEOUT` seconds (default 300). The PID namespace takes every daemon of the case down with it.
 
 Each cell is one of:
@@ -47,7 +84,7 @@ Each cell is one of:
 - FAIL
 - SKIP: the case could not run. A SKIP is never a pass.
 - N/A
-- XFAIL: a documented Wren defect, reproduced exactly as documented.
+- XFAIL: a documented Wren defect, reproduced exactly as documented. The case declares which checks may fail and, where it can, a proof of the documented cause. Any other failed check makes the cell FAIL. So does a pass: whoever fixes the defect removes the declaration. `WREN_INTEROP_STRICT=1` ignores all declarations, to test a build with a fix.
 
 The runner exits with:
 
@@ -57,13 +94,15 @@ The runner exits with:
 
 ### In CI {#ci}
 
-The runner is meant to be the whole CI job. The job needs:
+`.github/workflows/interop.yml` runs the matrix every night and on demand, once with FRR and BIRD 3 and once with BIRD 2. A pull request runs it only if it changes the matrix. The evidence is an artifact of the run, whatever the outcome.
+
+A job of your own needs:
 
 - a Linux runner;
 - unprivileged user namespaces allowed (on Ubuntu, `sysctl kernel.apparmor_restrict_unprivileged_userns=0`);
-- the modules above loaded, and Nix installed.
+- the modules above and `dummy` loaded, and Nix installed.
 
-It runs `WREN_INTEROP_OUT=interop-evidence bash scripts/interop-matrix.sh` and uploads `interop-evidence/` as an artifact whatever the outcome.
+It runs `WREN_INTEROP_OUT=interop-evidence bash scripts/interop-matrix.sh --jobs 16` and keeps `interop-evidence/`.
 
 ## Pinned versions {#versions}
 
@@ -92,7 +131,7 @@ A run leaves the files below in its evidence directory. Keep the directory with 
 | `<case>/<peer>/wren.toml`, `wren.log` | Wren's configuration and log |
 | `<case>/<peer>/frr/`, `bird.conf`, `bird.log` | the peer's configuration and logs |
 | `<case>/<peer>/capture.pcap` | every packet on Wren's link, or `capture.skipped` with the reason |
-| `<case>/<peer>/snap-<phase>/` | at each phase: `wren show bgp`, `show bgp neighbors` and `show routes`; `vtysh` or `birdc` output; both namespaces' routing tables |
+| `<case>/<peer>/snap-<phase>/` | at each phase: the state of the protocol under test (`wren show …`) and `show routes`; `vtysh` or `birdc` output; both namespaces' routing tables |
 
 ## Known limitations {#limitations}
 
@@ -104,7 +143,28 @@ These limits come from what the matrix does, not from what Wren can do. Do not r
 - **Locally originated routes are withdrawn through redistributed statics.** A live reload applies static-route changes, so `withdraw` removes Wren's prefixes that way. A changed `[bgp] network` list is not applied by a reload.
 - **On an unnumbered link, set `next-hop6` to the link-local address.** BIRD rejects a global `next-hop6` that is not on the shared link (RFC 2545), so the `unnumbered` case uses the link-local.
 - **Single-hop BFD in asynchronous mode only.** The measured detection times come from a veth between namespaces, not from hardware.
-- **Not in the matrix:** ADD-PATH, route reflection, communities, RPKI, FlowSpec, BGP-LS, the IGPs and multicast. Most of these have smoke tests against Wren itself; see [Coverage and release status](roadmap.md). There is no vendor appliance and no scale or throughput measurement.
+- **Two routers on one link.** The OSPF broadcast cases elect a designated router between two routers. A third router, a backup taking over, and flooding through a transit router are not covered.
+- **Authentication is limited to what Wren has:** passwords and MD5 for OSPFv2, HMAC-SHA-256 for OSPFv3. Wren has no authentication for RIPv2, RIPng and Babel, so there is nothing to test there. IS-IS authentication is not covered.
+- **IS-IS runs over one point-to-point link at level 2.** LANs, parallel links, level 1 and the attached bit are not covered.
+- **OSPFv3 has no stub or NSSA case,** because Wren does not support these areas in OSPFv3.
+- **Not every interior protocol gets every event.** `babel` does not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes. A case stops at its open defect, so the later phases of `isis` and `isis-v6` have not run yet.
+- **Not in the matrix:** ADD-PATH, route reflection, communities, RPKI, FlowSpec, BGP-LS, Shortest Path Bridging, VRRP and multicast. Most of these have smoke tests against Wren itself; see [Coverage and release status](roadmap.md). There is no vendor appliance and no scale or throughput measurement.
+
+## Open defects {#open}
+
+These are the defects behind the XFAIL cells. The reason in `matrix.md` names the symptom.
+
+| Defect | Cases |
+| --- | --- |
+| The OSPFv3 authentication key lacks the Cryptographic Protocol ID (RFC 7166 section 4.5). | `ospf3-auth` |
+| The OSPFv2 sequence number for MD5 is the time in seconds, so two packets can carry the same one. RFC 2328 allows that; FRR drops the second. | `ospf-auth-md5` |
+| Wren ignores an external route with a forwarding address. Its own type-7 LSAs have none, so FRR does not translate them. | `ospf-forward-addr`, `ospf3-forward-addr`, `ospf-nssa` |
+| IS-IS: the next hop comes from the neighbour's LSP, where FRR puts its loopback address and no IPv6 address at all, and not from its Hellos. | `isis`, `isis-v6` |
+| Wren announces `lo` as 127.0.0.0/8 in OSPFv2, and leaves it out of OSPFv3. | `ospf-loopback`, `ospf3-loopback` |
+| IS-IS: Hellos list global IPv6 addresses. RFC 5308 section 3 allows only link-local ones there, and FRR installs no route through Wren. It shows once the next hop is right. | `isis`, `isis-v6` |
+| Babel: IPv4 updates carry no Next Hop TLV, and a received one is applied to IPv6 routes too. | `babel-dual` |
+| Babel: a route that was lost once is not accepted again with the same sequence number, and Wren does not request a new one. | `babel`, `babel-flap` |
+| Babel: a retraction without a Router-ID is ignored, and routes never expire. | `babel-withdraw` |
 
 ## Defects the matrix found {#found}
 

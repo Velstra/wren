@@ -153,6 +153,7 @@ interop_main() {
   : >"$CHECKS"
   INTEROP_FAILED=0
   INTEROP_XFAIL=""
+  INTEROP_XFAIL_PROOF=()
   trap interop_on_exit EXIT
   interop_ns_init
 }
@@ -242,6 +243,11 @@ wren_stop() {
 }
 
 wren_cli() { "$WREN" --socket "$WREN_SOCK" "$@" 2>&1; }
+
+# Reload the configuration. Wren refuses while it compares the kernel with its RIB
+# ("busy; retry later"), so ask again.
+wren_reload() { wait_until 10 "Wren takes the reload" wren_reload_once; }
+wren_reload_once() { wren_cli reload >>"$CASE_DIR/wren-reload.txt"; }
 
 # ---------------------------------------------------------------------------
 # FRR (zebra + bgpd [+ bfdd]) in the peer namespace.
@@ -394,12 +400,12 @@ check() {
   fi
 }
 
-# Like check, but first waits up to <seconds> for the condition to become true.
+# Like check, but waits up to <seconds> for the condition to become true. It counts
+# as soon as it was true once: asking again could meet the next change of state.
 check_within() {  # <seconds> <id> <description> <cmd...>
   local secs="$1"; shift
   local id="$1" what="$2"; shift 2
-  wait_until "$secs" "$what" "$@" || true
-  check "$id" "$what" "$@"
+  if wait_until "$secs" "$what" "$@"; then check "$id" "$what" true; else check "$id" "$what" false; fi
 }
 
 # The inverse — the condition must still be false after <seconds> (an unauthorized
@@ -415,15 +421,34 @@ check_never() {  # <seconds> <id> <description> <cmd...>
   fi
 }
 
-# Declare a known Wren interop defect: if check <id> fails, the case reports XFAIL
-# with <symptom> instead of FAIL. If every check passes, the case reports FAIL
-# ("unexpectedly passed") so the stale declaration gets removed.
-interop_known_fail() {  # <check-id> <symptom>
+# Like check_within, but the rest of the case makes no sense without it: on failure
+# the case takes a last snapshot and ends with its verdict here. The first broken
+# step is then the only one reported, not everything that follows from it.
+require_within() {  # <seconds> <id> <description> <cmd...>
+  check_within "$@"
+  if grep -q "^FAIL $2 " "$CHECKS"; then
+    if declare -F igp_snapshot >/dev/null; then igp_snapshot failed; else snapshot failed; fi
+    interop_finish
+  fi
+}
+
+# Declare a known Wren interop defect: if checks fail, and none but the ones named
+# here, the case reports XFAIL with <symptom> instead of FAIL. A command after the
+# symptom has to succeed as well: it shows that the case failed in the documented way
+# and not in another one.
+# If every check passes, the case reports FAIL ("unexpectedly passed") so the
+# stale declaration gets removed. WREN_INTEROP_STRICT=1 ignores declarations, to
+# test a build that is meant to fix the defect.
+interop_known_fail() {  # <"check-id [check-id...]"> <symptom> [cmd...]
+  [[ -z "${WREN_INTEROP_STRICT:-}" ]] || return 0
   INTEROP_XFAIL="$1"
   INTEROP_XFAIL_SYMPTOM="$2"
+  shift 2
+  INTEROP_XFAIL_PROOF=("$@")
 }
 
 # Grep helpers usable as check commands.
+not() { ! "$@"; }
 has() { grep -Eq -- "$2" <<<"$1"; }                       # <text> <ERE>
 out_has() { local o; o="$("${@:2}")"; grep -Eq -- "$1" <<<"$o"; }  # <ERE> <cmd...>
 
@@ -488,7 +513,15 @@ interop_finish() {
     INTEROP_DONE=1; exit $EXIT_FAIL
   fi
   if [[ -n "$INTEROP_XFAIL" ]]; then
-    if [[ " $failed_ids" == *" $INTEROP_XFAIL "* && "$failed_ids" == "$INTEROP_XFAIL " ]]; then
+    local id undeclared=""
+    for id in $failed_ids; do
+      [[ " $INTEROP_XFAIL " == *" $id "* ]] || undeclared+="$id "
+    done
+    if [[ -n "$failed_ids" && -z "$undeclared" ]]; then
+      if (( ${#INTEROP_XFAIL_PROOF[@]} )) && ! "${INTEROP_XFAIL_PROOF[@]}" >/dev/null 2>&1; then
+        interop_result_file FAIL "failed checks: ${failed_ids% }, but not in the documented way ($INTEROP_XFAIL_SYMPTOM)"
+        INTEROP_DONE=1; exit $EXIT_FAIL
+      fi
       interop_result_file XFAIL "$INTEROP_XFAIL_SYMPTOM"
       INTEROP_DONE=1; exit $EXIT_XFAIL
     elif [[ -z "$failed_ids" ]]; then

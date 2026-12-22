@@ -8,6 +8,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **The interoperability matrix covers the interior protocols, and runs in CI.**
+  `scripts/interop-matrix.sh` has 28 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
+  Babel, IS-IS and BFD against FRR and BIRD: exchange, withdrawal, link flaps
+  and restarts, judged by the kernel's routes and by packets in both directions.
+  `--jobs N` runs cells in parallel. A new workflow runs the matrix every night
+  with FRR, BIRD 3 and BIRD 2 and keeps the evidence. The Wren defects it found
+  are declared in the cases and listed in `docs/src/interop.md`.
 - **IS-IS codec for Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM and
   SPBV.** `wren-isis` reads and writes NLPID `0xC1`, the Multi-Topology TLV
   (229) and MT IS Reachability TLV (222) of RFC 5120, the MT-Port-Cap TLV (143)

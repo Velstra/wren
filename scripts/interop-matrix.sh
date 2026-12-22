@@ -4,7 +4,10 @@
 # case x peer matrix and leaves the release evidence in one directory.
 #
 # Usage:
-#   bash scripts/interop-matrix.sh [--case NAME[,NAME...]] [--peer frr|bird[,...]] [--list]
+#   bash scripts/interop-matrix.sh [--case NAME[,NAME...]] [--peer frr|bird[,...]] [--jobs N] [--list]
+#
+# --jobs runs N cells at the same time (default 1). The cells share nothing but the
+# CPU: they spend most of their time waiting for protocol timers.
 #
 # Environment:
 #   WREN_INTEROP_OUT           evidence directory (default target/interop/<timestamp>)
@@ -15,6 +18,8 @@
 #                              names a tcpdump binary
 #   WREN_INTEROP_BIRD_ATTR     nixpkgs attribute for BIRD (default bird3; bird2 works)
 #   WREN_INTEROP_CASE_TIMEOUT  seconds before a hung case is killed (default 300)
+#   WREN_INTEROP_STRICT        1: ignore the declarations of known defects, to test a
+#                              build that is meant to fix one
 #
 # Verdicts per cell: PASS, FAIL, SKIP (could not run: no peer build, no user
 # namespaces — never a pass), N/A (the case does not apply to that peer by design)
@@ -41,22 +46,31 @@ set -euo pipefail
 # shellcheck source=scripts/interop/lib.sh
 source "$(dirname "$0")/interop/lib.sh"
 
-ALL_CASES=(dual-stack unnumbered filters max-prefix bfd evpn withdraw restart)
+ALL_CASES=(
+  dual-stack unnumbered filters max-prefix bfd evpn withdraw restart bgp-bfd-flap
+  ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
+  ospf-stub ospf-nssa ospf-forward-addr ospf-loopback ospf-bfd
+  ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-forward-addr ospf3-loopback ospf3-bfd
+  rip ripng babel babel-dual babel-withdraw babel-flap isis isis-v6 reinstall
+)
 ALL_PEERS=(frr bird)
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
 cases=("${ALL_CASES[@]}")
 peers=("${ALL_PEERS[@]}")
+jobs=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --case) IFS=, read -ra cases <<<"${2:?--case needs a value}"; shift 2 ;;
     --peer) IFS=, read -ra peers <<<"${2:?--peer needs a value}"; shift 2 ;;
+    --jobs) jobs="${2:?--jobs needs a value}"; shift 2 ;;
     --list) printf '%s\n' "${ALL_CASES[@]}"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "--jobs needs a positive number" >&2; exit 2; }
 for c in "${cases[@]}"; do
   [[ -f "$INTEROP_LIB_DIR/$c.sh" ]] || { echo "no such case: $c (see --list)" >&2; exit 2; }
 done
@@ -115,18 +129,38 @@ write_versions() {
 write_versions
 sed 's/^/  /' "$OUT/versions.txt"
 
-printf 'case\tpeer\tverdict\tseconds\treason\n' >"$OUT/results.tsv"
-declare -A VERDICT
-n_fail=0 n_skip=0 started=$(date +%s)
+# Run one cell and leave its duration next to its result.
+run_cell() {  # <case> <peer>
+  local t0 line reason=""
+  t0=$(date +%s)
+  bash "$INTEROP_LIB_DIR/$1.sh" "$2" >/dev/null 2>&1 || true
+  mkdir -p "$OUT/$1/$2"
+  echo "$(( $(date +%s) - t0 ))" >"$OUT/$1/$2/seconds"
+  line="$(cell_result "$1" "$2")"
+  [[ "$line" == *$'\t'* ]] && reason="${line#*$'\t'}"
+  say "$(printf '%-17s %-5s %-6s %4ss  %s' "$1" "$2" "${line%%$'\t'*}" "$(cat "$OUT/$1/$2/seconds")" "$reason")"
+}
+cell_result() {  # <case> <peer>
+  if [[ -s "$OUT/$1/$2/result" ]]; then head -n1 "$OUT/$1/$2/result"; else printf 'FAIL\tthe case left no result\n'; fi
+}
+
+started=$(date +%s)
+running=0
 for c in "${cases[@]}"; do
   for p in "${peers[@]}"; do
-    t0=$(date +%s)
-    set +e
-    bash "$INTEROP_LIB_DIR/$c.sh" "$p" >/dev/null 2>&1
-    set -e
-    secs=$(( $(date +%s) - t0 ))
-    line="FAIL	the case left no result"
-    [[ -s "$OUT/$c/$p/result" ]] && line="$(head -n1 "$OUT/$c/$p/result")"
+    if (( running >= jobs )); then wait -n; running=$((running - 1)); fi
+    run_cell "$c" "$p" &
+    running=$((running + 1))
+  done
+done
+wait
+
+printf 'case\tpeer\tverdict\tseconds\treason\n' >"$OUT/results.tsv"
+declare -A VERDICT
+n_fail=0 n_skip=0
+for c in "${cases[@]}"; do
+  for p in "${peers[@]}"; do
+    line="$(cell_result "$c" "$p")"
     verdict="${line%%$'\t'*}"
     reason=""
     [[ "$line" == *$'\t'* ]] && reason="${line#*$'\t'}"
@@ -136,8 +170,7 @@ for c in "${cases[@]}"; do
       SKIP) n_skip=$((n_skip + 1)) ;;
       *) n_fail=$((n_fail + 1)) ;;
     esac
-    printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$p" "$verdict" "$secs" "$reason" >>"$OUT/results.tsv"
-    say "$(printf '%-11s %-5s %-6s %4ss  %s' "$c" "$p" "$verdict" "$secs" "$reason")"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$p" "$verdict" "$(cat "$OUT/$c/$p/seconds")" "$reason" >>"$OUT/results.tsv"
   done
 done
 total=$(( $(date +%s) - started ))
