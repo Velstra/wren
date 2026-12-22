@@ -22,10 +22,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use wren_core::Prefix;
 
 pub mod neighbor;
+pub mod old_neighbor;
 pub mod table;
 pub mod tlv;
 
-pub use neighbor::NeighbourTable;
+pub use neighbor::NeighbourId;
+pub use old_neighbor::NeighbourTable;
 pub use table::{BabelEvent, RouteTable, RouterId};
 pub use tlv::Tlv;
 
