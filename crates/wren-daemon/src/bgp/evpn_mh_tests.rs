@@ -518,14 +518,12 @@ fn segment_esi_maps_interfaces_and_refuses_a_vni_off_the_segment() {
 }
 
 #[test]
-fn same_mac_route_ignores_the_esi_only() {
+fn a_runtime_mac_on_a_segment_replaces_the_one_off_it() {
     let inst = instance(1, 10100);
-    let a = runtime_mac_nlri(&inst, MAC, None, Esi::ZERO);
-    let b = runtime_mac_nlri(&inst, MAC, None, ESI);
-    assert!(same_mac_route(&a, inst.rd, MAC, None));
-    assert!(same_mac_route(&b, inst.rd, MAC, None));
-    assert!(!same_mac_route(&b, inst.rd, MAC, Some(ip(5))));
-    assert!(!same_mac_route(&b, inst.rd, [0; 6], None));
+    let key = |mac, ip, esi| runtime_mac_nlri(&inst, mac, ip, esi).key();
+    assert_eq!(key(MAC, None, Esi::ZERO), key(MAC, None, ESI));
+    assert_ne!(key(MAC, None, ESI), key(MAC, Some(ip(5)), ESI));
+    assert_ne!(key(MAC, None, ESI), key([0; 6], None, ESI));
 }
 
 /// The snapshot a new `monitor evpn` client gets starts with the local segment
