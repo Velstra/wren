@@ -65,10 +65,10 @@ source "$REPO/scripts/lib/smoke.sh"
 WREN="$REPO/target/debug/wren"
 FIX="$REPO/scripts/spb-smoke"
 
-if [[ ! -x "$WREN" ]]; then
-  echo "building wren (debug) ..."
-  (cd "$REPO" && cargo build -p wren-daemon)
-fi
+# Always build (incremental, quick when nothing changed): a stale binary left
+# by an older checkout would smoke the wrong code.
+echo "building wren (debug) ..."
+(cd "$REPO" && cargo build -p wren-daemon)
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
