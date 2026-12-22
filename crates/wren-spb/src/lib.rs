@@ -42,6 +42,7 @@
 pub mod allocation;
 pub mod compute;
 pub mod diff;
+pub mod digest;
 pub mod ect;
 pub mod mcid;
 pub mod region;
