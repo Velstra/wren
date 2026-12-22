@@ -12,18 +12,24 @@ wren_conf() {  # [static prefixes to redistribute...]
   cat >"$CASE_DIR/wren.toml" <<CONF
 router-id = "$WREN_RID"
 $(wren_statics "$@")
+$(wren_bfd)
 [babel]
 enabled = true
+$(wren_bfd_on)
 interfaces = ["$WREN_IF", "dum0"${WREN_LINK2:+, \"wren1\"}]
 redistribute = ["static"]
 CONF
 }
+# Neither FRR nor BIRD runs BFD for Babel, so the peer has the session on its own.
 peer_conf() {
+  local wren=fe80::ff:fe00:1 self=fe80::ff:fe00:2
+  if [[ "$PEER_RID" == "${THIRD_RID:-}" ]]; then wren=fe80::ff:fe00:101 self=fe80::ff:fe00:102; fi
   if [[ "$PEER" == frr ]]; then
     cat >"$CASE_DIR/frr/frr.conf" <<CONF
 frr defaults traditional
 hostname peer
 $(frr_statics)
+$(frr_bfd " peer $wren local-address $self interface $PEER_IF" "  profile fast" " exit")
 access-list EXPORT seq 5 permit ${PEER_NET[4]} exact-match
 access-list EXPORT seq 10 permit ${PEER_EXT[4]} exact-match
 access-list EXPORT seq 15 permit 10.44.0.0/24 exact-match
@@ -47,6 +53,7 @@ CONF
   else
     {
       bird_base
+      bird_bfd "neighbor $wren dev \"$PEER_IF\" local $self;"
       cat <<CONF
 protocol babel dut {
 $(for f in $FAMS; do echo "  ipv$f { import all; export where source ~ [ RTS_STATIC, RTS_DEVICE, RTS_BABEL ]; };"; done)

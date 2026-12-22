@@ -23,12 +23,19 @@
 #   WREN_INTEROP_LINK_DOWN_WAIT  seconds to wait for the traffic, default 5
 #   WREN_INTEROP_LINK_DOWN_COST  cost of the third router's networks, default 50; empty
 #                                for two paths of the same cost
+#   WREN_INTEROP_LINK_DOWN_BFD   1: with BFD at 200 ms x 3, not for RIPng
+#   WREN_INTEROP_LINK_DOWN_TIMER the hold time of BGP or the dead interval of OSPFv2
+# The last two are workarounds to measure. Set WREN_INTEROP_STRICT=1 with them, because
+# the marks for the known defects describe the case without them.
 # shellcheck disable=SC2034
 
 declare -A BOTH_NET=([4]=10.44.0.0/24 [6]=2001:db8:44::/64)
 declare -A BOTH_ADDR=([4]=10.44.0.1 [6]=2001:db8:44::1)
 LINK_DOWN_LIMIT_MS=1000
 THIRD_STUB_COST="${WREN_INTEROP_LINK_DOWN_COST-50}"
+LINK_DOWN_TIMER="${WREN_INTEROP_LINK_DOWN_TIMER:-}"
+if [[ "${WREN_INTEROP_LINK_DOWN_BFD:-0}" == 1 ]]; then IGP_BFD=1 OSPF_BFD=1; fi
+if [[ -n "$LINK_DOWN_TIMER" ]]; then OSPF_DEAD=$LINK_DOWN_TIMER OSPF_HELLO=$(( LINK_DOWN_TIMER / 4 )); fi
 LINK_DOWN_STAYS="Wren does not react when an interface goes down or loses the carrier: the neighbours on it stay until the hold time ends, and the traffic with them"
 
 # As documented: the traffic did not move in time, for either way to lose the link.
@@ -102,6 +109,7 @@ link_down_dev() {  # <4|6> <address>
 # Wren has the routes of both routers, each over its own link, and they answer.
 link_down_ready() {
   local f
+  if (( IGP_BFD )); then [[ "$(wren_cli show bfd | grep -c ' Up ')" -eq 2 ]] || return 1; fi
   for f in $FAMS; do
     in_wren_rib "${PEER_NET[$f]}" && in_wren_rib "${THIRD_NET[$f]}" && in_wren_rib "${BOTH_NET[$f]}" || return 1
     [[ "$(link_down_dev "$f" "${PEER_ADDR[$f]}")$(link_down_dev "$f" "${THIRD_ADDR[$f]}")" == 01 ]] || return 1
@@ -153,6 +161,7 @@ link_down_round() {  # <down|carrier|silent>
 }
 link_down_case() {  # <seconds to converge> [extra FRR daemons...]
   local how secs="$1"; shift
+  if (( IGP_BFD )) && [[ " $* " != *" bfdd "* ]]; then set -- "$@" bfdd; fi
   link_down_start "$@"
   require_within "$secs" up "Wren has the routes of both routers and forwards" link_down_stable
   igp_snapshot up

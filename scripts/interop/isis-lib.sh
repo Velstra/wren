@@ -19,8 +19,10 @@ wren_conf() {  # [static prefixes to redistribute...]
   cat >"$CASE_DIR/wren.toml" <<CONF
 router-id = "$WREN_RID"
 $(wren_statics "$@")
+$(wren_bfd)
 [isis]
 enabled = true
+$(wren_bfd_on)
 interfaces = [$ifs]
 system-id = "$(isis_sysid "$WREN_RID")"
 area = "$WREN_AREA"
@@ -41,6 +43,7 @@ peer_conf() {
   {
     printf 'frr defaults traditional\nhostname peer\n'
     frr_statics
+    frr_bfd
     for i in $links dum0; do
       printf 'interface %s\n' "$i"
       [[ " $FAMS " == *" 4 "* ]] && echo " ip router isis dut"
@@ -49,6 +52,7 @@ peer_conf() {
         [[ "$ISIS_TYPE" == point-to-point ]] && echo " isis network point-to-point"
         printf ' isis hello-interval 3\n isis hello-multiplier 3\n isis priority %s\n' "$PEER_PRIO"
         [[ "$PEER_AUTH" != none ]] && echo " isis password $how $PEER_KEY"
+        if (( IGP_BFD )); then printf ' isis bfd\n isis bfd profile fast\n'; fi
       fi
       echo exit
     done
