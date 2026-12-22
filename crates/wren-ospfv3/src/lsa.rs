@@ -556,6 +556,19 @@ impl Lsa {
         out
     }
 
+    /// Fill the header's `length` and `ls_checksum` from the encoded form.
+    ///
+    /// [`Lsa::encode`] patches both into the bytes it returns, not into
+    /// `self.header`. A Database Description carries stored headers verbatim, and a
+    /// peer that finds a length of zero there rejects the whole packet, so the
+    /// adjacency never leaves ExStart. A stored checksum of zero would also lose
+    /// every tie between two instances (RFC 2328 §13.1).
+    pub fn stamp(&mut self) {
+        let bytes = self.encode();
+        self.header.ls_checksum = u16::from_be_bytes([bytes[16], bytes[17]]);
+        self.header.length = u16::from_be_bytes([bytes[18], bytes[19]]);
+    }
+
     /// Parse a full LSA from the front of `buf`, using the header's `length` field
     /// to bound the body. Returns the LSA and the number of bytes it occupied (so
     /// a Link State Update can walk a packed list of them).

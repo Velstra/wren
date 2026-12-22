@@ -14,6 +14,10 @@ follows [Semantic Versioning](https://semver.org/).
   the carrier returned, it changed no route in the kernel on any link, whatever
   the protocols, BFD or a reload said, and it refused to start. The mark is now
   ignored, as it already was for multipath routes.
+- **OSPFv3 reaches Full with FRR.** The LSA headers in Wren's Database
+  Description packets had length and checksum 0 for its own LSAs. FRR rejects
+  such a packet as malformed, so no OSPFv3 adjacency with it reached Full. Both
+  now have their real values.
 - **A two-node member no longer drops its VIPs for one late agent report.**
   This corrects the 0.5.0 entry below that says that in two-node mode "the
   election refuses an ineligible request and zeroes the deadline, so the VIPs
