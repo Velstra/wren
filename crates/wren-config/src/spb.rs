@@ -17,6 +17,7 @@
 //! mcid-revision = 0
 //! spvid-pool = "101-199"         # every SPVID of the region is drawn from it
 //! mcid-check = "strict"
+//! digest-convention = "loop-free-both"   # wait for neighbours to agree before forwarding
 //!
 //! [[spb.interface]]
 //! name = "eth1"
@@ -152,6 +153,12 @@ pub struct Spb {
     /// that send an all-zero MCID).
     #[serde(rename = "mcid-check")]
     pub mcid_check: Option<SpbMcidCheck>,
+    /// The Agreement Digest Convention (IEEE 802.1Q-2022 §28.4.3): which
+    /// forwarding waits for a neighbour to agree on the topology after a
+    /// change. `"loop-free-both"` (the default) holds back multicast and
+    /// unicast, `"loop-free-mcast-only"` multicast only, `"off"` nothing.
+    #[serde(rename = "digest-convention")]
+    pub digest_convention: Option<SpbDigestConvention>,
     /// The IS-IS area address, as hex (dots ignored). Defaults to `"00"` (RFC
     /// 6329 §9: a stand-alone SPB implementation uses area 0).
     pub area: Option<String>,
@@ -229,6 +236,25 @@ pub enum SpbMcidCheck {
     /// The MCID is not compared. Not conformant: a bridge with another VID
     /// allocation can then share SPB traffic with this one.
     Ignore,
+}
+
+/// The Agreement Digest Convention (`digest-convention`, IEEE 802.1Q-2022
+/// §28.4.3): what a bridge holds back after a topology change until the
+/// neighbour on a port has computed the same topology (the agreement protocol
+/// of §13.17).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpbDigestConvention {
+    /// Multicast and unicast both wait for agreement (convention 2, the
+    /// standard's default).
+    #[default]
+    LoopFreeBoth,
+    /// Only multicast waits (convention 3). Unicast relies on the data plane's
+    /// ingress check to drop frames that arrive on the wrong port.
+    LoopFreeMcastOnly,
+    /// Nothing waits: forwarding follows each computation at once (convention
+    /// 1). The digest is still sent.
+    Off,
 }
 
 /// One `[[spb.bvid]]`.
@@ -354,7 +380,8 @@ pub struct SpbSettings {
 }
 
 /// The validated SPT Region settings: the MCID's name and revision, the SPVID
-/// pool its table covers, and the MCID check.
+/// pool its table covers, the MCID check, and what waits for a neighbour's
+/// agreement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpbRegionSettings {
     pub mcid_name: String,
@@ -364,10 +391,12 @@ pub struct SpbRegionSettings {
     /// Whether `spvid-pool` was configured; false means the default.
     pub spvid_pool_configured: bool,
     pub mcid_check: SpbMcidCheck,
+    pub digest_convention: SpbDigestConvention,
 }
 
 impl Default for SpbRegionSettings {
-    /// The IEEE 802.1Q-2022 §13.8 name and revision, an empty pool, strict.
+    /// The IEEE 802.1Q-2022 §13.8 name and revision, an empty pool, strict,
+    /// loop-free for both.
     fn default() -> Self {
         SpbRegionSettings {
             mcid_name: SPB_DEFAULT_MCID_NAME.into(),
@@ -375,6 +404,7 @@ impl Default for SpbRegionSettings {
             spvid_pool: Vec::new(),
             spvid_pool_configured: false,
             mcid_check: SpbMcidCheck::Strict,
+            digest_convention: SpbDigestConvention::LoopFreeBoth,
         }
     }
 }
@@ -702,6 +732,7 @@ impl Spb {
             spvid_pool,
             spvid_pool_configured,
             mcid_check: self.mcid_check.unwrap_or_default(),
+            digest_convention: self.digest_convention.unwrap_or_default(),
         })
     }
 
