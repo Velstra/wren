@@ -106,9 +106,18 @@ pub(super) struct Allocation {
     exhausted: BTreeSet<u16>,
 }
 
-/// The SPVID pool as the allocation's value space.
-fn spvid_space() -> RangeInclusive<u32> {
-    u32::from(SPB_DEFAULT_SPVID_POOL.0)..=u32::from(SPB_DEFAULT_SPVID_POOL.1)
+/// An SPVID pool of inclusive, ascending, disjoint ranges as the allocation's
+/// value space: the span from its first to its last VID, and the VIDs of the
+/// gaps between the ranges, which are never picked. Counting the gaps as taken
+/// keeps the §27.10 candidate an index into the pool's free VIDs. `None` for
+/// an empty pool.
+fn spvid_space(pool: &[(u16, u16)]) -> Option<(RangeInclusive<u32>, BTreeSet<u32>)> {
+    let (first, last) = (pool.first()?, pool.last()?);
+    let gaps = pool
+        .windows(2)
+        .flat_map(|w| u32::from(w[0].1) + 1..u32::from(w[1].0))
+        .collect();
+    Some((u32::from(first.0)..=u32::from(last.1), gaps))
 }
 
 impl Runner {
@@ -175,9 +184,12 @@ impl Runner {
             }
         }
 
-        // Never an SPVID: any Base VID (ours or another bridge's, §27.11 b) or
-        // one of our configured SPVIDs.
-        let mut reserved: BTreeSet<u32> = others.base_vids.iter().map(|&v| u32::from(v)).collect();
+        // Never an SPVID: a VID outside the pool, any Base VID (ours or
+        // another bridge's, §27.11 b) or one of our configured SPVIDs.
+        // An empty pool is an empty space: nothing is ever picked from it.
+        let (space, mut reserved) = spvid_space(&[SPB_DEFAULT_SPVID_POOL])
+            .unwrap_or_else(|| (RangeInclusive::new(1, 0), BTreeSet::new()));
+        reserved.extend(others.base_vids.iter().map(|&v| u32::from(v)));
         for b in &self.cfg.bvids {
             reserved.insert(u32::from(b.vid));
             if let (Some(s), false) = (b.spvid, b.spvid_auto) {
@@ -196,7 +208,7 @@ impl Runner {
             let b = self.cfg.bvids[i];
             let current = b.spvid.map(u32::from);
             let new =
-                allocation::step(me, current, spvid_space(), &others.spvids, &taken, acquired)
+                allocation::step(me, current, space.clone(), &others.spvids, &taken, acquired)
                     .map(|v| v as u16);
             if new.is_none() && acquired {
                 if self.alloc.exhausted.insert(b.vid) {
@@ -325,6 +337,34 @@ mod tests {
         s.csnp(min(), max(), &[entry(id(2, 0), 5)], &db);
         s.csnp(min(), max(), &[], &db);
         assert!(s.complete(&db));
+    }
+
+    /// A pool of several ranges picks as §27.10 does over its VIDs alone: the
+    /// gaps between the ranges neither count as free nor get picked.
+    #[test]
+    fn a_split_spvid_pool_indexes_only_its_own_vids() {
+        let pool = [(101, 105), (3600, 3999)];
+        let (space, gaps) = spvid_space(&pool).expect("not empty");
+        assert_eq!(space, 101..=3999);
+        assert_eq!(gaps.len(), 3600 - 106);
+        let vids: Vec<u32> = pool
+            .iter()
+            .flat_map(|&(a, b)| u32::from(a)..=u32::from(b))
+            .collect();
+        for bid in [0x8000_0200_5e00_0001u64, 0x1000_0200_5e00_0007, 3] {
+            let me = BridgeId(bid.to_be_bytes());
+            let index = (bid % vids.len() as u64) as usize;
+            assert_eq!(
+                allocation::pick(me, space.clone(), &gaps),
+                Some(vids[index]),
+                "{bid:#x}"
+            );
+        }
+        assert_eq!(spvid_space(&[]), None);
+        assert_eq!(
+            spvid_space(&[(3600, 3999)]),
+            Some((3600..=3999, BTreeSet::new()))
+        );
     }
 }
 
