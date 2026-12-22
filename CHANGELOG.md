@@ -274,6 +274,8 @@ follows [Semantic Versioning](https://semver.org/).
   so the rest of it was taken for the next header. A peer sending many UPDATEs hit
   this within milliseconds and could loop for good. Received bytes now stay in the
   session's buffer.
+- **BGP: a session that ended on its own is no longer logged as "command queue
+  full".** The warning now means what it says.
 - **RPKI-RTR: a refresh that falls into a half-received PDU no longer breaks the
   connection to the cache.** The same defect as above, in the RTR client.
 - **BFD: a session no longer drops 0.9 s after coming Up against a peer that

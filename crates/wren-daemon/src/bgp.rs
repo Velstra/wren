@@ -2334,9 +2334,17 @@ pub async fn run(
         // cleanup. Leave `current_conn` intact so that Down is not mistaken for a
         // superseded one. Done before anything else is handled, so a teardown never
         // lands on a newer session for the same peer.
-        for addr in teardown.take() {
-            if sessions.remove(&addr).is_some() {
-                warn!(peer = %addr, "BGP peer command queue full; tearing the session down to resync");
+        for (addr, missed) in teardown.take() {
+            if sessions.remove(&addr).is_none() {
+                continue;
+            }
+            match missed {
+                Missed::QueueFull => {
+                    warn!(peer = %addr, "BGP peer command queue full; tearing the session down to resync");
+                }
+                Missed::SessionEnded => {
+                    debug!(peer = %addr, "BGP session already ended; its Down is on the way");
+                }
             }
         }
         // The nearest Restart Timer deadline across all restarting peers (RFC 4724);
@@ -2404,7 +2412,7 @@ pub async fn run(
                             if fanout(cmd_tx, addr, SessionCmd::SendRefresh, &teardown) {
                                 format!("route refresh sent to {addr}\n")
                             } else {
-                                format!("session to {addr} is stuck; resetting it\n")
+                                format!("session to {addr} takes no commands; resetting it\n")
                             }
                         }
                         None => format!("no established session to {addr}\n"),
@@ -3561,20 +3569,32 @@ pub async fn run(
 /// borrow it across `.await` points, and it is never held across one.
 #[derive(Default)]
 struct PendingTeardown {
-    peers: Mutex<BTreeSet<IpAddr>>,
+    peers: Mutex<BTreeMap<IpAddr, Missed>>,
+}
+
+/// Why a session missed a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Missed {
+    /// It is [`CMD_QUEUE`] commands behind.
+    QueueFull,
+    /// It ended on its own (the peer closed, a read or write failed) and the central
+    /// task has not handled its Down yet.
+    SessionEnded,
 }
 
 impl PendingTeardown {
-    /// Record that `addr` missed a command and must be torn down to resync.
-    fn request(&self, addr: IpAddr) {
+    /// Record that `addr` missed a command and must be torn down to resync. The first
+    /// reason stands.
+    fn request(&self, addr: IpAddr, missed: Missed) {
         self.peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(addr);
+            .entry(addr)
+            .or_insert(missed);
     }
 
     /// Take every recorded peer, each once, leaving the set empty.
-    fn take(&self) -> Vec<IpAddr> {
+    fn take(&self) -> Vec<(IpAddr, Missed)> {
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *peers).into_iter().collect()
     }
@@ -3587,19 +3607,21 @@ impl PendingTeardown {
 /// for the select loop to evict rather than stalling everything else behind it. The
 /// eviction resets the session (Cease and Down), which also covers what a refused
 /// control command (refresh, BFD Down) asked for. A closed channel (the session
-/// already went away) lands here too and is equally harmless. Returns whether the
-/// command was queued.
+/// already went away) lands here too, as [`Missed::SessionEnded`]: there is nothing
+/// left to reset. Returns whether the command was queued.
 fn fanout(
     tx: &mpsc::Sender<SessionCmd>,
     addr: IpAddr,
     cmd: SessionCmd,
     teardown: &PendingTeardown,
 ) -> bool {
-    if tx.try_send(cmd).is_err() {
-        teardown.request(addr);
-        return false;
-    }
-    true
+    let missed = match tx.try_send(cmd) {
+        Ok(()) => return true,
+        Err(mpsc::error::TrySendError::Full(_)) => Missed::QueueFull,
+        Err(mpsc::error::TrySendError::Closed(_)) => Missed::SessionEnded,
+    };
+    teardown.request(addr, missed);
+    false
 }
 
 /// Fold a redistribution change from the central router into the origination set,
@@ -8929,7 +8951,7 @@ mod tests {
             &teardown,
         )
         .await;
-        assert_eq!(teardown.take(), vec![stuck]);
+        assert_eq!(teardown.take(), vec![(stuck, Missed::QueueFull)]);
     }
 
     #[tokio::test]
@@ -8951,13 +8973,28 @@ mod tests {
         }
         fanout(&late_tx, late, SessionCmd::Withdraw(vec![]), &teardown);
 
-        assert_eq!(teardown.take(), vec![slow, late]);
+        assert_eq!(
+            teardown.take(),
+            vec![(slow, Missed::QueueFull), (late, Missed::QueueFull)]
+        );
         assert!(teardown.take().is_empty(), "each peer is evicted once");
         let mut delivered = 0;
         while ok_rx.try_recv().is_ok() {
             delivered += 1;
         }
         assert_eq!(delivered, 2 * CMD_QUEUE);
+    }
+
+    #[test]
+    fn a_session_that_ended_is_not_mistaken_for_a_full_queue() {
+        // The peer closed and the session task is gone, but its Down is still queued
+        // behind other events: the operator must not read "queue full" for that.
+        let (tx, rx) = mpsc::channel::<SessionCmd>(CMD_QUEUE);
+        drop(rx);
+        let gone = ip([10, 0, 0, 7]);
+        let teardown = PendingTeardown::default();
+        assert!(!fanout(&tx, gone, SessionCmd::Withdraw(vec![]), &teardown));
+        assert_eq!(teardown.take(), vec![(gone, Missed::SessionEnded)]);
     }
 
     #[test]
@@ -9508,7 +9545,7 @@ mod tests {
             assert!(fanout(&ok_tx, ok, cmd, &teardown));
         }
 
-        assert_eq!(teardown.take(), vec![stuck]);
+        assert_eq!(teardown.take(), vec![(stuck, Missed::QueueFull)]);
         assert!(matches!(ok_rx.try_recv(), Ok(SessionCmd::SendRefresh)));
         assert!(matches!(ok_rx.try_recv(), Ok(SessionCmd::BfdDown)));
     }
