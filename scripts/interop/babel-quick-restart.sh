@@ -27,5 +27,6 @@ if [[ "$PEER" == bird ]]; then
 fi
 igp_converged up 40
 if [[ "$PEER" == bird ]]; then igp_quick_peer 75; fi
-igp_quick_wren 75
+# FRR keeps a route for 1.5 minutes unless it notices the restart.
+igp_quick_wren 130
 interop_finish
