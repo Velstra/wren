@@ -809,3 +809,24 @@ async fn a_hello_without_spb_sub_tlvs_still_forms_the_adjacency() {
     );
     assert_eq!(advertised_metric(&r, PEER), Some(0x00ff_ffff));
 }
+
+#[test]
+fn a_retiring_runner_cannot_overwrite_its_successors_hello_tuples() {
+    // The only test that touches the process-wide slot.
+    let tuple = |ect| wren_isis::spb::BvidTuple {
+        ect_algorithm: wren_isis::spb::ect_algorithm(ect),
+        base_vid: 4051,
+        use_flag: true,
+        spbm: true,
+        reserved: 0,
+    };
+    let old = super::claim_hello_tuples(&[tuple(1)]);
+    let new = super::claim_hello_tuples(&[tuple(1)]);
+    assert!(new > old);
+    // The old generation's late housekeeping tick is ignored ...
+    super::remember_hello_tuples(old, &[tuple(2)]);
+    assert_eq!(super::last_hello_tuples().1, vec![tuple(1)]);
+    // ... the current generation's is kept.
+    super::remember_hello_tuples(new, &[tuple(3)]);
+    assert_eq!(super::last_hello_tuples().1, vec![tuple(3)]);
+}

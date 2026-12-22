@@ -108,37 +108,49 @@ const MAX_WORKER_RESTART_BACKOFF: u64 = 60;
 const HOLDS_BEFORE_ALARM: u32 = 3;
 
 /// The Hello Base VID tuples (with their Use-Flags) the running SPB instance
-/// last sent. A configuration reload stops the runner and starts a new one;
-/// the new one reads this to warn about a Base VID it moves to another
-/// ECT-ALGORITHM or mode while that VID is in use (§28.2 e). A daemon runs at
-/// most one SPB instance, and the supervisor stops a generation before it
-/// starts the next, so one slot is enough.
-static LAST_HELLO_TUPLES: std::sync::Mutex<Vec<BvidTuple>> = std::sync::Mutex::new(Vec::new());
+/// last sent, with the generation that wrote them. A configuration reload
+/// stops the runner and starts a new one; the new one reads this to warn
+/// about a Base VID it moves to another ECT-ALGORITHM or mode while that VID
+/// is in use (§28.2 e). A daemon runs at most one SPB instance at a time,
+/// but the supervisor only signals the old generation to stop and does not
+/// wait for it, so the two may overlap briefly: each start takes a new
+/// generation number, and a runner writes only while its number is the
+/// latest, so a retiring runner can never overwrite its successor's tuples.
+static LAST_HELLO_TUPLES: std::sync::Mutex<(u64, Vec<BvidTuple>)> =
+    std::sync::Mutex::new((0, Vec::new()));
 
-fn remember_hello_tuples(tuples: &[BvidTuple]) {
-    let mut last = LAST_HELLO_TUPLES
+fn last_hello_tuples() -> std::sync::MutexGuard<'static, (u64, Vec<BvidTuple>)> {
+    LAST_HELLO_TUPLES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if last.as_slice() != tuples {
-        *last = tuples.to_vec();
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Warn, without refusing anything, about each Base VID the new configuration
-/// gives another ECT-ALGORITHM or mode while the Use-Flag the previous runner
-/// sent for it was set: §28.2 e forbids that, and every neighbour that sees it
-/// takes its link to this bridge out of SPB use (§28.2 f) until the change is
-/// undone or the VID is unused on both ends.
-fn warn_reassigned_in_use(tuples: &[BvidTuple]) {
-    let last = LAST_HELLO_TUPLES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let vids = wren_spb::region::reassigned_in_use(&last, tuples);
+/// Start a generation with `tuples`: warn, without refusing anything, about
+/// each Base VID it gives another ECT-ALGORITHM or mode while the Use-Flag
+/// the previous generation last sent for it was set. §28.2 e forbids that,
+/// and every neighbour that sees it takes its link to this bridge out of SPB
+/// use (§28.2 f) until the change is undone or the VID is unused on both
+/// ends. Returns the new generation's number.
+fn claim_hello_tuples(tuples: &[BvidTuple]) -> u64 {
+    let mut last = last_hello_tuples();
+    let vids = wren_spb::region::reassigned_in_use(&last.1, tuples);
     if !vids.is_empty() {
         warn!(base_vids = ?vids,
             "SPB: ECT-ALGORITHM or mode of a Base VID changed while its Use-Flag is set \
              (IEEE 802.1Q §28.2 e); neighbours take their links to this bridge out of SPB \
              use until it is changed back or the VID is unused on both ends");
+    }
+    let generation = last.0 + 1;
+    *last = (generation, tuples.to_vec());
+    generation
+}
+
+/// Record the tuples `generation` sends now, unless a later generation has
+/// started meanwhile.
+fn remember_hello_tuples(generation: u64, tuples: &[BvidTuple]) {
+    let mut last = last_hello_tuples();
+    if last.0 == generation && last.1.as_slice() != tuples {
+        last.1 = tuples.to_vec();
     }
 }
 
@@ -432,8 +444,7 @@ pub(crate) async fn run(
             "SPB: SPVIDs outside the SPVID pool (IEEE 802.1Q §12.25.4.1.2); set spvid-pool \
              to the same range on every bridge of the region");
     }
-    warn_reassigned_in_use(&r.tuples);
-    remember_hello_tuples(&r.tuples);
+    let generation = claim_hello_tuples(&r.tuples);
     r.open_ports();
     r.reoriginate().await;
     r.send_hellos().await;
@@ -452,7 +463,6 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
-                remember_hello_tuples(&r.tuples);
                 info!("SPB shutting down");
                 return Ok(());
             }
@@ -466,7 +476,7 @@ pub(crate) async fn run(
             _ = house.tick() => {
                 r.now = start.elapsed().as_secs();
                 r.housekeeping().await;
-                remember_hello_tuples(&r.tuples);
+                remember_hello_tuples(generation, &r.tuples);
                 r.request_compute();
             }
             out = results.recv() => {
