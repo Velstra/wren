@@ -1784,7 +1784,10 @@ impl Isis {
                 source_id: self.cfg.system_id,
                 holding_time: self.holding_time(iface.is_dis[li]),
                 priority: self.cfg.priority,
-                lan_id: iface.dis[li].unwrap_or((SystemId::ZERO, 0)),
+                // Before the election, the LAN that would be ours. Wren up to 0.6 takes
+                // the LAN ID only from the Hello that brings the adjacency up, and would
+                // keep an empty one.
+                lan_id: iface.dis[li].unwrap_or((self.cfg.system_id, iface.local_circuit_id)),
                 tlvs,
             }),
         })
@@ -3239,6 +3242,30 @@ mod tests {
             hears_now(&mut isis, level, 2, 10, Some((2, pn))).await;
         }
         assert_eq!(isis.ifaces[0].pn_seq[1], seq);
+    }
+
+    /// The Hello that lists a neighbour for the first time names the LAN already.
+    #[tokio::test]
+    async fn hellos_name_our_lan_before_the_election() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        let named = |isis: &Isis| {
+            let hello = isis.lan_hello(&isis.ifaces[0], level);
+            let Ok(Pdu {
+                body: PduBody::LanHello(hello),
+                ..
+            }) = Pdu::decode(&hello)
+            else {
+                panic!("no LAN Hello");
+            };
+            hello.lan_id
+        };
+        assert_eq!(isis.ifaces[0].dis[1], None);
+        let ours = (lan_router(1), isis.ifaces[0].local_circuit_id);
+        assert_ne!(ours.1, 0);
+        assert_eq!(named(&isis), ours);
+        hears(&mut isis, level, 2, 200, Some((2, 4))).await;
+        assert_eq!(named(&isis), (lan_router(2), 4));
     }
 
     /// The DIS dies, and the next one never names the LAN.
