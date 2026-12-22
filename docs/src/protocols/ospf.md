@@ -136,7 +136,7 @@ Do not upgrade an area border router in the first step. It would stop translatin
 
 ## Authenticate the packets {#authentication}
 
-Set the same key and key ID on every router of the link. The key has at most 16 bytes.
+Set the same key and key ID on every router of the link. The key has at most 16 bytes. There is only one key at a time: when you change it, the adjacencies are down until every router of the link has the new one.
 
 ```toml
 [ospf]

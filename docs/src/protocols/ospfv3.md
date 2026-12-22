@@ -48,7 +48,7 @@ If the MTU of a link is not 1500, a router with this version does not become a n
 
 ## Authenticate the packets {#authentication}
 
-Set the same key and the same Security Association ID on every router of the link. FRR calls the ID `key-id`, BIRD `id`.
+Set the same key and the same Security Association ID on every router of the link. FRR calls the ID `key-id`, BIRD `id`. There is only one key at a time: when you change it, the adjacencies are down until every router of the link has the new one.
 
 ```toml
 [ospf3]
