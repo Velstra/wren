@@ -14,7 +14,7 @@ router-id = "$WREN_RID"
 $(wren_statics "$@")
 [babel]
 enabled = true
-interfaces = ["$WREN_IF", "dum0"]
+interfaces = ["$WREN_IF", "dum0"${WREN_LINK2:+, \"wren1\"}]
 redistribute = ["static"]
 CONF
 }
@@ -26,8 +26,10 @@ hostname peer
 $(frr_statics)
 access-list EXPORT seq 5 permit ${PEER_NET[4]} exact-match
 access-list EXPORT seq 10 permit ${PEER_EXT[4]} exact-match
+access-list EXPORT seq 15 permit 10.44.0.0/24 exact-match
 ipv6 access-list EXPORT6 seq 5 permit ${PEER_NET[6]} exact-match
 ipv6 access-list EXPORT6 seq 10 permit ${PEER_EXT[6]} exact-match
+ipv6 access-list EXPORT6 seq 15 permit 2001:db8:44::/64 exact-match
 interface $PEER_IF
  babel wired
 exit

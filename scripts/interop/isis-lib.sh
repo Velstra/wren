@@ -8,6 +8,7 @@ WREN_AREA=49.0000 PEER_AREA=49.0000
 WREN_PRIO=64 PEER_PRIO=64        # DIS election
 WREN_AUTH=none PEER_AUTH=none    # text | hmac-md5
 WREN_KEY=interop1 PEER_KEY=interop1
+PEER_STUB_COST=""                # metric of the peer's dum0
 ISIS_LINK2=0                     # 1: a second link, see parallel-lib.sh
 
 wren_conf() {  # [static prefixes to redistribute...]
@@ -44,7 +45,7 @@ peer_conf() {
       printf 'interface %s\n' "$i"
       [[ " $FAMS " == *" 4 "* ]] && echo " ip router isis dut"
       [[ " $FAMS " == *" 6 "* ]] && echo " ipv6 router isis dut"
-      if [[ $i == dum0 ]]; then echo " isis passive"; else
+      if [[ $i == dum0 ]]; then echo " isis passive${PEER_STUB_COST:+$'\n' isis metric $PEER_STUB_COST}"; else
         [[ "$ISIS_TYPE" == point-to-point ]] && echo " isis network point-to-point"
         printf ' isis hello-interval 3\n isis hello-multiplier 3\n isis priority %s\n' "$PEER_PRIO"
         [[ "$PEER_AUTH" != none ]] && echo " isis password $how $PEER_KEY"

@@ -7,7 +7,7 @@ router-id = "$WREN_RID"
 $(wren_statics "$@")
 [$IGP]
 enabled = true
-interfaces = ["$WREN_IF", "dum0"]
+interfaces = ["$WREN_IF", "dum0"${WREN_LINK2:+, \"wren1\"}]
 redistribute = ["static"]
 CONF
 }
