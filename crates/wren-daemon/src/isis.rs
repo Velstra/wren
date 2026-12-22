@@ -378,14 +378,25 @@ fn lsp_id_min() -> LspId {
 fn lsp_id_max() -> LspId {
     LspId::new(SystemId::new([0xff; 6]), 0xff, 0xff)
 }
+/// The LSP ID right after `id` in CSNP order (the 8 octets as one number);
+/// `id` itself if it is the maximum.
+fn lsp_id_after(id: LspId) -> LspId {
+    let mut b = Vec::with_capacity(8);
+    id.encode(&mut b);
+    let mut n = [0u8; 8];
+    n.copy_from_slice(&b);
+    let next = u64::from_be_bytes(n).saturating_add(1).to_be_bytes();
+    LspId::decode(&next).unwrap_or(id)
+}
 
 /// Split a database summary (LSP Entries in ascending LSP-ID order) into CSNP
 /// fragments of at most `max_per` entries each (ISO 10589 §9.10), returning per
 /// fragment its `(start, end, entries)`. A large database does not fit one CSNP —
 /// the PDU would exceed the link MTU and be dropped — so it is described across
-/// several. The fragment ranges are contiguous and span the whole ID space (the
-/// first starts at the minimum LSP-ID, the last ends at the maximum, and each
-/// fragment's end is the next fragment's start), so a neighbour can still detect,
+/// several. The fragment ranges are contiguous, disjoint and span the whole ID
+/// space (the first starts at the minimum LSP-ID, the last ends at the maximum,
+/// and each fragment starts at the LSP-ID right after the previous one's end),
+/// so a neighbour can still detect,
 /// in any range, an LSP it holds that we no longer advertise. An empty database
 /// yields a single empty fragment covering the whole space.
 pub(crate) fn csnp_fragments(
@@ -400,15 +411,17 @@ pub(crate) fn csnp_fragments(
     let n = chunks.len();
     let mut frags = Vec::with_capacity(n);
     for (i, chunk) in chunks.into_iter().enumerate() {
-        // Start at the previous fragment's last LSP-ID so the ranges join with no
-        // gap; the very first fragment starts at the minimum. End at this chunk's
-        // last LSP-ID; the very last fragment ends at the maximum.
+        // Start right after the previous fragment's last LSP-ID, so the ranges
+        // join with neither a gap nor an overlap (a shared boundary would have
+        // the next fragment describe, without listing it, an LSP the previous
+        // one lists); the very first fragment starts at the minimum. End at
+        // this chunk's last LSP-ID; the very last fragment ends at the maximum.
         let start = if i == 0 {
             lsp_id_min()
         } else {
             frags
                 .last()
-                .map(|(_, prev_end, _): &(LspId, LspId, Vec<LspEntry>)| *prev_end)
+                .map(|(_, prev_end, _): &(LspId, LspId, Vec<LspEntry>)| lsp_id_after(*prev_end))
                 .unwrap_or_else(lsp_id_min)
         };
         let end = if i == n - 1 {
@@ -2427,10 +2440,18 @@ mod tests {
         // Endpoints span the whole space.
         assert_eq!(frags.first().unwrap().0, lsp_id_min());
         assert_eq!(frags.last().unwrap().1, lsp_id_max());
-        // Ranges are contiguous: each fragment's end is the next one's start.
+        // Ranges are contiguous and disjoint: each fragment starts right after
+        // the previous one's end, which is its last entry.
         for pair in frags.windows(2) {
-            assert_eq!(pair[0].1, pair[1].0);
+            assert_eq!(pair[1].0, lsp_id_after(pair[0].1));
+            assert_eq!(pair[0].1, pair[0].2.last().unwrap().lsp_id);
+            assert!(pair[1].2.iter().all(|e| e.lsp_id >= pair[1].0));
         }
+        assert_eq!(
+            lsp_id_after(LspId::new(SystemId::new([0, 0, 0, 0, 0, 1]), 0xff, 0xff)),
+            LspId::new(SystemId::new([0, 0, 0, 0, 0, 2]), 0, 0)
+        );
+        assert_eq!(lsp_id_after(lsp_id_max()), lsp_id_max());
         // Every entry survives, in order.
         let flat: Vec<LspEntry> = frags.into_iter().flat_map(|(_, _, c)| c).collect();
         assert_eq!(flat, many);
