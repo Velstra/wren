@@ -12,11 +12,11 @@
 //! What subscribers and `show spb fdb` get is the computation **gated** per
 //! port ([`gated`]):
 //!
-//! * a multicast tree (SPBM, SPVID, SPBV group) whose ingress port may not
-//!   forward on it yet is published with no replicate-to ports and no local
-//!   delivery (`out - local no`): frames arriving on the tree are dropped;
-//!   otherwise each replicate-to port that may not forward on it yet is left
-//!   out of the set;
+//! * a multicast tree (SPBM, SPBV group) whose ingress port may not forward
+//!   on it yet is published with no replicate-to ports and no local delivery
+//!   (`out - local no`): frames arriving on the tree are dropped. An SPVID
+//!   tree, which has no local flag, is withheld instead. Otherwise each
+//!   replicate-to port that may not forward on it yet is left out of the set;
 //! * with the `loop-free-both` convention, a unicast entry whose port may not
 //!   forward on the destination's tree yet is withheld.
 //!
@@ -173,13 +173,23 @@ pub(super) fn gated(
             }
         }
     }
-    for t in out.spbv_spvid.values_mut() {
+    // An SPVID entry has no local flag, and a data plane may deliver what
+    // arrives on it: a tree whose ingress may not forward is withheld, so
+    // frames on the SPVID are dropped, as `out - local no` does for the
+    // others.
+    out.spbv_spvid.retain(|_, t| {
         let tree = TreeKey {
             vid: t.base_vid,
             root: t.source,
         };
-        t.outgoing = gated_tree(&tree, &t.incoming, &t.outgoing, &ctx).unwrap_or_default();
-    }
+        match gated_tree(&tree, &t.incoming, &t.outgoing, &ctx) {
+            Some(allowed) => {
+                t.outgoing = allowed;
+                true
+            }
+            None => false,
+        }
+    });
     for t in out.spbv_multicast.values_mut() {
         let tree = TreeKey {
             vid: t.base_vid,

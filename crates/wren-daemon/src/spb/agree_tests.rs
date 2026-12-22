@@ -89,7 +89,10 @@ fn a_closed_ingress_drops_the_tree_and_its_local_delivery() {
     let mc = g.spbm_multicast.values().next().unwrap();
     assert_eq!(mc.incoming.as_deref(), Some("ab"));
     assert!(mc.outgoing.is_empty() && !mc.local);
-    assert!(g.spbv_spvid[&103].outgoing.is_empty());
+    assert!(
+        !g.spbv_spvid.contains_key(&103),
+        "an SPVID tree is withheld"
+    );
     // Unicast to 3 goes out of ab: withheld with loop-free-both ...
     assert!(g.spbm_unicast.is_empty());
     assert_eq!(withheld(&f, &g), 3);
