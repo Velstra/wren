@@ -340,7 +340,7 @@ pub async fn run(
                     // A selection changed — flush a triggered Update promptly.
                     send_updates(&mut state, &ifaces).await;
                 }
-                reconcile_bfd(&mut bfd_registered, &state, bfd, &bfd_register, &bfd_notify).await;
+                reconcile_bfd(&mut bfd_registered, &state, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             // BFD (RFC 5880) reported a neighbour's forwarding path down: forget it
             // now and flush its routes, rather than waiting for the Hello-timeout.
@@ -354,7 +354,7 @@ pub async fn run(
                     }
                     send_updates(&mut state, &ifaces).await;
                 }
-                reconcile_bfd(&mut bfd_registered, &state, bfd, &bfd_register, &bfd_notify).await;
+                reconcile_bfd(&mut bfd_registered, &state, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             _ = hello.tick() => {
                 send_hellos(&mut state, &ifaces).await;
@@ -372,7 +372,7 @@ pub async fn run(
                         forward_event(&mut state.relayed, ev, vrf_table, &updates).await;
                     }
                 }
-                reconcile_bfd(&mut bfd_registered, &state, bfd, &bfd_register, &bfd_notify).await;
+                reconcile_bfd(&mut bfd_registered, &state, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             Some(r) = redist.recv() => {
                 if apply_redistribution(&mut state, r, redistribute_metric) {
@@ -458,6 +458,7 @@ async fn reconcile_bfd(
     registered: &mut std::collections::HashSet<(IpAddr, u32)>,
     state: &State,
     bfd: bool,
+    vrf_table: u32,
     bfd_register: &mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: &mpsc::Sender<IpAddr>,
 ) {
@@ -475,6 +476,7 @@ async fn reconcile_bfd(
             .send(crate::bfd::BfdCommand::Register {
                 peer: addr,
                 scope_id: scope,
+                table: vrf_table,
                 consumer: crate::bfd::BfdConsumer::Babel,
                 notify: bfd_notify.clone(),
                 auth: None, // Babel uses the global [bfd] key
@@ -486,6 +488,7 @@ async fn reconcile_bfd(
             .send(crate::bfd::BfdCommand::Deregister {
                 peer: addr,
                 scope_id: scope,
+                table: vrf_table,
                 consumer: crate::bfd::BfdConsumer::Babel,
             })
             .await;

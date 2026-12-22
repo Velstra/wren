@@ -62,7 +62,7 @@ A neighbor that takes BFD **administratively** down (`shutdown` on its BFD sessi
 Wren runs single-hop BFD only. It discards a Control packet unless both hold (RFC 5881 §5 and §9), with or without authentication:
 
 - It arrived with a TTL or Hop Limit of 255. Every router on the way lowers the value, so 255 proves that the packet was sent on the link.
-- It arrived on the interface whose connected prefix holds the peer. Only prefixes in the peer's VRF count, so another VRF may reuse the address. That is the VRF of Wren's socket, or without one the VRF of the route to the peer. A peer on no connected prefix, such as a loopback address or an unnumbered link, is checked by TTL alone. Do not peer with such an address if it lies inside the connected prefix of some other interface in the VRF: its packets are then expected there and discarded.
+- It arrived on the interface whose connected prefix holds the peer. Only prefixes in the peer's VRF count, so another VRF may reuse the address. A peer on no connected prefix, such as a loopback address or an unnumbered link, is checked by TTL alone. Do not peer with such an address if it lies inside the connected prefix of some other interface in the VRF: its packets are then expected there and discarded.
 
 Discarded packets never touch the session. `show bfd` ends with their number once there are any, and the log mentions them at most once a minute:
 
@@ -73,6 +73,16 @@ discarded packets: 20 with a TTL other than 255, 10 on another interface
 Multihop BFD (RFC 5883) is not implemented, and no lower minimum TTL can be configured. With `bfd = true` on a BGP neighbor behind another router, the session stays down and BGP relies on its hold timer. Wren warns at startup if `ebgp-multihop` or `ttl-security` on that neighbor allows more than one hop.
 
 The [receive check test](https://github.com/Velstra/wren/blob/main/scripts/bfd-ttl-smoke.sh) sends forged packets at a running session.
+
+## Sessions in a VRF {#vrf}
+
+A protocol with `vrf` set runs its BFD sessions in that VRF, on sockets of their own bound to the VRF device; `net.ipv4.udp_l3mdev_accept` is not needed. A session to a link-local address belongs to the VRF of its interface, whatever the protocol is configured for. The same peer address in two VRFs is two sessions, told apart by the `table` column of `show bfd`, the VRF's routing table.
+
+A session is listed from the start, even if the VRF or a route to the peer does not exist yet. Wren logs `BFD cannot send to the peer yet` with the reason, once, and keeps trying.
+
+If Wren itself runs in a VRF (`ip vrf exec`), that VRF is its default one. A peer that is configured in the default VRF but reached through a route leaked from another one needs `net.ipv4.udp_l3mdev_accept=1`, and works only while Wren has no session configured in that other VRF.
+
+The [VRF test](https://github.com/Velstra/wren/blob/main/scripts/bfd-vrf-smoke.sh) runs sessions to one address in two VRFs, and one over a link-local address.
 
 <a id="per-neighbour-keys"></a>
 <a id="echo-rfc-5880-64"></a>

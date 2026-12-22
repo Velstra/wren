@@ -227,7 +227,7 @@ pub async fn run(
                 let now = start.elapsed().as_secs();
                 handle_packet(&mut table, vrf_table, &ifaces, &pkt, now, &updates).await;
                 flush_triggered(&mut table, &ifaces).await;
-                reconcile_bfd(&mut bfd_registered, &table, bfd, &bfd_register, &bfd_notify).await;
+                reconcile_bfd(&mut bfd_registered, &table, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             // BFD (RFC 5880) reported a gateway's forwarding path down: expire every
             // route learned through it now, rather than after the 180 s route timeout.
@@ -243,7 +243,7 @@ pub async fn run(
                     }
                 }
                 flush_triggered(&mut table, &ifaces).await;
-                reconcile_bfd(&mut bfd_registered, &table, bfd, &bfd_register, &bfd_notify).await;
+                reconcile_bfd(&mut bfd_registered, &table, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             _ = periodic.tick() => {
                 let now = start.elapsed().as_secs();
@@ -252,7 +252,7 @@ pub async fn run(
                 }
                 send_full_update(&table, &ifaces, false).await;
                 table.clear_changed();
-                reconcile_bfd(&mut bfd_registered, &table, bfd, &bfd_register, &bfd_notify).await;
+                reconcile_bfd(&mut bfd_registered, &table, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
@@ -260,7 +260,7 @@ pub async fn run(
                     forward_event(ev, vrf_table, &updates).await;
                 }
                 flush_triggered(&mut table, &ifaces).await;
-                reconcile_bfd(&mut bfd_registered, &table, bfd, &bfd_register, &bfd_notify).await;
+                reconcile_bfd(&mut bfd_registered, &table, bfd, vrf_table, &bfd_register, &bfd_notify).await;
             }
             Some(r) = redist.recv() => {
                 let now = start.elapsed().as_secs();
@@ -374,6 +374,7 @@ async fn reconcile_bfd(
     registered: &mut HashSet<Ipv4Addr>,
     table: &RipTable,
     bfd: bool,
+    vrf_table: u32,
     bfd_register: &mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: &mpsc::Sender<IpAddr>,
 ) {
@@ -394,6 +395,7 @@ async fn reconcile_bfd(
             .send(crate::bfd::BfdCommand::Register {
                 peer: IpAddr::V4(peer),
                 scope_id: 0,
+                table: vrf_table,
                 consumer: crate::bfd::BfdConsumer::Rip,
                 notify: bfd_notify.clone(),
                 auth: None, // RIP uses the global [bfd] key
@@ -405,6 +407,7 @@ async fn reconcile_bfd(
             .send(crate::bfd::BfdCommand::Deregister {
                 peer: IpAddr::V4(peer),
                 scope_id: 0,
+                table: vrf_table,
                 consumer: crate::bfd::BfdConsumer::Rip,
             })
             .await;
