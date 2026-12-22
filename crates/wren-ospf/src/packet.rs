@@ -279,6 +279,9 @@ pub struct LinkStateRequest {
 // Link State Update (§A.3.5)
 // ---------------------------------------------------------------------------
 
+/// The 32-bit LSA count in front of the LSAs of a Link State Update.
+const LSU_COUNT_LEN: usize = 4;
+
 /// A Link State Update body (§A.3.5): the flooding workhorse — one or more full
 /// LSAs. The on-wire count is derived from `lsas` on encode and validated against
 /// the buffer on decode.
@@ -298,6 +301,89 @@ pub struct LinkStateUpdate {
 pub struct LinkStateAck {
     /// The acknowledged LSAs, by header.
     pub lsa_headers: Vec<LsaHeader>,
+}
+
+// ---------------------------------------------------------------------------
+// Fitting packets to the interface MTU
+// ---------------------------------------------------------------------------
+
+/// The IPv4 header (no options) in front of every OSPF packet.
+const IP_HEADER_LEN: usize = 20;
+
+/// The largest packet body that fits, together with the IPv4 header, the OSPF
+/// header and the digest `auth` appends, in one IP datagram of `ip_mtu` bytes.
+///
+/// OSPF leaves an oversized packet to IP fragmentation, but asks a router to avoid
+/// it: several LSAs are split over several packets instead (RFC 2328 §A.1).
+pub fn max_body_len(ip_mtu: u16, auth: &Auth) -> usize {
+    let trailer = match auth {
+        Auth::Null | Auth::Simple(_) => 0,
+        Auth::Md5 { .. } => MD5_LEN,
+    };
+    usize::from(ip_mtu).saturating_sub(IP_HEADER_LEN + HEADER_LEN + trailer)
+}
+
+/// Split `items` into runs whose encoded sizes add up to at most `room` each, in
+/// order. An item that is larger than `room` on its own gets a run to itself: it
+/// cannot be split further, so IP has to fragment that one packet.
+fn split_to_fit<T>(items: Vec<T>, room: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let mut runs: Vec<Vec<T>> = Vec::new();
+    let mut used = 0;
+    for item in items {
+        let len = size(&item);
+        match runs.last_mut() {
+            Some(run) if used + len <= room => {
+                run.push(item);
+                used += len;
+            }
+            _ => {
+                runs.push(vec![item]);
+                used = len;
+            }
+        }
+    }
+    runs
+}
+
+impl DatabaseDescription {
+    /// How many LSA headers fit in one packet body of `max_body` bytes; at least
+    /// one, so an exchange always makes progress.
+    pub fn max_headers(max_body: usize) -> usize {
+        (max_body.saturating_sub(DD_FIXED_LEN) / LSA_HEADER_LEN).max(1)
+    }
+}
+
+impl LinkStateRequest {
+    /// The requests for `entries`, none with a body larger than `max_body` bytes.
+    pub fn split(entries: Vec<LsRequest>, max_body: usize) -> Vec<LinkStateRequest> {
+        split_to_fit(entries, max_body, |_| LS_REQUEST_LEN)
+            .into_iter()
+            .map(|entries| LinkStateRequest { entries })
+            .collect()
+    }
+}
+
+impl LinkStateUpdate {
+    /// The updates carrying `lsas`, none with a body larger than `max_body` bytes
+    /// unless a single LSA already is.
+    pub fn split(lsas: Vec<Lsa>, max_body: usize) -> Vec<LinkStateUpdate> {
+        let room = max_body.saturating_sub(LSU_COUNT_LEN);
+        split_to_fit(lsas, room, |lsa| lsa.encode().len())
+            .into_iter()
+            .map(|lsas| LinkStateUpdate { lsas })
+            .collect()
+    }
+}
+
+impl LinkStateAck {
+    /// The acknowledgments for `lsa_headers`, none with a body larger than
+    /// `max_body` bytes.
+    pub fn split(lsa_headers: Vec<LsaHeader>, max_body: usize) -> Vec<LinkStateAck> {
+        split_to_fit(lsa_headers, max_body, |_| LSA_HEADER_LEN)
+            .into_iter()
+            .map(|lsa_headers| LinkStateAck { lsa_headers })
+            .collect()
+    }
 }
 
 /// A decoded OSPF packet: the common header plus a recognised body.
@@ -775,7 +861,7 @@ fn decode_lsack(body: &[u8]) -> Result<LinkStateAck, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsa::{LsaBody, RouterLink, RouterLinkType, RouterLsa};
+    use crate::lsa::{LsaBody, NetworkLsa, RouterLink, RouterLinkType, RouterLsa};
     use crate::{DEFAULT_DEAD_INTERVAL, DEFAULT_HELLO_INTERVAL, INITIAL_SEQUENCE_NUMBER, OPT_E};
 
     fn sample_header() -> Header {
@@ -815,6 +901,127 @@ mod tests {
                 neighbors: vec![Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3)],
             },
         )
+    }
+
+    /// A Network-LSA listing `routers` attached routers.
+    fn network_lsa(id: u32, routers: usize) -> Lsa {
+        let mut header = sample_lsa_header(id.to_be_bytes());
+        header.ls_type = LsType::Network;
+        Lsa {
+            header,
+            body: LsaBody::Network(NetworkLsa {
+                network_mask: Ipv4Addr::new(255, 255, 255, 0),
+                attached_routers: vec![Ipv4Addr::LOCALHOST; routers],
+            }),
+        }
+    }
+
+    /// The size of the IP datagram that carries `body`.
+    fn datagram_len(body: Body, auth: &Auth) -> usize {
+        Packet {
+            header: sample_header(),
+            body,
+        }
+        .encode_auth(auth)
+        .len()
+            + 20
+    }
+
+    #[test]
+    fn split_packets_fill_the_mtu_and_never_exceed_it() {
+        let auths = [
+            Auth::Null,
+            Auth::Simple(b"pw".to_vec()),
+            Auth::Md5 {
+                key_id: 1,
+                key: b"secret".to_vec(),
+                seq: 7,
+            },
+        ];
+        for auth in &auths {
+            for mtu in [1280u16, 1500, 9000, 9100, u16::MAX] {
+                let max_body = max_body_len(mtu, auth);
+                let ids = 0..12_000u32;
+                let headers: Vec<LsaHeader> = ids
+                    .clone()
+                    .map(|i| sample_lsa_header(i.to_be_bytes()))
+                    .collect();
+                let lsas: Vec<Lsa> = ids.clone().map(|i| network_lsa(i, 2)).collect();
+                let requests: Vec<LsRequest> = headers
+                    .iter()
+                    .map(|h| LsRequest {
+                        ls_type: h.ls_type,
+                        link_state_id: h.link_state_id,
+                        advertising_router: h.advertising_router,
+                    })
+                    .collect();
+
+                let dd = DatabaseDescription {
+                    interface_mtu: mtu,
+                    options: 0,
+                    flags: 0,
+                    dd_sequence: 1,
+                    lsa_headers: headers[..DatabaseDescription::max_headers(max_body)].to_vec(),
+                };
+                let updates = LinkStateUpdate::split(lsas.clone(), max_body);
+                let acks = LinkStateAck::split(headers.clone(), max_body);
+                let asks = LinkStateRequest::split(requests.clone(), max_body);
+
+                // Nothing lost, nothing reordered.
+                let sent: Vec<Lsa> = updates.iter().flat_map(|u| u.lsas.clone()).collect();
+                assert_eq!(sent, lsas);
+                let acked: Vec<LsaHeader> =
+                    acks.iter().flat_map(|a| a.lsa_headers.clone()).collect();
+                assert_eq!(acked, headers);
+                let asked: Vec<LsRequest> = asks.iter().flat_map(|r| r.entries.clone()).collect();
+                assert_eq!(asked, requests);
+
+                // Every full packet is within one item (at most 32 bytes) of the MTU.
+                let full = [
+                    Body::DatabaseDescription(dd),
+                    Body::LinkStateUpdate(updates[0].clone()),
+                    Body::LinkStateAck(acks[0].clone()),
+                    Body::LinkStateRequest(asks[0].clone()),
+                ];
+                for body in full {
+                    let len = datagram_len(body, auth);
+                    let mtu = usize::from(mtu);
+                    assert!(len <= mtu && len + 32 > mtu, "{len} bytes at MTU {mtu}");
+                }
+                for update in updates {
+                    assert!(datagram_len(Body::LinkStateUpdate(update), auth) <= usize::from(mtu));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_lsa_larger_than_the_mtu_travels_alone() {
+        let max_body = max_body_len(1500, &Auth::Null);
+        let lsas = vec![network_lsa(1, 2), network_lsa(2, 1000), network_lsa(3, 2)];
+        let updates = LinkStateUpdate::split(lsas, max_body);
+        let ids: Vec<Vec<u32>> = updates
+            .iter()
+            .map(|u| {
+                u.lsas
+                    .iter()
+                    .map(|l| u32::from(l.header.link_state_id))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(ids, [[1], [2], [3]]);
+    }
+
+    #[test]
+    fn a_tiny_mtu_still_makes_progress() {
+        let auth = Auth::Null;
+        assert_eq!(max_body_len(0, &auth), 0);
+        assert_eq!(DatabaseDescription::max_headers(0), 1);
+        assert_eq!(
+            LinkStateUpdate::split(vec![network_lsa(1, 2); 3], 0).len(),
+            3
+        );
+        assert!(LinkStateUpdate::split(Vec::new(), 1000).is_empty());
     }
 
     #[test]

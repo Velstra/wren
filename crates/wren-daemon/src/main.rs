@@ -37,6 +37,8 @@ mod mroute;
 mod ospf;
 #[cfg(feature = "ospf3")]
 mod ospf3;
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
+mod ospf_mtu;
 #[cfg(feature = "pim")]
 mod pim;
 mod query;
@@ -1764,6 +1766,7 @@ fn build_ospf_config(
         nssa_default_areas,
         auth,
         auth_replay_protection: ospf.auth_replay_protection.unwrap_or(true),
+        mtu_ignore: ospf.mtu_ignore,
         graceful_restart: ospf.graceful_restart,
         grace_period: ospf.graceful_restart_period.unwrap_or(120),
         bfd: ospf.bfd,
@@ -1889,6 +1892,7 @@ fn build_ospf3_config(
         bfd: ospf3.bfd,
         auth: build_ospf3_auth(ospf3)?,
         auth_replay_protection: ospf3.auth_replay_protection.unwrap_or(true),
+        mtu_ignore: ospf3.mtu_ignore,
     })
 }
 

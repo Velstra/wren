@@ -49,6 +49,27 @@ stateDiagram-v2
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/ospf-show-smoke.sh).
 
+## Use the same MTU on both ends {#mtu}
+
+Each Database Description packet names the MTU of the interface it leaves on. A router rejects one that names a larger MTU than its own interface has (RFC 2328 §10.6), so with unequal MTUs the Hellos keep working and the adjacency stays in `ExStart` or `Exchange`. Wren reads the MTU from the interface. The router with the smaller MTU logs one warning per neighbor with both values:
+
+```text
+WARN OSPFv2 Database Description rejected: the neighbour's MTU is larger than this interface's, … interface=veth0 neighbor=10.0.0.2 neighbor_mtu=9000 interface_mtu=1500
+```
+
+Set the same MTU on both interfaces. Wren looks at the MTU every second: a waiting adjacency continues without a restart, and one that is already `Full` stays up. If the MTU cannot be read, Wren logs a warning and keeps the last known value, or 1500 if there is none.
+
+The MTU also limits what Wren sends. Database descriptions, requests, updates and acknowledgments are split into packets that fit. Only a single LSA that is larger than the MTU is left to IP fragmentation.
+
+If the MTUs cannot be made equal, disable the check on the router with the smaller one. This applies to all OSPF interfaces, and packets larger than its MTU can still be lost on the link:
+
+```toml
+[ospf]
+mtu-ignore = true
+```
+
+[Lab source](https://github.com/Velstra/wren/blob/main/scripts/ospf-mtu-smoke.sh), for OSPFv2 and OSPFv3.
+
 <a id="stub-areas-rfc-2328-36"></a>
 <a id="nssa-areas-rfc-3101"></a>
 <a id="totally-stubby-and-totally-nssa-areas"></a>

@@ -165,6 +165,9 @@ follows [Semantic Versioning](https://semver.org/).
   `docs/src/protocols/spb.md`. The no-false-match guarantee holds between wren
   bridges; against a bridge that follows the standard's procedure literally, a
   false match stays possible, rarely, when Hellos are reordered.
+- **`mtu-ignore` for OSPFv2 and OSPFv3.** With `mtu-ignore = true` in `[ospf]` or
+  `[ospf3]`, a neighbour whose Database Description names a larger MTU than the
+  interface has is accepted. Off by default.
 
 ### Changed
 
@@ -272,6 +275,21 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv3 describes its own LSAs with their real length and checksum.** Both were
   0 in the LSA headers of Database Description packets. FRR rejects such a packet
   as malformed, so no OSPFv3 adjacency with it reached Full.
+- **OSPFv2 and OSPFv3 use the MTU of the interface.** Both sent an Interface MTU
+  of 1500 in every Database Description packet and rejected a neighbour that
+  named more, so on a link with a larger MTU an adjacency with another
+  implementation stayed in ExStart for ever, without a word in the log. The MTU
+  is now read per interface and followed while the daemon runs. A neighbour with
+  a larger MTU is still rejected (RFC 2328 §10.6), with one warning that names
+  both MTUs.
+- **A database of more than about 450 LSAs can be exchanged again.** OSPFv2 and
+  OSPFv3 described the whole database in one packet and sent the requested LSAs,
+  acknowledgments and retransmissions the same way. That relied on IP
+  fragmentation, and a packet above 9000 bytes was cut off in wren's own receive
+  buffer, so the adjacency never left Exchange. All of these are now split to fit
+  the interface MTU, and the receive buffer takes the largest IP packet. The
+  master of the exchange also repeats an unanswered Database Description, and the
+  slave repeats its last answer instead of sending an empty one.
 
 ## [0.6.0] — 2026-12-17
 
