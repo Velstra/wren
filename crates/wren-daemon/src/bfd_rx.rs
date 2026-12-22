@@ -38,6 +38,8 @@ pub struct Received {
     pub ttl: Option<u8>,
     /// The index of the interface it arrived on, if the kernel reported it.
     pub ifindex: Option<u32>,
+    /// The address it was sent to, if the kernel reported it.
+    pub dst: Option<IpAddr>,
 }
 
 /// Ask the kernel to report the TTL and the receiving interface on an IPv4 socket.
@@ -83,18 +85,20 @@ fn recvmsg(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
     }
     let src = socket_addr(&name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown address family"))?;
-    let (ttl, ifindex) = metadata(&msg);
+    let (ttl, ifindex, dst) = metadata(&msg);
     Ok(Received {
         len: n as usize,
         src,
         ttl,
         ifindex,
+        dst,
     })
 }
 
-/// The TTL / Hop Limit and interface index out of a received message's control data.
-fn metadata(msg: &libc::msghdr) -> (Option<u8>, Option<u32>) {
-    let (mut ttl, mut ifindex) = (None, None);
+/// The TTL / Hop Limit, interface index and destination address out of a received message's
+/// control data.
+fn metadata(msg: &libc::msghdr) -> (Option<u8>, Option<u32>, Option<IpAddr>) {
+    let (mut ttl, mut ifindex, mut dst) = (None, None, None);
     // SAFETY: `msg` was filled in by recvmsg(2), so the CMSG macros stay inside its
     // control buffer; each payload is read unaligned with the type its level and type
     // are defined to carry.
@@ -109,17 +113,19 @@ fn metadata(msg: &libc::msghdr) -> (Option<u8>, Option<u32>) {
                 (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
                     let info = ptr::read_unaligned(data.cast::<libc::in_pktinfo>());
                     ifindex = u32::try_from(info.ipi_ifindex).ok();
+                    dst = Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)).into());
                 }
                 (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
                     let info = ptr::read_unaligned(data.cast::<libc::in6_pktinfo>());
                     ifindex = Some(info.ipi6_ifindex);
+                    dst = Some(Ipv6Addr::from(info.ipi6_addr.s6_addr).into());
                 }
                 _ => {}
             }
             c = libc::CMSG_NXTHDR(msg, c);
         }
     }
-    (ttl, ifindex)
+    (ttl, ifindex, dst)
 }
 
 fn socket_addr(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
@@ -172,13 +178,16 @@ impl Interfaces {
         if self.vrfs.of(ifindex) != vrf {
             return false;
         }
-        let holding = || {
-            self.addrs.iter().filter(|a| {
-                self.vrfs.of(a.ifindex) == vrf && same_prefix(a.addr, peer, a.prefix_len)
-            })
-        };
+        let holding = || self.holding(vrf, peer);
         let longest = holding().map(|a| a.prefix_len).max();
         longest.is_none_or(|len| holding().any(|a| a.prefix_len == len && a.ifindex == ifindex))
+    }
+
+    /// The addresses in `vrf` whose connected prefix holds `peer`.
+    fn holding(&self, vrf: u32, peer: IpAddr) -> impl Iterator<Item = &LinkAddr> {
+        self.addrs.iter().filter(move |a| {
+            self.vrfs.of(a.ifindex) == vrf && same_prefix(a.addr, peer, a.prefix_len)
+        })
     }
 }
 
@@ -272,6 +281,42 @@ impl Links {
             egress.map_or(DEFAULT_VRF, |egress| vrfs.of(egress))
         });
         Some(*vrf)
+    }
+
+    /// Whether `peer` is on a connected network of its VRF, `None` if that is not known.
+    pub fn connected(
+        &mut self,
+        peer: IpAddr,
+        table: Option<u32>,
+        source: &impl LinkSource,
+    ) -> Option<bool> {
+        self.refresh(LINKS_RETRY_AGE, source);
+        let vrf = self.vrf(peer, table, source)?;
+        let interfaces = self.interfaces.as_ref()?;
+        let connected = interfaces.holding(vrf, peer).next().is_some();
+        Some(connected)
+    }
+
+    /// Whether a packet from a multihop `peer` may arrive on interface `ifindex`. It may on
+    /// any that is in the peer's VRF; the socket of a VRF receives from no other. That of
+    /// the default VRF can, and the peer may be reached through a leaked route.
+    pub fn accept_from_afar(
+        &mut self,
+        peer: IpAddr,
+        ifindex: u32,
+        table: Option<u32>,
+        source: &impl LinkSource,
+    ) -> bool {
+        let fits = |links: &mut Links| {
+            let arrived = links.interfaces.as_ref().map(|i| i.vrfs.of(ifindex));
+            arrived
+                .is_some_and(|vrf| vrf == DEFAULT_VRF || links.vrf(peer, None, source) == Some(vrf))
+        };
+        if table.is_some() {
+            return true;
+        }
+        self.refresh(LINKS_MAX_AGE, source);
+        fits(self) || (self.refresh(LINKS_RETRY_AGE, source) && fits(self))
     }
 
     /// Whether interface `ifindex` is in the same VRF as `peer`, which is on the interface
@@ -493,6 +538,13 @@ mod tests {
         assert!(shares(0, blue, 3) && !shares(0, blue, 4) && !shares(0, blue, 2));
         assert!(shares(4, None, 4) && !shares(4, None, 3), "link-local");
         assert!(!shares(0, Some(300), 3));
+        // From several hops away: any interface of the VRF will do.
+        let afar = |table, ifindex| {
+            let peer = "10.9.9.9".parse().unwrap();
+            Links::default().accept_from_afar(peer, ifindex, table, &system)
+        };
+        assert!(afar(None, 2) && !afar(None, 3) && !afar(None, 4));
+        assert!(afar(blue, 3), "the socket is bound to the VRF");
         // One configured in the default VRF, and reached there. No route: the same.
         for system in [on(Some(2)), on(None)] {
             assert!(system.accepts(2, None));

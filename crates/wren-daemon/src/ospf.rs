@@ -485,7 +485,7 @@ struct Ospf {
     /// addresses currently registered (the Full neighbours). Unused when
     /// `cfg.bfd` is false.
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
     bfd_registered: HashSet<Ipv4Addr>,
     /// Keeps the cryptographic sequence numbers we send rising across restarts.
     seq_store: SeqStore,
@@ -738,8 +738,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<OspfQueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
-    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
+    bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_path::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::new();
@@ -956,7 +956,7 @@ pub async fn run(
             // BFD (RFC 5880) reported a neighbour's forwarding path down: tear that
             // adjacency down at once (RFC 5882 §4.4), exactly as an inactivity
             // timeout would, instead of waiting for the dead interval.
-            Some(crate::bfd_net::Target { peer, .. }) = bfd_down.recv() => {
+            Some(crate::bfd_path::Target { peer, .. }) = bfd_down.recv() => {
                 if let std::net::IpAddr::V4(v4) = peer {
                     ospf.force_neighbor_down(v4).await;
                 }
@@ -3243,6 +3243,7 @@ impl Ospf {
                     peer: std::net::IpAddr::V4(peer),
                     scope_id: 0,
                     table: self.cfg.vrf_table,
+                    path: crate::bfd_path::PathOptions::SINGLE_HOP,
                     consumer: crate::bfd::BfdConsumer::Ospf,
                     notify: self.bfd_notify.clone(),
                     auth: None, // OSPF uses the global [bfd] key
@@ -3257,6 +3258,7 @@ impl Ospf {
                     peer: std::net::IpAddr::V4(peer),
                     scope_id: 0,
                     table: self.cfg.vrf_table,
+                    local: None,
                     consumer: crate::bfd::BfdConsumer::Ospf,
                 })
                 .await;

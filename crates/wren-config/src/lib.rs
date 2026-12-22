@@ -278,7 +278,8 @@ fn default_true() -> bool {
 
 /// BFD (RFC 5880) global timing defaults (`[bfd]`). These apply to every BFD
 /// session Wren brings up; per-session enablement is on the protocol side (a BGP
-/// neighbour's `bfd = true`). Single-hop asynchronous mode.
+/// neighbour's `bfd = true`). The timing here is that of single-hop sessions; multihop ones
+/// have theirs in `[bfd.multihop]`. Asynchronous mode.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Bfd {
@@ -317,6 +318,26 @@ pub struct Bfd {
     /// ≈ `echo-interval × detect-mult`). Defaults to 100.
     #[serde(rename = "echo-interval")]
     pub echo_interval: Option<u32>,
+    /// Timing of the multihop sessions (`[bfd.multihop]`, RFC 5883).
+    #[serde(default)]
+    pub multihop: BfdMultihop,
+}
+
+/// Timing of multihop BFD sessions (`[bfd.multihop]`). Slower than that of single-hop ones
+/// by default: the routing protocols in between need time to go around a failed link, and
+/// the session should outlast that.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BfdMultihop {
+    /// Desired Min TX Interval in milliseconds. Defaults to 1000.
+    #[serde(rename = "min-tx")]
+    pub min_tx: Option<u32>,
+    /// Required Min RX Interval in milliseconds. Defaults to 1000.
+    #[serde(rename = "min-rx")]
+    pub min_rx: Option<u32>,
+    /// Detect Mult. Defaults to 3 (so detection takes 3 s at the defaults).
+    #[serde(rename = "detect-mult")]
+    pub detect_mult: Option<u8>,
 }
 
 /// Export filter attachments (`[export]`): which named filter gates routes on
@@ -1327,6 +1348,17 @@ pub struct BgpNeighbor {
     /// `bfd-auth-type` is set on the neighbour.
     #[serde(rename = "bfd-auth-key")]
     pub bfd_auth_key: Option<String>,
+    /// Whether the BFD session is a multihop one (RFC 5883, UDP port 4784) or a single-hop
+    /// one (RFC 5881, port 3784). Both ends must use the same kind. Unset, it is multihop if
+    /// the peer is not on a connected network and is an iBGP peer or allowed more than one
+    /// hop by `ebgp-multihop` or `ttl-security`, and single-hop otherwise.
+    #[serde(rename = "bfd-multihop")]
+    pub bfd_multihop: Option<bool>,
+    /// The lowest TTL / Hop Limit multihop BFD packets from this neighbour may arrive with:
+    /// 256 − N to allow N hops, provided the neighbour sends with 255 (RFC 5883 does not
+    /// make it). Defaults to what `ttl-security` allows, or else to 1, which is no limit.
+    #[serde(rename = "bfd-min-ttl")]
+    pub bfd_min_ttl: Option<u8>,
 }
 
 /// Babel protocol configuration (`[babel]`, RFC 8966).

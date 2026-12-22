@@ -400,7 +400,7 @@ struct Ospf {
     /// neighbours are link-local, so the scope is what keeps two links' sessions
     /// distinct.
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
     bfd_registered: HashSet<(Ipv6Addr, u32)>,
     /// The cryptographic sequence number of the last packet sent (RFC 7166 §4.1), the
     /// one before the first in `crypto_seq_base` (`seconds << 32` at the start, which no
@@ -547,8 +547,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<Ospf3QueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
-    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
+    bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_path::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::new();
@@ -2618,6 +2618,7 @@ impl Ospf {
                     peer: IpAddr::V6(addr),
                     scope_id: scope,
                     table: wren_core::RT_TABLE_MAIN,
+                    path: crate::bfd_path::PathOptions::SINGLE_HOP,
                     consumer: crate::bfd::BfdConsumer::Ospf3,
                     notify: self.bfd_notify.clone(),
                     auth: None, // OSPFv3 uses the global [bfd] key
@@ -2633,6 +2634,7 @@ impl Ospf {
                     peer: IpAddr::V6(addr),
                     scope_id: scope,
                     table: wren_core::RT_TABLE_MAIN,
+                    local: None,
                     consumer: crate::bfd::BfdConsumer::Ospf3,
                 })
                 .await;
@@ -2644,7 +2646,7 @@ impl Ospf {
     /// failure), mirroring [`Self::age_neighbors`]: remove the neighbour, drive its
     /// FSM down, re-run the interface's DR election and adjacency evaluation, and
     /// re-originate / re-run SPF. The BFD reconcile then drops the stale session.
-    async fn force_neighbor_down(&mut self, down: crate::bfd_net::Target) {
+    async fn force_neighbor_down(&mut self, down: crate::bfd_path::Target) {
         let mut changed = false;
         for idx in 0..self.ifaces.len() {
             let ifindex = self.ifaces[idx].ifindex;
@@ -3931,7 +3933,7 @@ mod tests {
                 iface.ifindex = ifindex;
                 iface.neighbors.get_mut(&HIGH).unwrap().addr = peer;
             }
-            ospf.force_neighbor_down(crate::bfd_net::Target {
+            ospf.force_neighbor_down(crate::bfd_path::Target {
                 peer: peer.into(),
                 scope: failed,
                 table: wren_core::RT_TABLE_MAIN,

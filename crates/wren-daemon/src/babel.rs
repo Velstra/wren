@@ -192,8 +192,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<BabelQueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
-    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
+    bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_path::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let ifaces = open_interfaces(&cfg.interfaces)?;
@@ -379,7 +379,7 @@ fn is_babel_source(src: &SocketAddrV6) -> bool {
 
 /// Forget the neighbour that BFD lost: the one with that address on the interface of the
 /// session.
-fn on_bfd_down(speaker: &mut Speaker, down: crate::bfd_net::Target, now: u64) {
+fn on_bfd_down(speaker: &mut Speaker, down: crate::bfd_path::Target, now: u64) {
     let is_lost = |n: &NeighbourId| down.is_neighbour(n.addr.into(), n.iface);
     let lost: Vec<_> = speaker.neighbours().ids().filter(is_lost).collect();
     for neighbour in lost {
@@ -489,7 +489,7 @@ async fn reconcile_bfd(
     neighbours: &NeighbourTable,
     table: u32,
     bfd_register: &mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: &mpsc::Sender<crate::bfd_net::Target>,
+    bfd_notify: &mpsc::Sender<crate::bfd_path::Target>,
 ) {
     let active: std::collections::HashSet<(IpAddr, u32)> = neighbours
         .two_way()
@@ -501,6 +501,7 @@ async fn reconcile_bfd(
                 peer: addr,
                 scope_id: scope,
                 table,
+                path: crate::bfd_path::PathOptions::SINGLE_HOP,
                 consumer: crate::bfd::BfdConsumer::Babel,
                 notify: bfd_notify.clone(),
                 auth: None, // Babel uses the global [bfd] key
@@ -513,6 +514,7 @@ async fn reconcile_bfd(
                 peer: addr,
                 scope_id: scope,
                 table,
+                local: None,
                 consumer: crate::bfd::BfdConsumer::Babel,
             })
             .await;
@@ -790,7 +792,7 @@ mod tests {
                 let hello = [42, 2, 0, 8, 4, 6, 0, 0, 0, 1, 1, 0x90];
                 speaker.receive(iface, addr, &hello, 0).unwrap();
             }
-            let down = crate::bfd_net::Target {
+            let down = crate::bfd_path::Target {
                 peer: addr.into(),
                 scope: failed,
                 table: wren_core::RT_TABLE_MAIN,

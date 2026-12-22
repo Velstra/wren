@@ -30,11 +30,11 @@ use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use wren_bfd::AuthConfig;
 use wren_netlink::interface_index;
 
 use crate::bfd::{BfdCommand, BfdConsumer};
-use crate::bfd_net::Target;
+use crate::bfd_bgp::Registration;
+use crate::bfd_path::Target;
 
 /// The configured interfaces an engine has no socket on, each with what the engine needs
 /// to know about it.
@@ -211,16 +211,17 @@ fn parse_link_local(table: &str) -> HashSet<String> {
     usable.map(str::to_owned).collect()
 }
 
-/// Keep a BFD session for BGP to the link-local address `peer` on `ifname`, from when the
-/// interface can send to it, and move it when the interface was created again.
+/// Keep the BFD session that BGP wants to the link-local address `peer` on `ifname`, from
+/// when the interface can send to it, and move it when the interface was created again.
+/// Nothing is `wanted` of a neighbour a reload has removed. Ends with the sender of `wanted`,
+/// as wren stops, and leaves the session alone then: its peer has to notice.
 pub(crate) async fn follow_bfd_peer(
     peer: IpAddr,
     ifname: String,
     table: u32,
-    auth: Option<AuthConfig>,
     register: mpsc::Sender<BfdCommand>,
     notify: mpsc::Sender<Target>,
-    shutdown: watch::Receiver<bool>,
+    wanted: watch::Receiver<Option<Registration>>,
 ) {
     let look = |known| {
         let index = index_or(&ifname, known);
@@ -228,7 +229,7 @@ pub(crate) async fn follow_bfd_peer(
         let can_send = index != 0 && index != known && with_link_local().contains(&ifname);
         (index, can_send)
     };
-    follow_bfd_on(look, peer, table, auth, register, notify, shutdown).await;
+    follow_bfd_on(look, peer, table, register, notify, wanted).await;
 }
 
 /// [`follow_bfd_peer`] on the interface that `look` describes, given the index known so
@@ -237,45 +238,67 @@ async fn follow_bfd_on(
     look: impl Fn(u32) -> (u32, bool),
     peer: IpAddr,
     table: u32,
-    auth: Option<AuthConfig>,
     register: mpsc::Sender<BfdCommand>,
     notify: mpsc::Sender<Target>,
-    mut shutdown: watch::Receiver<bool>,
+    mut wanted: watch::Receiver<Option<Registration>>,
 ) {
     let consumer = BfdConsumer::Bgp;
-    let mut registered = 0;
+    let mut registered: Option<(u32, Registration)> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            _ = shutdown.changed() => return,
+            changed = wanted.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
             _ = tick.tick() => {}
         }
-        let (index, can_send) = look(registered);
-        if registered != 0 && index != registered {
-            let scope = registered;
-            let command = BfdCommand::Deregister {
-                peer,
-                scope_id: scope,
-                table,
-                consumer,
-            };
-            let _ = register.send(command).await;
-            // The BFD session has ended, perhaps too early to find out by itself.
-            let _ = notify.send(Target { peer, scope, table }).await;
-            registered = 0;
+        let want = wanted.borrow_and_update().clone();
+        if let Some((scope, old)) = registered.take() {
+            let gone = look(scope).0 != scope;
+            // Another local address is another session.
+            if gone
+                || !want
+                    .as_ref()
+                    .is_some_and(|w| w.path.local == old.path.local)
+            {
+                let command = BfdCommand::Deregister {
+                    peer,
+                    scope_id: scope,
+                    table,
+                    local: old.path.local,
+                    consumer,
+                };
+                let _ = register.send(command).await;
+            } else {
+                registered = Some((scope, old));
+            }
+            if gone {
+                // The BFD session has ended, perhaps too early to find out by itself.
+                let _ = notify.send(Target { peer, scope, table }).await;
+            }
         }
-        if registered == 0 && index != 0 && can_send {
-            let command = BfdCommand::Register {
-                peer,
-                scope_id: index,
-                table,
-                consumer,
-                notify: notify.clone(),
-                auth: auth.clone(),
-            };
-            let _ = register.send(command).await;
-            registered = index;
-        }
+        let Some(want) = want else { continue };
+        let scope_id = match &registered {
+            Some((_, old)) if *old == want => continue,
+            Some((scope, _)) => *scope,
+            None => match look(0) {
+                (index, true) => index,
+                _ => continue,
+            },
+        };
+        let command = BfdCommand::Register {
+            peer,
+            scope_id,
+            table,
+            consumer,
+            notify: notify.clone(),
+            auth: want.auth.clone(),
+            path: want.path,
+        };
+        let _ = register.send(command).await;
+        registered = Some((scope_id, want));
     }
 }
 
@@ -356,30 +379,37 @@ pub(crate) fn missing(cfg: &wren_config::Config, exists: impl Fn(&str) -> bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bfd_path::PathOptions;
 
     fn names<T, O>(opened: &[(String, T, O)]) -> Vec<&str> {
         opened.iter().map(|(name, _, _)| name.as_str()).collect()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn bgp_hears_that_the_interface_of_a_bfd_peer_is_gone() {
+    async fn a_bfd_peer_follows_its_interface_and_the_configuration() {
         let peer: IpAddr = "fe80::2".parse().unwrap();
         let (register, mut commands) = mpsc::channel(8);
         let (notify, mut downs) = mpsc::channel(8);
-        let (_running, shutdown) = watch::channel(false);
+        let with_key = |secret: &str| Registration {
+            auth: Some(wren_bfd::AuthConfig {
+                auth_type: wren_bfd::AuthType::KeyedSha1,
+                key_id: 1,
+                secret: secret.into(),
+            }),
+            path: PathOptions::SINGLE_HOP,
+        };
+        let (want, wanted) = watch::channel(Some(with_key("a")));
         let (interface, state) = watch::channel((0, false));
         let look = move |_| *state.borrow();
-        tokio::spawn(follow_bfd_on(
-            look, peer, 254, None, register, notify, shutdown,
-        ));
-        let mut after = async |state| {
-            interface.send_replace(state);
+        let follower = tokio::spawn(follow_bfd_on(look, peer, 254, register, notify, wanted));
+        let mut said = async || {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let mut said = Vec::new();
             while let Ok(command) = commands.try_recv() {
                 said.push(match command {
                     BfdCommand::Register { scope_id, .. } => format!("register on {scope_id}"),
                     BfdCommand::Deregister { scope_id, .. } => format!("deregister on {scope_id}"),
+                    BfdCommand::LocalAddress { .. } => unreachable!(),
                 });
             }
             while let Ok(down) = downs.try_recv() {
@@ -387,12 +417,40 @@ mod tests {
             }
             said
         };
-        assert!(after((7, false)).await.is_empty(), "no address yet");
-        assert_eq!(after((7, true)).await, ["register on 7"]);
+        interface.send_replace((7, false));
+        assert!(said().await.is_empty(), "no address yet");
+        interface.send_replace((7, true));
+        assert_eq!(said().await, ["register on 7"]);
         // Created again, and not ready yet: the old session ends now, not with the new one.
-        assert_eq!(after((9, false)).await, ["deregister on 7", "down on 7"]);
-        assert_eq!(after((9, true)).await, ["register on 9"]);
-        assert_eq!(after((0, false)).await, ["deregister on 9", "down on 9"]);
+        interface.send_replace((9, false));
+        assert_eq!(said().await, ["deregister on 7", "down on 7"]);
+        interface.send_replace((9, true));
+        assert_eq!(said().await, ["register on 9"]);
+
+        // Reloads: another key, the neighbour removed, and added again.
+        want.send_replace(Some(with_key("b")));
+        assert_eq!(said().await, ["register on 9"]);
+        want.send_replace(Some(with_key("b")));
+        assert!(said().await.is_empty(), "nothing has changed");
+        want.send_replace(None);
+        assert_eq!(
+            said().await,
+            ["deregister on 9"],
+            "BGP has let go of it itself"
+        );
+        interface.send_replace((11, true));
+        assert!(said().await.is_empty(), "not wanted");
+        want.send_replace(Some(with_key("b")));
+        assert_eq!(said().await, ["register on 11"]);
+        interface.send_replace((0, false));
+        assert_eq!(said().await, ["deregister on 11", "down on 11"]);
+
+        // When wren stops nothing is said, or the peer would be told as well.
+        interface.send_replace((12, true));
+        assert_eq!(said().await, ["register on 12"]);
+        drop(want);
+        assert!(said().await.is_empty());
+        assert!(follower.is_finished());
     }
 
     #[test]
