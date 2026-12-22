@@ -15,8 +15,8 @@
 //! * **Hellos** ([`hello`]) carry NLPID `0xC1` and an MT-Port-Cap TLV with the
 //!   ECT-VID tuples. An adjacency forms only with another bridge that lists
 //!   `0xC1`, shares the area and advertises the same (ECT-ALGORITHM, Base VID,
-//!   mode) set; MCID and Agreement Digest are placeholders until the agreement
-//!   protocol exists.
+//!   mode) set. Until the agreement protocol exists the MCID is sent all zero
+//!   and not compared, and no SPB-Digest is sent (RFC 6329 §13.2).
 //! * **LSPs** ([`originate`], [`lsdb`]) carry SPB-Inst, SPBM-SI, SPBV-ADDR and
 //!   one SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
 //!   never cut. Sequence numbers never wrap (ISO 10589 §7.3.16.1). The database

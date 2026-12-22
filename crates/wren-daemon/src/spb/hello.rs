@@ -3,30 +3,36 @@
 //!
 //! An SPB IIH carries, besides the ordinary Area Addresses and the RFC 5303
 //! three-way TLV, NLPID `0xC1` in Protocols Supported and an MT-Port-Cap TLV
-//! (143) for the SPB instance's MT ID with three sub-TLVs: SPB-MCID, SPB-Digest
-//! and SPB-B-VID (the ECT-ALGORITHM / Base VID mappings in use).
+//! (143) for the SPB instance's MT ID with two sub-TLVs: SPB-MCID and SPB-B-VID
+//! (the ECT-ALGORITHM / Base VID mappings in use).
 //!
-//! # Placeholders until the agreement protocol (phase 5)
+//! # Until the agreement protocol (phase 5)
 //!
 //! The MCID (IEEE 802.1Q §13.8: an HMAC-MD5 digest over the VID-to-MSTID
-//! table) and the Agreement Digest (§28.2, loop prevention) are not computed
-//! yet. Both are sent as fixed values — MCID and Aux MCID all zero, SPB-Digest
-//! with V=0 (not valid), A=D=0 and 32 zero bytes — and neither is compared on
-//! receipt. Region membership is decided by the B-VID tuples instead: an
-//! adjacency forms only when both bridges list exactly the same (ECT-ALGORITHM,
-//! Base VID, M) set, which is the configuration the MCID would summarise.
+//! table) is not computed yet. MCID and Aux MCID are sent all zero, as at
+//! least one deployed vendor implementation sends them, and are not compared
+//! on receipt. Region
+//! membership is decided by the B-VID tuples instead: an adjacency forms only
+//! when both bridges list exactly the same (ECT-ALGORITHM, Base VID, M) set,
+//! which is the configuration the MCID would summarise.
+//!
+//! The SPB-Digest sub-TLV (the Agreement Digest of 802.1Q §28.4, loop
+//! prevention) is not sent at all, and a received one is ignored. RFC 6329
+//! §13.2: "When one peer supports this TLV and the other does not, loop
+//! prevention by Agreement Digest Must Not be done by either side." A
+//! placeholder digest would tell a digest-capable neighbour that this bridge
+//! takes part, and the digests would then never agree, so that neighbour could
+//! block unsafe forwarding on the link indefinitely. Leaving the sub-TLV out
+//! turns digest loop prevention off on both ends, which is what the RFC asks
+//! of a bridge without the agreement protocol.
 
 use std::collections::BTreeSet;
 
 use wren_config::spb::{SpbMode, SpbSettings};
 use wren_isis::mt::{MtField, MtPortCap};
-use wren_isis::spb::{ect_algorithm, BvidTuple, Mcid, PortCapSubTlv, SpbDigest, MCID_LEN};
+use wren_isis::spb::{ect_algorithm, BvidTuple, Mcid, PortCapSubTlv, MCID_LEN};
 use wren_isis::tlv::Tlv;
 use wren_isis::{AreaAddress, NLPID_SPB};
-
-/// The length of the placeholder Agreement Digest (RFC 6329 §13.2 leaves the
-/// size to IEEE 802.1aq; Wireshark reads 32 bytes, an SHA-256).
-const AGREEMENT_DIGEST_LEN: usize = 32;
 
 /// The largest value of one TLV.
 const TLV_MAX: usize = u8::MAX as usize;
@@ -69,32 +75,23 @@ fn placeholder_mcid() -> Mcid {
     }
 }
 
-/// The MT-Port-Cap TLV(s) of this bridge's IIH. The first carries SPB-MCID,
-/// SPB-Digest and as many ECT-VID tuples as still fit in its 255 bytes; the
-/// rest of the tuples follow in further MT-Port-Cap TLVs for the same MT ID,
-/// never cut.
+/// The MT-Port-Cap TLV(s) of this bridge's IIH. The first carries SPB-MCID
+/// and as many ECT-VID tuples as still fit in its 255 bytes; the rest of the
+/// tuples follow in further MT-Port-Cap TLVs for the same MT ID, never cut.
+/// No SPB-Digest (see the module docs).
 pub(crate) fn port_cap_tlvs(mt_id: u16, tuples: &[BvidTuple]) -> Vec<Tlv> {
     let mt = MtField::new(mt_id);
-    // MT field (2) + SPB-MCID (2 + 102) + SPB-Digest (2 + 1 + 32).
-    let first_fixed = 2 + (2 + 2 * MCID_LEN) + (2 + 1 + AGREEMENT_DIGEST_LEN);
+    // MT field (2) + SPB-MCID (2 + 102).
+    let first_fixed = 2 + (2 + 2 * MCID_LEN);
     let first_room = (TLV_MAX - first_fixed - 2) / BVID_TUPLE_LEN;
     // MT field (2) + sub-TLV header (2).
     let later_room = (TLV_MAX - 4) / BVID_TUPLE_LEN;
 
     let split = first_room.min(tuples.len());
-    let mut subs = vec![
-        PortCapSubTlv::SpbMcid {
-            mcid: placeholder_mcid(),
-            aux_mcid: placeholder_mcid(),
-        },
-        PortCapSubTlv::SpbDigest(SpbDigest {
-            reserved: 0,
-            valid: false,
-            agreement_number: 0,
-            discarded_agreement_number: 0,
-            digest: vec![0; AGREEMENT_DIGEST_LEN],
-        }),
-    ];
+    let mut subs = vec![PortCapSubTlv::SpbMcid {
+        mcid: placeholder_mcid(),
+        aux_mcid: placeholder_mcid(),
+    }];
     if split > 0 {
         subs.push(PortCapSubTlv::SpbBvid(tuples[..split].to_vec()));
     }
@@ -275,16 +272,37 @@ mod tests {
         assert!(got[0].spbm && got[0].use_flag);
         assert_eq!((got[1].base_vid, got[1].spbm), (100, false));
         assert_eq!(got[1].ect_algorithm, 0x0080_c202);
-        // The placeholders are there and marked not valid.
+        // The all-zero MCID is there; no SPB-Digest is sent (RFC 6329 §13.2:
+        // a bridge without the agreement protocol must not look as if it had
+        // one).
         let Tlv::MtPortCap(cap) = &tlvs[2] else {
             panic!("MT-Port-Cap third")
         };
-        assert!(matches!(&cap.sub_tlvs[1], PortCapSubTlv::SpbDigest(d) if !d.valid));
+        assert_eq!(
+            cap.sub_tlvs[0],
+            PortCapSubTlv::SpbMcid {
+                mcid: placeholder_mcid(),
+                aux_mcid: placeholder_mcid(),
+            }
+        );
+        assert!(matches!(&cap.sub_tlvs[1], PortCapSubTlv::SpbBvid(_)));
+        assert_eq!(cap.sub_tlvs.len(), 2);
+        assert!(!tlvs
+            .iter()
+            .filter_map(|t| match t {
+                Tlv::MtPortCap(c) => Some(&c.sub_tlvs),
+                _ => None,
+            })
+            .flatten()
+            .any(|s| matches!(s, PortCapSubTlv::SpbDigest(_))));
     }
 
     #[test]
     fn many_tuples_spill_into_further_port_cap_tlvs_without_loss() {
-        // 40 tuples: 18 fit beside MCID and digest, 22 go to a second TLV.
+        // 40 tuples: 24 fit beside the MCID, 16 go to a second TLV. The first
+        // TLV's value holds the MT field (2) and SPB-MCID (2 + 2 * 51 = 104),
+        // 106 bytes, plus the SPB-B-VID sub-TLV header (2): that leaves
+        // 255 - 108 = 147 bytes, room for 147 / 6 = 24 tuples (3 bytes spare).
         let tuples: Vec<BvidTuple> = (1..=40)
             .map(|vid| BvidTuple {
                 ect_algorithm: ect_algorithm(1 + (vid % 16) as u8),
@@ -309,10 +327,13 @@ mod tests {
         }
         let back = wren_isis::tlv::decode_all(&wire).expect("decodes");
         assert_eq!(tuples_of(&back), tuples);
-        // 18 exactly fill the first TLV; a 19th starts a second one.
-        assert_eq!(port_cap_tlvs(0, &tuples[..18]).len(), 1);
-        assert_eq!(port_cap_tlvs(0, &tuples[..19]).len(), 2);
-        assert_eq!(encoded_len(&port_cap_tlvs(0, &tuples[..18])[0]), 251);
+        assert_eq!(tuples_of(&tlvs[..1]).len(), 24);
+        assert_eq!(tuples_of(&tlvs[1..]).len(), 16);
+        // 24 exactly fill the first TLV (108 + 24 * 6 = 252 bytes); a 25th
+        // starts a second one.
+        assert_eq!(port_cap_tlvs(0, &tuples[..24]).len(), 1);
+        assert_eq!(port_cap_tlvs(0, &tuples[..25]).len(), 2);
+        assert_eq!(encoded_len(&port_cap_tlvs(0, &tuples[..24])[0]), 252);
     }
 
     #[test]
@@ -365,6 +386,24 @@ mod tests {
         no_u[0].use_flag = false;
         let theirs = hello_tlvs(&cfg, &no_u);
         assert_eq!(check_hello(&cfg, &ours, &theirs), Ok(()));
+
+        // A neighbour that sends an SPB-Digest is neither refused nor
+        // compared: the digest is ignored.
+        let mut with_digest = good.clone();
+        let Tlv::MtPortCap(cap) = &mut with_digest[2] else {
+            panic!("MT-Port-Cap third")
+        };
+        cap.sub_tlvs.insert(
+            1,
+            PortCapSubTlv::SpbDigest(wren_isis::spb::SpbDigest {
+                reserved: 0,
+                valid: true,
+                agreement_number: 2,
+                discarded_agreement_number: 1,
+                digest: vec![0xa5; 32],
+            }),
+        );
+        assert_eq!(check_hello(&cfg, &ours, &with_digest), Ok(()));
     }
 
     #[test]

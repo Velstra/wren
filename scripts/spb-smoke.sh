@@ -38,7 +38,8 @@
 #  5. Wireshark's dissector reads the Hellos and LSPs captured on a's port ab
 #     as configured (NLPID 0xC1, B-VIDs and ECT algorithms, SPSourceID,
 #     I-SIDs with T/R, SPB-Metric and port IDs, SPVIDs) with no expert-info or
-#     malformed item. Skipped (not passed) without tshark and tcpdump.
+#     malformed item, and that the Hellos carry an all-zero MCID and no
+#     SPB-Digest. Skipped (not passed) without tshark and tcpdump.
 #
 # Rootless: everything runs inside throwaway user+network namespaces
 # (`smoke_ns`); the host's interfaces are never touched.
@@ -254,6 +255,15 @@ smoke_ns --timeout 300 bash -c '
     tcheck "$A_IIH" isis.hello.ect "00-80-c2-01,00-80-c2-01,00-80-c2-02"
     tcheck "$A_IIH" isis.hello.bvid "0x0064,0x0fd3,0x0fd4"
     tcheck "$B_IIH" isis.hello.bvid "0x0064,0x0fd3,0x0fd4"
+    # An all-zero MCID (51 bytes) and Aux MCID, and no SPB-Digest sub-TLV in
+    # any Hello (RFC 6329 §13.2: no digest loop prevention with a bridge that
+    # does not send one).
+    ZERO_MCID="$(printf "00%.0s" {1..51})"
+    tcheck "$A_IIH" isis.hello.mcid "$ZERO_MCID"
+    tcheck "$A_IIH" isis.hello.aux_mcid "$ZERO_MCID"
+    digests="$(tf "isis.hello && isis.hello.digest" frame.number | wc -l)"
+    if [[ $digests == 0 ]]; then echo "ok    no SPB-Digest in any Hello"
+    else fail "$digests Hello(s) carry an SPB-Digest"; fi
     tcheck "$A_LSP" isis.lsp.checksum.status 1
     tcheck "$A_LSP" isis.lsp.clv_nlpid.nlpid 0xc1
     tcheck "$A_LSP" isis.lsp.mt_cap.spsourceid 0x00000001
