@@ -16,6 +16,10 @@
 //! protocol (`proto rip`, `proto ospf`, `proto bgp`, …), so an operator can see —
 //! and selectively flush — exactly which daemon owns each route.
 //!
+//! [`KernelMonitor`] is the other direction: the link, address and route changes the
+//! kernel announces, which tell the daemon when a route it installed is gone or one
+//! that was refused can be installed.
+//!
 //! Requires `CAP_NET_ADMIN` (real root, or root inside a user+network namespace).
 
 use std::ffi::{CStr, CString};
@@ -25,6 +29,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use wren_core::{Fib, FibChange, FibError, NextHop, Prefix, Protocol, Route};
+
+mod monitor;
+
+pub use monitor::{KernelEvent, KernelMonitor, RouteChange};
 
 // --- rtnetlink constants (stable kernel ABI; not all are in `libc`) ----------
 
