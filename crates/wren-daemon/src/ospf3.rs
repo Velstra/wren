@@ -2694,21 +2694,21 @@ fn join_group(fd: i32, group: Ipv6Addr, ifindex: u32) -> Result<()> {
 /// The interface's link-local address and its other IPv6 networks (address and
 /// length), each once. On a loopback these are its addresses, with length 128.
 fn iface_ipv6(ifname: &str) -> (Option<Ipv6Addr>, Vec<(Ipv6Addr, u8)>) {
-    let mut link_local = None;
-    let mut prefixes = Vec::new();
-    for a in connected::addresses(ifname) {
-        let IpAddr::V6(addr) = a.addr else { continue };
-        if a.is_link_local() {
-            link_local.get_or_insert(addr);
-            continue;
-        }
-        let Some(network) = a.network() else { continue };
-        if let IpAddr::V6(net) = network.addr() {
-            if !prefixes.contains(&(net, network.len())) {
-                prefixes.push((net, network.len()));
-            }
+    fn v6(addr: IpAddr) -> Option<Ipv6Addr> {
+        match addr {
+            IpAddr::V6(addr) => Some(addr),
+            IpAddr::V4(_) => None,
         }
     }
+    let addrs = connected::addresses(ifname);
+    let link_local = addrs
+        .iter()
+        .find(|a| a.is_link_local())
+        .and_then(|a| v6(a.addr));
+    let prefixes = connected::networks(&addrs)
+        .into_iter()
+        .filter_map(|net| Some((v6(net.addr())?, net.len())))
+        .collect();
     (link_local, prefixes)
 }
 

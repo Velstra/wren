@@ -359,6 +359,15 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv2 and RIP advertise every subnet of an interface.** OSPFv2 knew only the
   first address of an interface. RIP and RIPng sent a second subnet to all links but
   its own, whose routers may not be in it.
+- **A virtual address leaves no route to its former router behind.** Wren reads the
+  addresses of an interface when a protocol starts. One that later moved to another
+  router stayed advertised, as a host route that beats the subnet. A host address
+  inside another subnet of its interface is no longer advertised on its own, and an
+  address of a `[[vrrp]]` section not at all, unless this router owns it (priority
+  255). Applies to OSPFv2, OSPFv3, RIP, RIPng, Babel, IS-IS and
+  `redistribute = ["connected"]`.
+- **An address with a label, such as `lo:1`, is no longer overlooked.** It counted for
+  an interface of that name, not for `lo`.
 
 ## [0.6.0] — 2026-12-17
 

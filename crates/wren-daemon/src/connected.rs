@@ -10,18 +10,36 @@
 //! IPv6 link-local prefixes (`fe80::/10`) are skipped: they are not routable and
 //! must never be redistributed. So are `127.0.0.0/8` and `::1`, which mean "this
 //! host" on every host. Any other address of a loopback interface is this router's
-//! alone, whatever its mask says, and becomes a host route. It uses `getifaddrs(3)` via `libc`, the same
-//! minimal-dependency style as the rest of the daemon's platform glue.
+//! alone, whatever its mask says, and becomes a host route.
+//!
+//! An address that can move to another router must not leave a route to the wrong one
+//! behind: a host address inside a subnet of its interface is not a network of its own,
+//! and the virtual addresses of our VRRP routers are left out.
+//!
+//! It uses `getifaddrs(3)` via `libc`, the same minimal-dependency style as the rest of
+//! the daemon's platform glue.
 
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
 
-// Only used by the interface-address reading below.
-#[cfg(feature = "_ifaddr")]
+#[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
 use std::net::IpAddr;
-#[cfg(any(feature = "_connected", feature = "ospf3"))]
+#[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
+use std::sync::RwLock;
+#[cfg(feature = "_ifaddr")]
 use wren_core::Prefix;
+
+/// The virtual addresses our VRRP routers add and remove, with their interfaces.
+#[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
+static VIRTUAL: RwLock<Vec<(String, IpAddr)>> = RwLock::new(Vec::new());
+
+/// Leave these addresses out of everything read from now on: whichever router is
+/// master at that moment has them, and would go on advertising them after a failover.
+#[cfg(feature = "vrrp")]
+pub fn set_virtual_addresses(addrs: Vec<(String, IpAddr)>) {
+    *VIRTUAL.write().unwrap_or_else(|e| e.into_inner()) = addrs;
+}
 
 /// Convert an IPv4 netmask to a prefix length, or `None` if it is not a contiguous
 /// run of high bits. Kept local so this module (used by every protocol runner) does
@@ -38,8 +56,6 @@ fn netmask_to_len(mask: Ipv4Addr) -> Option<u8> {
 #[cfg(feature = "_ifaddr")]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IfaceAddr {
-    /// The interface the address is on.
-    pub ifname: String,
     pub addr: IpAddr,
     /// The prefix length it is configured with.
     pub len: u8,
@@ -47,7 +63,7 @@ pub struct IfaceAddr {
     pub loopback: bool,
 }
 
-#[cfg(any(feature = "_connected", feature = "ospf3"))]
+#[cfg(feature = "_ifaddr")]
 impl IfaceAddr {
     /// The network this address attaches us to: its subnet, or on a loopback, where
     /// no other host can be, the address alone.
@@ -80,10 +96,17 @@ fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) {
         cur = ifa.ifa_next;
         // SAFETY: `ifa_name` is a valid NUL-terminated C string.
         let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        f(&name, ifa);
+        f(without_label(&name), ifa);
     }
     // SAFETY: freeing exactly the list getifaddrs allocated above.
     unsafe { libc::freeifaddrs(head) };
+}
+
+/// The interface of an address that getifaddrs names by its label, such as `lo:1`.
+/// The kernel allows no colon in the name of an interface.
+#[cfg(feature = "_ifaddr")]
+fn without_label(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
 }
 
 #[cfg(feature = "_ifaddr")]
@@ -101,18 +124,20 @@ pub fn is_loopback(ifname: &str) -> bool {
 
 /// The IPv4 and IPv6 addresses of `ifname`, in the kernel's order (the primary
 /// first), without those that no other host may see: `127.0.0.0/8` and `::1`
-/// (RFC 1122 §3.2.1.3, RFC 4291 §2.5.3), on whatever interface they are.
+/// (RFC 1122 §3.2.1.3, RFC 4291 §2.5.3), on whatever interface they are, and without
+/// the virtual addresses of our VRRP routers.
 #[cfg(feature = "_ifaddr")]
 pub fn addresses(ifname: &str) -> Vec<IfaceAddr> {
+    let managed = VIRTUAL.read().unwrap_or_else(|e| e.into_inner());
+    let is_virtual = |addr: IpAddr| managed.iter().any(|(n, a)| n == ifname && *a == addr);
     let mut out = Vec::new();
     for_each_ifaddr(|name, ifa| {
         if name != ifname || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
             return;
         }
         if let Some((addr, len)) = addr_of(ifa.ifa_addr, ifa.ifa_netmask) {
-            if !addr.is_loopback() {
+            if !addr.is_loopback() && !is_virtual(addr) {
                 out.push(IfaceAddr {
-                    ifname: name.to_string(),
                     addr,
                     len,
                     loopback: has_loopback_flag(ifa),
@@ -121,6 +146,23 @@ pub fn addresses(ifname: &str) -> Vec<IfaceAddr> {
         }
     });
     out
+}
+
+/// The networks that the addresses of one interface attach us to, each once, without
+/// the IPv6 link-local one. A host address inside another of them is left out: the
+/// subnet leads to it already, and a route of its own would outlast its move to
+/// another router, as a virtual IP address does.
+#[cfg(feature = "_ifaddr")]
+pub fn networks(addrs: &[IfaceAddr]) -> Vec<Prefix> {
+    let mut found: Vec<Prefix> = Vec::new();
+    for a in addrs.iter().filter(|a| !a.is_link_local()) {
+        if let Some(net) = a.network().filter(|net| !found.contains(net)) {
+            found.push(net);
+        }
+    }
+    let is_host = |p: &Prefix| p.len() == if p.is_ipv4() { 32 } else { 128 };
+    let covered = |p: &Prefix| is_host(p) && found.iter().any(|n| n != p && n.contains(p.addr()));
+    found.iter().filter(|p| !covered(p)).copied().collect()
 }
 
 /// A directly-attached network found on one of our interfaces.
@@ -140,21 +182,19 @@ pub struct ConnectedNet {
 /// Returns an empty list if the interfaces can't be read.
 #[cfg(feature = "_connected")]
 pub fn discover(ifnames: &[String]) -> Vec<ConnectedNet> {
-    networks(ifnames.iter().flat_map(|name| addresses(name)))
-}
-
-#[cfg(feature = "_connected")]
-fn networks(addrs: impl IntoIterator<Item = IfaceAddr>) -> Vec<ConnectedNet> {
     let mut out: Vec<ConnectedNet> = Vec::new();
-    for a in addrs.into_iter().filter(|a| !a.is_link_local()) {
-        let Some(prefix) = a.network() else { continue };
-        let net = ConnectedNet {
-            ifname: a.ifname,
-            prefix,
-        };
-        if !out.contains(&net) {
-            out.push(net);
+    for ifname in ifnames {
+        if out.iter().any(|n| n.ifname == *ifname) {
+            continue; // listed twice
         }
+        out.extend(
+            networks(&addresses(ifname))
+                .into_iter()
+                .map(|prefix| ConnectedNet {
+                    ifname: ifname.clone(),
+                    prefix,
+                }),
+        );
     }
     out
 }
@@ -308,48 +348,86 @@ fn v6_mask_len(mask: Ipv6Addr) -> Option<u8> {
     (bits == expected).then_some(ones as u8)
 }
 
-#[cfg(all(test, feature = "_connected"))]
+#[cfg(all(test, feature = "_ifaddr"))]
 mod tests {
     use super::*;
 
     fn addr(ifname: &str, addr: &str, len: u8) -> IfaceAddr {
         IfaceAddr {
-            ifname: ifname.into(),
             addr: addr.parse().unwrap(),
             len,
             loopback: ifname == "lo",
         }
     }
 
+    fn shown(addrs: &[IfaceAddr]) -> Vec<String> {
+        networks(addrs).iter().map(|n| n.to_string()).collect()
+    }
+
     #[test]
     fn a_loopback_address_is_a_host_route_and_any_other_a_subnet() {
-        let nets = networks([
+        let lo = [
             addr("lo", "10.255.0.1", 32),
             addr("lo", "10.255.1.1", 24),
+            addr("lo", "10.255.1.2", 32),
             addr("lo", "2001:db8:ffff::1", 64),
-            addr("dummy0", "10.254.0.1", 32),
+        ];
+        assert_eq!(
+            shown(&lo),
+            [
+                "10.255.0.1/32",
+                "10.255.1.1/32",
+                "10.255.1.2/32",
+                "2001:db8:ffff::1/128"
+            ]
+        );
+        assert_eq!(
+            shown(&[addr("dummy0", "10.254.0.1", 32)]),
+            ["10.254.0.1/32"]
+        );
+        let eth0 = [
             addr("eth0", "10.0.0.1", 24),
             addr("eth0", "10.1.2.1", 24),
             addr("eth0", "10.0.0.9", 24), // the same subnet: once is enough
             addr("eth0", "fe80::1", 64),
             addr("eth0", "2001:db8:1::1", 64),
-        ]);
-        let shown: Vec<String> = nets
-            .iter()
-            .map(|n| format!("{} {}", n.ifname, n.prefix))
-            .collect();
+        ];
         assert_eq!(
-            shown,
+            shown(&eth0),
+            ["10.0.0.0/24", "10.1.2.0/24", "2001:db8:1::/64"]
+        );
+    }
+
+    #[test]
+    fn a_host_address_inside_a_subnet_of_its_interface_is_no_network() {
+        let eth0 = [
+            addr("eth0", "10.1.2.100", 32), // inside a subnet listed after it
+            addr("eth0", "10.0.0.1", 16),
+            addr("eth0", "10.1.2.1", 24),
+            addr("eth0", "10.0.0.100", 32),
+            addr("eth0", "10.0.5.1", 24), // a longer subnet is still one
+            addr("eth0", "192.0.2.7", 32),
+            addr("eth0", "2001:db8:1::100", 128),
+            addr("eth0", "2001:db8:1::1", 64),
+            addr("eth0", "2001:db8:2::100", 128),
+        ];
+        assert_eq!(
+            shown(&eth0),
             [
-                "lo 10.255.0.1/32",
-                "lo 10.255.1.1/32",
-                "lo 2001:db8:ffff::1/128",
-                "dummy0 10.254.0.1/32",
-                "eth0 10.0.0.0/24",
-                "eth0 10.1.2.0/24",
-                "eth0 2001:db8:1::/64",
+                "10.0.0.0/16",
+                "10.1.2.0/24",
+                "10.0.5.0/24",
+                "192.0.2.7/32",
+                "2001:db8:1::/64",
+                "2001:db8:2::100/128",
             ]
         );
+    }
+
+    #[test]
+    fn a_labelled_address_belongs_to_its_interface() {
+        assert_eq!(without_label("lo:1"), "lo");
+        assert_eq!(without_label("eth0.100"), "eth0.100");
     }
 
     /// Read from the real `lo`, which has `127.0.0.1/8` wherever the tests run.
@@ -357,10 +435,7 @@ mod tests {
     fn the_loopback_networks_are_never_discovered() {
         assert!(is_loopback("lo"));
         assert!(!is_loopback("no-such-interface"));
-        let found = discover(&["lo".to_string()]);
-        assert!(
-            !found.iter().any(|n| n.prefix.addr().is_loopback()),
-            "{found:?}"
-        );
+        let found = networks(&addresses("lo"));
+        assert!(!found.iter().any(|n| n.addr().is_loopback()), "{found:?}");
     }
 }

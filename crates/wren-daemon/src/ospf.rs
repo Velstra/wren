@@ -693,9 +693,9 @@ pub async fn run(
     let mut areas: BTreeMap<Ipv4Addr, Area> = BTreeMap::new();
     for ic in &cfg.interfaces {
         let name = &ic.name;
-        let mut addrs = ipv4_addrs(name).into_iter();
+        let addrs = ipv4_addrs(name);
         if connected::is_loopback(name) {
-            let addrs: Vec<Ipv4Addr> = addrs.map(|(addr, _)| addr).collect();
+            let addrs: Vec<Ipv4Addr> = addrs.into_iter().map(|(addr, _)| addr).collect();
             if addrs.is_empty() {
                 warn!(interface = %name, "no IPv4 address outside 127.0.0.0/8 — nothing for OSPF to advertise on this loopback");
                 continue;
@@ -711,7 +711,7 @@ pub async fn run(
         }
         let (ifindex, std_sock) =
             open_ospf_socket(name).with_context(|| format!("opening OSPF socket on {name:?}"))?;
-        let Some((addr, mask_len)) = addrs.next() else {
+        let Some((addr, mask_len)) = addrs.first().map(|(addr, a)| (*addr, a.len)) else {
             warn!(interface = %name, "no IPv4 address — skipping OSPF on this interface");
             continue;
         };
@@ -727,14 +727,15 @@ pub async fn run(
                 debug!(interface = %name, ?act, "interface up");
             }
         }
-        info!(interface = %name, ifindex, %addr, mtu = mtu.get(), area = %ic.area, kind = ?cfg.iface_type, passive, "OSPF up (proto 89)");
+        let more_subnets = more_subnets(&addrs);
+        info!(interface = %name, ifindex, %addr, ?more_subnets, mtu = mtu.get(), area = %ic.area, kind = ?cfg.iface_type, passive, "OSPF up (proto 89)");
         areas.entry(ic.area).or_insert_with(Area::new);
         ifaces.push(Iface {
             name: name.clone(),
             ifindex,
             addr,
             mask_len,
-            more_subnets: more_subnets((addr, mask_len), addrs),
+            more_subnets,
             area: ic.area,
             sock,
             mtu,
@@ -3362,37 +3363,30 @@ fn join_group(fd: i32, group: Ipv4Addr, ifindex: u32) -> Result<()> {
     setsockopt_struct(fd, libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP, &mreq)
 }
 
-/// The IPv4 addresses of `ifname` with their prefix lengths, the primary first.
-fn ipv4_addrs(ifname: &str) -> Vec<(Ipv4Addr, u8)> {
+/// The IPv4 addresses of `ifname`, the primary first.
+fn ipv4_addrs(ifname: &str) -> Vec<(Ipv4Addr, connected::IfaceAddr)> {
     connected::addresses(ifname)
         .into_iter()
         .filter_map(|a| match a.addr {
-            IpAddr::V4(addr) => Some((addr, a.len)),
+            IpAddr::V4(addr) => Some((addr, a)),
             IpAddr::V6(_) => None,
         })
         .collect()
 }
 
-/// The subnets of an interface's further addresses that its `primary` one and each
-/// other do not cover yet. A virtual IP address inside the subnet is thus not
-/// advertised as a host route, which would outlast its move to another router.
-fn more_subnets(
-    primary: (Ipv4Addr, u8),
-    others: impl Iterator<Item = (Ipv4Addr, u8)>,
-) -> Vec<(Ipv4Addr, u8)> {
-    let mut others: Vec<_> = others.collect();
-    others.sort_by_key(|(_, len)| *len);
-    let mut found: Vec<(Ipv4Addr, u8)> = Vec::new();
-    for (addr, len) in others {
-        let covered = std::iter::once(&primary)
-            .chain(&found)
-            .any(|(net, l)| *l <= len && on_same_subnet(addr, *net, *l));
-        if !covered {
-            let network = u32::from(addr) & u32::from(len_to_mask(len));
-            found.push((Ipv4Addr::from(network), len));
-        }
-    }
-    found
+/// The subnets to advertise for an interface besides that of its first address, the
+/// primary.
+fn more_subnets(addrs: &[(Ipv4Addr, connected::IfaceAddr)]) -> Vec<(Ipv4Addr, u8)> {
+    let addrs: Vec<_> = addrs.iter().map(|(_, a)| a.clone()).collect();
+    let primary = addrs.first().and_then(|a| a.network());
+    connected::networks(&addrs)
+        .into_iter()
+        .filter(|net| Some(*net) != primary)
+        .filter_map(|net| match net.addr() {
+            IpAddr::V4(addr) => Some((addr, net.len())),
+            IpAddr::V6(_) => None,
+        })
+        .collect()
 }
 
 /// Remove from a neighbour's retransmission list every LSA the acknowledged
@@ -3899,17 +3893,24 @@ mod tests {
     #[tokio::test]
     async fn every_subnet_of_an_interface_is_advertised_once() {
         let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
-        let primary = (Ipv4Addr::new(10, 0, 0, 1), 24);
-        let others = [
+        let addrs = [
+            (Ipv4Addr::new(10, 0, 0, 1), 24),
             (Ipv4Addr::new(10, 1, 2, 100), 32), // inside a subnet listed after it
             (Ipv4Addr::new(10, 1, 2, 1), 24),
-            (Ipv4Addr::new(10, 0, 0, 9), 24), // the primary's subnet
+            (Ipv4Addr::new(10, 0, 0, 9), 24), // the subnet of the first address
             (Ipv4Addr::new(10, 0, 0, 100), 32),
             (Ipv4Addr::new(192, 0, 2, 7), 32),
-        ];
-        let iface = &mut speaker.ifaces[0];
-        iface.addr = primary.0;
-        iface.more_subnets = more_subnets(primary, others.into_iter());
+        ]
+        .map(|(addr, len)| {
+            let on_eth0 = connected::IfaceAddr {
+                addr: addr.into(),
+                len,
+                loopback: false,
+            };
+            (addr, on_eth0)
+        });
+        speaker.ifaces[0].addr = addrs[0].0;
+        speaker.ifaces[0].more_subnets = more_subnets(&addrs);
         let expected = [
             link("10.0.0.0", "255.255.255.0", 10),
             link("10.1.2.0", "255.255.255.0", 10),
