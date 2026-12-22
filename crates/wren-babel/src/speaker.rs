@@ -38,6 +38,8 @@ const HOUSEKEEPING_MS: u64 = 1000;
 /// How often everything is retracted when an interface starts, [`BATCH_MS`] apart, before
 /// the first route is announced there.
 const START_RETRACTIONS: u8 = 3;
+/// When to try again after such a retraction could not be sent (milliseconds).
+const START_RETRY_MS: u64 = 1000;
 /// A second copy of an update that matters follows after this long (milliseconds).
 const REPEAT_MS: u64 = 1000;
 /// The shortest time between two full dumps on an interface (milliseconds), for those
@@ -138,8 +140,10 @@ struct Iface {
     dump_due: Option<u64>,
     last_dump: Option<u64>,
     dumps: Budget,
-    /// How many retractions of everything are left to send, and when. Until then no
-    /// route is announced here.
+    /// Whether this interface has only just started: no route is announced before
+    /// everything was retracted.
+    is_starting: bool,
+    /// How many of those retractions are left to send, and when to go on.
     retractions: u8,
     retraction_due: u64,
     /// Prefixes a neighbour asked for.
@@ -154,6 +158,7 @@ impl Default for Iface {
             dump_due: None,
             last_dump: None,
             dumps: Budget::new(DUMP_BURST, DUMP_REFILL_MS),
+            is_starting: false,
             retractions: 0,
             retraction_due: 0,
             replies: BTreeSet::new(),
@@ -321,6 +326,7 @@ impl Speaker {
         let next_hop_changed = entry.ipv4 != ipv4;
         entry.ipv4 = ipv4;
         if is_new || is_ready {
+            entry.is_starting = true;
             entry.retractions = START_RETRACTIONS;
             entry.retraction_due = now;
             self.flush_by(now);
@@ -330,6 +336,17 @@ impl Speaker {
         } else if next_hop_changed {
             self.request_dump(iface, now);
         }
+    }
+
+    /// A multicast packet could not be sent on `iface`: its address may still be tentative,
+    /// for example. While the interface is starting, that retraction does not count.
+    pub fn send_failed(&mut self, iface: u32, now: u64) {
+        let Some(i) = self.ifaces.get_mut(&iface).filter(|i| i.is_starting) else {
+            return;
+        };
+        i.retractions = START_RETRACTIONS.min(i.retractions + 1);
+        i.retraction_due = now + START_RETRY_MS;
+        self.flush_by(now + START_RETRY_MS);
     }
 
     /// Set the cost of receiving on `iface`, 256 otherwise. Its neighbours use it for
@@ -1128,7 +1145,7 @@ impl Speaker {
         let all = self.full_dump();
         let ifaces: Vec<u32> = self.ifaces.keys().copied().collect();
         for iface in ifaces {
-            if self.ifaces[&iface].retractions == 0 {
+            if !self.ifaces[&iface].is_starting {
                 self.send_updates(iface, &all, now);
                 self.on_dump_sent(iface, now);
             }
@@ -1139,6 +1156,7 @@ impl Speaker {
 
     fn on_dump_sent(&mut self, iface: u32, now: u64) {
         if let Some(i) = self.ifaces.get_mut(&iface) {
+            i.is_starting = false;
             i.dump_due = None;
             i.last_dump = Some(now);
             i.replies.clear();
@@ -1156,25 +1174,23 @@ impl Speaker {
         }
     }
 
-    /// Retract everything on `iface` if it has just started and that is due. Returns
-    /// whether that was the last time, so that all the routes can follow.
-    fn retract_all(&mut self, iface: u32, now: u64) -> bool {
+    /// Retract everything on `iface`, which has just started. All the routes follow after
+    /// the last time, but not before the caller could report that it was not sent.
+    fn retract_all(&mut self, iface: u32, now: u64) {
         let Some(i) = self.ifaces.get_mut(&iface) else {
-            return false;
+            return;
         };
-        if i.retractions == 0 || now < i.retraction_due {
-            return false;
-        }
-        i.retractions -= 1;
-        i.retraction_due = now + BATCH_MS;
-        let is_last = i.retractions == 0;
+        i.retractions = i.retractions.saturating_sub(1);
+        i.retraction_due = match i.retractions {
+            0 => now,
+            _ => now + BATCH_MS,
+        };
         let mut writer = PacketWriter::default();
         writer.push(&Tlv::RetractAll {
             interval: UPDATE_INTERVAL_CS,
             seqno: self.seqno,
         });
         send(&mut self.outputs, iface, None, writer);
-        is_last
     }
 
     /// Send what is waiting in the queue for `to`.
@@ -1205,15 +1221,18 @@ impl Speaker {
         });
         let ifaces: Vec<u32> = self.ifaces.keys().copied().collect();
         for iface in ifaces {
-            let has_started = self.retract_all(iface, now);
             let Some(i) = self.ifaces.get_mut(&iface) else {
                 continue;
             };
-            if i.retractions > 0 {
+            if i.is_starting && now < i.retraction_due {
+                continue;
+            }
+            if i.is_starting && i.retractions > 0 {
+                self.retract_all(iface, now);
                 continue;
             }
             let is_asked_for = i.dump_due.is_some_and(|due| due <= now);
-            if has_started || is_asked_for {
+            if i.is_starting || is_asked_for {
                 if is_asked_for {
                     i.dumps.spend(1, now);
                 }
@@ -1235,9 +1254,9 @@ impl Speaker {
 
         let repeats = self.triggered.values().map(|t| t.due);
         // An interface that is starting sends a full dump when it is done.
-        let next = |i: &Iface| match i.retractions {
-            0 => i.dump_due,
-            _ => Some(i.retraction_due),
+        let next = |i: &Iface| match i.is_starting {
+            false => i.dump_due,
+            true => Some(i.retraction_due),
         };
         let ifaces = self.ifaces.values().filter_map(next);
         let holds = self.holds.next_due();

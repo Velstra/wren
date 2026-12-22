@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
 use std::ptr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,8 @@ struct Iface {
     name: String,
     ifindex: u32,
     sock: Arc<UdpSocket>,
+    /// Whether the last packet could not be sent.
+    is_failing: AtomicBool,
 }
 
 /// A datagram received on one interface.
@@ -239,7 +241,7 @@ pub async fn run(
     let mut bfd_seen = None;
 
     loop {
-        carry_out(&mut speaker, &ifaces, &rib).await;
+        carry_out(&mut speaker, &ifaces, &rib, now()).await;
         SEQNO.store(speaker.seqno(), Ordering::Relaxed);
         if cfg.bfd {
             let neighbours = speaker.neighbours();
@@ -263,7 +265,7 @@ pub async fn run(
             _ = shutdown.changed() => {
                 info!("Babel shutting down; retracting and withdrawing routes");
                 speaker.goodbye(now());
-                carry_out(&mut speaker, &ifaces, &rib).await;
+                carry_out(&mut speaker, &ifaces, &rib, now()).await;
                 return Ok(());
             }
             received = pkt_rx.recv() => {
@@ -329,6 +331,7 @@ fn open_interfaces(names: &[String]) -> Result<Vec<Iface>> {
             name: name.clone(),
             ifindex,
             sock,
+            is_failing: AtomicBool::new(false),
         });
     }
     Ok(ifaces)
@@ -372,12 +375,15 @@ fn is_babel_source(src: &SocketAddrV6) -> bool {
 }
 
 /// Do what the speaker wants done.
-async fn carry_out(speaker: &mut Speaker, ifaces: &[Iface], rib: &RibSink) {
+async fn carry_out(speaker: &mut Speaker, ifaces: &[Iface], rib: &RibSink, now: u64) {
     for output in speaker.take_outputs() {
         match output {
             Output::Send { iface, to, data } => {
                 if let Some(i) = ifaces.iter().find(|i| i.ifindex == iface) {
-                    send_raw(i, to, &data).await;
+                    // One neighbour that cannot be reached says nothing about the others.
+                    if !send_raw(i, to, &data).await && to.is_none() {
+                        speaker.send_failed(iface, now);
+                    }
                 }
             }
             Output::Install {
@@ -507,13 +513,21 @@ fn babel_route(prefix: Prefix, next_hop: IpAddr, metric: u16, ifname: &str) -> R
     Route::new(prefix, Protocol::Babel, nexthops, metric.into())
 }
 
-/// Send a Babel packet on `iface` to a neighbour, or to `ff02::1:6`.
-async fn send_raw(iface: &Iface, to: Option<Ipv6Addr>, data: &[u8]) {
+/// Send a Babel packet on `iface` to a neighbour, or to `ff02::1:6`. Returns whether that
+/// worked, and warns when it stops working.
+async fn send_raw(iface: &Iface, to: Option<Ipv6Addr>, data: &[u8]) -> bool {
     let to = to.unwrap_or(MULTICAST);
     let dst = SocketAddr::V6(SocketAddrV6::new(to, PORT, 0, iface.ifindex));
-    if let Err(e) = iface.sock.send_to(data, dst).await {
-        warn!(interface = %iface.name, error = %e, "sending Babel packet");
+    let result = iface.sock.send_to(data, dst).await;
+    let was_failing = iface.is_failing.swap(result.is_err(), Ordering::Relaxed);
+    match &result {
+        Err(e) if was_failing => {
+            debug!(interface = %iface.name, error = %e, "sending Babel packet")
+        }
+        Err(e) => warn!(interface = %iface.name, error = %e, "sending Babel packet"),
+        Ok(_) => {}
     }
+    result.is_ok()
 }
 
 /// The first link-local IPv6 (`fe80::/10`) and the first IPv4 address of `ifname`, via
@@ -655,6 +669,7 @@ pub fn router_id_from_ipv4(v4: Ipv4Addr) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wren_babel::{Packet, Tlv};
 
     #[test]
     fn router_id_packs_ipv4_into_low_octets() {
@@ -693,5 +708,58 @@ mod tests {
         assert_eq!(link_local, None);
         assert_eq!(ipv4, Some(Ipv4Addr::LOCALHOST));
         assert_eq!(addresses_of("no-such-interface"), (None, None));
+    }
+
+    /// The engine hears of it when a packet was not sent, so an interface that cannot send
+    /// yet does not use up the retractions it starts with.
+    #[tokio::test]
+    async fn the_engine_learns_that_nothing_could_be_sent() {
+        const NO_SUCH_INTERFACE: u32 = i32::MAX as u32;
+        let sock = UdpSocket::bind("[::]:0").await.unwrap();
+        let ifaces = [Iface {
+            name: "gone0".into(),
+            ifindex: NO_SUCH_INTERFACE,
+            sock: Arc::new(sock),
+            is_failing: AtomicBool::new(false),
+        }];
+        let (updates, _rx) = mpsc::channel(8);
+        let rib = RibSink {
+            updates,
+            vrf_table: 254,
+        };
+        let mut speaker = Speaker::new([1; 8], 1, Limits::default(), 0);
+        let link_local = Some("fe80::1".parse().unwrap());
+        speaker.set_interface(NO_SUCH_INTERFACE, link_local, None, 0);
+        speaker.originate("2001:db8::/32".parse().unwrap(), Origin::Local, 0, 0);
+        let mut now = 0;
+        while now < 10_000 {
+            now = now.max(speaker.next_wakeup());
+            speaker.tick(now);
+            carry_out(&mut speaker, &ifaces, &rib, now).await;
+        }
+        assert!(ifaces[0].is_failing.load(Ordering::Relaxed));
+
+        // Still no routes: the next packets are the three retractions.
+        let mut packets = Vec::new();
+        while packets.len() < 4 {
+            speaker.tick(speaker.next_wakeup());
+            for output in speaker.take_outputs() {
+                let Output::Send { data, .. } = output else {
+                    continue;
+                };
+                let body = Packet::decode(&data).unwrap().body;
+                let is = |f: fn(&Tlv) -> bool| body.iter().any(f);
+                if is(|t| matches!(t, Tlv::RetractAll { .. })) {
+                    packets.push("retraction");
+                } else if is(|t| matches!(t, Tlv::Update { .. })) {
+                    packets.push("routes");
+                }
+            }
+        }
+        assert_eq!(packets[packets.len() - 1], "routes");
+        assert!(
+            packets[..3].iter().all(|p| *p == "retraction"),
+            "{packets:?}"
+        );
     }
 }

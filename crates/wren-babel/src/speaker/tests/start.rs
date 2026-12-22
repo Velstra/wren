@@ -137,3 +137,69 @@ fn a_request_while_starting_is_answered_after_it() {
         [vec![None], vec![None], vec![None], route]
     );
 }
+
+/// Like [`run_from`], on an interface where nothing can be sent.
+fn run_failing(s: &mut Speaker, from: u64, until: u64) -> Vec<Output> {
+    let mut now = from;
+    let mut all = Vec::new();
+    while s.next_wakeup() <= until {
+        now = now.max(s.next_wakeup());
+        s.tick(now);
+        for output in s.take_outputs() {
+            if matches!(output, Output::Send { to: None, .. }) {
+                s.send_failed(IFACE, now);
+            }
+            all.push(output);
+        }
+    }
+    all
+}
+
+/// An address that is still tentative cannot be used for sending. Those retractions do
+/// not count, and no route goes out before three that do.
+#[test]
+fn retractions_that_were_not_sent_do_not_count() {
+    let route = vec![Some(p(V6))];
+    for sent in 0..=3 {
+        let mut s = Speaker::new(rid(1), 1, Limits::default(), 0);
+        s.set_interface(IFACE, Some(ll(1)), None, 0);
+        s.originate(p(V6), Origin::Local, 0, 0);
+        // The next one is on its way 100 ms after the last.
+        let from = 100 * sent;
+        if sent > 0 {
+            run_from(&mut s, 0, from - 1);
+        }
+        let failed = told(&run_failing(&mut s, from, 20_000), IFACE);
+        if sent < 3 {
+            assert!(failed.iter().all(|t| *t == [None]), "{sent}: {failed:?}");
+            assert!(
+                (18..=22).contains(&failed.len()),
+                "{sent}: {}",
+                failed.len()
+            );
+        }
+        let start = told(&run_from(&mut s, 20_000, 21_500), IFACE);
+        let last = start
+            .iter()
+            .rposition(|t| *t == [None])
+            .map_or(0, |i| i + 1);
+        let missing = 3 - usize::try_from(sent).unwrap();
+        assert!(last >= missing && last <= 3, "{sent}: {start:?}");
+        if sent < 3 {
+            assert!(start[last..].iter().eq([&route]), "{sent}: {start:?}");
+        }
+    }
+}
+
+/// Once the routes are out, a failure must not take them back.
+#[test]
+fn a_failure_after_the_start_retracts_nothing() {
+    let mut s = Speaker::new(rid(1), 1, Limits::default(), 0);
+    s.set_interface(IFACE, Some(ll(1)), None, 0);
+    s.originate(p(V6), Origin::Local, 0, 0);
+    run_from(&mut s, 0, 1000);
+    let mut later = told(&run_failing(&mut s, 1000, 40_000), IFACE);
+    later.extend(told(&run_from(&mut s, 40_000, 80_000), IFACE));
+    assert!(later.len() >= 4);
+    assert!(later.iter().flatten().all(Option::is_some), "{later:?}");
+}
