@@ -685,6 +685,22 @@ follows [Semantic Versioning](https://semver.org/).
   was restarted.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
+- **An interface that is missing at startup no longer stops a protocol.** RIP and
+  RIPng ended for all interfaces if one of them did not exist, VRRP for all virtual
+  routers, and IGMP, MLD and PIM-SM left it out for good. BGP did not start for any
+  neighbour if one had a link-local address on such an interface (`fe80::1%wan0`).
+  All of them now start on the others and pick the missing interface up when it
+  appears. An interface that is deleted and created again is used again; before, all
+  but VRRP stayed deaf on it until a restart. RIP and RIPng withdraw the routes and
+  networks of a deleted interface at once, and follow addresses assigned or removed
+  later. OSPFv2, OSPFv3, IS-IS and Babel still need their interfaces at startup.
+- **`wren check` warns about a missing interface instead of refusing the file.**
+- **BGP keeps the IPv4 routes of an unnumbered neighbour over a graceful
+  restart.** Routes with an IPv6 next hop (RFC 8950) were not recognised as sent
+  again and were removed as soon as the session was back, until the neighbour
+  announced them for another reason.
+- **RIP ignores a datagram with the source address 0.0.0.0.** It installed
+  routes with that address as their gateway.
 
 - **Babel works with other implementations, and its routes come back.** The
   protocol was rewritten after RFC 8966 and tested against FRR 10.7.1 and BIRD

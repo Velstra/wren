@@ -57,11 +57,28 @@ What `show reload` reports, and whether `wren reload` succeeds, depends on what 
 | Learned, or static and unchanged | `degraded`, `detail applied; 2 routes pending` | succeeds |
 | Static, and added or changed by this reload | `pending` | fails after 30 s |
 
-A new static route Linux refuses may be a mistake; an old one has usually lost its link. The comparison is with the last configuration that was applied completely, so repeating a failed reload fails again until the route is installed or Wren restarts. In both cases the rest of the file takes effect, changed protocol settings included; put the previous file back and reload to undo it.
+A new static route Linux refuses may be a mistake; an old one has usually lost its link. The comparison is with the last configuration that was applied completely, so repeating a failed reload fails again until the route is installed or Wren restarts. A new static route behind a better route for the same prefix is not tried, and counts as applied. In both cases the rest of the file takes effect, changed protocol settings included; put the previous file back and reload to undo it.
 
 At startup there is nothing to compare with. Refused routes leave the state `degraded`, and a later reload that does not change them succeeds. A service manager sees a running daemon, so check `wren show reload` after a start if something depends on a particular route. It names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
 
 [Startup and reload test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh), [multipath test](https://github.com/Velstra/wren/blob/main/scripts/ecmp-partial-smoke.sh)
+
+## Interfaces that appear later {#late-interfaces}
+
+An interface named in the configuration does not have to exist when Wren starts, for example a tunnel, a VLAN or a hot-plugged card. `wren check` accepts the file and prints a warning, so a misspelled name still shows. The daemon logs one warning per protocol, starts on all other interfaces, and looks for the missing one every second (VRRP every 100 ms).
+
+| Protocol | Works on an interface as soon as it |
+| --- | --- |
+| RIP | exists and has an IPv4 address |
+| RIPng, BGP neighbor with a link-local address (`fe80::1%wan0`) | has a usable IPv6 link-local address, about 1–2 s after the link comes up |
+| VRRP | exists, is up and has an address to send from; until then `show vrrp` lists the virtual router as `initialize` |
+| IGMP, MLD, PIM-SM | exists |
+
+If an interface is deleted, the protocol gives it up within a second: RIP and RIPng withdraw the routes and networks on it, a BGP session ends when its hold time or BFD does. If it is created again under the same name, the protocol starts on it again. RIP, RIPng and VRRP also follow addresses assigned or removed later.
+
+OSPFv2, OSPFv3, IS-IS and Babel still need all of their interfaces at startup: if one is missing, they do not run until Wren restarts or a reload changes their section. `wren check` says so in its warning.
+
+[Test for RIP, RIPng and BGP](https://github.com/Velstra/wren/blob/main/scripts/late-interface-smoke.sh), [VRRP](https://github.com/Velstra/wren/blob/main/scripts/late-vrrp-smoke.sh), [multicast](https://github.com/Velstra/wren/blob/main/scripts/late-multicast-smoke.sh)
 
 ## Compare competing sources {#best-path-selection}
 
