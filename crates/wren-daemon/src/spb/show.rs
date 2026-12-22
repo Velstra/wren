@@ -108,6 +108,8 @@ pub(crate) struct AgreeInfo {
     pub matched: bool,
     /// Agreements sent and not yet discarded by the neighbour.
     pub outstanding: usize,
+    /// How long the two digests have differed, once that is unusually long.
+    pub mismatch_secs: Option<u64>,
 }
 
 /// Everything `show spb` prints.
@@ -435,8 +437,12 @@ fn agreement_words(g: &AgreeInfo) -> String {
         (_, None) => "unusable",
         _ => "differs",
     };
+    let mismatch = g
+        .mismatch_secs
+        .map(|s| format!(" (digest mismatch since {s} s)"))
+        .unwrap_or_default();
     format!(
-        " agreement tx {sent} rx {} digest {digest} match {} outstanding {}",
+        " agreement tx {sent} rx {} digest {digest} match {} outstanding {}{mismatch}",
         fields(&g.received),
         if g.matched { "yes" } else { "no" },
         g.outstanding

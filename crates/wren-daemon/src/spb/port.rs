@@ -604,7 +604,8 @@ impl Runner {
     pub(super) fn adj_infos(&self) -> Vec<AdjInfo> {
         self.ports
             .iter()
-            .map(|p| AdjInfo {
+            .enumerate()
+            .map(|(i, p)| AdjInfo {
                 port: p.name.clone(),
                 port_id: p.port_id,
                 metric: p.metric,
@@ -620,6 +621,7 @@ impl Runner {
                     .filter(|n| n.adj.is_up())
                     .map(|n| n.oper.as_ref().map_err(ToString::to_string).copied()),
                 agreement: p.nbr.as_ref().map(|n| AgreeInfo {
+                    mismatch_secs: self.mismatch_for(i),
                     peer_sends: n.agreement.peer_sends,
                     sent: n.agreement.machine.sent_fields(),
                     received: n.agreement.machine.received_fields(),

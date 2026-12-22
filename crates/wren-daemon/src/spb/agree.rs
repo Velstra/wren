@@ -43,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use wren_config::spb::SpbDigestConvention;
 use wren_isis::spb::SpbDigest;
 use wren_isis::SystemId;
@@ -64,7 +64,17 @@ pub(super) struct NbrAgreement {
     pub(super) machine: PortAgreement<Snapshot>,
     /// Whether the neighbour's last Hello carried an SPB-Digest sub-TLV.
     pub(super) peer_sends: bool,
+    /// Since when (runner seconds) the neighbour's digest has differed from
+    /// this bridge's, while it sends one.
+    pub(super) mismatch_since: Option<u64>,
+    /// Whether this mismatch was logged already (once per episode).
+    pub(super) mismatch_logged: bool,
 }
+
+/// How many Hello intervals the digests may differ before `show spb
+/// adjacency` and the log say so: a handshake takes a few triggered Hellos,
+/// a recomputation at most a few seconds.
+pub(super) const MISMATCH_HELLOS: u64 = 3;
 
 /// The convention a `digest-convention` setting names.
 pub(super) fn convention(c: SpbDigestConvention) -> Convention {
@@ -461,6 +471,9 @@ impl Runner {
                 port.hello_due = true;
             }
         }
+        for idx in 0..self.ports.len() {
+            self.track_mismatch(idx);
+        }
         self.request_gating();
     }
 
@@ -469,6 +482,59 @@ impl Runner {
     pub(super) fn publish_if_gates_changed(&mut self) {
         if self.gate_dirty {
             self.request_gating();
+        }
+    }
+
+    /// Start or end the digest mismatch of port `idx`: its neighbour sends a
+    /// digest, over an up adjacency, that differs from this bridge's.
+    fn track_mismatch(&mut self, idx: usize) {
+        let ours = self.agreement_digest();
+        let now = self.now;
+        let port = &mut self.ports[idx];
+        let Some(nbr) = &mut port.nbr else { return };
+        let a = &mut nbr.agreement;
+        let theirs = a.machine.received_fields().digest;
+        let same = matches!((ours, theirs), (Some(o), Some(t)) if o.matches(&t));
+        if same || !a.peer_sends || !nbr.adj.is_up() {
+            if a.mismatch_logged {
+                info!(port = %port.name, neighbor = %nbr.system_id,
+                    "SPB Agreement Digests agree again");
+            }
+            a.mismatch_since = None;
+            a.mismatch_logged = false;
+        } else if a.mismatch_since.is_none() {
+            a.mismatch_since = Some(now);
+        }
+    }
+
+    /// How long port `idx`'s digests have differed, once that is longer than
+    /// [`MISMATCH_HELLOS`] Hello intervals.
+    pub(super) fn mismatch_for(&self, idx: usize) -> Option<u64> {
+        let since = self.ports[idx].nbr.as_ref()?.agreement.mismatch_since?;
+        let secs = self.now.saturating_sub(since);
+        (secs > MISMATCH_HELLOS * u64::from(self.cfg.hello_interval)).then_some(secs)
+    }
+
+    /// Log every digest mismatch that has lasted too long, once per episode
+    /// (run by housekeeping).
+    pub(super) fn log_mismatches(&mut self) {
+        let ours = self.agreement_digest();
+        for idx in 0..self.ports.len() {
+            let Some(secs) = self.mismatch_for(idx) else {
+                continue;
+            };
+            let port = &mut self.ports[idx];
+            let Some(nbr) = &mut port.nbr else { continue };
+            if nbr.agreement.mismatch_logged {
+                continue;
+            }
+            nbr.agreement.mismatch_logged = true;
+            let theirs = nbr.agreement.machine.received_fields().digest;
+            warn!(port = %port.name, neighbor = %nbr.system_id, seconds = secs,
+                ours = %ours.map_or_else(|| "-".into(), |d| d.hex()),
+                theirs = %theirs.map_or_else(|| "unusable".into(), |d| d.hex()),
+                "SPB Agreement Digests differ: forwarding through the port stays held back \
+                 until both bridges compute from the same database");
         }
     }
 
@@ -507,6 +573,7 @@ impl Runner {
         if after.0 != before.0 {
             port.hello_due = true;
         }
+        self.track_mismatch(idx);
         if after.1 != before.1 || after.2 != before.2 {
             // Gated again on the next pace tick, once for all the Hellos
             // heard until then: gating walks the whole computation.

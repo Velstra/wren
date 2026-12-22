@@ -309,3 +309,54 @@ async fn hellos_are_gated_again_once_per_pace_tick() {
     a.publish_if_gates_changed();
     assert!(!a.gate_worker.as_mut().unwrap().has_changed().unwrap());
 }
+
+#[tokio::test]
+async fn a_lasting_digest_mismatch_is_shown_and_logged_once() {
+    let (mut a, b) = pair(SpbDigestConvention::LoopFreeBoth).await;
+    let mut prev = compute::Previous::default();
+    compute_now(&mut a, &mut prev);
+    let ours = a.agreement_digest().unwrap();
+    // B computed from another database (one edge more).
+    let other = AgreementDigest::new(
+        CONV,
+        &wren_spb::digest::TopologyDigest {
+            edge_count: ours.edge_count() + 1,
+            computed: ours.computed(),
+        },
+    );
+    let mut peer = PeerB::new(other);
+    a.now = 100;
+    peer.exchange(&mut a, &b).await;
+    let nbr = a.ports[0].nbr.as_ref().unwrap();
+    assert_eq!(nbr.agreement.mismatch_since, Some(100));
+    // Within three Hello intervals: a handshake may still be under way.
+    let limit = 3 * u64::from(a.cfg.hello_interval);
+    a.now = 100 + limit;
+    peer.exchange(&mut a, &b).await;
+    assert!(a.mismatch_for(0).is_none());
+    a.log_mismatches();
+    assert!(!a.ports[0].nbr.as_ref().unwrap().agreement.mismatch_logged);
+    let adj = a.answer(SpbQuery::Adjacency);
+    assert!(!adj.contains("mismatch"), "{adj}");
+    // Past them: shown, and logged once for the episode.
+    a.now = 101 + limit;
+    peer.exchange(&mut a, &b).await;
+    let adj = a.answer(SpbQuery::Adjacency);
+    let want = format!(
+        " digest differs match no outstanding 1 (digest mismatch since {} s)",
+        limit + 1
+    );
+    assert!(adj.contains(&want), "{adj}");
+    a.log_mismatches();
+    assert!(a.ports[0].nbr.as_ref().unwrap().agreement.mismatch_logged);
+    // B computes the same digest: the episode ends, and nothing is shown.
+    peer = PeerB::new(ours);
+    for _ in 0..4 {
+        peer.exchange(&mut a, &b).await;
+    }
+    let a_nbr = a.ports[0].nbr.as_ref().unwrap();
+    assert_eq!(a_nbr.agreement.mismatch_since, None);
+    assert!(!a_nbr.agreement.mismatch_logged);
+    assert!(a_nbr.agreement.machine.topology_matched());
+    assert!(!a.answer(SpbQuery::Adjacency).contains("mismatch"));
+}
