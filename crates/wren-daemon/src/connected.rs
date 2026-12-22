@@ -250,6 +250,40 @@ pub fn resolve_link(local_ip: Ipv4Addr) -> Option<(String, Ipv6Addr)> {
     link_locals.into_iter().find(|(n, _)| *n == ifname)
 }
 
+/// The addresses at the other end of `ifname`, for its addresses that are configured
+/// with one: `10.0.0.1 peer 10.0.0.2/32`, as usual on a tunnel. The kernel has a route
+/// to them, while the network of the own address is only the address itself.
+/// (Of other addresses it returns our own or the broadcast address, which are no peers.)
+#[cfg(feature = "isis")]
+pub fn peer_addresses(ifname: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: getifaddrs allocates a linked list into `head`; checked and freed.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return out;
+    }
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a non-null node in the kernel-provided list.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+        if name != ifname || ifa.ifa_ifu.is_null() {
+            continue;
+        }
+        // SAFETY: reading sa_family from a valid sockaddr is always sound.
+        match unsafe { (*ifa.ifa_ifu).sa_family } as i32 {
+            libc::AF_INET => out.push(IpAddr::V4(read_sin_addr(ifa.ifa_ifu))),
+            libc::AF_INET6 => out.push(IpAddr::V6(read_sin6_addr(ifa.ifa_ifu))),
+            _ => {}
+        }
+    }
+    // SAFETY: freeing exactly the list getifaddrs allocated above.
+    unsafe { libc::freeifaddrs(head) };
+    out
+}
+
 /// Resolve the local interface facing a BGP transport whose local IPv6 address is
 /// `local_v6` (an unnumbered / RFC 5549 session): its name and that interface's IPv6
 /// link-local (`fe80::/10`), if any. `local_v6` may itself be the link-local.

@@ -190,6 +190,8 @@ fn node_id(sys: SystemId, pseudonode: u8) -> [u8; 7] {
 struct NbrAddrs {
     v4: Option<Ipv4Addr>,
     v6: Option<Ipv6Addr>,
+    /// The family it has addresses of, but none that we can use as a next hop.
+    off_link: Option<&'static str>,
 }
 
 impl NbrAddrs {
@@ -221,6 +223,8 @@ struct Nbr {
     /// through it, and its BFD peer address. IS-IS adjacencies are over SNPA/MAC, so
     /// this is the only place where a neighbour's address on the link appears.
     addrs: NbrAddrs,
+    /// Whether we have warned that `addrs` lacks a next hop.
+    off_link_warned: bool,
     /// The neighbour's Extended Local Circuit ID from its RFC 5303 three-way TLV on
     /// a point-to-point link, cached so our next Hello can echo it back (letting the
     /// neighbour confirm the link is bidirectional). `None` on LAN circuits or until
@@ -238,8 +242,19 @@ impl Nbr {
             adj: [None, None],
             lan_id: [None, None],
             addrs: NbrAddrs::default(),
+            off_link_warned: false,
             p2p_neighbor_ext_id: None,
         }
+    }
+
+    /// Take the addresses of a new Hello. If they are of no use, warn once: the routes
+    /// over this neighbour are missing, while the adjacency looks healthy.
+    fn set_addrs(&mut self, addrs: NbrAddrs, sys: SystemId, ifname: &str) {
+        if let Some(family) = addrs.off_link.filter(|_| !self.off_link_warned) {
+            warn!(neighbor = %sys, interface = %ifname, family, "the addresses of this IS-IS neighbour are not on a network of the link: no routes of that family over it");
+            self.off_link_warned = true;
+        }
+        self.addrs = addrs;
     }
 
     fn up(&self, lidx: usize) -> bool {
@@ -265,6 +280,8 @@ struct Iface {
     v6: Vec<Ipv6Addr>,
     /// The networks attached to this interface.
     networks: Vec<Prefix>,
+    /// The addresses at the other end of a point-to-point address.
+    peers: Vec<IpAddr>,
     neighbors: HashMap<SystemId, Nbr>,
     /// The elected LAN ID (DIS System ID + pseudonode) per level.
     dis: [Option<LanId>; 2],
@@ -313,8 +330,8 @@ impl Iface {
 
     /// The addresses to reach a neighbour at on this link, out of those its Hello
     /// lists. IPv6 next hops are link-local (RFC 5308 §3). Otherwise an address on
-    /// one of our networks here is taken; on a point-to-point link, which may be
-    /// unnumbered, any will do.
+    /// one of our networks here is taken. The kernel refuses a route over any other,
+    /// with all its next hops.
     fn neighbor_addrs(&self, tlvs: &[Tlv]) -> NbrAddrs {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
@@ -333,20 +350,25 @@ impl Iface {
                 _ => {}
             }
         }
-        let attached = |a: IpAddr| self.networks.iter().any(|n| n.contains(a));
-        let any = self.iface_type == IfaceType::PointToPoint;
+        let attached =
+            |a: IpAddr| self.networks.iter().any(|n| n.contains(a)) || self.peers.contains(&a);
+        let on_v4 = v4.iter().find(|a| attached(IpAddr::V4(**a))).copied();
+        let on_v6 = v6
+            .iter()
+            .find(|a| is_link_local(a))
+            .or_else(|| v6.iter().find(|a| attached(IpAddr::V6(**a))))
+            .copied();
+        let off_link = if on_v4.is_none() && !v4.is_empty() {
+            Some("IPv4")
+        } else if on_v6.is_none() && !v6.is_empty() {
+            Some("IPv6")
+        } else {
+            None
+        };
         NbrAddrs {
-            v4: v4
-                .iter()
-                .find(|a| attached(IpAddr::V4(**a)))
-                .or(v4.first().filter(|_| any))
-                .copied(),
-            v6: v6
-                .iter()
-                .find(|a| is_link_local(a))
-                .or_else(|| v6.iter().find(|a| attached(IpAddr::V6(**a))))
-                .or(v6.first().filter(|_| any))
-                .copied(),
+            v4: on_v4,
+            v6: on_v6,
+            off_link,
         }
     }
 }
@@ -664,6 +686,7 @@ pub async fn run(
             v4,
             v6,
             networks: Vec::new(),
+            peers: connected::peer_addresses(&ic.name),
             neighbors: HashMap::new(),
             dis: [None, None],
             is_dis: [false, false],
@@ -1009,7 +1032,7 @@ impl Isis {
             nbr.priority = h.priority;
             nbr.last_seen = now;
             nbr.holding = holding;
-            nbr.addrs = addrs;
+            nbr.set_addrs(addrs, h.source_id, &iface.name);
             let old_lan_id = nbr.lan_id[li].replace((h.lan_id.0, h.lan_id.1));
             // It waits to be listed in our Hello.
             iface.hello_changed[li] |= nbr.adj[li].is_none();
@@ -1075,7 +1098,7 @@ impl Isis {
             nbr.snpa = src;
             nbr.last_seen = now;
             nbr.holding = holding;
-            nbr.addrs = addrs;
+            nbr.set_addrs(addrs, h.source_id, &iface.name);
             // Cache the neighbour's Extended Local Circuit ID so our next Hello can
             // echo it back and let it reach two-way.
             if let Some((their_ext, _)) = three_way {
@@ -2620,6 +2643,7 @@ mod tests {
             v4: vec![],
             v6: vec![],
             networks: vec![],
+            peers: vec![],
             neighbors: HashMap::new(),
             dis: [None, None],
             is_dis: [false, true],
@@ -2854,19 +2878,30 @@ mod tests {
         // Without a link-local address, a global one on our network.
         let hello = [v6(&["2001:db8:1::2", "2001:db8::2"])];
         assert_eq!(got(&iface, &hello), pair("", "2001:db8::2"));
-        // Nothing on our network: no next hop on a LAN, the first address on a
-        // point-to-point link, which may be unnumbered.
-        let hello = [v4(&["127.0.0.1", "172.16.0.2"]), v6(&["2001:db8:1::2"])];
-        assert_eq!(got(&iface, &hello), pair("", ""));
-        iface.iface_type = IfaceType::PointToPoint;
-        assert_eq!(got(&iface, &hello), pair("172.16.0.2", "2001:db8:1::2"));
-        assert_eq!(got(&iface, &[]), pair("", ""));
+        // Nothing on our network: no next hop, on a point-to-point link neither. The
+        // kernel would refuse it, and good parallel ones with it.
+        for iface_type in [IfaceType::Broadcast, IfaceType::PointToPoint] {
+            iface.iface_type = iface_type;
+            let hello = [v4(&["127.0.0.1", "172.16.0.2"]), v6(&["fe80::2"])];
+            assert_eq!(got(&iface, &hello), pair("", "fe80::2"));
+            assert_eq!(iface.neighbor_addrs(&hello).off_link, Some("IPv4"));
+            let hello6 = [v6(&["2001:db8:1::2"])];
+            assert_eq!(iface.neighbor_addrs(&hello6).off_link, Some("IPv6"));
+            // A family that the neighbour does not have is nothing to warn about.
+            assert_eq!(got(&iface, &[]), pair("", ""));
+            assert_eq!(iface.neighbor_addrs(&[]).off_link, None);
+            assert_eq!(iface.neighbor_addrs(&hello[1..]).off_link, None);
+        }
+        // An address with the neighbour's as its peer is a link to it.
+        iface.peers = vec!["172.16.0.2".parse().unwrap()];
+        assert_eq!(got(&iface, &[v4(&["172.16.0.2"])]), pair("172.16.0.2", ""));
     }
 
     #[test]
     fn bfd_peers_at_the_next_hop_address() {
         let v6: Ipv6Addr = "fe80::2".parse().unwrap();
         let both = NbrAddrs {
+            off_link: None,
             v4: Some(Ipv4Addr::new(10, 0, 0, 2)),
             v6: Some(v6),
         };

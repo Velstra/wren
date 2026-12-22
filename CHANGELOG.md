@@ -366,7 +366,8 @@ follows [Semantic Versioning](https://semver.org/).
   the neighbour had any. Parallel links to one neighbour give one next hop each, also when
   they are LANs, where one of them could be lost before. A neighbour without an
   address of a family gives no routes for that family, neither for itself nor for
-  the routers behind it. BFD sessions use the same address.
+  the routers behind it. The same goes for one whose IPv4 addresses are all outside
+  the networks of the link, as on an unnumbered link; wren warns once about it. BFD sessions use the same address.
 - **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
   designated router names the LAN in its Hellos only after it has elected itself.
   A neighbour whose adjacency came up before that took the empty ID and never
