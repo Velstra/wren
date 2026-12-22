@@ -19,6 +19,7 @@ use wren_core::{FibChange, Prefix, Protocol, Rib, Route};
 use wren_filter::{Decision, Filter};
 use wren_netlink::KernelEvent;
 
+use crate::ecmp::{install_usable_paths, installed_paths};
 use crate::fib::FibHandle;
 use crate::fibwatch::{calls_for_pass, Throttle, Trigger};
 use crate::monitor::{fanout, Feed, Subscriber};
@@ -802,10 +803,15 @@ fn same_forwarding(want: &Route, have: &Route) -> bool {
 }
 
 /// What to say about a route the last pass could not install as wanted, given what the
-/// kernel has for its prefix.
+/// kernel has for its prefix: `pending`, or how many of its paths are `installed`.
 fn missing_from_kernel(want: &Route, have: Option<&Route>) -> Option<String> {
-    let installed = have.is_some_and(|have| same_forwarding(want, have));
-    (!installed).then(|| "pending".into())
+    if have.is_some_and(|have| same_forwarding(want, have)) {
+        return None;
+    }
+    Some(match have.and_then(|have| installed_paths(want, have)) {
+        Some(paths) => format!("installed {}/{}", paths.len(), want.nexthops.len()),
+        None => "pending".into(),
+    })
 }
 
 fn inventory_index(observed: &[Route]) -> BTreeMap<(u32, Prefix), Vec<&Route>> {
@@ -933,9 +939,10 @@ async fn reconcile_selected(
     let obsolete = |have: &Route| {
         let key = (have.table, have.prefix);
         keys.contains(&key)
-            && !desired
-                .get(&key)
-                .is_some_and(|want| same_forwarding(want, have))
+            // Fewer paths than wanted are extended, not withdrawn.
+            && !desired.get(&key).is_some_and(|want| {
+                same_forwarding(want, have) || installed_paths(want, have).is_some()
+            })
     };
     let observed = match fib.owned_routes().await {
         Ok(routes) => routes,
@@ -981,7 +988,12 @@ async fn reconcile_selected(
             installed = true;
             if let Err(error) = fib.apply(FibChange::Install(route.clone())).await {
                 writes_ok = false;
-                log.refused("route installation pending", route, &error);
+                let have = index.get(key).and_then(|routes| routes.first().copied());
+                let what = match install_usable_paths(fib, route, have).await {
+                    0 => "route installation pending",
+                    _ => "route installed without all of its paths",
+                };
+                log.refused(what, route, &error);
             } else {
                 log.installed(route);
             }
@@ -3994,8 +4006,11 @@ mod tests {
         interrupted_dumps: usize,
         /// A route someone deletes right after the next install.
         deleted_meanwhile: Option<Route>,
+        /// Links that are gone: a route with a path over one of them is refused.
+        missing_links: Vec<&'static str>,
         dumps: usize,
         installs: usize,
+        removals: usize,
     }
 
     #[derive(Clone, Default)]
@@ -4034,6 +4049,15 @@ mod tests {
                 if kernel.link_down {
                     return Err(wren_core::FibError("Network is unreachable".into()));
                 }
+                if let FibChange::Install(route) = change {
+                    let missing = |hop: &NextHop| {
+                        let link = hop.iface.as_deref().unwrap_or_default();
+                        kernel.missing_links.contains(&link)
+                    };
+                    if route.nexthops.iter().any(missing) {
+                        return Err(wren_core::FibError("route interface is absent".into()));
+                    }
+                }
                 kernel.inner.apply(change)?;
                 match kernel.deleted_meanwhile.take() {
                     Some(route) => kernel.inner.remove_owned(&route),
@@ -4054,7 +4078,10 @@ mod tests {
         }
 
         fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
-            self.with(|kernel| kernel.inner.remove_owned(route))
+            self.with(|kernel| {
+                kernel.removals += 1;
+                kernel.inner.remove_owned(route)
+            })
         }
     }
 
@@ -4182,6 +4209,80 @@ mod tests {
             assert!(ends.kernel.holds(&installed_routes(), PROMPT).await);
             assert!(ends.reaches("converged").await);
             assert!(!ends.show_routes().await.contains("pending"));
+        })
+        .await;
+    }
+
+    /// IPv4 and IPv6, three paths each, by link.
+    fn multipath_routes() -> Vec<Route> {
+        let route = |prefix: &str, gateways: [&str; 3]| {
+            let hop = |(i, gateway): (usize, &str)| {
+                NextHop::via_dev(gateway.parse().unwrap(), format!("v{i}"))
+            };
+            let hops = gateways.into_iter().enumerate().map(hop).collect();
+            Route::new(prefix.parse().unwrap(), Protocol::Bgp, hops, 10)
+        };
+        vec![
+            route("10.99.0.0/24", ["10.0.0.1", "10.0.1.1", "10.0.2.1"]),
+            route(
+                "2001:db8:99::/48",
+                ["2001:db8::1", "2001:db8:1::1", "2001:db8:2::1"],
+            ),
+        ]
+    }
+
+    fn over(links: &[&str]) -> Vec<Route> {
+        let mut routes = multipath_routes();
+        for route in &mut routes {
+            let used = |hop: &NextHop| links.contains(&hop.iface.as_deref().unwrap());
+            route.nexthops.retain(used);
+        }
+        routes
+    }
+
+    #[tokio::test]
+    async fn a_multipath_route_keeps_the_paths_that_are_left_and_regains_the_others() {
+        let kernel = SharedKernel::default();
+        with_router(kernel, &multipath_routes(), |mut ends| async move {
+            assert!(ends.kernel.holds(&multipath_routes(), PROMPT).await);
+            // The interface is deleted: Linux removes the IPv4 route, and one path of
+            // the IPv6 route.
+            ends.kernel.with(|kernel| {
+                kernel.missing_links = vec!["v1"];
+                kernel.inner = MemoryFib::default();
+                let left = over(&["v0", "v2"]).remove(1);
+                kernel.inner.apply(&FibChange::Install(left)).unwrap();
+            });
+            ends.events.send(vec![KernelEvent::Link]).await.unwrap();
+            assert!(ends.kernel.holds(&over(&["v0", "v2"]), PROMPT).await);
+            assert!(ends.reaches("degraded").await);
+            assert_eq!(ends.kernel.with(|kernel| kernel.removals), 0);
+            let shown = ends.show_routes().await;
+            assert!(shown.lines().all(|line| line.ends_with(" installed 2/3")));
+
+            // Another one follows, and the first returns.
+            ends.kernel.with(|kernel| kernel.missing_links = vec!["v0"]);
+            ends.events.send(vec![KernelEvent::Link]).await.unwrap();
+            assert!(ends.kernel.holds(&over(&["v1", "v2"]), PROMPT).await);
+
+            ends.kernel.with(|kernel| kernel.missing_links.clear());
+            ends.events.send(vec![KernelEvent::Link]).await.unwrap();
+            assert!(ends.kernel.holds(&multipath_routes(), PROMPT).await);
+            assert!(ends.reaches("converged").await);
+            assert!(!ends.show_routes().await.contains("installed"));
+            assert_eq!(ends.kernel.with(|kernel| kernel.removals), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn startup_installs_the_paths_that_are_possible() {
+        let kernel = SharedKernel::default();
+        kernel.with(|kernel| kernel.missing_links = vec!["v0", "v1"]);
+        with_router(kernel, &multipath_routes(), |ends| async move {
+            assert!(ends.kernel.holds(&over(&["v2"]), PROMPT).await);
+            let shown = ends.show_routes().await;
+            assert!(shown.lines().all(|line| line.ends_with(" installed 1/3")));
         })
         .await;
     }

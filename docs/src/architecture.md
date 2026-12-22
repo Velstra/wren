@@ -42,13 +42,15 @@ A route the kernel refuses is logged as `route installation pending`, at most on
 
 A gateway can be unreachable for good reasons: no cable, no DHCP address yet, a tunnel that comes up later. Wren starts anyway, installs the routes that are possible, and adds the others as soon as Linux accepts them. An error in the configuration file still prevents the start, as does a kernel table Wren cannot read or may not change.
 
-| Where | A route that is missing |
-| --- | --- |
-| `wren show routes` | line ends with `pending` |
-| `wren show reload` | `failed-route <table> <prefix> <protocol>` |
-| Log | `route installation pending` |
+Linux accepts a multipath route only if all of its paths are possible. If it refuses one, Wren installs the paths that are, and returns to the full set when the missing one is back.
 
-`show reload` reports `state pending` while a static route is affected and `state degraded` while only learned ones are. A service manager sees a running daemon in either case, so check these states if something depends on a particular route. A reload waits for its static routes: while one is pending, `wren reload` fails after 30 s, and changed protocol settings take effect only once the route is installed. [Startup test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh)
+| Where | A route that is missing | A route with some of its paths |
+| --- | --- | --- |
+| `wren show routes` | line ends with `pending` | line ends with `installed 2/3` |
+| `wren show reload` | `failed-route <table> <prefix> <protocol>` | the same |
+| Log | `route installation pending` | `route installed without all of its paths` |
+
+`show reload` reports `state pending` while a static route is affected and `state degraded` while only learned ones are. A service manager sees a running daemon in either case, so check these states if something depends on a particular route. A reload waits for its static routes: while one is pending, `wren reload` fails after 30 s, and changed protocol settings take effect only once the route is installed. [Startup test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh), [multipath test](https://github.com/Velstra/wren/blob/main/scripts/ecmp-partial-smoke.sh)
 
 ## Compare competing sources {#best-path-selection}
 

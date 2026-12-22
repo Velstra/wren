@@ -20,6 +20,7 @@ mod bmp;
 mod bmp_feed;
 mod connected;
 mod control;
+mod ecmp;
 mod fib;
 mod fibwatch;
 #[cfg(feature = "igmp")]

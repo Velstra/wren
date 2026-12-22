@@ -274,6 +274,14 @@ follows [Semantic Versioning](https://semver.org/).
   during boot, no longer end the start either. Errors in the configuration, a
   kernel table that stays unreadable and a missing `CAP_NET_ADMIN` still do.
   `scripts/startup-unreachable-smoke.sh` checks this.
+- **A multipath route keeps the paths that are left.** When the interface of
+  one path was deleted, Linux refused the whole route, and an IPv6 route it had
+  kept with the remaining paths was even withdrawn, so the prefix was
+  unreachable although other paths worked. Wren now installs the paths the
+  kernel takes, shows them as `installed 1/2` in `show routes`, and returns to
+  the full set with the interface. A route that gains a path is extended in
+  place instead of being withdrawn first. `scripts/ecmp-partial-smoke.sh`
+  checks IPv4 and IPv6.
 - **IPv6 multipath routes are no longer logged as refused although the kernel
   took them.** Linux changes two flags in the request while it adds the paths,
   and wren rejected the acknowledgement because it no longer matched what was
