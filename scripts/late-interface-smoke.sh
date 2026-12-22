@@ -7,18 +7,20 @@
 # per address family and redistributes it into every IGP; A dials B at a link-local BGP
 # address that names the missing interface.
 #
+# Every protocol is checked on its own, all at the same time.
+#
 # Checks:
-#   * `wren check` accepts A's file and warns about the missing interface, once per
-#     protocol; without a protocol on it, or once it exists, there is no warning;
-#   * while the interface is missing, the daemon runs, answers and has warned once per
-#     protocol, not once per attempt;
-#   * the link appears, then gets IPv4 addresses 3 s later: every protocol finds its
+#   * `wren check` accepts A's file and warns about the missing interface; without a protocol
+#     on it, or once it exists, there is no warning;
+#   * while the interface is missing, the daemon runs, answers and has warned once, not
+#     once per attempt;
+#   * the link appears, then gets IPv4 addresses 3 s later: the protocol finds its
 #     neighbour and learns B's route within LIMIT seconds;
 #   * the routes are gone once the link is deleted, and learned again after it was created
 #     again (with another ifindex); for BGP the BFD session has to come up as well.
 #
 # Usage:  bash scripts/late-interface-smoke.sh [PROTOCOL...]
-#         (default: rip ripng bgp)
+#         (default: rip ripng ospf ospf3 isis bgp)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,7 +33,7 @@ if [[ ! -x "$WREN" ]]; then
   (cd "$REPO" && cargo build -p wren-daemon)
 fi
 
-PROTOCOLS="${*:-rip ripng bgp}"
+PROTOCOLS="${*:-rip ripng ospf ospf3 isis bgp}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -54,19 +56,22 @@ config() { # config NODE INTERFACE PEER-ADDRESS PEER-AS
         ;;
       ospf) printf 'hello-interval = 1\ndead-interval = 4\nnetwork-type = "point-to-point"\n' ;;
       ospf3) printf 'network-type = "point-to-point"\n' ;;
-      isis) printf 'hello-interval = 1\n' ;;
+      isis) printf 'hello-interval = 1\nnetwork-type = "point-to-point"\n' ;;
     esac
     printf 'interfaces = ["%s"]\n' "$2"
-    if [[ $1 == 2 ]]; then printf 'redistribute = ["static"]\n'; fi
+    if [[ $1 == 2 && $p == ospf3 ]]; then echo 'redistribute-static = true'
+    elif [[ $1 == 2 ]]; then echo 'redistribute = ["static"]'; fi
   done
 }
-config 1 late0 fe80::2 65002 >"$WORK/a.toml"
-config 2 late1 fe80::1 65001 >"$WORK/b.toml"
+INNER="$WORK/inner.sh"
 printf 'router-id = "10.0.0.1"\n[rip]\nenabled = false\ninterfaces = ["late0"]\n' >"$WORK/off.toml"
+export OFF="$WORK/off.toml"
 
-cat >"$WORK/inner.sh" <<'INNER'
+cat >"$INNER" <<'INNER'
 set -euo pipefail
 LIMIT=20
+# The OSPFv3 Hello interval is 10 s, and it takes up to two.
+if [[ $PROTOCOLS == ospf3 ]]; then LIMIT=45; fi
 bad=0
 pass() { echo "OK: $*"; }
 fail() { echo "FAIL: $*"; bad=1; }
@@ -78,7 +83,7 @@ learned() { # learned PROTOCOL — does A have the neighbour and B's route?
     rip) a show rip | grep "^10.91.0.0/16 via 10.0.0.2 dev late0" | grep -qv unreachable ;;
     ripng) a show ripng | grep "^2001:db8:91::/48 via fe80::2 dev late0" | grep -qv unreachable ;;
     ospf) a show ospf | grep -qi full && a show routes ospf | grep -q "^10.91.0.0/16 " ;;
-    ospf3) a show ospf3 | grep -qi full && a show routes ospf3 | grep -q "^2001:db8:91::/48 " ;;
+    ospf3) a show ospf3 | grep -qi full && a show routes ospf | grep -q "^2001:db8:91::/48 " ;;
     babel) a show babel | grep -q "fe80::2" && a show babel routes | grep -q "10.91.0.0/16 " ;;
     isis) a show isis | grep -qi " up" && a show routes isis | grep -q "^10.91.0.0/16 " ;;
     bgp)
@@ -104,8 +109,8 @@ await_all() { # await_all WHAT — every protocol learns B's route within LIMIT 
 create_link() {
   # Link-local addresses of our choice, so that BGP can name them.
   ip link add late0 type veth peer name late1
-  ip link set late0 addrgenmode none; ip link set late1 addrgenmode none
   ip link set late1 netns "$BPID"
+  ip link set late0 addrgenmode none; in_b ip link set late1 addrgenmode none
   ip link set late0 up; in_b ip link set late1 up
   ip addr add fe80::1/64 dev late0; in_b ip addr add fe80::2/64 dev late1
   sleep 3
@@ -124,16 +129,18 @@ for p in $PROTOCOLS; do
   n=$(grep -c "^warning: \[$p\] interface \"late0\" does not exist" "$WORK/check.err" || true)
   if ((n == 1)); then pass "check warns for $p"; else fail "check has $n warnings for $p"; fi
 done
-"$WREN" -c "$WORK/off.toml" check >/dev/null 2>"$WORK/off.err" || fail "check refuses a file with RIP off"
+"$WREN" -c "$OFF" check >/dev/null 2>"$WORK/off.err" || fail "check refuses a file with RIP off"
 if [[ -s $WORK/off.err ]]; then fail "check warns for a protocol that is off"; cat "$WORK/off.err"; fi
 
 echo "=== start without the interface ==="
-export NO_COLOR=1 RUST_LOG=info
+export NO_COLOR=1 RUST_LOG=${RUST_LOG:-info}
 in_b "$WREN" -c "$WORK/b.toml" --backend kernel --socket "$WORK/b.sock" >"$WORK/b.log" 2>&1 &
+peer=$!
 "$WREN" -c "$WORK/a.toml" --backend kernel --socket "$WORK/a.sock" >"$WORK/a.log" 2>&1 &
 daemon=$!
 sleep 4
 kill -0 "$daemon" 2>/dev/null || { fail "the daemon exited at startup"; exit 1; }
+kill -0 "$peer" 2>/dev/null || { fail "the peer did not start"; cat "$WORK/b.log"; exit 1; }
 a show routes >/dev/null || fail "the daemon does not answer"
 if grep -E "ERROR|stopped|not started" "$WORK/a.log"; then fail "an engine gave up"; else pass "no engine gave up"; fi
 n=$(grep -c "WARN.*interface.*late0" "$WORK/a.log" || true)
@@ -152,13 +159,42 @@ for p in $PROTOCOLS; do
   for _ in $(seq 1 150); do learned "$p" >/dev/null 2>&1 || continue 2; sleep 0.1; done
   fail "$p keeps the route over a deleted link"
 done
+# Longer than the BGP hold time: the session itself has to end and to come back, and the
+# routes A kept meanwhile (graceful restart) must survive the End-of-RIB marker.
+if [[ $PROTOCOLS == bgp ]]; then sleep 12; fi
 create_link
 await_all "link created again"
+sleep 2
+for p in $PROTOCOLS; do
+  learned "$p" >/dev/null 2>&1 || fail "$p lost the route again"
+done
 kill -0 "$daemon" 2>/dev/null || fail "the daemon exited"
-if ((bad)); then echo "--- A"; tail -n 60 "$WORK/a.log"; echo "--- B"; tail -n 20 "$WORK/b.log"; fi
+if ((bad)); then
+  for p in $PROTOCOLS; do case $p in ospf | isis) a show "$p"; a show "$p" database ;; ospf3 | rip | ripng) a show "$p" ;; bgp) a show bgp neighbors; a show bgp paths ;; esac; done
+  a show routes
+  echo "--- A"; tail -n 60 "$WORK/a.log"; echo "--- B"; tail -n 20 "$WORK/b.log"
+fi
 exit "$bad"
 INNER
 
-export WREN WORK PROTOCOLS
-smoke_ns --timeout 180 bash "$WORK/inner.sh"
+export WREN
+run() { # run DIRECTORY PROTOCOL
+  export WORK=$1 PROTOCOLS=$2
+  mkdir "$WORK"
+  config 1 late0 fe80::2 65002 >"$WORK/a.toml"
+  config 2 late1 fe80::1 65001 >"$WORK/b.toml"
+  smoke_ns --timeout 180 bash "$INNER"
+}
+status=0
+declare -A runs
+for p in $PROTOCOLS; do
+  run "$WORK/$p" "$p" >"$WORK/$p.out" 2>&1 &
+  runs[$p]=$!
+done
+for p in $PROTOCOLS; do
+  wait "${runs[$p]}" || status=1
+  echo "##### $p"
+  cat "$WORK/$p.out"
+done
+((status == 0)) || { echo "late interface smoke test: FAIL"; exit 1; }
 echo "late interface smoke test: OK"
