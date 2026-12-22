@@ -35,7 +35,7 @@ use tracing::{debug, info, warn};
 
 use wren_babel::speaker::Origin;
 use wren_babel::{
-    Limit, Limits, NeighbourTable, Output, Speaker, METRIC_INFINITY, MULTICAST, PORT,
+    Limit, Limits, NeighbourId, NeighbourTable, Output, Speaker, METRIC_INFINITY, MULTICAST, PORT,
 };
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
@@ -281,12 +281,7 @@ pub async fn run(
             }
             // BFD (RFC 5880) reported a neighbour's forwarding path down: forget it
             // now and flush its routes, rather than waiting for missed Hellos.
-            Some(down) = bfd_down.recv() => {
-                if let IpAddr::V6(addr) = down.peer {
-                    info!(neighbour = %addr, "Babel neighbour's path is down (BFD)");
-                    speaker.forget(addr, now());
-                }
-            }
+            Some(down) = bfd_down.recv() => on_bfd_down(&mut speaker, down, now()),
             _ = tokio::time::sleep_until(wakeup.into()) => speaker.tick(now()),
             _ = addresses.tick() => update_addresses(&mut speaker, &ifaces, now()),
             Some(r) = redist.recv() => match r {
@@ -372,6 +367,17 @@ fn update_addresses(speaker: &mut Speaker, ifaces: &[Iface], now: u64) {
 /// port (RFC 8966 §4). Anything else could have been forwarded to us.
 fn is_babel_source(src: &SocketAddrV6) -> bool {
     src.ip().is_unicast_link_local() && src.port() == PORT
+}
+
+/// Forget the neighbour that BFD lost: the one with that address on the interface of the
+/// session.
+fn on_bfd_down(speaker: &mut Speaker, down: crate::bfd_net::Target, now: u64) {
+    let is_lost = |n: &NeighbourId| down.is_neighbour(n.addr.into(), n.iface);
+    let lost: Vec<_> = speaker.neighbours().ids().filter(is_lost).collect();
+    for neighbour in lost {
+        info!(neighbour = %neighbour.addr, ifindex = neighbour.iface, "Babel neighbour's path is down (BFD)");
+        speaker.forget(neighbour, now);
+    }
 }
 
 /// Do what the speaker wants done.
@@ -761,5 +767,29 @@ mod tests {
             packets[..3].iter().all(|p| *p == "retraction"),
             "{packets:?}"
         );
+    }
+
+    /// Two links can have a neighbour with the same link-local address. BFD says which of
+    /// them it lost.
+    #[test]
+    fn bfd_loses_the_neighbour_on_its_own_interface_only() {
+        let addr: Ipv6Addr = "fe80::2".parse().unwrap();
+        for failed in [3, 4] {
+            let mut speaker = Speaker::new([1; 8], 1, Limits::default(), 0);
+            for iface in [3, 4] {
+                speaker.set_interface(iface, Some("fe80::1".parse().unwrap()), None, 0);
+                // Magic, version, length; a Hello with sequence number 1 every 4 s.
+                let hello = [42, 2, 0, 8, 4, 6, 0, 0, 0, 1, 1, 0x90];
+                speaker.receive(iface, addr, &hello, 0).unwrap();
+            }
+            let down = crate::bfd_net::Target {
+                peer: addr.into(),
+                scope: failed,
+                table: wren_core::RT_TABLE_MAIN,
+            };
+            on_bfd_down(&mut speaker, down, 0);
+            let left: Vec<_> = speaker.neighbours().ids().map(|n| n.iface).collect();
+            assert_eq!(left, [7 - failed]);
+        }
     }
 }
