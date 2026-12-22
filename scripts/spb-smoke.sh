@@ -39,10 +39,11 @@
 #     which `cargo test -p wren-daemon spb::smoke` derives offline from the
 #     same configuration files with wren-spb. Opposite corners have two
 #     equal-cost paths: a→c takes b on B-VID 4051 and d on 4052, b→d takes a
-#     on 4051 and c on 4052. Bridge d has sp-source-id = "auto": it allocates
-#     one once it holds the others' LSPs (IEEE 802.1Q §27.10), and until then
-#     the others leave it out of their SPF, so the expectation is met only
-#     after the allocation.
+#     on 4051 and c on 4052. Bridge d has sp-source-id = "auto": it starts
+#     after a, b, c and f have flooded their LSPs, allocates once it holds them
+#     (IEEE 802.1Q §27.10), and must show the value computed offline; until
+#     then the others leave it out of their SPF, so the expectation is met
+#     only after the allocation.
 #  4. `monitor spb` on a sends the snapshot (equal to the expectation), then,
 #     when link b-c goes down, moves a→c on B-VID 4051 to port ad, and moves it
 #     back to ab when the link returns (twice); afterwards every FDB is the
@@ -113,9 +114,8 @@ smoke_ns --timeout 300 bash -c '
     tcpdump -i ab -U -Z root -w "$WORK/ab.pcap" >"$WORK/tcpdump.log" 2>&1 &
     sleep 1
   fi
-  for n in a b c d f; do
-    on $n "$WREN" --config "$FIX/$n.toml" --socket "$WORK/$n.sock" >"$WORK/$n.log" 2>&1 &
-  done
+  start() { on "$1" "$WREN" --config "$FIX/$1.toml" --socket "$WORK/$1.sock" >"$WORK/$1.log" 2>&1 & }
+  for n in a b c f; do start $n; done
 
   ok=1
   fail() { echo "FAIL: $*"; ok=0; }
@@ -138,6 +138,19 @@ smoke_ns --timeout 300 bash -c '
   }
   fdb_is_expected() { [[ "$(show "$1" fdb)" == "$(expected "$1")" ]]; }
   all_expected() { for n in a b c d; do fdb_is_expected $n || return 1; done; }
+
+  # d starts once a and c, its neighbours, hold the LSPs of a, b, c and f,
+  # so that the SPSourceID it allocates is the one computed offline (with 1,
+  # 2, 3 and 6 taken) rather than depending on which LSPs reached it first.
+  others_flooded() {
+    local db
+    for n in a c; do
+      db="$(show $n database)"
+      for s in 1 2 3 6; do grep -q "0200.5e00.000$s" <<<"$db" || return 1; done
+    done
+  }
+  wait_for 30 others_flooded || fail "a and c did not learn the LSPs of a, b, c and f"
+  start d
 
   # 1. Adjacencies.
   wait_for 30 all_up || fail "not every SPB adjacency came up"
@@ -206,12 +219,13 @@ smoke_ns --timeout 300 bash -c '
       diff <(expected $n) <(show $n fdb) || true
     fi
   done
-  # d allocated its SPSourceID: a non-zero value, marked auto, not a configured one.
-  d_src="$(show d | head -1 | grep -oE "sp-source-id 0x[0-9a-f]{5} \(auto\)" || true)"
-  if [[ -n "$d_src" && "$d_src" != *" 0x00000 "* && "$d_src" != *" 0x0000"[123]" "* ]]; then
-    echo "ok    d: $d_src"
+  # d allocated its SPSourceID: the §27.10 candidate with 1, 2, 3 and 6
+  # taken, D_SP_SOURCE_ID in crates/wren-daemon/src/spb/smoke_tests.rs.
+  want_d_src="sp-source-id 0x02183 (auto)"
+  if show d | head -1 | grep -qF "$want_d_src"; then
+    echo "ok    d: $want_d_src"
   else
-    fail "d: no auto-allocated SPSourceID ($(show d | head -1))"
+    fail "d: want $want_d_src, got: $(show d | head -1)"
   fi
   # The equal-cost split, spelled out.
   port_to() { show "$1" fdb unicast | awk -v v="$2" -v m="$3" "\$3==v && \$5==m {print \$7}"; }
@@ -323,10 +337,10 @@ smoke_ns --timeout 300 bash -c '
     # d (flooded on through a): its auto-allocated SPSourceID carries the V bit.
     tcheck "$D_LSP" isis.lsp.mt_cap_spb_instance.v True
     d_src="$(tf "$D_LSP" isis.lsp.mt_cap.spsourceid | tail -1)"
-    if [[ -n "$d_src" && "$d_src" != 0x00000000 ]]; then
+    if [[ "$d_src" == 0x00002183 ]]; then
       printf "ok    %-44s %s\n" "d: isis.lsp.mt_cap.spsourceid" "$d_src"
     else
-      fail "tshark: d advertises SPSourceID \"$d_src\" in its last captured LSP"
+      fail "tshark: d advertises SPSourceID \"$d_src\" in its last captured LSP, want 0x00002183"
     fi
     tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.basevid "100,4051,4052"
     tcheck "$A_LSP" isis.lsp.mt_cap_spb_instance.vlanid_tuple.spvid "101,0,0"

@@ -240,15 +240,30 @@ async fn an_auto_sp_source_id_moves_off_a_clash_it_loses_and_keeps_one_it_wins()
 }
 
 #[tokio::test]
-async fn a_configured_sp_source_id_is_never_moved_and_nothing_runs_without_auto() {
-    let mut r = runner(settings(false, &[]));
+async fn a_configured_sp_source_id_is_never_moved() {
+    // An auto SPVID keeps the allocation pass running; the configured
+    // SPSourceID 1 loses its clash with a lesser Bridge ID but stays: only
+    // the operator can change it (§27.10).
+    let mut r = runner(settings(false, &[100]));
     r.reoriginate().await;
     let lesser = SystemId([0x02, 0, 0x5e, 0, 0, 0]);
     r.db.install(peer_lsp(lesser, 0x1000, 1, false, &[]));
     r.now = 100;
     r.allocate().await;
+    assert!(r.alloc.acquired);
     let inst = own_instance(&r);
     assert_eq!((inst.sp_source_id, inst.auto_sp_source_id), (1, false));
+    assert_ne!(
+        inst.trees.iter().find(|t| !t.spbm).unwrap().spvid,
+        0,
+        "the pass ran"
+    );
+    // Nor by an auto claim of a lesser Bridge ID.
+    let mut auto = peer_lsp(lesser, 0x1000, 1, true, &[]);
+    auto.sequence_number = 2;
+    r.db.install(auto);
+    r.allocate().await;
+    assert_eq!(r.cfg.sp_source_id, 1);
 }
 
 #[tokio::test]
@@ -464,4 +479,43 @@ async fn a_held_value_is_kept_until_the_database_is_acquired_then_a_lost_clash_m
     assert!(r.alloc.acquired);
     let moved = own_sp_source_id(&r);
     assert!(moved != 0 && moved != FIRST_SP_SOURCE_ID, "{moved:#x}");
+}
+
+/// With every SPVID of the pool taken, an auto Base VID gets none (SPVID 0,
+/// logged once); one already held is kept, and a value freed is taken.
+#[tokio::test]
+async fn an_exhausted_spvid_pool_leaves_the_base_vid_at_0_and_keeps_held_values() {
+    let mut r = runner(settings(false, &[100, 200]));
+    r.reoriginate().await;
+    r.now = 10;
+    r.allocate().await;
+    assert_eq!(r.cfg.bvids[1].spvid, Some(FIRST_SPVID));
+    assert_eq!(r.cfg.bvids[2].spvid, Some(SECOND_SPVID));
+    // Another bridge takes every other VID of the pool as an SPVID, and our
+    // second SPVID too (its lesser Bridge ID wins it).
+    let other = SystemId([0x02, 0, 0x5e, 0, 0, 0]);
+    let holder = |seq: u32, spvids: &[u16]| {
+        let tuples: Vec<(u16, u16, bool)> = spvids.iter().map(|&v| (100, v, true)).collect();
+        let mut lsp = peer_lsp(other, 0x8000, 9, false, &tuples);
+        lsp.sequence_number = seq;
+        lsp
+    };
+    let all: Vec<u16> = (3600..=3999).filter(|&v| v != FIRST_SPVID).collect();
+    r.db.install(holder(1, &all));
+    r.allocate().await;
+    assert_eq!(r.cfg.bvids[1].spvid, Some(FIRST_SPVID), "held: kept");
+    assert_eq!(r.cfg.bvids[2].spvid, None, "lost, and none free");
+    assert!(r.alloc.exhausted.contains(&200));
+    let spvids: Vec<u16> = own_instance(&r).trees.iter().map(|t| t.spvid).collect();
+    assert!(spvids.contains(&FIRST_SPVID) && spvids.contains(&0));
+    // Still none at the next pass (the warning is not repeated: it is logged
+    // only when the Base VID enters the exhausted set).
+    r.allocate().await;
+    assert!(r.alloc.exhausted.contains(&200));
+    // The other bridge gives one up: it is taken, and the Base VID leaves the
+    // exhausted set.
+    r.db.install(holder(2, &all[..all.len() - 1]));
+    r.allocate().await;
+    assert_eq!(r.cfg.bvids[2].spvid, Some(3999));
+    assert!(r.alloc.exhausted.is_empty());
 }
