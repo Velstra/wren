@@ -621,6 +621,7 @@ pub async fn run(
         (
             i.name.clone(),
             connected::addresses(&i.name)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|a| a.addr)
                 .collect(),
@@ -3009,7 +3010,7 @@ fn iface_ipv6(ifname: &str) -> (Option<Ipv6Addr>, Vec<(Ipv6Addr, u8)>) {
             IpAddr::V4(_) => None,
         }
     }
-    let addrs = connected::addresses(ifname);
+    let addrs = connected::addresses(ifname).unwrap_or_default();
     let link_local = addrs
         .iter()
         .find(|a| a.is_link_local())

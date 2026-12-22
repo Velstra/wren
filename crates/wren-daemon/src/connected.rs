@@ -117,25 +117,26 @@ fn has_loopback_flag(ifa: &libc::ifaddrs) -> bool {
     ifa.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0
 }
 
-/// Whether `ifname` is a loopback interface: it has addresses, but no neighbours. No if
-/// the interfaces can't be read.
+/// Whether `ifname` is a loopback interface: it has addresses, but no neighbours. `false`
+/// if the interfaces can't be read.
 #[cfg(feature = "_ifaddr")]
 pub fn is_loopback(ifname: &str) -> bool {
     let mut loopback = false;
-    let _ = for_each_ifaddr(|name, ifa| loopback |= name == ifname && has_loopback_flag(ifa));
-    loopback
+    let read = for_each_ifaddr(|name, ifa| loopback |= name == ifname && has_loopback_flag(ifa));
+    read.is_ok() && loopback
 }
 
 /// The IPv4 and IPv6 addresses of `ifname`, in the kernel's order (the primary
 /// first), without those that no other host may see: `127.0.0.0/8` and `::1`
 /// (RFC 1122 §3.2.1.3, RFC 4291 §2.5.3), on whatever interface they are, and without
-/// the virtual addresses of our VRRP routers. None if they can't be read.
+/// the virtual addresses of our VRRP routers. Nobody may take a failure to read them for
+/// an interface that has lost its addresses.
 #[cfg(feature = "_ifaddr")]
-pub fn addresses(ifname: &str) -> Vec<IfaceAddr> {
+pub fn addresses(ifname: &str) -> io::Result<Vec<IfaceAddr>> {
     let managed = VIRTUAL.read().unwrap_or_else(|e| e.into_inner());
     let is_virtual = |addr: IpAddr| managed.iter().any(|(n, a)| n == ifname && *a == addr);
     let mut out = Vec::new();
-    let _ = for_each_ifaddr(|name, ifa| {
+    for_each_ifaddr(|name, ifa| {
         if name != ifname || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
             return;
         }
@@ -148,8 +149,8 @@ pub fn addresses(ifname: &str) -> Vec<IfaceAddr> {
                 });
             }
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// The networks that the addresses of one interface attach us to, each once, without
@@ -183,16 +184,15 @@ pub struct ConnectedNet {
 /// Discover the IPv4/IPv6 networks directly attached to `ifnames`, each once.
 /// Interfaces not in the list, non-contiguous netmasks, IPv6 link-local prefixes and
 /// the host-only addresses [`addresses`] leaves out are skipped.
-/// Returns an empty list if the interfaces can't be read.
 #[cfg(feature = "_connected")]
-pub fn discover(ifnames: &[String]) -> Vec<ConnectedNet> {
+pub fn discover(ifnames: &[String]) -> io::Result<Vec<ConnectedNet>> {
     let mut out: Vec<ConnectedNet> = Vec::new();
     for ifname in ifnames {
         if out.iter().any(|n| n.ifname == *ifname) {
             continue; // listed twice
         }
         out.extend(
-            networks(&addresses(ifname))
+            networks(&addresses(ifname)?)
                 .into_iter()
                 .map(|prefix| ConnectedNet {
                     ifname: ifname.clone(),
@@ -200,7 +200,7 @@ pub fn discover(ifnames: &[String]) -> Vec<ConnectedNet> {
                 }),
         );
     }
-    out
+    Ok(out)
 }
 
 /// Resolve the local interface facing a BGP transport whose local IPv4 address is
@@ -480,7 +480,7 @@ mod tests {
     fn the_loopback_networks_are_never_discovered() {
         assert!(is_loopback("lo"));
         assert!(!is_loopback("no-such-interface"));
-        let found = networks(&addresses("lo"));
+        let found = networks(&addresses("lo").unwrap());
         assert!(!found.iter().any(|n| n.addr().is_loopback()), "{found:?}");
     }
 }

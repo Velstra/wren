@@ -743,7 +743,8 @@ pub async fn run(
     let vrf_table = cfg.vrf_table;
     let mut v4_reach = Vec::new();
     let mut v6_reach = Vec::new();
-    for net in connected::discover(&names) {
+    let networks = connected::discover(&names).context("reading the interface addresses")?;
+    for net in networks {
         info!(prefix = %net.prefix, interface = %net.ifname, "IS-IS advertising connected network");
         if let Some(iface) = ifaces.iter_mut().find(|f| f.name == net.ifname) {
             iface.networks.push(net.prefix);
@@ -2700,7 +2701,7 @@ pub(crate) fn mac_str(mac: &[u8; 6]) -> String {
 fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    for a in connected::addresses(ifname) {
+    for a in connected::addresses(ifname).unwrap_or_default() {
         match a.addr {
             IpAddr::V4(addr) => v4.push(addr),
             IpAddr::V6(addr) => v6.push(addr),
@@ -2714,7 +2715,7 @@ fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
 fn router_address(interfaces: &[IsisIfaceCfg]) -> Option<Ipv4Addr> {
     let addrs = interfaces
         .iter()
-        .flat_map(|ic| connected::addresses(&ic.name));
+        .flat_map(|ic| connected::addresses(&ic.name).unwrap_or_default());
     addrs
         .filter(|a| a.network().is_some_and(|n| n.len() == 32))
         .find_map(|a| match a.addr {

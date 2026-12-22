@@ -18,7 +18,7 @@
 #     again (with another ifindex); for BGP the BFD session has to come up as well.
 #
 # Usage:  bash scripts/late-interface-smoke.sh [PROTOCOL...]
-#         (default: bgp)
+#         (default: rip ripng bgp)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,7 +31,7 @@ if [[ ! -x "$WREN" ]]; then
   (cd "$REPO" && cargo build -p wren-daemon)
 fi
 
-PROTOCOLS="${*:-bgp}"
+PROTOCOLS="${*:-rip ripng bgp}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -75,8 +75,8 @@ in_b() { nsenter -t "$BPID" -n "$@"; }
 
 learned() { # learned PROTOCOL — does A have the neighbour and B's route?
   case $1 in
-    rip) a show rip | grep -q "^10.91.0.0/16 .*fe80\|^10.91.0.0/16 .*10.0.0.2" ;;
-    ripng) a show ripng | grep -q "^2001:db8:91::/48 " ;;
+    rip) a show rip | grep "^10.91.0.0/16 via 10.0.0.2 dev late0" | grep -qv unreachable ;;
+    ripng) a show ripng | grep "^2001:db8:91::/48 via fe80::2 dev late0" | grep -qv unreachable ;;
     ospf) a show ospf | grep -qi full && a show routes ospf | grep -q "^10.91.0.0/16 " ;;
     ospf3) a show ospf3 | grep -qi full && a show routes ospf3 | grep -q "^2001:db8:91::/48 " ;;
     babel) a show babel | grep -q "fe80::2" && a show babel routes | grep -q "10.91.0.0/16 " ;;

@@ -19,7 +19,7 @@
 //! `setsockopt` on the raw fd before the socket is handed to `tokio` — the same
 //! minimal-dependency approach as `wren-netlink`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::io;
@@ -33,8 +33,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::{Receiver, Waiting};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
@@ -44,7 +46,7 @@ use wren_rip::{
     UPDATE_SECS,
 };
 
-use crate::connected;
+use crate::connected::{self, ConnectedNet};
 use crate::router::{Redistribution, RouteUpdate};
 
 /// The RIPv2 multicast group (RFC 2453 §3.1): all-RIP-routers.
@@ -60,6 +62,134 @@ struct Iface {
     name: String,
     ifindex: u32,
     sock: Arc<UdpSocket>,
+    receiver: Receiver,
+    greeted: Greeted,
+}
+
+/// Whether the neighbours on an interface were asked for their tables and got ours.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Greeted {
+    No,
+    /// Before we had an address on the link, so perhaps in vain.
+    Yes,
+    Addressed,
+}
+
+/// The networks of our interfaces, as last advertised: directly connected ones go out
+/// over RIP, and into the RIB (where Protocol::Connected outranks everything; the kernel
+/// already owns the matching forwarding entry, so the router won't reinstall it).
+/// Shared by RIPv2 and RIPng, each for its own address family.
+pub(crate) struct OwnNetworks {
+    ipv4: bool,
+    vrf_table: u32,
+    networks: BTreeMap<Prefix, OwnNetwork>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct OwnNetwork {
+    /// The interface it is on, and its index, 0 for a loopback.
+    ifname: String,
+    ifindex: u32,
+    /// Whether split horizon keeps it from being sent out on that interface. So it is
+    /// for the first network of a link, whose routers are in it themselves. They need not
+    /// be in a further one, so that goes out everywhere, like a loopback address.
+    held_back: bool,
+}
+
+/// The networks `found` on the interfaces `open` (name and index).
+fn own_networks(found: Vec<ConnectedNet>, open: &[(String, u32)]) -> BTreeMap<Prefix, OwnNetwork> {
+    let mut networks = BTreeMap::new();
+    let mut had_first = HashSet::new();
+    for net in found {
+        let Some((ifname, ifindex)) = open.iter().find(|(name, _)| *name == net.ifname) else {
+            continue;
+        };
+        let held_back = *ifindex != 0 && had_first.insert(*ifindex);
+        networks.entry(net.prefix).or_insert_with(|| OwnNetwork {
+            ifname: ifname.clone(),
+            ifindex: *ifindex,
+            held_back,
+        });
+    }
+    networks
+}
+
+impl OwnNetworks {
+    pub(crate) fn new(ipv4: bool, vrf_table: u32) -> Self {
+        OwnNetworks {
+            ipv4,
+            vrf_table,
+            networks: BTreeMap::new(),
+        }
+    }
+
+    /// Whether interface `ifindex` has a network.
+    pub(crate) fn is_on(&self, ifindex: u32) -> bool {
+        self.networks.values().any(|n| n.ifindex == ifindex)
+    }
+
+    /// Follow the addresses of the interfaces `open` (name and index, 0 for a loopback).
+    /// Returns the RIB events for the learned routes that a network of ours replaces.
+    pub(crate) async fn refresh(
+        &mut self,
+        open: &[(String, u32)],
+        table: &mut RipTable,
+        now: u64,
+        updates: &mpsc::Sender<RouteUpdate>,
+    ) -> Vec<RipEvent> {
+        let names: Vec<String> = open.iter().map(|(name, _)| name.clone()).collect();
+        let mut found = match connected::discover(&names) {
+            Ok(found) => found,
+            Err(e) => {
+                debug!(error = %e, "reading the interface addresses; keeping what we know");
+                return Vec::new();
+            }
+        };
+        found.retain(|n| n.prefix.is_ipv4() == self.ipv4);
+        let (events, changes) = self.replace(own_networks(found, open), table, now);
+        for update in changes {
+            let _ = updates.send(update).await; // router gone → daemon is shutting down
+        }
+        events
+    }
+
+    /// Take over `networks` as the present ones: what changed goes into `table`, and is
+    /// returned for the RIB.
+    fn replace(
+        &mut self,
+        networks: BTreeMap<Prefix, OwnNetwork>,
+        table: &mut RipTable,
+        now: u64,
+    ) -> (Vec<RipEvent>, Vec<RouteUpdate>) {
+        let mut events = Vec::new();
+        let mut updates = Vec::new();
+        for (prefix, own) in &self.networks {
+            if !networks.contains_key(prefix) {
+                info!(%prefix, interface = %own.ifname, "no longer advertising connected network");
+                table.withdraw_connected(prefix, now);
+                updates.push(RouteUpdate::Withdraw {
+                    table: self.vrf_table,
+                    prefix: *prefix,
+                    protocol: Protocol::Connected,
+                    source: 0,
+                });
+            }
+        }
+        for (prefix, own) in &networks {
+            if self.networks.get(prefix) == Some(own) {
+                continue;
+            }
+            info!(%prefix, interface = %own.ifname, "advertising connected network");
+            // The table never holds back a route on interface 0.
+            let held_back_on = if own.held_back { own.ifindex } else { 0 };
+            events.extend(table.add_connected(*prefix, held_back_on));
+            let nexthops = vec![NextHop::dev(own.ifname.clone())];
+            let route = Route::new(*prefix, Protocol::Connected, nexthops, 0);
+            updates.push(RouteUpdate::Announce(route.with_table(self.vrf_table)));
+        }
+        self.networks = networks;
+        (events, updates)
+    }
 }
 
 /// A datagram received on one interface, handed to the central task.
@@ -115,8 +245,8 @@ pub fn render_rip_routes(
     out
 }
 
-/// Run RIP on `interfaces`, forwarding learned/lost routes to `updates`. Returns
-/// when a socket error tears the runner down; otherwise runs until cancelled.
+/// Run RIP on `interfaces`, forwarding learned/lost routes to `updates`. Runs
+/// until `shutdown` fires.
 ///
 /// `redist` carries RIB best-path routes the central router pushes for
 /// redistribution; RIP advertises each to its neighbours (at `redistribute_metric`,
@@ -135,75 +265,33 @@ pub async fn run(
     mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut ifaces = Vec::with_capacity(interfaces.len());
-    for name in &interfaces {
-        // A loopback has no neighbours; its addresses are advertised all the same.
-        if connected::is_loopback(name) {
-            continue;
-        }
-        let (ifindex, std_sock) =
-            open_rip_socket(name).with_context(|| format!("opening RIP socket on {name:?}"))?;
-        let sock =
-            Arc::new(UdpSocket::from_std(std_sock).context("registering RIP socket with tokio")?);
-        info!(interface = %name, ifindex, "RIP listening on 224.0.0.9:520");
-        ifaces.push(Iface {
-            name: name.clone(),
-            ifindex,
-            sock,
-        });
-    }
-    if ifaces.is_empty() {
+    // Also if there are none at all.
+    if interfaces.iter().all(|name| connected::is_loopback(name)) {
         warn!("RIP is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
+    let mut waiting = Waiting::new("RIP");
+    for name in interfaces {
+        waiting.add(name, ());
+    }
+    let mut ifaces: Vec<Iface> = Vec::new();
+    // They have no neighbours; their addresses are advertised all the same.
+    let mut loopbacks: Vec<String> = Vec::new();
 
     // One receiver task per interface funnels datagrams into a single channel so
     // the central task below is the sole owner of the RipTable.
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(256);
-    for iface in &ifaces {
-        spawn_receiver(iface.sock.clone(), iface.ifindex, pkt_tx.clone());
-    }
-    drop(pkt_tx); // only the receiver tasks keep the channel open
-
-    // Solicit each neighbour's whole table at startup (RFC 2453 §3.9.1).
-    let request = Message::request_full_table().encode();
-    for iface in &ifaces {
-        if let Err(e) = iface.sock.send_to(&request, (RIP_MCAST, PORT)).await {
-            warn!(interface = %iface.name, error = %e, "sending startup RIP request");
-        }
-    }
 
     let mut table = RipTable::new();
-
-    // Redistribute our directly-connected networks: advertise them over RIP and
-    // register them in the RIB (where Protocol::Connected outranks everything; the
-    // kernel already owns the matching forwarding entry, so the router won't
-    // reinstall it).
-    let mut own = HashSet::new();
-    for net in connected::discover(&interfaces) {
-        if !net.prefix.is_ipv4() {
-            continue; // IPv6 connected networks belong to RIPng
-        }
-        let ifindex = ifaces.iter().find(|i| i.name == net.ifname);
-        add_connected(&mut table, net.prefix, ifindex.map(|i| i.ifindex), &mut own);
-        info!(prefix = %net.prefix, interface = %net.ifname, "RIP advertising connected network");
-        let route = Route::new(
-            net.prefix,
-            Protocol::Connected,
-            vec![NextHop::dev(net.ifname)],
-            0,
-        )
-        .with_table(vrf_table);
-        let _ = updates.send(RouteUpdate::Announce(route)).await;
-    }
+    let mut own = OwnNetworks::new(true, vrf_table);
 
     let start = Instant::now();
 
     let mut periodic = tokio::time::interval(Duration::from_secs(UPDATE_SECS));
     periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
     periodic.tick().await; // consume the immediate first tick
+                           // The first tick, which is immediate, starts on the interfaces that are there.
     let mut housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
-    housekeeping.tick().await;
 
     // The peers we currently run a BFD session to (the gateways of our learned
     // routes). Kept in step with the table after every change; empty when off.
@@ -219,11 +307,7 @@ pub async fn run(
                 send_full_update(&table, &ifaces, true).await;
                 return Ok(());
             }
-            received = pkt_rx.recv() => {
-                let Some(pkt) = received else {
-                    warn!("all RIP receivers stopped");
-                    break;
-                };
+            Some(pkt) = pkt_rx.recv() => {
                 let now = start.elapsed().as_secs();
                 handle_packet(&mut table, vrf_table, &ifaces, &pkt, now, &updates).await;
                 flush_triggered(&mut table, &ifaces).await;
@@ -256,8 +340,38 @@ pub async fn run(
             }
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
-                for ev in table.tick(now) {
+                let mut events = table.tick(now);
+                let (kept, lost): (Vec<_>, Vec<_>) = ifaces
+                    .into_iter()
+                    .partition(|i| !i.receiver.is_lost("RIP", &i.name, i.ifindex));
+                ifaces = kept;
+                for iface in lost {
+                    events.extend(table.expire_interface(iface.ifindex, now));
+                    waiting.add(iface.name, ());
+                }
+                for (name, (), opened) in waiting.poll(|name, ()| {
+                    if connected::is_loopback(name) {
+                        return Ok(None);
+                    }
+                    let (ifindex, sock) = open_rip_socket(name)?;
+                    Ok(Some((ifindex, Arc::new(UdpSocket::from_std(sock)?))))
+                }) {
+                    let Some((ifindex, sock)) = opened else {
+                        loopbacks.push(name);
+                        continue;
+                    };
+                    info!(interface = %name, ifindex, "RIP listening on 224.0.0.9:520");
+                    let receiver = Receiver::new(spawn_receiver(sock.clone(), ifindex, pkt_tx.clone()));
+                    ifaces.push(Iface { name, ifindex, sock, receiver, greeted: Greeted::No });
+                }
+                let mut open: Vec<_> = ifaces.iter().map(|i| (i.name.clone(), i.ifindex)).collect();
+                open.extend(loopbacks.iter().map(|name| (name.clone(), 0)));
+                events.extend(own.refresh(&open, &mut table, now, &updates).await);
+                for ev in events {
                     forward_event(ev, vrf_table, &updates).await;
+                }
+                for iface in &mut ifaces {
+                    greet(iface, &table, own.is_on(iface.ifindex)).await;
                 }
                 flush_triggered(&mut table, &ifaces).await;
                 reconcile_bfd(&mut bfd_registered, &table, bfd, vrf_table, &bfd_register, &bfd_notify).await;
@@ -277,7 +391,27 @@ pub async fn run(
             }
         }
     }
-    Ok(())
+}
+
+/// Open the exchange on a new interface: ask the neighbours for their whole tables
+/// (RFC 2453 §3.9.1) and send them ours, once as soon as we can send at all, and once more when
+/// we can do so from our address on the link (`addressed`).
+async fn greet(iface: &mut Iface, table: &RipTable, addressed: bool) {
+    if iface.greeted == Greeted::Addressed || (iface.greeted == Greeted::Yes && !addressed) {
+        return;
+    }
+    let request = Message::request_full_table().encode();
+    let group = SocketAddr::from((RIP_MCAST, PORT));
+    if let Err(e) = iface.sock.send_to(&request, group).await {
+        debug!(interface = %iface.name, error = %e, "sending RIP request; trying again");
+        return;
+    }
+    send_response(&iface.sock, group, &table.advertise(iface.ifindex)).await;
+    iface.greeted = if addressed {
+        Greeted::Addressed
+    } else {
+        Greeted::Yes
+    };
 }
 
 /// Fold a redistribution change from the central router into the RIP table: an
@@ -298,7 +432,11 @@ fn apply_redistribution(table: &mut RipTable, r: Redistribution, metric: u32, no
 }
 
 /// Spawn a task that reads datagrams from one interface socket into `pkt_tx`.
-fn spawn_receiver(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Packet>) {
+fn spawn_receiver(
+    sock: Arc<UdpSocket>,
+    ifindex: u32,
+    pkt_tx: mpsc::Sender<Packet>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
@@ -320,7 +458,7 @@ fn spawn_receiver(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Packe
                 }
             }
         }
-    });
+    })
 }
 
 /// Process one received datagram: learn from Responses, answer whole-table
@@ -341,6 +479,11 @@ async fn handle_packet(
         }
     };
     let from = *pkt.src.ip();
+    // A neighbour without an address yet cannot be a next hop.
+    if from.is_unspecified() {
+        debug!("ignoring RIP datagram without a source address");
+        return;
+    }
 
     match msg.command {
         Command::Request => {
@@ -485,21 +628,6 @@ fn iface_by_index(ifaces: &[Iface], ifindex: u32) -> Option<&Iface> {
 // Socket setup — the bits std/tokio don't expose, set via libc setsockopt.
 // ---------------------------------------------------------------------------
 
-/// Put a network of ours in the table. Split horizon keeps the first one of a link
-/// from being sent out on that link, whose routers are in it themselves. They need
-/// not be in a further one, so that goes out everywhere, like a loopback address
-/// (`ifindex` is `None`). `own` holds the links that had their first.
-pub(crate) fn add_connected(
-    table: &mut RipTable,
-    prefix: Prefix,
-    ifindex: Option<u32>,
-    own: &mut HashSet<u32>,
-) {
-    // The table never holds back a route on interface 0.
-    let held_back_on = ifindex.filter(|i| own.insert(*i)).unwrap_or(0);
-    table.add_connected(prefix, held_back_on);
-}
-
 /// Open a non-blocking UDP socket for RIP on `ifname`: reuse-port + bind-to-
 /// device on `0.0.0.0:520`, joined to and sending out via `224.0.0.9` on that
 /// interface. Returns its kernel index and the configured `std` socket.
@@ -587,18 +715,27 @@ fn open_rip_socket(ifname: &str) -> Result<(u32, std::net::UdpSocket)> {
 mod tests {
     use super::*;
 
+    fn net(prefix: &str, ifname: &str) -> ConnectedNet {
+        ConnectedNet {
+            prefix: prefix.parse().unwrap(),
+            ifname: ifname.into(),
+        }
+    }
+
     #[test]
     fn only_the_first_network_of_a_link_is_held_back_on_it() {
         let mut table = RipTable::new();
-        let mut own = HashSet::new();
-        for (prefix, ifindex) in [
-            ("10.0.0.0/24", Some(4)),
-            ("10.1.2.0/24", Some(4)),
-            ("10.2.0.0/24", Some(5)),
-            ("10.255.0.1/32", None),
-        ] {
-            add_connected(&mut table, prefix.parse().unwrap(), ifindex, &mut own);
-        }
+        let networks = own_networks(
+            vec![
+                net("10.0.0.0/24", "eth0"),
+                net("10.1.2.0/24", "eth0"),
+                net("10.2.0.0/24", "eth1"),
+                net("10.255.0.1/32", "lo"),
+            ],
+            &[("eth0".into(), 4), ("eth1".into(), 5), ("lo".into(), 0)],
+        );
+        let mut own = OwnNetworks::new(true, 7);
+        own.replace(networks, &mut table, 0);
         let held_back: Vec<String> = table
             .adverts(4)
             .iter()
@@ -606,5 +743,48 @@ mod tests {
             .map(|a| a.prefix.to_string())
             .collect();
         assert_eq!(held_back, ["10.0.0.0/24"]);
+        assert_eq!(table.adverts(4).len(), 4);
+    }
+
+    #[test]
+    fn own_networks_follow_the_interfaces() {
+        let on = |prefixes: &[&str], ifindex| {
+            let found = prefixes.iter().map(|p| net(p, "late0")).collect();
+            own_networks(found, &[("late0".into(), ifindex)])
+        };
+        let kinds = |updates: &[RouteUpdate]| -> Vec<(bool, String)> {
+            let kind = |u: &RouteUpdate| match u {
+                RouteUpdate::Announce(r) => (true, r.prefix.to_string()),
+                RouteUpdate::Withdraw { prefix, .. } => (false, prefix.to_string()),
+            };
+            updates.iter().map(kind).collect()
+        };
+        let mut table = RipTable::new();
+        let mut own = OwnNetworks::new(true, 7);
+
+        let first = on(&["10.0.0.0/24", "10.1.0.0/24"], 4);
+        let (_, updates) = own.replace(first.clone(), &mut table, 0);
+        assert_eq!(updates.len(), 2);
+        assert!(own.is_on(4));
+
+        table.clear_changed();
+        let (_, updates) = own.replace(first, &mut table, 1);
+        assert!(updates.is_empty());
+        assert!(!table.has_changes());
+
+        // One network left the interface, the other is on the interface created again.
+        let (_, updates) = own.replace(on(&["10.0.0.0/24"], 9), &mut table, 2);
+        assert_eq!(
+            kinds(&updates),
+            [(false, "10.1.0.0/24".into()), (true, "10.0.0.0/24".into())]
+        );
+        assert!(matches!(updates[0], RouteUpdate::Withdraw { table: 7, .. }));
+        assert!(!own.is_on(4) && own.is_on(9));
+        let gone = table.adverts(0);
+        let gone: Vec<_> = gone
+            .iter()
+            .filter(|a| a.metric == METRIC_INFINITY)
+            .collect();
+        assert_eq!(gone.len(), 1);
     }
 }

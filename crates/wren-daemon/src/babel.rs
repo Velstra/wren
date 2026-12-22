@@ -228,7 +228,7 @@ pub async fn run(
         updates,
         vrf_table: cfg.vrf_table,
     };
-    originate_own_networks(&mut speaker, &cfg, &rib, now()).await;
+    originate_own_networks(&mut speaker, &cfg, &rib, now()).await?;
 
     let mut addresses = tokio::time::interval(ADDRESS_CHECK);
     addresses.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -334,9 +334,16 @@ fn open_interfaces(names: &[String]) -> Result<Vec<Iface>> {
 
 /// Originate our directly-connected networks (announced to the RIB as connected, which
 /// the router tracks but lets the kernel own) plus any configured ones.
-async fn originate_own_networks(speaker: &mut Speaker, cfg: &BabelConfig, rib: &RibSink, now: u64) {
+async fn originate_own_networks(
+    speaker: &mut Speaker,
+    cfg: &BabelConfig,
+    rib: &RibSink,
+    now: u64,
+) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
-    for net in connected::discover(&cfg.interfaces) {
+    let networks =
+        connected::discover(&cfg.interfaces).context("reading the interface addresses")?;
+    for net in networks {
         if !seen.insert(net.prefix) {
             continue;
         }
@@ -353,6 +360,7 @@ async fn originate_own_networks(speaker: &mut Speaker, cfg: &BabelConfig, rib: &
             speaker.originate(*prefix, Origin::Local, 0, now);
         }
     }
+    Ok(())
 }
 
 /// Tell the speaker the addresses the interfaces have now.
