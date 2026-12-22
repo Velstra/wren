@@ -47,15 +47,15 @@ fn state(speaker: &Ospf) -> NeighborState {
 }
 
 /// The slave (`sides[0]`) and the master (`sides[1]`) of one adjacency.
-struct Link {
-    sides: [Ospf; 2],
+pub(super) struct Link {
+    pub(super) sides: [Ospf; 2],
     /// The packets underway, each with the side it goes to.
-    wire: VecDeque<(usize, Vec<u8>)>,
-    now: u64,
+    pub(super) wire: VecDeque<(usize, Vec<u8>)>,
+    pub(super) now: u64,
 }
 
 impl Link {
-    async fn new(mtu: u16, lsas: [u32; 2]) -> Self {
+    pub(super) async fn new(mtu: u16, lsas: [u32; 2]) -> Self {
         let mut link = Link {
             sides: [
                 speaker(LOW, HIGH, mtu, lsas[0]).await,
@@ -73,12 +73,12 @@ impl Link {
     }
 
     /// Put what `side` has just sent on the wire.
-    fn collect(&mut self, side: usize) {
+    pub(super) fn collect(&mut self, side: usize) {
         self.wire.extend(sent().into_iter().map(|p| (1 - side, p)));
     }
 
     /// Deliver the next packet `copies` times (0: it is lost).
-    async fn step(&mut self, copies: usize) {
+    pub(super) async fn step(&mut self, copies: usize) {
         let (to, packet) = self.wire.pop_front().expect("a packet underway");
         for _ in 0..copies {
             self.sides[to]
@@ -118,7 +118,11 @@ impl Link {
     }
 
     /// Run for up to `ticks` RxmtIntervals; `copies` decides on every packet.
-    async fn run(&mut self, ticks: usize, mut copies: impl FnMut(&[u8]) -> usize) -> bool {
+    pub(super) async fn run(
+        &mut self,
+        ticks: usize,
+        mut copies: impl FnMut(&[u8]) -> usize,
+    ) -> bool {
         for _ in 0..ticks {
             while let Some((_, packet)) = self.wire.front() {
                 let copies = copies(packet);
@@ -134,7 +138,7 @@ impl Link {
 
     /// `side` starts anew after a minute, with an interface on the link only, and the other
     /// one notices.
-    async fn restart(&mut self, side: usize) {
+    pub(super) async fn restart(&mut self, side: usize) {
         self.now += 60;
         self.sides[1 - side].age_lsdbs(60).await;
         let (router_id, peer) = [(LOW, HIGH), (HIGH, LOW)][side];
@@ -154,7 +158,7 @@ impl Link {
         self.sides.iter().map(|s| s.next_dd_seq - 1).sum()
     }
 
-    fn describe(&self) -> String {
+    pub(super) fn describe(&self) -> String {
         self.sides
             .iter()
             .map(|s| {
@@ -598,7 +602,7 @@ async fn lower_numbers_are_dropped_only_while_the_neighbour_is_known() {
     assert_eq!(neighbor(&low).last_seen, 60);
 }
 
-const AREA_1: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
+pub(super) const AREA_1: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
 
 /// Every LSA of its own that a speaker holds, with the sequence number and the age.
 fn own_lsas(speaker: &Ospf) -> BTreeMap<(usize, LsaKey), (i32, u16)> {
@@ -637,7 +641,7 @@ impl Link {
 
     /// Deliver everything and run the SPFs that are due until nothing is. Returns how
     /// many it took.
-    async fn run_spf(&mut self) -> usize {
+    pub(super) async fn run_spf(&mut self) -> usize {
         for runs in 0..20 {
             while !self.wire.is_empty() {
                 self.step(1).await;

@@ -662,6 +662,14 @@ follows [Semantic Versioning](https://semver.org/).
   such as a new metric, and the lower checksum. The same happened when the checksums were
   equal, which they are for 10.0.0.0/8 and 10.0.0.0/16. OSPFv2 and OSPFv3 now replace
   such a copy as soon as the adjacency is complete.
+- **OSPFv2 announces networks with the same address and different masks (RFC 2328
+  appendix E).** Of 10.0.0.0/8 and 10.0.0.0/16 only one was announced, the more
+  specific one, because both LSAs had the Link State ID 10.0.0.0. This concerned the
+  summaries of border routers, external routes (type 5 and 7), and type-7 LSAs
+  translated to type 5. The network that comes second now has a Link State ID with host
+  bits set, such as 10.0.255.255. A network keeps its ID while others come and go, so
+  neighbours never lose its route. An external route that a border router both
+  redistributes and translates is announced once, with its own metric.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
 

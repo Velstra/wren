@@ -45,6 +45,7 @@ pub mod lsdb;
 /// callers are unaffected by the move into `wren-core`.
 pub use wren_core::md5;
 pub mod neighbor;
+pub mod network_ids;
 pub mod packet;
 pub mod spf;
 
