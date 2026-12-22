@@ -251,7 +251,7 @@ impl Nbr {
     /// over this neighbour are missing, while the adjacency looks healthy.
     fn set_addrs(&mut self, addrs: NbrAddrs, sys: SystemId, ifname: &str) {
         if let Some(family) = addrs.off_link.filter(|_| !self.off_link_warned) {
-            warn!(neighbor = %sys, interface = %ifname, family, "the addresses of this IS-IS neighbour are not on a network of the link: no routes of that family over it");
+            warn!(neighbor = %sys, interface = %ifname, family, "this IS-IS neighbour announces no address that can be a next hop on the link: no routes of that family over it");
             self.off_link_warned = true;
         }
         self.addrs = addrs;
@@ -329,9 +329,9 @@ impl Iface {
     }
 
     /// The addresses to reach a neighbour at on this link, out of those its Hello
-    /// lists. IPv6 next hops are link-local (RFC 5308 §3). Otherwise an address on
-    /// one of our networks here is taken. The kernel refuses a route over any other,
-    /// with all its next hops.
+    /// lists. For IPv4 that is one on a network of ours here; the kernel refuses a route
+    /// over any other. For IPv6 it is the link-local one. A Hello may list no other kind
+    /// (RFC 5308 §3), but wren up to 0.6 does, and lists those first.
     fn neighbor_addrs(&self, tlvs: &[Tlv]) -> NbrAddrs {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
@@ -353,11 +353,7 @@ impl Iface {
         let attached =
             |a: IpAddr| self.networks.iter().any(|n| n.contains(a)) || self.peers.contains(&a);
         let on_v4 = v4.iter().find(|a| attached(IpAddr::V4(**a))).copied();
-        let on_v6 = v6
-            .iter()
-            .find(|a| is_link_local(a))
-            .or_else(|| v6.iter().find(|a| attached(IpAddr::V6(**a))))
-            .copied();
+        let on_v6 = v6.iter().find(|a| is_link_local(a)).copied();
         let off_link = if on_v4.is_none() && !v4.is_empty() {
             Some("IPv4")
         } else if on_v6.is_none() && !v6.is_empty() {
@@ -1407,7 +1403,12 @@ impl Isis {
         ];
 
         let v4: Vec<Ipv4Addr> = self.ifaces.iter().flat_map(|f| f.v4.clone()).collect();
-        let v6: Vec<Ipv6Addr> = self.ifaces.iter().flat_map(|f| f.v6.clone()).collect();
+        // Link-local addresses are for Hellos only (RFC 5308 §3).
+        let v6: Vec<Ipv6Addr> = self
+            .ifaces
+            .iter()
+            .flat_map(|f| f.v6.iter().copied().filter(|a| !is_link_local(a)))
+            .collect();
         if !v4.is_empty() {
             tlvs.push(Tlv::Ipv4InterfaceAddresses(v4));
         }
@@ -1741,8 +1742,11 @@ impl Isis {
         if !iface.v4.is_empty() {
             tlvs.push(Tlv::Ipv4InterfaceAddresses(iface.v4.clone()));
         }
-        if !iface.v6.is_empty() {
-            tlvs.push(Tlv::Ipv6InterfaceAddresses(iface.v6.clone()));
+        // Only link-local ones here (RFC 5308 §3): FRR takes the first of the list for
+        // its next hop, and installs no route over any other kind.
+        let v6: Vec<Ipv6Addr> = iface.v6.iter().copied().filter(is_link_local).collect();
+        if !v6.is_empty() {
+            tlvs.push(Tlv::Ipv6InterfaceAddresses(v6));
         }
         self.push_auth(&mut tlvs);
         tlvs
@@ -2875,9 +2879,10 @@ mod tests {
             v6(&["2001:db8::2", "fe80::2"]),
         ];
         assert_eq!(got(&iface, &hello), pair("10.0.0.2", "fe80::2"));
-        // Without a link-local address, a global one on our network.
-        let hello = [v6(&["2001:db8:1::2", "2001:db8::2"])];
-        assert_eq!(got(&iface, &hello), pair("", "2001:db8::2"));
+        // A global IPv6 address is no next hop, on our network neither.
+        let hello = [v6(&["2001:db8::2"])];
+        assert_eq!(got(&iface, &hello), pair("", ""));
+        assert_eq!(iface.neighbor_addrs(&hello).off_link, Some("IPv6"));
         // Nothing on our network: no next hop, on a point-to-point link neither. The
         // kernel would refuse it, and good parallel ones with it.
         for iface_type in [IfaceType::Broadcast, IfaceType::PointToPoint] {
@@ -2885,8 +2890,6 @@ mod tests {
             let hello = [v4(&["127.0.0.1", "172.16.0.2"]), v6(&["fe80::2"])];
             assert_eq!(got(&iface, &hello), pair("", "fe80::2"));
             assert_eq!(iface.neighbor_addrs(&hello).off_link, Some("IPv4"));
-            let hello6 = [v6(&["2001:db8:1::2"])];
-            assert_eq!(iface.neighbor_addrs(&hello6).off_link, Some("IPv6"));
             // A family that the neighbour does not have is nothing to warn about.
             assert_eq!(got(&iface, &[]), pair("", ""));
             assert_eq!(iface.neighbor_addrs(&[]).off_link, None);
@@ -2895,6 +2898,36 @@ mod tests {
         // An address with the neighbour's as its peer is a link to it.
         iface.peers = vec!["172.16.0.2".parse().unwrap()];
         assert_eq!(got(&iface, &[v4(&["172.16.0.2"])]), pair("172.16.0.2", ""));
+    }
+
+    /// RFC 5308 §3: link-local addresses in Hellos, the others in the LSP.
+    #[tokio::test]
+    async fn ipv6_addresses_go_where_they_belong() {
+        let listed = |tlvs: &[Tlv]| -> Option<Vec<String>> {
+            tlvs.iter().find_map(|t| match t {
+                Tlv::Ipv6InterfaceAddresses(a) => Some(a.iter().map(|a| a.to_string()).collect()),
+                _ => None,
+            })
+        };
+        let mut isis = dis_instance();
+        for (have, hello, lsp) in [
+            (
+                &["2001:db8::1", "fe80::1", "fd00::1"][..],
+                Some(vec!["fe80::1".to_string()]),
+                Some(vec!["2001:db8::1".to_string(), "fd00::1".to_string()]),
+            ),
+            (&["fe80::1"], Some(vec!["fe80::1".to_string()]), None),
+            (
+                &["2001:db8::1"],
+                None,
+                Some(vec!["2001:db8::1".to_string()]),
+            ),
+            (&[], None, None),
+        ] {
+            isis.ifaces[0].v6 = have.iter().map(|a| a.parse().unwrap()).collect();
+            assert_eq!(listed(&isis.hello_tlvs(&isis.ifaces[0])), hello);
+            assert_eq!(listed(&isis.build_our_lsp(IsLevel::L2, 1).tlvs), lsp);
+        }
     }
 
     #[test]

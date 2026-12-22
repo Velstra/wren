@@ -47,7 +47,7 @@ Use the [three-way handshake test](https://github.com/Velstra/wren/blob/main/scr
 
 ## Next hops {#next-hops}
 
-The next hop of an IS-IS route is the address the neighbour announces in its Hellos on the link between you, together with the outgoing interface: an IPv4 address on a network you share, and the IPv6 link-local address. The interface addresses in an LSP, such as a loopback, are not used. A neighbour that announces no address of a family gives no routes for that family. An address outside your networks on the link is not used either, because the kernel refuses the whole route then, together with its good next hops. Wren logs one warning per adjacency about it.
+The next hop of an IS-IS route is the address the neighbour announces in its Hellos on the link between you, together with the outgoing interface: an IPv4 address on a network you share, and the IPv6 link-local address. The interface addresses in an LSP, such as a loopback, are not used. A neighbour that announces no address of a family gives no routes for that family; for IPv6, the interface needs a link-local address. An address outside your networks on the link is not used either, because the kernel refuses the whole route then, together with its good next hops. Wren logs one warning per adjacency about it.
 
 IPv4 therefore needs an address in a common network on every link, or an address configured with the neighbour as its peer (`ip addr add 10.0.0.1 peer 10.0.0.2/32 dev tun0`). Unnumbered links, on which both ends only have the address of their loopback, form an adjacency and carry IPv6, but give no IPv4 routes yet.
 

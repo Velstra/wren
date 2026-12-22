@@ -372,6 +372,11 @@ follows [Semantic Versioning](https://semver.org/).
   address of a family gives no routes for that family, neither for itself nor for
   the routers behind it. The same goes for one whose IPv4 addresses are all outside
   the networks of the link, as on an unnumbered link; wren warns once about it. BFD sessions use the same address.
+- **IS-IS: IPv6 routes through wren reach the kernel of an FRR router.** Wren listed
+  all IPv6 addresses of an interface in its Hellos, a global one first. FRR took that
+  one as next hop and did not install the route. A Hello now lists the link-local
+  addresses only, and an LSP all others (RFC 5308 §3). Routers with older wren versions
+  and this one understand each other.
 - **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
   designated router names the LAN in its Hellos only after it has elected itself.
   A neighbour whose adjacency came up before that took the empty ID and never
