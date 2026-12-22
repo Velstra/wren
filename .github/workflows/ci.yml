@@ -189,6 +189,7 @@ jobs:
             bgp-redistribute-smoke.sh      # BGP
             ospf-redistribute-smoke.sh     # OSPFv2
             ospf3-show-smoke.sh            # OSPFv3
+            ospf-mtu-smoke.sh              # OSPF database exchange, larger and smaller MTUs
             rip-redistribute-smoke.sh      # RIPv2
             ripng-redistribute-smoke.sh    # RIPng
             isis-nexthop-smoke.sh          # IS-IS next hops, ECMP, default route
