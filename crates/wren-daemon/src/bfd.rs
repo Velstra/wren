@@ -173,6 +173,9 @@ struct PeerSession {
     tx: UdpSocket,
     /// When to transmit the next Control packet.
     next_tx: Instant,
+    /// When the last Control packet was transmitted; a changed transmit interval counts
+    /// from here. `None` until the first one.
+    last_tx: Option<Instant>,
     /// When the session fails if no packet arrives; `None` until the neighbour is
     /// first heard (detection is not armed before then).
     detect_deadline: Option<Instant>,
@@ -589,6 +592,7 @@ async fn handle_command(
                     auth: effective_auth.map(|a| a.new_state(session_cfg.detect_mult)),
                     tx,
                     next_tx: Instant::now(), // begin the handshake immediately
+                    last_tx: None,
                     detect_deadline: None,
                     subscribers,
                     pending_down: HashSet::new(),
@@ -801,7 +805,9 @@ fn deliver_pending_down(s: &mut PeerSession) {
 
 /// Handle a received datagram: decode it, demultiplex by `(source, scope)` to the
 /// matching session, fold it into the FSM, and (re)arm that session's detection
-/// timer. A transition out of Up to Down notifies the subscribers.
+/// timer. A transition out of Up to Down notifies the subscribers, unless the neighbour
+/// is administratively down: that says nothing about the path, and every subscriber has
+/// a liveness mechanism of its own (RFC 5882 §3.2, §4.2).
 fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: PeerKey) {
     let Some(s) = sessions.get_mut(&key) else {
         return;
@@ -809,6 +815,10 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
     let Some(pkt) = ControlPacket::decode(buf) else {
         return;
     };
+    if !s.sess.accepts(&pkt) {
+        debug!(peer = %s.peer, your_discr = pkt.your_discr, "BFD packet for another session; discarded");
+        return;
+    }
     // Authentication policy (RFC 5880 §6.8.6): a session configured for auth requires
     // a present, valid Authentication Section; an unauthenticated session rejects any
     // packet that carries one.
@@ -825,13 +835,25 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
             }
         }
     }
-    if let Some(t) = s.sess.on_packet(&pkt) {
+    let old_interval = s.sess.transmit_interval_us();
+    let transition = s.sess.on_packet(&pkt);
+    if let Some(t) = transition {
         info!(peer = %s.peer, from = t.from.label(), to = t.to.label(), "BFD session state change");
-        if t.from == State::Up && t.to == State::Down {
+        if t.from == State::Up && t.to == State::Down && pkt.state != State::AdminDown {
             notify_down(s);
         }
-        // A state change must be advertised to the neighbour as soon as practical.
+    }
+    let interval = s.sess.transmit_interval_us();
+    if transition.is_some() || s.sess.owes_final() {
+        // A state change must be advertised to the neighbour as soon as practical, and
+        // a Poll answered without waiting for the transmit timer (RFC 5880 §6.8.7).
         s.next_tx = Instant::now();
+    } else if interval != old_interval {
+        // The neighbour changed its Required Min RX Interval: the new interval applies
+        // from the previous packet on, not from the next one (§6.8.3).
+        if let Some(last) = s.last_tx {
+            s.next_tx = last + Duration::from_micros(interval);
+        }
     }
     // We have heard the neighbour: (re)arm the detection timer from the freshly
     // negotiated receive interval.
@@ -850,9 +872,9 @@ fn service(sessions: &mut HashMap<PeerKey, PeerSession>) {
         }
         if let Some(d) = s.detect_deadline {
             if now >= d {
+                s.detect_deadline = None; // disarm until the neighbour is heard again
                 if let Some(t) = s.sess.on_detect_timeout() {
                     warn!(peer = %s.peer, "BFD detection time expired; session down");
-                    s.detect_deadline = None; // disarm until the neighbour is heard again
                     s.next_tx = now; // announce the Down state immediately
                     if t.from == State::Up {
                         notify_down(s);
@@ -873,6 +895,7 @@ fn service(sessions: &mut HashMap<PeerKey, PeerSession>) {
                 }
             }
             let iv = s.sess.transmit_interval_us();
+            s.last_tx = Some(now);
             s.next_tx = now + Duration::from_micros(iv);
         }
     }
@@ -1039,6 +1062,7 @@ mod tests {
             auth: None,
             tx: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
             next_tx: Instant::now() + Duration::from_secs(3600),
+            last_tx: None,
             detect_deadline: None,
             subscribers,
             pending_down: HashSet::new(),
@@ -1194,6 +1218,307 @@ mod tests {
             stuck_rx.try_recv().is_err(),
             "one owed Down, delivered once"
         );
+    }
+
+    /// The far end of a session as FRR's bfdd runs it: Init and Up are answered by the
+    /// RFC 5880 §6.8.6 FSM, going Up starts a Poll Sequence that advertises the fast
+    /// timers at once, and the periodic transmissions stay at the 1 s rate of a session
+    /// that is not Up until the Final arrives.
+    struct PollingPeer {
+        sock: std::net::UdpSocket,
+        state: State,
+        polling: bool,
+        remote_discr: u32,
+        /// The jitter applied to every interval, in percent of it.
+        jitter: u64,
+        next_tx: Instant,
+        /// Finals received while a Poll Sequence was running.
+        finals: usize,
+        /// Longest silence of the other end between two packets once it was Up.
+        last_heard: Option<Instant>,
+        longest_gap: Duration,
+    }
+
+    const PEER_DISCR: u32 = 0xbeef;
+
+    impl PollingPeer {
+        fn interval(&self) -> Duration {
+            let fast = self.state == State::Up && !self.polling;
+            let base = if fast { 300_000 } else { 1_000_000 };
+            Duration::from_micros(base * self.jitter / 100)
+        }
+
+        fn packet(&self, final_: bool) -> Vec<u8> {
+            let us = if self.state == State::Up {
+                300_000
+            } else {
+                1_000_000
+            };
+            ControlPacket {
+                diag: Diag::None,
+                state: self.state,
+                poll: self.polling && !final_,
+                final_,
+                cpi: false,
+                demand: false,
+                detect_mult: 3,
+                my_discr: PEER_DISCR,
+                your_discr: self.remote_discr,
+                desired_min_tx: us,
+                required_min_rx: us,
+                required_min_echo_rx: 0,
+                auth_present: false,
+            }
+            .encode()
+            .to_vec()
+        }
+
+        /// Read what the session under test has sent; returns the immediate answers.
+        fn receive(&mut self) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 128];
+            while let Ok(n) = self.sock.recv(&mut buf) {
+                let pkt = ControlPacket::decode(&buf[..n]).expect("a valid packet");
+                self.remote_discr = pkt.my_discr;
+                let now = Instant::now();
+                if let Some(last) = self.last_heard {
+                    self.longest_gap = self.longest_gap.max(now - last);
+                }
+                self.last_heard = (pkt.state == State::Up).then_some(now);
+                match (self.state, pkt.state) {
+                    (State::Down, State::Down) => self.state = State::Init,
+                    (State::Down, State::Init) | (State::Init, State::Init | State::Up) => {
+                        self.state = State::Up;
+                        self.polling = true;
+                        out.push(self.packet(false));
+                    }
+                    (State::Up, State::Down) => {
+                        self.state = State::Down;
+                        self.polling = false;
+                        self.remote_discr = 0;
+                    }
+                    _ => {}
+                }
+                if pkt.final_ && self.polling {
+                    self.finals += 1;
+                    self.polling = false;
+                    self.next_tx = now + self.interval();
+                }
+                if pkt.poll {
+                    out.push(self.packet(true));
+                }
+            }
+            out
+        }
+    }
+
+    /// Run a session against a [`PollingPeer`] on the paused clock for `run_for`, the way
+    /// [`run`] drives it, and return the peer and how often the session went down.
+    async fn run_against_polling_peer(
+        discr: u32,
+        jitter: u64,
+        run_for: Duration,
+    ) -> (PollingPeer, usize, State) {
+        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = (addr, 0);
+        let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let (notify, mut down) = mpsc::channel(64);
+        let mut session = session_for(addr, discr, notify).await;
+        session
+            .tx
+            .connect(sock.local_addr().unwrap())
+            .await
+            .unwrap();
+        // Let the reactor see the socket, or the first `try_send` would be refused.
+        session.tx.writable().await.unwrap();
+        session.next_tx = Instant::now();
+        let mut sessions = HashMap::from([(key, session)]);
+        let mut peer = PollingPeer {
+            sock,
+            state: State::Down,
+            polling: false,
+            remote_discr: 0,
+            jitter,
+            next_tx: Instant::now() + Duration::from_millis(400),
+            finals: 0,
+            last_heard: None,
+            longest_gap: Duration::ZERO,
+        };
+        let end = Instant::now() + run_for;
+        service(&mut sessions);
+        loop {
+            // Deliver everything in flight before the clock moves.
+            loop {
+                let answers = peer.receive();
+                if answers.is_empty() {
+                    break;
+                }
+                for a in answers {
+                    on_receive(&mut sessions, &a, key);
+                    service(&mut sessions);
+                }
+            }
+            let next = next_wakeup(&sessions).unwrap().min(peer.next_tx).min(end);
+            tokio::time::advance(next.saturating_duration_since(Instant::now())).await;
+            if Instant::now() >= end {
+                break;
+            }
+            if Instant::now() >= peer.next_tx {
+                let pkt = peer.packet(false);
+                peer.next_tx = Instant::now() + peer.interval();
+                on_receive(&mut sessions, &pkt, key);
+            }
+            service(&mut sessions);
+        }
+        let mut downs = 0;
+        while down.try_recv().is_ok() {
+            downs += 1;
+        }
+        (peer, downs, sessions[&key].sess.state())
+    }
+
+    /// A peer that advertises its fast timers in a Poll Sequence while it still sends at
+    /// 1 s needs the Final before the (already short) Detection Time runs out, whatever
+    /// the jitter on either side.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stays_up_with_a_peer_that_is_slow_until_its_poll_is_answered() {
+        let mut fell = Vec::new();
+        let mut late = Vec::new();
+        for discr in 1..=16 {
+            for jitter in [75, 82, 90, 95, 100] {
+                let (peer, downs, state) =
+                    run_against_polling_peer(discr, jitter, Duration::from_secs(20)).await;
+                if downs > 0 || state != State::Up || peer.finals != 1 {
+                    fell.push((discr, jitter));
+                }
+                // §6.8.3: the faster rate the peer now accepts is used at once.
+                if peer.longest_gap > Duration::from_millis(300) {
+                    late.push((discr, jitter, peer.longest_gap));
+                }
+            }
+        }
+        assert!(
+            fell.is_empty(),
+            "went down with (discr, jitter %): {fell:?}"
+        );
+        assert!(late.is_empty(), "transmitted too late: {late:?}");
+    }
+
+    /// A Control packet of the far end, addressed to the session with `your_discr`.
+    fn peer_packet(state: State, poll: bool, your_discr: u32, min_rx_ms: u32) -> Vec<u8> {
+        ControlPacket {
+            diag: Diag::None,
+            state,
+            poll,
+            final_: false,
+            cpi: false,
+            demand: false,
+            detect_mult: 3,
+            my_discr: PEER_DISCR,
+            your_discr,
+            desired_min_tx: 300_000,
+            required_min_rx: min_rx_ms * 1000,
+            required_min_echo_rx: 0,
+            auth_present: false,
+        }
+        .encode()
+        .to_vec()
+    }
+
+    /// RFC 5880 §6.8.3: a reduced Required Min RX Interval moves the packet already
+    /// scheduled, counted from the last transmission; an unchanged one does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_receive_interval_reschedules_the_next_transmission() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = (peer, 0);
+        let (notify, _rx) = mpsc::channel(1);
+        let mut sessions = HashMap::from([(key, session_for(peer, 16, notify).await)]);
+        // Discriminator 16 has a jitter factor of 75 %.
+        on_receive(
+            &mut sessions,
+            &peer_packet(State::Init, false, 16, 1000),
+            key,
+        );
+        let sent = Instant::now();
+        service(&mut sessions);
+        assert_eq!(sessions[&key].next_tx, sent + Duration::from_millis(750));
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        on_receive(&mut sessions, &peer_packet(State::Up, false, 16, 300), key);
+        assert_eq!(sessions[&key].next_tx, sent + Duration::from_millis(225));
+
+        tokio::time::advance(Duration::from_millis(50)).await;
+        on_receive(&mut sessions, &peer_packet(State::Up, false, 16, 300), key);
+        assert_eq!(sessions[&key].next_tx, sent + Duration::from_millis(225));
+
+        // A Poll is answered without waiting for the timer (§6.8.7).
+        on_receive(&mut sessions, &peer_packet(State::Up, true, 16, 300), key);
+        assert!(sessions[&key].next_tx <= Instant::now());
+    }
+
+    /// RFC 5880 §6.8.6: Your Discriminator selects the session. A packet that still
+    /// carries the discriminator of a session that was removed must not bring its
+    /// successor Up nor keep it alive.
+    #[tokio::test]
+    async fn a_packet_for_a_former_session_is_discarded() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = (peer, 0);
+        let (notify, _rx) = mpsc::channel(1);
+        let mut sessions = HashMap::from([(key, session_for(peer, 8, notify).await)]);
+        for state in [State::Init, State::Up] {
+            on_receive(&mut sessions, &peer_packet(state, true, 7, 300), key);
+            let s = &sessions[&key];
+            assert_eq!(s.sess.state(), State::Down);
+            assert_eq!(s.sess.remote_discr(), 0);
+            assert!(s.detect_deadline.is_none());
+        }
+        // The peer starts over with Your Discriminator zero, which is ours to take.
+        on_receive(&mut sessions, &peer_packet(State::Down, false, 0, 300), key);
+        assert_eq!(sessions[&key].sess.state(), State::Init);
+    }
+
+    /// A peer that was heard while the session was down and then fell silent: the
+    /// elapsed detection timer is disarmed, or the runner would wake at once for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_elapsed_detection_time_on_a_down_session_does_not_spin_the_runner() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = (peer, 0);
+        let (notify, _rx) = mpsc::channel(1);
+        let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
+        on_receive(
+            &mut sessions,
+            &peer_packet(State::AdminDown, false, 0, 300),
+            key,
+        );
+        assert_eq!(sessions[&key].sess.state(), State::Down);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        service(&mut sessions);
+        assert_eq!(sessions[&key].sess.remote_discr(), 0, "§6.8.1");
+        assert!(next_wakeup(&sessions).unwrap() > Instant::now());
+    }
+
+    /// RFC 5882 §4.2: the far end taking BFD administratively down says nothing about
+    /// the path, so the routing protocols are not told to drop the neighbour.
+    #[tokio::test]
+    async fn a_neighbour_going_admin_down_is_not_reported_as_a_failure() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = (peer, 0);
+        let (notify, mut rx) = mpsc::channel(4);
+        let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
+        bring_up(&mut sessions, key);
+        on_receive(
+            &mut sessions,
+            &peer_packet(State::AdminDown, false, 1, 300),
+            key,
+        );
+        assert_eq!(sessions[&key].sess.state(), State::Down);
+        assert!(rx.try_recv().is_err(), "no Down for an administrative one");
+
+        // A Down the neighbour signals is one.
+        bring_up(&mut sessions, key);
+        on_receive(&mut sessions, &peer_packet(State::Down, false, 1, 300), key);
+        assert_eq!(rx.try_recv().ok(), Some(peer));
     }
 
     #[tokio::test]
