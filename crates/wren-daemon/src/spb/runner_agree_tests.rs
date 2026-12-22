@@ -6,7 +6,10 @@ use crate::spb::agree::{received, sub_tlv};
 use wren_config::spb::SpbDigestConvention;
 use wren_isis::spb::SpbDigest;
 use wren_spb::agreement::PortAgreement;
-use wren_spb::digest::AgreementDigest;
+use wren_spb::digest::{AgreementDigest, Convention};
+
+/// The convention B's digests carry (matching ignores it).
+const CONV: Convention = Convention::LoopFreeBoth;
 
 /// Bridge A (us) and its neighbour B, both with I-SID 10000 on B-VID 4051:
 /// A with an up, SPB-usable adjacency to B and both LSPs in its database.
@@ -31,6 +34,21 @@ fn compute_now(a: &mut Runner, prev: &mut compute::Previous) {
     };
     let out = compute::compute(&job, prev, compute::Limits::default());
     a.computed(out);
+    settle(a);
+}
+
+/// Run the gating job A asked for, if any, as its worker would, and hand
+/// the publication back.
+fn settle(a: &mut Runner) {
+    let rx = a.gate_worker.as_mut().expect("tests run no gating worker");
+    if !rx.has_changed().unwrap_or(false) {
+        return;
+    }
+    let job = rx.borrow_and_update().clone();
+    if let Some(job) = job {
+        let p = crate::spb::agree::prepare(&job, &a.feed);
+        a.published(p);
+    }
 }
 
 /// B's Hello to A, carrying `digest` (or no SPB-Digest at all).
@@ -68,6 +86,13 @@ fn hello_from(b: &Runner, digest: Option<SpbDigest>) -> RxFrame {
     frame
 }
 
+/// A hears `frame`, and its next pace tick publishes what that changed.
+async fn hear(a: &mut Runner, frame: RxFrame) {
+    a.handle_frame(frame).await;
+    a.publish_if_gates_changed();
+    settle(a);
+}
+
 /// B's side of the agreement: a machine that computed the same digest as A.
 struct PeerB {
     machine: PortAgreement<u32>,
@@ -88,7 +113,7 @@ impl PeerB {
         self.machine.receive(&from_a, Some((&self.digest, &0)));
         self.machine.agree_spt(&self.digest);
         let d = sub_tlv(&self.machine.sent_fields(), a.convention);
-        a.handle_frame(hello_from(b, Some(d))).await;
+        hear(a, hello_from(b, Some(d))).await;
     }
 }
 
@@ -100,7 +125,7 @@ fn mcast_lines(a: &Runner) -> String {
 async fn a_neighbour_without_the_sub_tlv_is_never_held_back() {
     let (mut a, b) = pair(SpbDigestConvention::LoopFreeBoth).await;
     let mut prev = compute::Previous::default();
-    a.handle_frame(hello_from(&b, None)).await;
+    hear(&mut a, hello_from(&b, None)).await;
     compute_now(&mut a, &mut prev);
     assert!(!a.computed_feed.spbm_unicast.is_empty());
     assert!(!a.computed_feed.spbm_multicast.is_empty());
@@ -126,13 +151,13 @@ async fn forwarding_waits_for_the_neighbour_to_agree_then_follows() {
     // B speaks the protocol but has not agreed yet: nothing goes through the
     // port. The tree from B arrives on the port: dropped, not delivered.
     let mut peer = PeerB::new(digest);
-    a.handle_frame(hello_from(
-        &b,
-        Some(sub_tlv(
-            &PortAgreement::<u32>::new().sent_fields(),
-            a.convention,
-        )),
-    ))
+    hear(
+        &mut a,
+        hello_from(
+            &b,
+            Some(sub_tlv(&PortAgreement::<u32>::new().sent_fields(), CONV)),
+        ),
+    )
     .await;
     assert!(a.feed.spbm_unicast.is_empty());
     let lines = mcast_lines(&a);
@@ -176,8 +201,7 @@ async fn loop_free_mcast_only_lets_unicast_through() {
     let mut prev = compute::Previous::default();
     compute_now(&mut a, &mut prev);
     let begin = PortAgreement::<u32>::new().sent_fields();
-    a.handle_frame(hello_from(&b, Some(sub_tlv(&begin, a.convention))))
-        .await;
+    hear(&mut a, hello_from(&b, Some(sub_tlv(&begin, CONV)))).await;
     assert_eq!(a.feed.spbm_unicast, a.computed_feed.spbm_unicast);
     assert!(a
         .feed
@@ -195,8 +219,7 @@ async fn the_off_convention_never_holds_back_but_still_answers() {
     let digest = a.agreement_digest().unwrap();
     assert_eq!(digest.convention_id(), 1);
     let begin = PortAgreement::<u32>::new().sent_fields();
-    a.handle_frame(hello_from(&b, Some(sub_tlv(&begin, a.convention))))
-        .await;
+    hear(&mut a, hello_from(&b, Some(sub_tlv(&begin, CONV)))).await;
     assert_eq!(a.feed, a.computed_feed);
     // The neighbour can still reach a match with this bridge.
     let mut peer = PeerB::new(digest);
@@ -213,8 +236,7 @@ async fn an_adjacency_that_goes_down_starts_its_agreement_again() {
     compute_now(&mut a, &mut prev);
     let mut peer = PeerB::new(a.agreement_digest().unwrap());
     let begin = PortAgreement::<u32>::new().sent_fields();
-    a.handle_frame(hello_from(&b, Some(sub_tlv(&begin, a.convention))))
-        .await;
+    hear(&mut a, hello_from(&b, Some(sub_tlv(&begin, CONV)))).await;
     for _ in 0..4 {
         peer.exchange(&mut a, &b).await;
     }
@@ -245,7 +267,7 @@ async fn an_adjacency_that_goes_down_starts_its_agreement_again() {
     });
     down.data.truncate(3);
     down.data.extend_from_slice(&pdu);
-    a.handle_frame(down).await;
+    hear(&mut a, down).await;
     let nbr = a.ports[0].nbr.as_ref().unwrap();
     assert!(!nbr.adj.is_up());
     assert!(!nbr.agreement.machine.matched_ever(), "BEGIN again");
@@ -258,9 +280,32 @@ async fn due_hellos_are_sent_once_per_tick() {
     let mut prev = compute::Previous::default();
     compute_now(&mut a, &mut prev);
     let begin = PortAgreement::<u32>::new().sent_fields();
-    a.handle_frame(hello_from(&b, Some(sub_tlv(&begin, a.convention))))
-        .await;
+    hear(&mut a, hello_from(&b, Some(sub_tlv(&begin, CONV)))).await;
     assert!(a.ports[0].hello_due);
     a.send_due_hellos().await;
     assert!(!a.ports[0].hello_due);
+}
+
+#[tokio::test]
+async fn hellos_are_gated_again_once_per_pace_tick() {
+    let (mut a, b) = pair(SpbDigestConvention::LoopFreeBoth).await;
+    let mut prev = compute::Previous::default();
+    compute_now(&mut a, &mut prev);
+    let begin = PortAgreement::<u32>::new().sent_fields();
+    // Without a tick, the Hello only marks the gates dirty: what was
+    // published (nothing held back: no digest heard yet) stands.
+    a.handle_frame(hello_from(&b, Some(sub_tlv(&begin, CONV))))
+        .await;
+    assert!(a.gate_dirty);
+    assert_eq!(a.feed, a.computed_feed);
+    // The tick hands the gating to the worker; the runner publishes what it
+    // returns.
+    a.publish_if_gates_changed();
+    assert!(!a.gate_dirty);
+    assert_eq!(a.feed, a.computed_feed, "not before the worker is done");
+    settle(&mut a);
+    assert!(a.feed.spbm_unicast.is_empty(), "held back");
+    // A tick with nothing heard asks for nothing.
+    a.publish_if_gates_changed();
+    assert!(!a.gate_worker.as_mut().unwrap().has_changed().unwrap());
 }

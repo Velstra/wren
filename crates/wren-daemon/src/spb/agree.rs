@@ -26,6 +26,12 @@
 //! §13.2: loop prevention by Agreement Digest is then done by neither side),
 //! so a neighbour without the agreement protocol is never held back.
 //!
+//! Gating walks the whole computation (some 120 ms at the computation
+//! limits), so a worker does it off the runner's task ([`start_gating`]):
+//! after every computation, and after Hellos that changed what a port may
+//! forward at most once per pace tick, however many arrived. Until the
+//! worker is done, the previous publication stands.
+//!
 //! Within a batch every multicast change comes before every unicast change
 //! (802.1Q §27.14.1 b; see [`super::feed::events_between`]). Once a batch is
 //! published, every port whose agreement carries the current digest sets V
@@ -33,10 +39,11 @@
 //! does not acknowledge a batch; V is set when the batch reaches the
 //! subscribers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use tracing::info;
+use tokio::sync::{mpsc, watch};
+use tracing::{error, info};
 use wren_config::spb::SpbDigestConvention;
 use wren_isis::spb::SpbDigest;
 use wren_isis::SystemId;
@@ -44,7 +51,7 @@ use wren_spb::agreement::{Fields, Gate, PortAgreement};
 use wren_spb::digest::{AgreementDigest, Convention, TopologyDigest};
 use wren_spb::{TreeKey, TreePositions};
 
-use super::feed::{self, FeedState, Hop};
+use super::feed::{self, FeedState, Hop, SpbEvent};
 use super::{compute, Runner};
 
 /// Where this bridge sat on every tree when an agreement was sent or matched.
@@ -103,46 +110,68 @@ fn gate<'g, 'a>(gates: &'g Gates<'a>, port: &str) -> &'g Gate<'a> {
     gates.get(port).unwrap_or(CLOSED)
 }
 
-/// A multicast tree's ingress port and replicate-to set as the gates allow:
-/// nothing at all if the ingress may not forward on the tree yet.
-fn gated_tree(
+/// Cut a multicast tree's replicate-to set down to what the gates allow;
+/// `false` (and the set emptied) if the ingress may not forward on the tree
+/// yet.
+fn gate_tree(
     tree: &TreeKey,
     incoming: &Option<String>,
-    outgoing: &BTreeSet<String>,
-    ctx: &Ctx<'_, '_>,
-) -> Option<BTreeSet<String>> {
+    outgoing: &mut BTreeSet<String>,
+    ctx: &mut Ctx<'_, '_>,
+) -> bool {
     if let Some(port) = incoming {
-        if !gate(ctx.gates, port).root_port(tree, ctx.trees) {
-            return None;
+        if !ctx.root_port(tree, port) {
+            outgoing.clear();
+            return false;
         }
     }
-    Some(
-        outgoing
-            .iter()
-            .filter(|port| {
-                ctx.ports.get(*port).is_some_and(|&child| {
-                    gate(ctx.gates, port).designated_port(tree, child, ctx.trees)
-                })
-            })
-            .cloned()
-            .collect(),
-    )
+    outgoing.retain(|port| ctx.designated_port(tree, port));
+    true
 }
 
-/// What gating looks at.
+/// What gating looks at, and the answers so far: every I-SID of a source
+/// shares its tree, so a tree's ports are checked once.
 struct Ctx<'g, 'a> {
     gates: &'g Gates<'a>,
     trees: &'g TreePositions,
     ports: &'g BTreeMap<String, SystemId>,
+    root: HashMap<(TreeKey, &'g str), bool>,
+    designated: HashMap<(TreeKey, &'g str), bool>,
+}
+
+impl<'g, 'a> Ctx<'g, 'a> {
+    /// Whether `port`, towards the root of `tree`, may forward on it.
+    fn root_port(&mut self, tree: &TreeKey, port: &str) -> bool {
+        let Some((name, _)) = self.ports.get_key_value(port) else {
+            return false;
+        };
+        let (gates, trees) = (self.gates, self.trees);
+        *self
+            .root
+            .entry((*tree, name.as_str()))
+            .or_insert_with(|| gate(gates, port).root_port(tree, trees))
+    }
+
+    /// Whether `port`, towards a child on `tree`, may forward on it.
+    fn designated_port(&mut self, tree: &TreeKey, port: &str) -> bool {
+        let Some((name, &child)) = self.ports.get_key_value(port) else {
+            return false;
+        };
+        let (gates, trees) = (self.gates, self.trees);
+        *self
+            .designated
+            .entry((*tree, name.as_str()))
+            .or_insert_with(|| gate(gates, port).designated_port(tree, child, trees))
+    }
 }
 
 /// Whether a unicast entry of `vid` may be published.
-fn unicast_ok(vid: u16, hop: &Hop, ctx: &Ctx<'_, '_>) -> bool {
+fn unicast_ok(vid: u16, hop: &Hop, ctx: &mut Ctx<'_, '_>) -> bool {
     let tree = TreeKey {
         vid,
         root: hop.owner,
     };
-    gate(ctx.gates, &hop.port).root_port(&tree, ctx.trees)
+    ctx.root_port(&tree, &hop.port)
 }
 
 /// `feed` (one computation, resolved to ports) as the agreements on the ports
@@ -154,10 +183,12 @@ pub(super) fn gated(
     gates: &Gates<'_>,
     unicast: bool,
 ) -> FeedState {
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         gates,
         trees,
         ports: &feed.ports,
+        root: HashMap::new(),
+        designated: HashMap::new(),
     };
     let mut out = feed.clone();
     for (k, t) in &mut out.spbm_multicast {
@@ -165,12 +196,8 @@ pub(super) fn gated(
             vid: k.bvid,
             root: k.source,
         };
-        match gated_tree(&tree, &t.incoming, &t.outgoing, &ctx) {
-            Some(allowed) => t.outgoing = allowed,
-            None => {
-                t.outgoing.clear();
-                t.local = false;
-            }
+        if !gate_tree(&tree, &t.incoming, &mut t.outgoing, &mut ctx) {
+            t.local = false;
         }
     }
     // An SPVID entry has no local flag, and a data plane may deliver what
@@ -182,30 +209,22 @@ pub(super) fn gated(
             vid: t.base_vid,
             root: t.source,
         };
-        match gated_tree(&tree, &t.incoming, &t.outgoing, &ctx) {
-            Some(allowed) => {
-                t.outgoing = allowed;
-                true
-            }
-            None => false,
-        }
+        gate_tree(&tree, &t.incoming, &mut t.outgoing, &mut ctx)
     });
     for t in out.spbv_multicast.values_mut() {
         let tree = TreeKey {
             vid: t.base_vid,
             root: t.source,
         };
-        match gated_tree(&tree, &t.incoming, &t.outgoing, &ctx) {
-            Some(allowed) => t.outgoing = allowed,
-            None => {
-                t.outgoing.clear();
-                t.local = false;
-            }
+        if !gate_tree(&tree, &t.incoming, &mut t.outgoing, &mut ctx) {
+            t.local = false;
         }
     }
     if unicast {
-        out.spbm_unicast.retain(|k, h| unicast_ok(k.vid, h, &ctx));
-        out.spbv_unicast.retain(|k, h| unicast_ok(k.vid, h, &ctx));
+        out.spbm_unicast
+            .retain(|k, h| unicast_ok(k.vid, h, &mut ctx));
+        out.spbv_unicast
+            .retain(|k, h| unicast_ok(k.vid, h, &mut ctx));
     }
     out
 }
@@ -223,6 +242,113 @@ pub(super) fn withheld(computed: &FeedState, feed: &FeedState) -> usize {
         + count(&computed.spbv_unicast, &feed.spbv_unicast)
 }
 
+/// The gate of one port as the gating worker gets it: owning the snapshots
+/// it checks against.
+#[derive(Clone, Debug)]
+pub(super) enum PortGate {
+    /// The convention is `off`, or the neighbour sends no SPB-Digest.
+    Open,
+    /// [`PortAgreement::constraints`]: `None` before the first match.
+    Check(Option<Vec<Option<Snapshot>>>),
+}
+
+impl PortGate {
+    fn gate(&self) -> Gate<'_> {
+        match self {
+            PortGate::Open => Gate::Open,
+            PortGate::Check(c) => {
+                Gate::of(c.as_ref().map(|v| v.iter().map(Option::as_deref).collect()))
+            }
+        }
+    }
+}
+
+/// One publication for the gating worker to prepare.
+pub(super) struct GateJob {
+    /// The computation, resolved to ports.
+    pub(super) computed: Arc<FeedState>,
+    /// Where the computation put this bridge.
+    pub(super) trees: Snapshot,
+    /// Each port's gate.
+    pub(super) gates: BTreeMap<String, PortGate>,
+    /// Whether unicast waits for agreement too (`loop-free-both`).
+    pub(super) unicast: bool,
+    /// The computation's Agreement Digest, set as valid once published.
+    pub(super) digest: Option<AgreementDigest>,
+}
+
+/// A publication the gating worker prepared.
+pub(super) struct Published {
+    pub(super) feed: Arc<FeedState>,
+    /// The changes from the previous publication.
+    pub(super) events: Vec<SpbEvent>,
+    /// Entries of the computation held back.
+    pub(super) withheld: usize,
+    pub(super) digest: Option<AgreementDigest>,
+}
+
+/// Where the runner hands the gating worker its next job.
+pub(super) type GateJobs = watch::Sender<Option<Arc<GateJob>>>;
+
+/// Gate `job` and diff it against `last`, the previous publication.
+pub(super) fn prepare(job: &GateJob, last: &FeedState) -> Published {
+    let gates: Gates<'_> = job
+        .gates
+        .iter()
+        .map(|(port, g)| (port.clone(), g.gate()))
+        .collect();
+    let new = gated(&job.computed, &job.trees, &gates, job.unicast);
+    Published {
+        events: feed::events_between(last, &new),
+        withheld: withheld(&job.computed, &new),
+        feed: Arc::new(new),
+        digest: job.digest,
+    }
+}
+
+/// Start the gating worker: it prepares the newest job sent to `jobs`, from
+/// `last` (what subscribers have) on, off the runner's task, and sends each
+/// publication to the returned receiver in order. It ends when the runner
+/// drops the sender.
+pub(super) fn start_gating(
+    mut last: Arc<FeedState>,
+    mut jobs: watch::Receiver<Option<Arc<GateJob>>>,
+) -> mpsc::Receiver<Published> {
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        while jobs.changed().await.is_ok() {
+            let Some(job) = jobs.borrow_and_update().clone() else {
+                continue;
+            };
+            let done = tokio::task::spawn_blocking(move || {
+                let p = prepare(&job, &last);
+                drop(last);
+                p
+            })
+            .await;
+            let Ok(p) = done else {
+                return; // the runtime is shutting down
+            };
+            last = p.feed.clone();
+            if tx.send(p).await.is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Drop `v` (a whole forwarding state) off the runner's task when there is a
+/// runtime to do it: freeing hundreds of thousands of entries takes a while.
+pub(super) fn drop_off_task<T: Send + 'static>(v: T) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            rt.spawn_blocking(move || drop(v));
+        }
+        Err(_) => drop(v),
+    }
+}
+
 impl Runner {
     /// The Agreement Digest of the last computation (agreementDigest), `None`
     /// before the first.
@@ -233,18 +359,18 @@ impl Runner {
     }
 
     /// The gate of every port with a neighbour.
-    fn gates(&self) -> Gates<'_> {
+    fn gates(&self) -> BTreeMap<String, PortGate> {
         self.ports
             .iter()
             .filter_map(|p| {
                 let a = &p.nbr.as_ref()?.agreement;
                 let gate = if self.convention == Convention::Off || !a.peer_sends {
-                    Gate::Open
+                    PortGate::Open
                 } else {
-                    Gate::of(
+                    PortGate::Check(
                         a.machine
                             .constraints()
-                            .map(|c| c.into_iter().map(|s| s.map(|t| &**t)).collect()),
+                            .map(|c| c.into_iter().map(|s| s.cloned()).collect()),
                     )
                 };
                 Some((p.name.clone(), gate))
@@ -252,28 +378,43 @@ impl Runner {
             .collect()
     }
 
-    /// Publish the last computation as the agreements allow it now: stream
-    /// the changes from what subscribers have, then set V on every port whose
-    /// agreement carries the current digest (AGREE_SPT), sending a Hello
-    /// where that changed what the port sends.
-    pub(super) fn publish_gated(&mut self) {
-        let unicast = self.convention == Convention::LoopFreeBoth;
-        let new = gated(&self.computed_feed, &self.trees, &self.gates(), unicast);
-        let events = feed::events_between(&self.feed, &new);
-        if !events.is_empty() {
+    /// Have the last computation gated as the agreements allow it now. The
+    /// gating worker does it (it walks the whole computation) and hands the
+    /// result to [`Self::published`]; a request it has not started on yet is
+    /// replaced.
+    pub(super) fn request_gating(&mut self) {
+        self.gate_dirty = false;
+        let job = GateJob {
+            computed: self.computed_feed.clone(),
+            trees: self.trees.clone(),
+            gates: self.gates(),
+            unicast: self.convention == Convention::LoopFreeBoth,
+            digest: self.agreement_digest(),
+        };
+        self.gate_jobs.send_replace(Some(Arc::new(job)));
+    }
+
+    /// The gating worker prepared a publication: stream its changes, then
+    /// set V on every port whose agreement carries the digest it was
+    /// computed for (AGREE_SPT), sending a Hello where that changed what the
+    /// port sends.
+    pub(super) fn published(&mut self, p: Published) {
+        if !p.events.is_empty() {
             self.last_change = Some(self.now);
             info!(
-                changes = events.len(),
-                unicast = new.spbm_unicast.len(),
-                multicast = new.spbm_multicast.len(),
-                spvid = new.spbv_spvid.len(),
-                withheld = withheld(&self.computed_feed, &new),
+                changes = p.events.len(),
+                unicast = p.feed.spbm_unicast.len(),
+                multicast = p.feed.spbm_multicast.len(),
+                spvid = p.feed.spbv_spvid.len(),
+                withheld = p.withheld,
                 "SPB forwarding changed"
             );
-            compute::publish(&mut self.subscribers, events);
+            compute::publish(&mut self.subscribers, p.events);
         }
-        self.feed = new;
-        let Some(digest) = self.agreement_digest() else {
+        drop_off_task(std::mem::replace(&mut self.feed, p.feed));
+        self.withheld = p.withheld;
+        self.published_digest = p.digest;
+        let Some(digest) = p.digest else {
             return;
         };
         for port in &mut self.ports {
@@ -284,6 +425,16 @@ impl Runner {
                 port.hello_due = true;
             }
         }
+    }
+
+    /// The gating worker ended (it should not): start a new one from what
+    /// subscribers have, and gate again.
+    pub(super) fn restart_gating(&mut self) -> mpsc::Receiver<Published> {
+        error!("SPB gating worker ended; starting a new one");
+        let (tx, rx) = watch::channel(None);
+        self.gate_jobs = tx;
+        self.gate_dirty = true;
+        start_gating(self.feed.clone(), rx)
     }
 
     /// A computation finished: every port's agreement takes the new digest
@@ -310,7 +461,15 @@ impl Runner {
                 port.hello_due = true;
             }
         }
-        self.publish_gated();
+        self.request_gating();
+    }
+
+    /// Gate again if Hellos changed what a port may forward since the last
+    /// request (run on every pace tick).
+    pub(super) fn publish_if_gates_changed(&mut self) {
+        if self.gate_dirty {
+            self.request_gating();
+        }
     }
 
     /// Port `idx`'s neighbour sent a Hello with `digest` (its SPB-Digest
@@ -318,6 +477,7 @@ impl Runner {
     /// what the port may forward.
     pub(super) fn agreement_heard(&mut self, idx: usize, digest: Option<&SpbDigest>) {
         let current = self.agreement_digest();
+        let published = self.published_digest;
         let trees = self.trees.clone();
         let port = &mut self.ports[idx];
         let Some(nbr) = &mut port.nbr else { return };
@@ -348,10 +508,12 @@ impl Runner {
             port.hello_due = true;
         }
         if after.1 != before.1 || after.2 != before.2 {
-            self.publish_gated();
-        } else if let Some(d) = current {
-            // AGREE_SPT: a digest taken now already has the forwarding
-            // published for it.
+            // Gated again on the next pace tick, once for all the Hellos
+            // heard until then: gating walks the whole computation.
+            self.gate_dirty = true;
+        } else if let Some(d) = published {
+            // AGREE_SPT: a digest taken now may already have its forwarding
+            // published.
             let m = &mut self.ports[idx]
                 .nbr
                 .as_mut()

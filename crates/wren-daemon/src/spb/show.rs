@@ -581,7 +581,7 @@ impl super::Runner {
                 feed: &self.feed,
                 digest: self.agreement_digest(),
                 convention: self.convention,
-                withheld: super::agree::withheld(&self.computed_feed, &self.feed),
+                withheld: self.withheld,
                 issues: &self.state.issues,
             }),
             SpbQuery::Adjacency => render_adjacencies(&self.adj_infos()),

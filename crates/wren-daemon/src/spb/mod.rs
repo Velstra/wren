@@ -72,7 +72,7 @@ use wren_isis::lsdb::Lsdb;
 use wren_isis::spb::{BvidTuple, Mcid};
 use wren_isis::tlv::Tlv;
 use wren_isis::{LspId, SystemId};
-use wren_spb::digest::{Convention, TopologyDigest};
+use wren_spb::digest::{AgreementDigest, Convention, TopologyDigest};
 use wren_spb::ForwardingState;
 
 use crate::isis::RxFrame;
@@ -293,7 +293,7 @@ struct Runner {
     state: ForwardingState,
     /// The last computation resolved to ports, before the agreement protocol
     /// holds anything back.
-    computed_feed: FeedState,
+    computed_feed: Arc<FeedState>,
     /// Where the last computation put this bridge on every tree, and the
     /// topology digest of its database (`None` before the first).
     trees: agree::Snapshot,
@@ -302,7 +302,18 @@ struct Runner {
     convention: Convention,
     /// What subscribers have been sent: the computation as the agreements on
     /// the ports allow it.
-    feed: FeedState,
+    feed: Arc<FeedState>,
+    /// How many entries of the computation `feed` holds back.
+    withheld: usize,
+    /// The digest of the computation `feed` was gated from.
+    published_digest: Option<AgreementDigest>,
+    /// Hellos changed what a port may forward since gating was last asked
+    /// for.
+    gate_dirty: bool,
+    /// Where gating is asked for ([`agree::start_gating`]).
+    gate_jobs: agree::GateJobs,
+    /// The worker's end of `gate_jobs`, until [`run`] starts the worker.
+    gate_worker: Option<watch::Receiver<Option<Arc<agree::GateJob>>>>,
     /// Why the last computation was refused, if it was.
     over_limit: Option<String>,
     /// Computations that failed, the last reason, and worker restarts.
@@ -328,6 +339,7 @@ impl Runner {
         let use_flags = hello::own_use_flags(&cfg);
         let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg, &use_flags);
         let mcid = hello::local_mcid(&cfg);
+        let (gate_jobs, gate_worker) = watch::channel(None);
         Runner {
             me: SystemId(cfg.system_id),
             hello_base: hello::hello_tlvs(&cfg, &mcid, &tuples),
@@ -357,10 +369,15 @@ impl Runner {
             dirty: true,
             compute,
             state: ForwardingState::default(),
-            computed_feed: FeedState::default(),
+            computed_feed: Arc::default(),
             trees: agree::Snapshot::default(),
             topology: None,
-            feed: FeedState::default(),
+            feed: Arc::default(),
+            withheld: 0,
+            published_digest: None,
+            gate_dirty: false,
+            gate_jobs,
+            gate_worker: Some(gate_worker),
             over_limit: None,
             compute_failures: 0,
             last_compute_failure: None,
@@ -420,7 +437,10 @@ impl Runner {
             return;
         };
         self.state = done.state;
-        self.computed_feed = done.feed;
+        agree::drop_off_task(std::mem::replace(
+            &mut self.computed_feed,
+            Arc::new(done.feed),
+        ));
         self.trees = done.trees;
         self.topology = Some(done.topology);
         self.agreement_computed();
@@ -463,6 +483,12 @@ pub(crate) async fn run(
     let limits = compute::Limits::default();
     let (compute_tx, mut results) = compute::start(limits, Default::default(), Duration::ZERO);
     let mut r = Runner::new(cfg, frames, compute_tx);
+    let mut gated = agree::start_gating(
+        r.feed.clone(),
+        r.gate_worker
+            .take()
+            .expect("a new runner has the gating worker's end"),
+    );
     info!(system_id = %r.me, mt = r.cfg.mt_id,
         mcid_name = %r.cfg.region.mcid_name, mcid_revision = r.cfg.region.mcid_revision,
         mcid_digest = %wren_spb::mcid::hex(&r.mcid.digest), "SPB instance starting");
@@ -501,6 +527,7 @@ pub(crate) async fn run(
             _ = hello.tick() => r.send_hellos().await,
             _ = csnp.tick() => r.send_csnps(None).await,
             _ = pace.tick() => {
+                r.publish_if_gates_changed();
                 r.send_due_hellos().await;
                 r.serve_requests().await;
             }
@@ -510,6 +537,10 @@ pub(crate) async fn run(
                 remember_hello_tuples(generation, &r.tuples);
                 r.request_compute();
             }
+            out = gated.recv() => match out {
+                Some(p) => r.published(p),
+                None => gated = r.restart_gating(),
+            },
             out = results.recv() => {
                 r.now = start.elapsed().as_secs();
                 match out {

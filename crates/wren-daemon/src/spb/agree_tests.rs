@@ -193,3 +193,145 @@ fn conventions_map_one_to_one() {
     );
     assert_eq!(convention(SpbDigestConvention::Off), Convention::Off);
 }
+
+/// The largest computation the limits let through (`Limits::default()`):
+/// 1000 bridges, 200 000 I-SID trees, 29 B-VIDs of unicast, on four ports.
+fn largest() -> (FeedState, TreePositions) {
+    let bridges = 1000u16;
+    let id = |n: u16| SystemId([0x02, 0, 0, 0, (n >> 8) as u8, n as u8]);
+    let ports: BTreeMap<String, SystemId> = (0..4u16)
+        .map(|p| (format!("p{p}"), id(bridges + 1 + p)))
+        .collect();
+    let nbrs: Vec<SystemId> = ports.values().copied().collect();
+    let mut s = ForwardingState::default();
+    let mut trees = TreePositions::new();
+    for n in 1..=bridges {
+        let root = id(n);
+        let up = nbrs[usize::from(n % 4)];
+        let children: BTreeMap<SystemId, u64> = nbrs
+            .iter()
+            .filter(|&&c| c != up)
+            .map(|&c| (c, 30))
+            .collect();
+        for vid in 4051..4051 + 29 {
+            trees.insert(
+                TreeKey { vid, root },
+                TreePosition {
+                    cost: 20,
+                    parent: Some(up),
+                    children: children.clone(),
+                },
+            );
+            s.spbm_unicast.insert(
+                UnicastKey { vid, mac: root.0 },
+                UnicastEntry {
+                    next_hop: up,
+                    owner: root,
+                },
+            );
+        }
+        for isid in 1..=200u32 {
+            s.spbm_multicast.insert(
+                SpbmMulticastKey {
+                    bvid: 4051,
+                    isid,
+                    source: root,
+                },
+                SpbmMulticastEntry {
+                    sp_source_id: u32::from(n),
+                    da: spbm_multicast_da(u32::from(n), isid),
+                    incoming: Some(up),
+                    outgoing: children.keys().copied().collect(),
+                    local: true,
+                },
+            );
+        }
+    }
+    (resolve(&s, &ports), trees)
+}
+
+/// The cost of one publication at the largest computation (what the gating
+/// worker does: gate, diff against what was published, count what is
+/// withheld). A timing report, not a check:
+/// `cargo test -p wren-daemon --release gating_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing report; run with --release --ignored --nocapture"]
+fn gating_cost_at_the_limits() {
+    use std::time::Instant;
+    let (f, now) = largest();
+    let then = now.clone();
+    println!(
+        "feed: {} multicast, {} unicast",
+        f.spbm_multicast.len(),
+        f.spbm_unicast.len()
+    );
+    let checks = || {
+        (0..4)
+            .map(|p| {
+                let then = vec![Some(Arc::new(then.clone())), Some(Arc::new(then.clone()))];
+                (format!("p{p}"), PortGate::Check(Some(then)))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let job = |gates| GateJob {
+        computed: Arc::new(f.clone()),
+        trees: Arc::new(now.clone()),
+        gates,
+        unicast: true,
+        digest: None,
+    };
+    for (what, gates) in [
+        ("every port checked, nothing changes", checks()),
+        ("one port closes", {
+            let mut g = checks();
+            g.insert("p1".into(), PortGate::Check(None));
+            g
+        }),
+    ] {
+        let job = job(gates);
+        let mut best = std::time::Duration::MAX;
+        let mut out = (0, 0);
+        for _ in 0..5 {
+            let t = Instant::now();
+            let p = prepare(&job, &f);
+            best = best.min(t.elapsed());
+            out = (p.events.len(), p.withheld);
+        }
+        println!(
+            "{what}: {:?} per publication ({} events, {} withheld)",
+            best, out.0, out.1
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_gating_worker_diffs_each_publication_against_the_last() {
+    let f = Arc::new(feed());
+    let (jobs, rx) = tokio::sync::watch::channel(None);
+    let mut out = start_gating(Arc::default(), rx);
+    let job = |ab: PortGate| {
+        Arc::new(GateJob {
+            computed: f.clone(),
+            trees: Arc::new(trees(20, 30)),
+            gates: [("ab".to_string(), ab), ("ad".to_string(), PortGate::Open)].into(),
+            unicast: true,
+            digest: None,
+        })
+    };
+    jobs.send_replace(Some(job(PortGate::Open)));
+    let first = out.recv().await.unwrap();
+    assert_eq!(*first.feed, *f);
+    assert_eq!(first.withheld, 0);
+    assert_eq!(
+        first.events,
+        feed::events_between(&FeedState::default(), &f)
+    );
+    // Port ab closes: the second publication is a diff from the first.
+    jobs.send_replace(Some(job(PortGate::Check(None))));
+    let second = out.recv().await.unwrap();
+    assert_eq!(second.withheld, 3);
+    assert_eq!(second.events, feed::events_between(&f, &second.feed));
+    // The worker ends with its sender.
+    drop(jobs);
+    assert!(out.recv().await.is_none());
+}
