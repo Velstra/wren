@@ -1800,11 +1800,7 @@ impl Ospf {
                         // reclaim ownership. (Without this a spoofed high-sequence
                         // purge of our LSA-ID would erase us until our own sequence
                         // caught up, which it never would.)
-                        let slot = self
-                            .lsa_seqs
-                            .entry((scope, key))
-                            .or_insert(INITIAL_SEQUENCE_NUMBER);
-                        *slot = seq_after(&lsa);
+                        self.supersede(scope, &lsa);
                         if let Some(retired) = retired_self_external(
                             self_id,
                             self.originated_externals.contains(&key)
@@ -2547,6 +2543,17 @@ impl Ospf {
             self.flood_external_except(&lsa, Ipv4Addr::UNSPECIFIED)
                 .await;
         }
+    }
+
+    /// Have our LSA in `scope` originated again so that it supersedes `foreign`, a newer
+    /// copy of it (RFC 2328 §13.4). This leaves a number out: the instance we hold can have
+    /// the number of the foreign one, which is newer by its checksum or because it is at
+    /// MaxAge, and must not count as our last one.
+    // TODO: the number wraps around after MaxSequenceNumber. The LSA has to be flushed
+    // first then (RFC 2328 §12.1.6).
+    fn supersede(&mut self, scope: Ipv4Addr, foreign: &Lsa) {
+        let next_seq = foreign.header.ls_seq.wrapping_add(2);
+        self.lsa_seqs.insert((scope, foreign.key()), next_seq);
     }
 
     /// Have all our LSAs that a neighbour in `area` can hold originated again.
@@ -3673,13 +3680,6 @@ fn shutdown_lsas<'a>(router_id: Ipv4Addr, lsas: impl Iterator<Item = &'a Lsa>) -
             withdrawn
         })
         .collect()
-}
-
-/// The number of the instance that supersedes `foreign`, a copy of an LSA of ours (RFC 2328
-/// §13.4). It leaves one out: the copy we hold ourselves can have the same number as the
-/// foreign one, with other content, and must not count as the last instance.
-fn seq_after(foreign: &Lsa) -> i32 {
-    foreign.header.ls_seq.wrapping_add(2)
 }
 
 fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Option<Lsa> {

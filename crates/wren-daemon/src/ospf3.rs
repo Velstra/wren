@@ -1359,7 +1359,7 @@ impl Ospf {
                             if !third_party {
                                 // Reclaimed like the others: our Link-LSA from before a
                                 // restart must not replace the one we refresh.
-                                self.lsa_seqs.insert((LINK_SCOPE, key), seq_after(&lsa));
+                                self.supersede(LINK_SCOPE, &lsa);
                                 reclaim_self = true;
                                 continue;
                             }
@@ -1371,11 +1371,7 @@ impl Ospf {
                                 // RFC 2328 §13.4 (RFC 5340): reclaim our own LSA
                                 // rather than install a foreign more-recent copy —
                                 // advance our sequence past it and re-originate.
-                                let slot = self
-                                    .lsa_seqs
-                                    .entry((AS_SCOPE, key))
-                                    .or_insert(INITIAL_SEQUENCE_NUMBER);
-                                *slot = seq_after(&lsa);
+                                self.supersede(AS_SCOPE, &lsa);
                                 if let Some(retired) = retired_self_external(
                                     self_id,
                                     self.originated_externals.contains(&key),
@@ -1396,11 +1392,7 @@ impl Ospf {
                         }
                         _ => {
                             if !third_party {
-                                let slot = self
-                                    .lsa_seqs
-                                    .entry((area, key))
-                                    .or_insert(INITIAL_SEQUENCE_NUMBER);
-                                *slot = seq_after(&lsa);
+                                self.supersede(area, &lsa);
                                 reclaim_self = true;
                                 continue;
                             }
@@ -1953,6 +1945,17 @@ impl Ospf {
                 self.flood_lsa(dest, lsa).await;
             }
         }
+    }
+
+    /// Have our LSA in `scope` originated again so that it supersedes `foreign`, a newer
+    /// copy of it (RFC 2328 §13.4). This leaves a number out: the instance we hold can have
+    /// the number of the foreign one, which is newer by its checksum or because it is at
+    /// MaxAge, and must not count as our last one.
+    // TODO: the number wraps around after MaxSequenceNumber. The LSA has to be flushed
+    // first then (RFC 2328 §12.1.6).
+    fn supersede(&mut self, scope: Ipv4Addr, foreign: &Lsa) {
+        let next_seq = foreign.header.ls_seq.wrapping_add(2);
+        self.lsa_seqs.insert((scope, foreign.key()), next_seq);
     }
 
     /// Have all our LSAs that a neighbour in `area` can hold originated again.
@@ -2944,13 +2947,6 @@ fn fold_redistribution(set: &mut Vec<RedistRoute>, r: Redistribution, metric: u3
 /// The external LSAs originated before that are no longer wanted.
 fn retired_externals(before: &HashSet<LsaKey>, want: &HashSet<LsaKey>) -> Vec<LsaKey> {
     before.difference(want).copied().collect()
-}
-
-/// The number of the instance that supersedes `foreign`, a copy of an LSA of ours (RFC 2328
-/// §13.4). It leaves one out: the copy we hold ourselves can have the same number as the
-/// foreign one, with other content, and must not count as the last instance.
-fn seq_after(foreign: &Lsa) -> i32 {
-    foreign.header.ls_seq.wrapping_add(2)
 }
 
 fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Option<Lsa> {
