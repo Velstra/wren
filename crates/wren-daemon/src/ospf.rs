@@ -1847,22 +1847,14 @@ impl Ospf {
                 FloodDecision::SendBack => send_back.push(lsa.key()),
                 // §13 step 6: the neighbour sent an LSA that is on its request list
                 // yet is not newer than our copy — a Database Exchange error. The
-                // adjacency is inconsistent; restart it (below) rather than process
-                // the rest of this update.
-                FloodDecision::BadLsReq => bad_ls_req = true,
+                // adjacency is inconsistent; restart it (below) and leave the rest of
+                // this update alone.
+                FloodDecision::BadLsReq => {
+                    bad_ls_req = true;
+                    break;
+                }
                 _ => {}
             }
-        }
-
-        if bad_ls_req {
-            let acts = self.ifaces[idx]
-                .neighbors
-                .get_mut(&nbr_id)
-                .unwrap()
-                .fsm
-                .handle(NeighborEvent::BadLsReq, NeighborContext::default());
-            self.act_on_neighbor(idx, nbr_id, acts).await;
-            return;
         }
 
         if !send_back.is_empty() {
@@ -1901,6 +1893,17 @@ impl Ospf {
 
         if installed {
             self.schedule_spf();
+        }
+
+        // Last, so that what was installed before the bad LSA has been acknowledged and
+        // flooded: from now on it counts as known, and nothing would do it later.
+        if bad_ls_req {
+            if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
+                let acts = n
+                    .fsm
+                    .handle(NeighborEvent::BadLsReq, NeighborContext::default());
+                self.act_on_neighbor(idx, nbr_id, acts).await;
+            }
         }
     }
 
@@ -4347,6 +4350,14 @@ mod tests {
 
     pub(super) fn neighbor(speaker: &Ospf) -> &OspfNeighbor {
         speaker.ifaces[0].neighbors.values().next().unwrap()
+    }
+
+    /// Give a speaker a second neighbour, in Loading and still asking for `wanted`.
+    pub(super) fn second_neighbor(speaker: &mut Ospf, id: Ipv4Addr, wanted: &[LsaHeader]) {
+        let mut n = OspfNeighbor::new(id, Ipv4Addr::new(127, 0, 0, 2), 0);
+        n.fsm.state = NeighborState::Loading;
+        n.request_list = wanted.iter().map(|h| (h.key(), *h)).collect();
+        speaker.ifaces[0].neighbors.insert(id, n);
     }
 
     pub(super) fn last_dd(speaker: &Ospf) -> DatabaseDescription {

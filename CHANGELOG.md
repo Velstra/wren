@@ -498,6 +498,14 @@ follows [Semantic Versioning](https://semver.org/).
   neighbour appears or disappears or the LAN ID changes, and the designated router
   sends its Hellos three times as often, with a third of the holding time, so that its
   failure is noticed sooner (ISO 10589 §8.4.3).
+- **OSPF: an update that ends in a bad LSA no longer loses the good ones before it.**
+  When a neighbour answered a request with an instance Wren already had, the
+  exchange was started over at once. What had been installed from the same packet was
+  then not acknowledged or passed on to other neighbours, and the routes were not
+  computed again.
+- **OSPFv3: a Link-LSA answers the requests to every neighbour on the link.** With
+  several neighbours on a LAN, the first copy left the requests to the others open,
+  and their copies started those exchanges over.
 - **HA witness: a commit that takes longer than the lease no longer fences
   both members.** If the owner was busy applying a configuration until its lease
   had expired, the witness refused it because its policy had changed. With an

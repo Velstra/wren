@@ -17,6 +17,7 @@ thread_local! {
 
 const REQUEST: u8 = 3;
 const UPDATE: u8 = 4;
+const ACK: u8 = 5;
 
 /// The packet type, which both versions carry in the second byte.
 fn kind(packet: &[u8]) -> u8 {
@@ -1337,4 +1338,44 @@ fn an_acknowledgment_of_the_live_lsa_does_not_confirm_its_withdrawal() {
     assert_eq!(pending.len(), 1);
     clear_acked_lsas(&mut pending, &[withdrawal.header]);
     assert_eq!(pending.len(), 0);
+}
+
+/// An update can end in a BadLSReq (§13 step 6). What was installed from it before that
+/// is acknowledged, flooded on and used all the same: it counts as known from now on,
+/// so nothing would do it later.
+#[tokio::test]
+async fn an_update_that_ends_in_a_bad_request_is_not_forgotten() {
+    const THIRD: Ipv4Addr = Ipv4Addr::new(3, 3, 3, 3);
+    let instance = |id: u8| {
+        let mut lsa = router_lsa([9, 9, 9, id], [9, 9, 9, id], 5);
+        lsa.stamp();
+        lsa
+    };
+    let (new, known, after) = (instance(1), instance(2), instance(3));
+    let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+    let area = speaker.areas.get_mut(&BACKBONE).unwrap();
+    area.lsdb.install(known.clone());
+    second_neighbor(&mut speaker, THIRD, &[]);
+    let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+    n.fsm.state = NeighborState::Loading;
+    // It described an instance we have: not asked for by a correct exchange.
+    n.request_list.insert(known.key(), known.header);
+
+    let update = LinkStateUpdate {
+        lsas: vec![new.clone(), known, after.clone()],
+    };
+    speaker.handle_lsu(0, HIGH, update, 100).await;
+
+    let neighbors = &speaker.ifaces[0].neighbors;
+    assert_eq!(neighbors[&HIGH].fsm.state, NeighborState::ExStart);
+    let lsdb = &speaker.areas[&BACKBONE].lsdb;
+    assert!(lsdb.get(&new.key()).is_some());
+    assert!(
+        lsdb.get(&after.key()).is_none(),
+        "the rest is not processed"
+    );
+    assert!(neighbors[&THIRD].retransmit_list.contains_key(&new.key()));
+    assert!(speaker.spf_due.is_some());
+    let kinds: Vec<u8> = sent().iter().map(|p| kind(p)).collect();
+    assert!(kinds.contains(&UPDATE) && kinds.contains(&ACK), "{kinds:?}");
 }
