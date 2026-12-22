@@ -630,11 +630,14 @@ follows [Semantic Versioning](https://semver.org/).
   route whose next hop is on an OSPF network, and in an NSSA for every route. The
   address is now looked up in the internal routes (RFC 2328 §16.4 (3)), for a type-7
   LSA in those of its NSSA (RFC 3101 §2.5), and an LSA that yields no route because of
-  it is named in the debug log.
+  it is named in the debug log. An address of the router itself yields none, also a
+  virtual one or one on an interface without OSPF. When such an address moves to
+  another router, or comes from there, the routes follow within a second or two.
 - **OSPFv2 originates type-7 LSAs that others translate (RFC 3101 §2.3).** They asked
   for the translation to type 5 with the P-bit but named no forwarding address, so an
   FRR border router did not translate them. They now name the next hop of the route
-  if it is on a network of the NSSA, or else an address of the router there. A border
+  if it is on a network of the NSSA, or else an address of the router there, in both
+  cases on an interface that is up. A border
   router leaves the P-bit clear, because it originates the type-5 LSA itself (§2.4).
 - **An OSPFv2 border router translates only the type-7 LSAs it may (RFC 3101 §3.2):**
   those with the P-bit and a forwarding address that is reachable in the NSSA. It

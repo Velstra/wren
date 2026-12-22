@@ -28,7 +28,7 @@
 //! with no sockets and no clock, so it is fully unit-testable from a hand-built
 //! database.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use wren_core::{NextHop, Prefix, Protocol, Route};
@@ -166,15 +166,17 @@ pub struct ForwardingPaths<'a> {
     /// Those of `routes` that do not count for the LSAs at hand, although they may be the
     /// best match: for type-5 LSAs the ones through a stub area or an NSSA.
     pub excluded: &'a HashSet<Prefix>,
-    /// The address and prefix length of this router's interfaces.
+    /// The address and prefix length of this router's OSPF interfaces.
     pub own: &'a [(Ipv4Addr, u8)],
+    /// Every address of this machine, also those of other interfaces and virtual ones.
+    pub local: &'a BTreeSet<IpAddr>,
 }
 
 impl ForwardingPaths<'_> {
     /// The cost and the next hops to `addr`: the address itself on an attached network.
     /// `None` if it has no usable path, or is our own (which would be a loop).
     pub fn resolve(&self, addr: Ipv4Addr) -> Option<(u32, Vec<Ipv4Addr>)> {
-        if self.own.iter().any(|(own, _)| *own == addr) {
+        if self.local.contains(&addr.into()) {
             return None;
         }
         let network = |addr: Ipv4Addr, len| Prefix::new(IpAddr::V4(addr), len).ok();
@@ -699,12 +701,14 @@ mod tests {
     /// For LSAs without a forwarding address.
     fn no_paths() -> ForwardingPaths<'static> {
         static ROUTES: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
+        static LOCAL: BTreeSet<IpAddr> = BTreeSet::new();
         static EXCLUDED: std::sync::LazyLock<HashSet<Prefix>> =
             std::sync::LazyLock::new(HashSet::new);
         ForwardingPaths {
             routes: &ROUTES,
             excluded: &EXCLUDED,
             own: &[],
+            local: &LOCAL,
         }
     }
 
@@ -1421,6 +1425,9 @@ mod tests {
             routes: &routes,
             excluded: &excluded,
             own: &[(ip([10, 0, 0, 1]), 24)],
+            local: &["10.0.0.1", "10.0.0.5", "192.0.2.5"]
+                .map(|a| a.parse().unwrap())
+                .into(),
         };
         for (addr, expected) in [
             (
@@ -1430,6 +1437,9 @@ mod tests {
             ([192, 0, 2, 200], None), // not the /24 instead of the excluded /25
             ([10, 0, 0, 77], Some((10, vec![[10, 0, 0, 77]]))),
             ([10, 0, 0, 1], None),
+            // Also ours: a second address there, and one where OSPF does not run.
+            ([10, 0, 0, 5], None),
+            ([192, 0, 2, 5], None),
             ([10, 9, 0, 1], None),
             ([198, 51, 100, 1], Some((1, vec![[10, 0, 0, 9]]))),
         ] {

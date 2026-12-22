@@ -65,6 +65,7 @@ use wren_ospfv3::{
 
 use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
+use crate::local_addrs::LocalAddrs;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -393,6 +394,11 @@ struct Ospf {
     crypto_seq: AtomicU64,
     crypto_seq_base: u64,
     seq_store: SeqStore,
+    /// The addresses of this machine, which no route may have as its gateway.
+    local: LocalAddrs,
+    /// Whether the last SPF run looked a forwarding address up. Only then does a change
+    /// of `local` concern the routes.
+    uses_forwarding: bool,
 }
 
 /// Run OSPFv3 on the configured interfaces, announcing SPF routes to `updates`.
@@ -595,6 +601,7 @@ pub async fn run(
         Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id)),
         Auth::None => SeqStore::default(),
     };
+    let local = LocalAddrs::read(&ifaces[0].name);
     let mut ospf = Ospf {
         cfg,
         ifaces,
@@ -618,6 +625,8 @@ pub async fn run(
         crypto_seq: AtomicU64::new(0),
         crypto_seq_base: clock_secs() << 32,
         seq_store,
+        local,
+        uses_forwarding: false,
     };
     ospf.originate_externals();
     ospf.reoriginate_and_flood().await;
@@ -681,6 +690,7 @@ pub async fn run(
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
                 ospf.refresh_mtus();
+                ospf.follow_local_addresses();
                 ospf.age_neighbors(now).await;
                 ospf.fire_wait_timers(now).await;
                 ospf.retransmit_init_dds().await;
@@ -2086,6 +2096,11 @@ impl Ospf {
     /// reconcile the announced routes with the router. Intra-area beats inter-area
     /// beats external (§4.8 preference).
     async fn run_spf_and_announce(&mut self) {
+        self.local.refresh();
+        self.uses_forwarding = self
+            .external_lsdb
+            .iter_type(LsType::AsExternal)
+            .any(|lsa| matches!(&lsa.body, LsaBody::AsExternal(body) if body.forwarding_address.is_some()));
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
         let links = self.link_union();
         let mut chosen: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
@@ -2152,6 +2167,7 @@ impl Ospf {
         let paths = ForwardingPaths {
             routes: &internal,
             own: &own,
+            local: self.local.addrs(),
         };
         self.log_unusable_externals(paths);
         for r in spf::external_routes(&self.external_lsdb, &merged, paths, self.cfg.router_id) {
@@ -2379,6 +2395,18 @@ impl Ospf {
                     self.resend_dd(idx, nbr_id).await;
                 }
             }
+        }
+    }
+
+    /// Notice a local address that came or went while we run, like the virtual address of
+    /// a VRRP router. It decides whether an external with this forwarding address is used.
+    fn follow_local_addresses(&mut self) {
+        if !self.uses_forwarding {
+            return;
+        }
+        self.local.refresh();
+        if self.local.take_change() {
+            self.schedule_spf();
         }
     }
 
@@ -2890,6 +2918,107 @@ mod tests {
         assert_eq!(set.len(), 1);
     }
 
+    /// As in OSPFv2: the forwarding address of an external is a virtual address that moves
+    /// to us and away, on the shared network or on an interface without OSPF.
+    #[tokio::test]
+    async fn a_forwarding_address_that_moves_to_us_and_away_is_followed() {
+        const LOW: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+        const HIGH: Ipv4Addr = Ipv4Addr::new(2, 2, 2, 2);
+        let ip = |a: &str| a.parse::<Ipv6Addr>().unwrap();
+        let neighbour = ip("fe80::2");
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.ifaces[0].prefixes = vec![(ip("2001:db8:1::"), 64)];
+        let lsa = |ls_type, router, body| {
+            let mut lsa = router_lsa([0, 0, 0, 1], router, 1);
+            lsa.header.ls_type = ls_type;
+            lsa.body = body;
+            lsa
+        };
+        let mut area = Area::new();
+        for (router, peer, network) in [
+            (LOW, HIGH, "2001:db8:1::/64"),
+            (HIGH, LOW, "2001:db8:2::/64"),
+        ] {
+            let mut own = router_lsa([0; 4], router.octets(), 1);
+            let LsaBody::Router(body) = &mut own.body else {
+                unreachable!()
+            };
+            body.flags = RTR_FLAG_E;
+            body.links = vec![RouterLink {
+                link_type: RouterLinkType::PointToPoint,
+                metric: 10,
+                interface_id: 1,
+                neighbor_interface_id: 1,
+                neighbor_router_id: peer,
+            }];
+            area.lsdb.install(own);
+            let prefixes = IntraAreaPrefixLsa {
+                referenced_ls_type: LsType::Router.as_u16(),
+                referenced_link_state_id: Ipv4Addr::UNSPECIFIED,
+                referenced_advertising_router: router,
+                prefixes: vec![IntraPrefix {
+                    metric: 10,
+                    prefix: to_v3_prefix(network.parse().unwrap()).unwrap(),
+                }],
+            };
+            area.lsdb.install(lsa(
+                LsType::IntraAreaPrefix,
+                router.octets(),
+                LsaBody::IntraAreaPrefix(prefixes),
+            ));
+        }
+        speaker.areas = BTreeMap::from([(BACKBONE, area)]);
+        let link = LinkLsa {
+            router_priority: 1,
+            options: OPT_V6 | OPT_R,
+            link_local_address: neighbour,
+            prefixes: Vec::new(),
+        };
+        speaker.ifaces[0]
+            .link_lsdb
+            .install(lsa(LsType::Link, HIGH.octets(), LsaBody::Link(link)));
+
+        for (address, elsewhere) in [
+            ("2001:db8:1::9", ip("2001:db8:1::9")),
+            ("2001:db8:2::9", neighbour),
+        ] {
+            let external = AsExternalLsa {
+                external_type2: true,
+                metric: 20,
+                prefix: to_v3_prefix("2001:db8:aa::/64".parse().unwrap()).unwrap(),
+                forwarding_address: Some(ip(address)),
+                route_tag: None,
+                referenced_ls_type: 0,
+                referenced_link_state_id: None,
+            };
+            speaker.external_lsdb = Lsdb::new();
+            speaker.external_lsdb.install(lsa(
+                LsType::AsExternal,
+                HIGH.octets(),
+                LsaBody::AsExternal(external),
+            ));
+            for (local, expected) in [
+                (vec!["2001:db8:1::1"], Some(IpAddr::V6(elsewhere))),
+                (vec!["2001:db8:1::1", address], None),
+                (vec!["2001:db8:1::1"], Some(IpAddr::V6(elsewhere))),
+            ] {
+                speaker.local = LocalAddrs::fixed(&local, &["test0"]);
+                let (tx, mut rx) = mpsc::channel(100);
+                speaker.updates = tx;
+                speaker.run_spf_and_announce().await;
+                let mut gateway = None;
+                while let Ok(update) = rx.try_recv() {
+                    if let RouteUpdate::Announce(route) = update {
+                        if route.prefix.to_string() == "2001:db8:aa::/64" {
+                            gateway = route.nexthops[0].gateway;
+                        }
+                    }
+                }
+                assert_eq!(gateway, expected, "{address} with {local:?}");
+            }
+        }
+    }
+
     #[test]
     fn externals_no_longer_wanted_are_retired() {
         let key = |id: [u8; 4]| router_lsa(id, [1; 4], 1).key();
@@ -3094,6 +3223,8 @@ mod tests {
             crypto_seq: AtomicU64::new(0),
             crypto_seq_base: 0,
             seq_store: SeqStore::default(),
+            local: LocalAddrs::fixed(&[], &["test0", "test1"]),
+            uses_forwarding: false,
         }
     }
 

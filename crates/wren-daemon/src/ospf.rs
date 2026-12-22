@@ -60,6 +60,7 @@ use wren_ospf::{
 
 use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
+use crate::local_addrs::LocalAddrs;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -478,6 +479,11 @@ struct Ospf {
     bfd_registered: HashSet<Ipv4Addr>,
     /// Keeps the cryptographic sequence numbers we send rising across restarts.
     seq_store: SeqStore,
+    /// The addresses of this machine, which no route may have as its gateway.
+    local: LocalAddrs,
+    /// Whether the last SPF run looked a forwarding address up. Only then does a change
+    /// of `local` concern the routes.
+    uses_forwarding: bool,
     /// Graceful-restart helper state (RFC 3623 §3): for each neighbour we are helping
     /// through a restart. While an entry is live the neighbour is not torn down on
     /// inactivity, so its LSAs stay in the database and forwarding continues across the
@@ -813,6 +819,7 @@ pub async fn run(
         Auth::Md5 { .. } => SeqStore::open(&format!("ospf-auth-seq-{}", cfg.router_id)),
         _ => SeqStore::default(),
     };
+    let local = LocalAddrs::read(&ifaces[0].name);
     let mut ospf = Ospf {
         cfg,
         ifaces,
@@ -833,6 +840,8 @@ pub async fn run(
         bfd_notify,
         bfd_registered: HashSet::new(),
         seq_store,
+        local,
+        uses_forwarding: false,
         helping: HashMap::new(),
     };
     ospf.originate_externals().await;
@@ -906,6 +915,7 @@ pub async fn run(
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
                 ospf.refresh_mtus();
+                ospf.follow_local_addresses().await;
                 ospf.age_neighbors(now).await;
                 ospf.fire_wait_timers(now).await;
                 ospf.retransmit_init_dds().await;
@@ -2063,6 +2073,7 @@ impl Ospf {
     /// AS, which takes the P-bit and a forwarding address (§2.3). A border router
     /// originates the type-5 itself and leaves both out (§2.4).
     async fn originate_nssa(&mut self) {
+        self.local.refresh();
         let nssa_areas: Vec<Ipv4Addr> = self
             .areas
             .keys()
@@ -2127,13 +2138,25 @@ impl Ospf {
         if self.is_abr() {
             return None;
         }
-        let ifaces = || self.ifaces.iter().filter(|i| i.area == area);
+        let ifaces = || {
+            self.ifaces
+                .iter()
+                .filter(|i| i.area == area && self.local.is_up(&i.name))
+        };
         let mut subnets = ifaces().flat_map(Iface::subnets);
-        let direct = next_hop.filter(|gw| subnets.any(|(net, len)| on_same_subnet(*gw, net, len)));
+        let direct = next_hop
+            .filter(|gw| !self.local.contains(*gw))
+            .filter(|gw| subnets.any(|(net, len)| on_same_subnet(*gw, net, len)));
+        let is_local = |addr: &Ipv4Addr| self.local.contains(*addr);
         let loopbacks = self.loopbacks.iter().filter(|lo| lo.area == area);
         direct
-            .or_else(|| loopbacks.flat_map(|lo| &lo.addrs).next().copied())
-            .or_else(|| ifaces().min_by_key(|i| i.mask_len != 32).map(|i| i.addr))
+            .or_else(|| loopbacks.flat_map(|lo| &lo.addrs).copied().find(is_local))
+            .or_else(|| {
+                ifaces()
+                    .filter(|i| is_local(&i.addr))
+                    .min_by_key(|i| i.mask_len != 32)
+                    .map(|i| i.addr)
+            })
     }
 
     /// Fold a redistribution change from the central router into the external set
@@ -2457,6 +2480,7 @@ impl Ospf {
                 routes: &routes,
                 excluded: &HashSet::new(),
                 own: &own,
+                local: self.local.addrs(),
             };
             let reachable = |asbr| intra[area].routers.contains_key(asbr);
             let sevens: Vec<Lsa> = self
@@ -2664,6 +2688,7 @@ impl Ospf {
     /// too.
     async fn scheduled_spf(&mut self) {
         self.spf_due = None;
+        self.local.refresh(); // for the translation of type-7 LSAs
         self.originate_summaries().await;
         self.run_spf_and_announce().await;
         self.last_spf = Some(tokio::time::Instant::now());
@@ -2673,6 +2698,12 @@ impl Ospf {
     /// the announced routes with the router. Intra-area routes win over inter-area
     /// (§16): a prefix reachable intra-area is never overridden by a summary.
     async fn run_spf_and_announce(&mut self) {
+        self.local.refresh();
+        let uses_forwarding = std::iter::once((&self.external_lsdb, LsType::AsExternal))
+            .chain(self.areas.values().map(|a| (&a.lsdb, LsType::Nssa)))
+            .flat_map(|(lsdb, ls_type)| self.foreign_externals(lsdb, ls_type))
+            .any(|(_, address)| !address.is_unspecified());
+        self.uses_forwarding = uses_forwarding;
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
         let mut chosen: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
         // The best reachability to each router across areas (for the external calc).
@@ -2745,6 +2776,7 @@ impl Ospf {
             routes: &internal,
             excluded: &no_externals,
             own: &own,
+            local: self.local.addrs(),
         };
         self.log_unusable_externals(&self.external_lsdb, LsType::AsExternal, paths);
         for r in spf::external_routes(&self.external_lsdb, &merged, paths, self.cfg.router_id) {
@@ -2760,6 +2792,7 @@ impl Ospf {
                 routes: &by_prefix(&res.routes),
                 excluded: &HashSet::new(),
                 own: &own,
+                local: self.local.addrs(),
             };
             self.log_unusable_externals(lsdb, LsType::Nssa, paths);
             for r in spf::nssa_routes(lsdb, res, paths, self.cfg.router_id) {
@@ -3020,6 +3053,27 @@ impl Ospf {
                     self.resend_dd(idx, nbr_id).await;
                 }
             }
+        }
+    }
+
+    /// Notice a local address or an interface that came or went while we run, like the
+    /// virtual address of a VRRP router. It decides whether an external with this
+    /// forwarding address is used, and which one our own type-7 LSAs have.
+    async fn follow_local_addresses(&mut self) {
+        let originates_nssa =
+            !self.externals.is_empty() && self.areas.keys().any(|a| self.is_nssa(*a));
+        if !self.uses_forwarding && !originates_nssa {
+            return;
+        }
+        self.local.refresh();
+        if !self.local.take_change() {
+            return;
+        }
+        if originates_nssa {
+            self.originate_nssa().await;
+        }
+        if self.uses_forwarding {
+            self.schedule_spf();
         }
     }
 
@@ -3846,6 +3900,8 @@ mod tests {
             bfd_notify: mpsc::channel(1).0,
             bfd_registered: HashSet::new(),
             seq_store: SeqStore::default(),
+            local: LocalAddrs::fixed(&[], &["test0", "test1"]),
+            uses_forwarding: false,
             helping: HashMap::new(),
         }
     }
@@ -4098,6 +4154,7 @@ mod tests {
         }
         speaker.ifaces[0].addr = ip("10.1.0.1");
         speaker.ifaces[0].area = area;
+        speaker.local = LocalAddrs::fixed(&["10.1.0.1"], &["test0"]);
         speaker.ifaces[0]
             .neighbors
             .get_mut(&HIGH)
@@ -4233,6 +4290,32 @@ mod tests {
         }
     }
 
+    /// The peer's static route goes via the virtual address of a pair of routers, and we
+    /// are one of them. The address may also be on an interface without OSPF.
+    #[tokio::test]
+    async fn a_forwarding_address_that_moves_to_us_and_away_is_followed() {
+        for (area, ls_type, options) in [
+            (BACKBONE, LsType::AsExternal, OPT_E),
+            (NSSA, LsType::Nssa, OPT_NP),
+        ] {
+            for (address, elsewhere) in [("10.1.0.9", "10.1.0.9"), ("192.0.2.33", "10.1.0.2")] {
+                let mut speaker = beside_a_router(area).await;
+                let lsa = external_lsa(ls_type, options, address);
+                if ls_type == LsType::Nssa {
+                    speaker.areas.get_mut(&area).unwrap().lsdb.install(lsa);
+                } else {
+                    speaker.external_lsdb.install(lsa);
+                }
+                let elsewhere = Some(IpAddr::V4(ip(elsewhere)));
+                assert_eq!(gateway(&mut speaker).await, elsewhere, "{address}");
+                speaker.local = LocalAddrs::fixed(&["10.1.0.1", address], &["test0"]);
+                assert_eq!(gateway(&mut speaker).await, None, "{address} is ours");
+                speaker.local = LocalAddrs::fixed(&["10.1.0.1"], &["test0"]);
+                assert_eq!(gateway(&mut speaker).await, elsewhere, "{address}");
+            }
+        }
+    }
+
     /// A type-5 LSA is not used through an area that does not carry type-5 LSAs: the
     /// routers there would not know the destination (RFC 3101 §2.5 (3)).
     #[tokio::test]
@@ -4289,11 +4372,26 @@ mod tests {
         assert_eq!(own, (OPT_NP, "10.2.0.9".into()));
         speaker.loopbacks = vec![Loopback {
             name: "lo".into(),
-            addrs: vec![ip("10.255.0.1")],
+            addrs: vec![ip("10.255.0.1"), ip("10.255.0.2")],
             area: NSSA,
         }];
+        speaker.local = LocalAddrs::fixed(&["10.1.0.1", "10.255.0.1", "10.255.0.2"], &["test0"]);
         let own = own_type_7(&mut speaker, via("172.16.0.1")).await;
         assert_eq!(own, (OPT_NP, "10.255.0.1".into()));
+        // That one has left us.
+        speaker.local = LocalAddrs::fixed(&["10.1.0.1", "10.255.0.2"], &["test0"]);
+        let own = own_type_7(&mut speaker, via("172.16.0.2")).await;
+        assert_eq!(own, (OPT_NP, "10.255.0.2".into()));
+        // Not the next hop if that is us as well, and not an address of an interface
+        // that is down. Without any, the LSA is not to be translated.
+        speaker.local = LocalAddrs::fixed(&["10.1.0.1", "10.1.0.9"], &["test0"]);
+        let own = own_type_7(&mut speaker, via("10.1.0.9")).await;
+        assert_eq!(own, (OPT_NP, "10.1.0.1".into()));
+        speaker.local = LocalAddrs::fixed(&["10.1.0.1"], &[]);
+        for next_hop in ["172.16.0.1", "10.1.0.9"] {
+            let own = own_type_7(&mut speaker, via(next_hop)).await;
+            assert_eq!(own, (0, "0.0.0.0".into()), "{next_hop}");
+        }
 
         // A border router originates the type 5 itself: no P-bit (§2.4).
         let mut speaker = beside_a_router(NSSA).await;

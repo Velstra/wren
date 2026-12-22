@@ -34,7 +34,7 @@
 //! link-local Link-LSA database) and returns [`wren_core::Route`]s, with no
 //! sockets and no clock, so it is fully unit-testable from a hand-built database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use wren_core::{NextHop, Prefix, Protocol, Route};
@@ -202,16 +202,18 @@ pub fn inter_area_routes(area: &Lsdb, intra: &SpfResult, self_id: Ipv4Addr) -> V
 pub struct ForwardingPaths<'a> {
     /// The intra-area and inter-area routes.
     pub routes: &'a BTreeMap<Prefix, SpfRoute>,
-    /// The global addresses of this router's interfaces, each with its prefix length and
+    /// The global addresses of this router's OSPF interfaces, each with its prefix length and
     /// Interface ID.
     pub own: &'a [(Ipv6Addr, u8, u32)],
+    /// Every address of this machine, also those of other interfaces and virtual ones.
+    pub local: &'a BTreeSet<IpAddr>,
 }
 
 impl ForwardingPaths<'_> {
     /// The cost and the next hops to `addr`: the address itself on an attached network.
     /// `None` if it has no path, or is our own (which would be a loop).
     pub fn resolve(&self, addr: Ipv6Addr) -> Option<(u32, Vec<SpfNextHop>)> {
-        if self.own.iter().any(|(own, ..)| *own == addr) {
+        if self.local.contains(&addr.into()) {
             return None;
         }
         let network = |addr: Ipv6Addr, len| Prefix::new(IpAddr::V6(addr), len).ok();
@@ -1311,9 +1313,11 @@ mod tests {
     /// For LSAs without a forwarding address.
     fn no_paths() -> ForwardingPaths<'static> {
         static ROUTES: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
+        static LOCAL: BTreeSet<IpAddr> = BTreeSet::new();
         ForwardingPaths {
             routes: &ROUTES,
             own: &[],
+            local: &LOCAL,
         }
     }
 
@@ -1446,6 +1450,9 @@ mod tests {
         let paths = ForwardingPaths {
             routes: &routes,
             own: &[(addr("2001:db8:1::1"), 64, 6)],
+            local: &["2001:db8:1::1", "2001:db8:1::5", "2001:db8:5::5"]
+                .map(|a| a.parse().unwrap())
+                .into(),
         };
         let reached = |asbr, e2, address: Option<&str>| {
             let mut lsa = external_lsa(asbr, addr("2001:db8:aa::"), 64, 20, e2);
@@ -1468,8 +1475,14 @@ mod tests {
         let near = Some("2001:db8:1::9");
         let direct = vec![hop(addr("2001:db8:1::9"), 6)];
         assert_eq!(reached(asbr, true, near), Some((20, direct)));
-        // Our own address, no next hop, no path, and an ASBR that is gone.
-        for address in ["2001:db8:1::1", "2001:db8:9::1", "2001:db8:77::1"] {
+        // Our own address, wherever it is, no next hop, no path, and an ASBR that is gone.
+        for address in [
+            "2001:db8:1::1",
+            "2001:db8:1::5",
+            "2001:db8:5::5",
+            "2001:db8:9::1",
+            "2001:db8:77::1",
+        ] {
             assert_eq!(reached(asbr, true, Some(address)), None, "{address}");
         }
         assert_eq!(reached([9, 9, 9, 9], true, far), None);
