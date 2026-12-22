@@ -12,10 +12,13 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
+use tracing::debug;
 
 use crate::sockopt::setsockopt_int;
 
@@ -145,6 +148,67 @@ pub struct LinkAddr {
     pub addr: IpAddr,
     /// The prefix length.
     pub prefix_len: u32,
+}
+
+/// How long the listed addresses are used without reading them again.
+const LINKS_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// How old they must be before a packet that does not match makes them be read again: an
+/// address may have moved, but packets must not be able to force a listing each.
+const LINKS_RETRY_AGE: Duration = Duration::from_secs(1);
+
+/// The interface addresses, shared by all sessions and read on demand. What one packet
+/// does here never depends on another one: a flood on the wrong interface costs a listing
+/// per second and leaves the answer for the right interface alone.
+#[derive(Default)]
+pub struct Links {
+    /// The addresses as last read; `None` until that has worked once.
+    addrs: Option<Vec<LinkAddr>>,
+    /// When they were last read, or tried to be.
+    read_at: Option<Instant>,
+}
+
+impl Links {
+    /// Whether a packet from `peer` may arrive on interface `ifindex` (see
+    /// [`arrives_on_link`]); no while the addresses could never be read. `list` reads them.
+    pub fn accept(
+        &mut self,
+        peer: IpAddr,
+        ifindex: u32,
+        list: impl Fn() -> io::Result<Vec<LinkAddr>>,
+    ) -> bool {
+        self.refresh(LINKS_MAX_AGE, &list);
+        if self.matches(peer, ifindex) {
+            return true;
+        }
+        self.refresh(LINKS_RETRY_AGE, &list) && self.matches(peer, ifindex)
+    }
+
+    fn matches(&self, peer: IpAddr, ifindex: u32) -> bool {
+        self.addrs
+            .as_ref()
+            .is_some_and(|addrs| arrives_on_link(addrs, peer, ifindex))
+    }
+
+    /// Read the addresses again if they are at least `age` old. A failure keeps the ones
+    /// known so far. Returns whether they were read.
+    fn refresh(&mut self, age: Duration, list: impl Fn() -> io::Result<Vec<LinkAddr>>) -> bool {
+        let now = Instant::now();
+        if self.read_at.is_some_and(|t| now.duration_since(t) < age) {
+            return false;
+        }
+        self.read_at = Some(now);
+        match list() {
+            Ok(addrs) => {
+                self.addrs = Some(addrs);
+                true
+            }
+            Err(e) => {
+                debug!(error = %e, "BFD could not list the interface addresses");
+                false
+            }
+        }
+    }
 }
 
 /// Whether a packet from `peer` may arrive on interface `ifindex`: it may on the
@@ -287,6 +351,47 @@ mod tests {
     fn a_zero_length_prefix_holds_nobody() {
         let addrs = [link(2, "10.0.0.1", 0)];
         assert!(arrives_on_link(&addrs, "192.0.2.1".parse().unwrap(), 9));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_addresses_are_read_again_when_old_or_when_a_packet_does_not_match() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let reads = std::cell::Cell::new(0);
+        let on = std::cell::Cell::new(2);
+        let list = || {
+            reads.set(reads.get() + 1);
+            Ok(vec![link(on.get(), "10.0.0.1", 24)])
+        };
+        let mut links = Links::default();
+        for _ in 0..50 {
+            assert!(links.accept(peer, 2, list));
+            assert!(!links.accept(peer, 3, list));
+        }
+        assert_eq!(reads.get(), 1);
+        // The address moves: the new interface is accepted within a second.
+        on.set(3);
+        tokio::time::advance(LINKS_RETRY_AGE).await;
+        assert!(links.accept(peer, 3, list));
+        assert!(!links.accept(peer, 2, list));
+        assert_eq!(reads.get(), 2);
+        // Nothing but matching packets: read again once they are old.
+        on.set(2);
+        tokio::time::advance(LINKS_MAX_AGE).await;
+        assert!(!links.accept(peer, 3, list));
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreadable_addresses_accept_nothing_or_keep_the_last_ones() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let fail = || Err(io::Error::from(io::ErrorKind::Other));
+        let mut links = Links::default();
+        assert!(!links.accept(peer, 2, fail));
+        tokio::time::advance(LINKS_RETRY_AGE).await;
+        assert!(links.accept(peer, 2, || Ok(vec![link(2, "10.0.0.1", 24)])));
+        tokio::time::advance(LINKS_MAX_AGE).await;
+        assert!(links.accept(peer, 2, fail));
+        assert!(!links.accept(peer, 3, fail));
     }
 
     #[test]

@@ -45,7 +45,7 @@ use tracing::{debug, error, info, warn};
 use wren_bfd::{AuthConfig, AuthState, ControlPacket, Diag, Session, SessionConfig, State};
 
 use crate::bfd_echo::{self, EchoSock, ECHO_PORT};
-use crate::bfd_rx::{self, Received};
+use crate::bfd_rx::{self, Links, Received};
 use crate::sockopt::setsockopt_int;
 
 /// The well-known UDP port for single-hop BFD Control packets (RFC 5881 §4).
@@ -59,11 +59,9 @@ const SINGLE_HOP_TTL: u32 = 255;
 /// to fill the log as well; the counts in `show bfd` stay exact.
 const DISCARD_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long the outcome of matching a peer's address to an interface is reused, so that
-/// not every packet lists the interface addresses. Short for a mismatch, which ends when
-/// an address moves; a packet from the wrong interface costs one listing per second.
-const LINK_OK_TTL: Duration = Duration::from_secs(10);
-const LINK_MISMATCH_TTL: Duration = Duration::from_secs(1);
+/// How many of the last Echoes sent may still come back. Generous, as a long path can hold
+/// many: what keeps a guess out is the random start of the sequence, not a short window.
+const ECHO_WINDOW: u64 = 1024;
 
 /// How soon the runner retries a Down notification that a subscriber's full queue
 /// refused. Short against every consumer's own failure timers (BFD exists to beat
@@ -204,11 +202,6 @@ struct PeerSession {
     /// The Echo function state (RFC 5880 §6.4), `None` unless Echo is enabled and the
     /// peer is IPv4 with a resolvable egress interface.
     echo: Option<EchoState>,
-    /// The interface the peer's packets were last found to belong on, and until when that
-    /// is taken for granted.
-    link_ok: Option<(u32, Instant)>,
-    /// Until when packets from any other interface are discarded without looking again.
-    link_mismatch: Option<Instant>,
 }
 
 /// Why a Control packet addressed to a session was discarded before it was looked at.
@@ -295,7 +288,7 @@ impl EchoState {
             && pkt.src == self.our_ip
             && pkt.dst == self.our_ip
             && pkt.ttl >= bfd_echo::MIN_RETURNED_TTL
-            && (1..=u64::from(self.params.detect_mult) + 1).contains(&age)
+            && (1..=ECHO_WINDOW).contains(&age)
     }
 }
 
@@ -354,6 +347,7 @@ pub async fn run(
     let mut sessions: HashMap<PeerKey, PeerSession> = HashMap::new();
     let mut next_discr: u32 = 1;
     let mut discards = Discards::default();
+    let mut links = Links::default();
 
     // The shared Echo sockets (RFC 5880 §6.4), opened only when Echo is configured — one
     // per family, since an AF_PACKET socket delivers only frames of its bound ethertype.
@@ -407,12 +401,16 @@ pub async fn run(
             }
             r = recv_from_opt(&rx4, &mut buf4) => {
                 if let Some(rx) = r {
-                    on_datagram(&mut sessions, &mut discards, &buf4[..rx.len], &rx, arrives_on_link);
+                    on_datagram(&mut sessions, &mut discards, &buf4[..rx.len], &rx, &mut |peer, ifindex| {
+                        links.accept(peer, ifindex, bfd_rx::link_addrs)
+                    });
                 }
             }
             r = recv_from_opt(&rx6, &mut buf6) => {
                 if let Some(rx) = r {
-                    on_datagram(&mut sessions, &mut discards, &buf6[..rx.len], &rx, arrives_on_link);
+                    on_datagram(&mut sessions, &mut discards, &buf6[..rx.len], &rx, &mut |peer, ifindex| {
+                        links.accept(peer, ifindex, bfd_rx::link_addrs)
+                    });
                 }
             }
             r = echo_recv_opt(&echo_sock) => {
@@ -675,8 +673,6 @@ async fn handle_command(
                     subscribers,
                     pending_down: HashSet::new(),
                     echo,
-                    link_ok: None,
-                    link_mismatch: None,
                 },
             );
         }
@@ -892,54 +888,25 @@ fn deliver_pending_down(s: &mut PeerSession) {
     });
 }
 
-/// Whether a packet from `peer` belongs on interface `ifindex`, by the addresses
-/// configured now. Unknown counts as no: the packet is discarded.
-fn arrives_on_link(peer: IpAddr, ifindex: u32) -> bool {
-    match bfd_rx::link_addrs() {
-        Ok(addrs) => bfd_rx::arrives_on_link(&addrs, peer, ifindex),
-        Err(e) => {
-            debug!(error = %e, "BFD could not list the interface addresses");
-            false
-        }
-    }
-}
-
-/// The single-hop checks on a packet for session `s` (RFC 5881 §5, §9), before anything
+/// The single-hop checks on a packet for the session keyed `key` (RFC 5881 §5, §9), before anything
 /// in it is looked at. They apply to authenticated sessions as well, where the RFC leaves
 /// the choice: every sender has to use 255, so the check costs no interoperability, and it
 /// spares the digest of a packet from beyond the link. `on_link` tells whether the peer
 /// belongs on an interface.
 fn admit(
-    s: &mut PeerSession,
     key: PeerKey,
     rx: &Received,
-    on_link: impl Fn(IpAddr, u32) -> bool,
+    on_link: &mut dyn FnMut(IpAddr, u32) -> bool,
 ) -> Result<(), Discard> {
+    let (peer, scope) = key;
     if rx.ttl.map(u32::from) != Some(SINGLE_HOP_TTL) {
         return Err(Discard::Ttl);
     }
-    let Some(ifindex) = rx.ifindex else {
-        return Err(Discard::Interface);
-    };
-    // A link-local peer's session is keyed by the receiving interface already.
-    if key.1 != 0 {
-        return Ok(());
-    }
-    let now = Instant::now();
-    if s.link_ok
-        .is_some_and(|(i, until)| i == ifindex && now < until)
-    {
-        return Ok(());
-    }
-    if s.link_mismatch.is_some_and(|until| now < until) {
-        return Err(Discard::Interface);
-    }
-    if on_link(s.peer, ifindex) {
-        s.link_ok = Some((ifindex, now + LINK_OK_TTL));
-        Ok(())
-    } else {
-        s.link_mismatch = Some(now + LINK_MISMATCH_TTL);
-        Err(Discard::Interface)
+    match rx.ifindex {
+        // A link-local peer's session is keyed by the receiving interface already.
+        Some(_) if scope != 0 => Ok(()),
+        Some(ifindex) if on_link(peer, ifindex) => Ok(()),
+        _ => Err(Discard::Interface),
     }
 }
 
@@ -950,13 +917,13 @@ fn on_datagram(
     discards: &mut Discards,
     buf: &[u8],
     rx: &Received,
-    on_link: impl Fn(IpAddr, u32) -> bool,
+    on_link: &mut dyn FnMut(IpAddr, u32) -> bool,
 ) {
     let key = key_of(rx.src);
-    let Some(s) = sessions.get_mut(&key) else {
+    if !sessions.contains_key(&key) {
         return;
-    };
-    match admit(s, key, rx, on_link) {
+    }
+    match admit(key, rx, on_link) {
         Ok(()) => on_receive(sessions, buf, key),
         Err(why) => {
             discards.note(why, key.0, rx);
@@ -1239,8 +1206,6 @@ mod tests {
             subscribers,
             pending_down: HashSet::new(),
             echo: None,
-            link_ok: None,
-            link_mismatch: None,
         }
     }
 
@@ -1785,7 +1750,9 @@ mod tests {
         let mut sessions = HashMap::from([(key, session)]);
         let mut discards = Discards::default();
         let pkt = peer_packet(State::Down, false, 1, 300);
-        on_datagram(&mut sessions, &mut discards, &pkt, &rx, |_, i| i == LINK);
+        on_datagram(&mut sessions, &mut discards, &pkt, &rx, &mut |_, i| {
+            i == LINK
+        });
         let s = &sessions[&key];
         assert_eq!(s.sess.state() == State::Down, down.try_recv().is_ok());
         (
@@ -1834,31 +1801,29 @@ mod tests {
         assert_eq!(got, (State::Up, false, (1, 0)));
     }
 
-    /// A mismatch is looked up once a second however many packets arrive, and does not
-    /// shut out the peer's own packets on the right interface.
+    /// A flood from another link with the peer's address, timed to win every race, must
+    /// not shut the peer out, whenever the addresses are read again.
     #[tokio::test(start_paused = true)]
-    async fn forged_packets_on_another_interface_do_not_force_lookups() {
-        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        let key = (peer, 0);
-        let (notify, _rx) = mpsc::channel(1);
-        let mut s = session_for(peer, 1, notify).await;
-        let lookups = std::cell::Cell::new(0);
-        let on_link = |_: IpAddr, i: u32| {
-            lookups.set(lookups.get() + 1);
-            i == LINK
-        };
+    async fn a_flood_on_another_interface_does_not_shut_the_peer_out() {
         let good = arrival("10.0.0.2:49152", Some(255), Some(LINK));
         let bad = arrival("10.0.0.2:49152", Some(255), Some(LINK + 1));
-        for _ in 0..50 {
-            assert_eq!(admit(&mut s, key, &good, on_link), Ok(()));
-            assert_eq!(admit(&mut s, key, &bad, on_link), Err(Discard::Interface));
+        let key = key_of(good.src);
+        let list = || {
+            Ok(vec![bfd_rx::LinkAddr {
+                ifindex: LINK,
+                addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                prefix_len: 24,
+            }])
+        };
+        let mut links = Links::default();
+        let mut on_link = |peer: IpAddr, i: u32| links.accept(peer, i, list);
+        for ms in (0..30_000).step_by(100) {
+            for _ in 0..3 {
+                assert_eq!(admit(key, &bad, &mut on_link), Err(Discard::Interface));
+            }
+            assert_eq!(admit(key, &good, &mut on_link), Ok(()), "after {ms} ms");
+            tokio::time::advance(Duration::from_millis(100)).await;
         }
-        assert_eq!(lookups.get(), 2);
-        // Both answers expire, so an address that moves is followed.
-        tokio::time::advance(LINK_OK_TTL).await;
-        assert_eq!(admit(&mut s, key, &good, on_link), Ok(()));
-        assert_eq!(admit(&mut s, key, &bad, on_link), Err(Discard::Interface));
-        assert_eq!(lookups.get(), 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1891,7 +1856,7 @@ mod tests {
             pkt[8] = ttl; // the checksum is the kernel's business, not the parser's
             (pkt, ifindex)
         };
-        let next = 1000;
+        let next = 5000;
         let cases = [
             (returned(ours, 1, next - 1, 254, LINK), true, "ours, looped"),
             (
@@ -1900,7 +1865,7 @@ mod tests {
                 "not decremented",
             ),
             (
-                returned(ours, 1, next - 4, 254, LINK),
+                returned(ours, 1, next - ECHO_WINDOW, 254, LINK),
                 true,
                 "the oldest outstanding",
             ),
@@ -1925,7 +1890,11 @@ mod tests {
                 "another interface",
             ),
             (returned(ours, 1, next, 254, LINK), false, "not sent yet"),
-            (returned(ours, 1, next - 5, 254, LINK), false, "long gone"),
+            (
+                returned(ours, 1, next - ECHO_WINDOW - 1, 254, LINK),
+                false,
+                "long gone",
+            ),
         ];
         for ((pkt, ifindex), counts, what) in cases {
             let (notify, _rx) = mpsc::channel(1);
