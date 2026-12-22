@@ -290,6 +290,10 @@ follows [Semantic Versioning](https://semver.org/).
   the interface MTU, and the receive buffer takes the largest IP packet. The
   master of the exchange also repeats an unanswered Database Description, and the
   slave repeats its last answer instead of sending an empty one.
+- **OSPFv2 chooses the master of a database exchange by Router ID on broadcast
+  links.** Wren compared its Router ID with the neighbour's interface address. If
+  Router IDs and addresses did not sort alike, both routers could take themselves
+  for the slave and restarted the exchange thousands of times per second.
 
 ## [0.6.0] — 2026-12-17
 

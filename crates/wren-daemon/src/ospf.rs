@@ -1209,12 +1209,16 @@ impl Ospf {
             return;
         };
         let state = n.fsm.state;
+        // The higher Router ID is the master. Not `nbr_id`: on a broadcast link that is
+        // the neighbour's address, and if both ends compare unlike things each can take
+        // itself for the slave, over and over.
+        let nbr_router_id = n.fsm.router_id;
         // RFC 2328 §10.6: reject a DD that names a larger Interface MTU than ours —
         // the neighbour could send packets that this interface cannot receive.
         if !n.mtu_check.accepts(
             "OSPFv2",
             &iface.name,
-            n.fsm.router_id,
+            nbr_router_id,
             (dd.interface_mtu, iface.mtu.get()),
             mtu_ignore,
         ) {
@@ -1228,12 +1232,12 @@ impl Ospf {
 
         match state {
             NeighborState::ExStart => {
-                if is_init && u32::from(nbr_id) > u32::from(self_id) {
+                if is_init && u32::from(nbr_router_id) > u32::from(self_id) {
                     self.negotiation_done(idx, nbr_id, false, dd.dd_sequence)
                         .await;
                 } else if dd.flags & DD_FLAG_INIT == 0
                     && dd.flags & DD_FLAG_MASTER == 0
-                    && u32::from(nbr_id) < u32::from(self_id)
+                    && u32::from(nbr_router_id) < u32::from(self_id)
                 {
                     let our_seq = self.ifaces[idx].neighbors[&nbr_id].dd_seq;
                     if dd.dd_sequence == our_seq {
@@ -3590,5 +3594,33 @@ mod tests {
         low.handle_dd(0, HIGH, &init_dd(9100, 7)).await;
         assert_eq!(neighbor(&low).fsm.state, NeighborState::Exchange);
         assert_eq!(last_dd(&low).interface_mtu, 1500);
+    }
+
+    /// On a broadcast link neighbours are keyed by address, and addresses need not
+    /// sort like Router IDs: the Router IDs alone decide who is master (§10.8).
+    #[tokio::test]
+    async fn the_router_id_and_not_the_address_decides_the_master() {
+        for (router_id, peer, address, state) in [
+            // The neighbour has the higher Router ID: we follow its sequence.
+            (
+                LOW,
+                HIGH,
+                Ipv4Addr::new(9, 0, 0, 1),
+                NeighborState::Exchange,
+            ),
+            // It has the lower one: it is the slave and has to answer our DD.
+            (
+                HIGH,
+                LOW,
+                Ipv4Addr::new(11, 0, 0, 1),
+                NeighborState::ExStart,
+            ),
+        ] {
+            let mut speaker = speaker(router_id, peer, 1500, 1).await;
+            let n = speaker.ifaces[0].neighbors.remove(&peer).unwrap();
+            speaker.ifaces[0].neighbors.insert(address, n);
+            speaker.handle_dd(0, address, &init_dd(1500, 7)).await;
+            assert_eq!(neighbor(&speaker).fsm.state, state);
+        }
     }
 }
