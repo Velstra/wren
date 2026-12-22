@@ -405,13 +405,20 @@ async fn carry_out(speaker: &mut Speaker, ifaces: &[Iface], rib: &RibSink) {
                 };
                 warn!("Babel reached its {key}; ignoring what goes beyond it");
             }
-            Output::Link { neighbour, up } => {
+            Output::Link {
+                neighbour,
+                up,
+                withheld,
+            } => {
                 let name = ifaces
                     .iter()
                     .find(|i| i.ifindex == neighbour.iface)
                     .map_or("?", |i| i.name.as_str());
                 let state = if up { "up" } else { "lost" };
                 info!(neighbour = %neighbour.addr, interface = name, "Babel neighbour {state}");
+                if withheld > 0 {
+                    warn!("{withheld} more Babel neighbours came or went before that");
+                }
             }
         }
     }

@@ -19,6 +19,7 @@
 //! Like the rest of the crate this is pure: time is passed in as a count of
 //! milliseconds.
 
+use crate::budget::Budget;
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 
@@ -33,6 +34,11 @@ pub const NOMINAL_RXCOST: u16 = 256;
 const MAX_HELLO_INTERVAL_MS: u64 = 60_000;
 /// The same for IHUs, which are sent with every third Hello or more often.
 const MAX_IHU_INTERVAL_MS: u64 = 3 * MAX_HELLO_INTERVAL_MS;
+/// How often a link may become usable or change its cost: this many times at once, and
+/// once more in each [`COST_CHANGE_REFILL_MS`]. Each time we select again for all the
+/// routes of the neighbour, which it can cause with a small packet.
+const COST_CHANGE_BURST: u64 = 5;
+const COST_CHANGE_REFILL_MS: u64 = 10_000;
 /// How long a Hello without a promise about the next one counts (milliseconds).
 const UNSCHEDULED_HELLO_MS: u64 = 60_000;
 /// The IHU interval assumed if a neighbour sends 0, which it must not (§4.6.6).
@@ -117,6 +123,9 @@ struct Neighbour {
     ihu_deadline: u64,
     /// When anything last arrived from it.
     last_heard: u64,
+    /// The cost of the link as route selection knows it.
+    cost: u16,
+    cost_changes: Budget,
     /// Whether the link has ever been usable in both directions.
     two_way: bool,
 }
@@ -129,6 +138,8 @@ impl Neighbour {
             txcost: METRIC_INFINITY,
             ihu_deadline: now,
             last_heard: now,
+            cost: METRIC_INFINITY,
+            cost_changes: Budget::new(COST_CHANGE_BURST, COST_CHANGE_REFILL_MS),
             two_way: false,
         }
     }
@@ -141,9 +152,10 @@ impl Neighbour {
         }
     }
 
-    /// Never 0, whatever the neighbour reports: a cost has to be strictly positive
-    /// (§3.4.3), or the metric stops growing along a loop.
-    fn cost(&self) -> u16 {
+    /// What the cost of the link is by the Hellos and IHUs. Never 0, whatever the
+    /// neighbour reports: a cost has to be strictly positive (§3.4.3), or the metric
+    /// stops growing along a loop.
+    fn link_cost(&self) -> u16 {
         if self.rxcost() == METRIC_INFINITY {
             METRIC_INFINITY
         } else {
@@ -160,6 +172,17 @@ impl Neighbour {
     fn has_hello(&self) -> bool {
         self.multicast.bits != 0 || self.unicast.bits != 0
     }
+}
+
+/// The cost of the link to a neighbour changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CostChange {
+    /// The neighbour.
+    pub neighbour: NeighbourId,
+    /// The cost until now.
+    pub before: u16,
+    /// The cost from now on.
+    pub after: u16,
 }
 
 /// What becomes of a packet from a neighbour.
@@ -212,13 +235,25 @@ impl NeighbourTable {
         admission
     }
 
-    fn note_two_way(&mut self, id: &NeighbourId) {
-        if let Some(n) = self.neighbours.get_mut(id) {
-            if !n.two_way && n.cost() != METRIC_INFINITY {
-                n.two_way = true;
-                self.two_way_changes += 1;
-            }
+    /// Bring [`NeighbourTable::cost`] up to date with the Hellos and IHUs of `id`, and
+    /// return the change if there is one. A lost link is lost at once. But one that
+    /// comes and goes has to wait before it is usable again, or changes its cost.
+    pub fn settle(&mut self, id: NeighbourId, now: u64) -> Option<CostChange> {
+        let n = self.neighbours.get_mut(&id)?;
+        let after = n.link_cost();
+        if after == n.cost || (after != METRIC_INFINITY && !n.cost_changes.spend(1, now)) {
+            return None;
         }
+        let before = std::mem::replace(&mut n.cost, after);
+        if !n.two_way {
+            n.two_way = true;
+            self.two_way_changes += 1;
+        }
+        Some(CostChange {
+            neighbour: id,
+            before,
+            after,
+        })
     }
 
     /// Whether there is a Hello in the history of `id`.
@@ -245,7 +280,6 @@ impl NeighbourTable {
             &mut n.multicast
         };
         history.on_hello(seqno, interval, now);
-        self.note_two_way(&id);
     }
 
     /// Process an IHU from `id` (§3.4.2) reporting `rxcost`, its receive cost for us,
@@ -261,7 +295,6 @@ impl NeighbourTable {
             interval
         };
         n.ihu_deadline = now + cs_to_ms(interval).min(MAX_IHU_INTERVAL_MS) * 7 / 2;
-        self.note_two_way(&id);
     }
 
     /// Our receive cost from `id` — the value to advertise in an IHU to it (infinite
@@ -272,11 +305,15 @@ impl NeighbourTable {
             .map_or(METRIC_INFINITY, Neighbour::rxcost)
     }
 
-    /// The cost of sending to `id` (infinite if unknown or the link is down).
+    /// The cost of sending to `id` as of the last [`NeighbourTable::settle`] (infinite if
+    /// unknown or the link is down).
     pub fn cost(&self, id: &NeighbourId) -> u16 {
-        self.neighbours
-            .get(id)
-            .map_or(METRIC_INFINITY, Neighbour::cost)
+        self.neighbours.get(id).map_or(METRIC_INFINITY, |n| n.cost)
+    }
+
+    #[cfg(test)]
+    fn link_cost(&self, id: &NeighbourId) -> u16 {
+        self.neighbours[id].link_cost()
     }
 
     /// Every known neighbour, in order.
@@ -286,7 +323,7 @@ impl NeighbourTable {
 
     /// The neighbours we have a usable link to.
     pub fn reachable(&self) -> impl Iterator<Item = NeighbourId> + '_ {
-        let usable = |(_, n): &(_, &Neighbour)| n.cost() != METRIC_INFINITY;
+        let usable = |(_, n): &(_, &Neighbour)| n.cost != METRIC_INFINITY;
         self.neighbours.iter().filter(usable).map(|(id, _)| *id)
     }
 
@@ -369,11 +406,11 @@ mod tests {
     #[test]
     fn cost_needs_an_ihu_for_txcost_and_is_never_zero() {
         let mut t = heard(&[1, 2]);
-        assert_eq!(t.cost(&N), METRIC_INFINITY);
+        assert_eq!(t.link_cost(&N), METRIC_INFINITY);
         t.on_ihu(N, 96, 1200, 4000);
-        assert_eq!(t.cost(&N), 96);
+        assert_eq!(t.link_cost(&N), 96);
         t.on_ihu(N, 0, 1200, 4000);
-        assert_eq!(t.cost(&N), 1);
+        assert_eq!(t.link_cost(&N), 1);
     }
 
     #[test]
@@ -421,9 +458,9 @@ mod tests {
             t.expire(now * 1000);
             t.on_hello(N, false, seqno, 400, now * 1000);
         }
-        assert_eq!(t.cost(&N), 96);
+        assert_eq!(t.link_cost(&N), 96);
         t.expire(46_000);
-        assert_eq!(t.cost(&N), METRIC_INFINITY);
+        assert_eq!(t.link_cost(&N), METRIC_INFINITY);
     }
 
     #[test]
@@ -475,10 +512,11 @@ mod tests {
         t.on_hello(N, false, 2, 400, 4000);
         assert!(!changed(&t), "it does not hear us yet");
         t.on_ihu(N, 96, 1200, 4000);
+        assert!(t.settle(N, 4000).is_some());
         assert!(changed(&t));
         assert_eq!(t.two_way().collect::<Vec<_>>(), vec![N]);
         t.expire(20_000);
-        assert_eq!(t.cost(&N), METRIC_INFINITY);
+        assert_eq!(t.settle(N, 20_000).unwrap().after, METRIC_INFINITY);
         assert!(!changed(&t), "the link may come back");
         t.expire(200_000);
         assert_eq!(t.two_way().count(), 0);

@@ -14,9 +14,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use wren_core::Prefix;
 
+use crate::budget::Budget;
 use crate::hold::Holds;
 use crate::limits::{Limit, Limits};
-use crate::neighbor::{cs_to_ms, Admission, NeighbourId, NeighbourTable};
+use crate::neighbor::{cs_to_ms, Admission, CostChange, NeighbourId, NeighbourTable};
 use crate::table::{seqno_newer, Learned, Offer, RouteTable, RouterId, Selected, RETRACTED_MS};
 use crate::tlv::{router_id_from_prefix, Tlv, HELLO_FLAG_UNICAST, UPDATE_FLAG_ROUTER_ID};
 use crate::writer::{Context, PacketWriter};
@@ -55,6 +56,10 @@ const REQUEST_MEMORY_MS: u64 = 1500;
 /// The shortest time between two [`Output::LimitReached`] for the same limit
 /// (milliseconds).
 const LIMIT_REPORT_MS: u64 = 600_000;
+/// How often there may be an [`Output::Link`]: this many times at once, and once more in
+/// each [`LINK_REPORT_REFILL_MS`].
+const LINK_REPORT_BURST: u64 = 20;
+const LINK_REPORT_REFILL_MS: u64 = 5000;
 /// How soon a neighbour is to acknowledge a retraction, in centiseconds.
 const ACK_INTERVAL_CS: u16 = 50;
 /// The longest a route is kept without another update, however long the interval the
@@ -90,12 +95,15 @@ pub enum Output {
     Unreachable(Prefix),
     /// There is no route to the prefix any more: remove it.
     Withdraw(Prefix),
-    /// The link to a neighbour became usable (`up`), or ceased to be.
+    /// The link to a neighbour became usable (`up`), or ceased to be. Left out if there
+    /// were very many.
     Link {
         /// The neighbour.
         neighbour: NeighbourId,
         /// Whether the link is usable now.
         up: bool,
+        /// How many of these were left out since the last one.
+        withheld: usize,
     },
     /// There is no room for a new neighbour or route, so it is ignored. Not repeated
     /// for a while.
@@ -198,7 +206,13 @@ pub struct Speaker {
     flush_due: Option<u64>,
     /// When the next [`Output::LimitReached`] may follow.
     limit_reports: BTreeMap<Limit, u64>,
+    link_reports: Budget,
+    /// How many [`Output::Link`] were left out since the last one.
+    links_withheld: usize,
     outputs: Vec<Output>,
+    /// How often a route was selected.
+    #[cfg(test)]
+    reselections: usize,
 }
 
 /// Whether a router-id is allowed (§4.1.3).
@@ -242,7 +256,11 @@ impl Speaker {
             housekeeping_due: now + HOUSEKEEPING_MS,
             flush_due: None,
             limit_reports: BTreeMap::new(),
+            link_reports: Budget::new(LINK_REPORT_BURST, LINK_REPORT_REFILL_MS),
+            links_withheld: 0,
             outputs: Vec::new(),
+            #[cfg(test)]
+            reselections: 0,
         }
     }
 
@@ -327,7 +345,6 @@ impl Speaker {
             return Ok(());
         }
         let from = NeighbourId { iface, addr: src };
-        let cost_before = self.neighbours.cost(&from);
         let rxcost_before = self.neighbours.rxcost(&from);
         match self.neighbours.on_packet(from, now) {
             Admission::Admitted => {}
@@ -403,7 +420,7 @@ impl Speaker {
             // The neighbour cannot use the link before it knows (§3.4.2).
             self.enqueue(iface, Some(src), self.ihu(&from), now);
         }
-        self.on_cost_change(from, cost_before, now);
+        self.settle_links(vec![from], now);
         Ok(())
     }
 
@@ -530,45 +547,63 @@ impl Speaker {
         }
     }
 
-    /// If the cost of the link to `neighbour` is not `before` any more, select again
-    /// for every prefix it has a route to (§3.4.1, §3.4.2).
-    fn on_cost_change(&mut self, neighbour: NeighbourId, before: u16, now: u64) {
-        let cost = self.neighbours.cost(&neighbour);
-        if cost == before {
+    /// Bring the costs of the links to `neighbours` up to date (§3.4.1, §3.4.2), and
+    /// select again for every prefix they have a route to.
+    fn settle_links(&mut self, neighbours: Vec<NeighbourId>, now: u64) {
+        let settle = |n| self.neighbours.settle(n, now);
+        let changes: Vec<CostChange> = neighbours.into_iter().filter_map(settle).collect();
+        let prefixes = |c: &CostChange| self.table.prefixes_of(c.neighbour);
+        self.reselect_all(changes.iter().flat_map(prefixes).collect(), now);
+
+        let is_lost = |c: &&CostChange| c.after == METRIC_INFINITY;
+        let lost: BTreeSet<_> = changes
+            .iter()
+            .filter(is_lost)
+            .map(|c| c.neighbour)
+            .collect();
+        self.release(&lost);
+        for neighbour in lost {
+            self.report_link(neighbour, false, now);
+        }
+        for change in changes {
+            if change.before == METRIC_INFINITY {
+                self.on_link_up(change.neighbour, now);
+            }
+        }
+    }
+
+    fn on_link_up(&mut self, neighbour: NeighbourId, now: u64) {
+        self.report_link(neighbour, true, now);
+        // Do not wait for the next periodic update, in either direction.
+        let request = Tlv::RouteRequest { prefix: None };
+        self.enqueue(neighbour.iface, Some(neighbour.addr), request, now);
+        self.request_dump(neighbour.iface, now);
+    }
+
+    fn report_link(&mut self, neighbour: NeighbourId, up: bool, now: u64) {
+        if !self.link_reports.spend(1, now) {
+            self.links_withheld += 1;
             return;
         }
-        for prefix in self.table.prefixes_of(neighbour) {
-            self.reselect(prefix, now);
-        }
-        let up = cost != METRIC_INFINITY;
-        if up == (before != METRIC_INFINITY) {
-            return;
-        }
-        self.outputs.push(Output::Link { neighbour, up });
-        if !up {
-            let ended = self.holds.release(neighbour);
-            self.withdraw(ended);
-        } else {
-            // Do not wait for the next periodic update, in either direction.
-            let request = Tlv::RouteRequest { prefix: None };
-            self.enqueue(neighbour.iface, Some(neighbour.addr), request, now);
-            self.request_dump(neighbour.iface, now);
-        }
+        let withheld = std::mem::take(&mut self.links_withheld);
+        self.outputs.push(Output::Link {
+            neighbour,
+            up,
+            withheld,
+        });
     }
 
     /// Forget the neighbour with this address, on every interface, and its routes.
     pub fn forget(&mut self, addr: Ipv6Addr, now: u64) {
-        let ids: Vec<_> = self.neighbours.ids().filter(|n| n.addr == addr).collect();
-        for id in ids {
-            let was_up = self.neighbours.cost(&id) != METRIC_INFINITY;
-            self.neighbours.forget(&id);
-            self.drop_routes_of(id, now);
-            if was_up {
-                self.outputs.push(Output::Link {
-                    neighbour: id,
-                    up: false,
-                });
-            }
+        let usable = self.neighbours.reachable().filter(|n| n.addr == addr);
+        let usable: Vec<_> = usable.collect();
+        let gone: BTreeSet<_> = self.neighbours.ids().filter(|n| n.addr == addr).collect();
+        for id in &gone {
+            self.neighbours.forget(id);
+        }
+        self.drop_routes_of(&gone, now);
+        for id in usable {
+            self.report_link(id, false, now);
         }
     }
 
@@ -577,12 +612,19 @@ impl Speaker {
             .extend(prefixes.into_iter().map(Output::Withdraw));
     }
 
-    fn drop_routes_of(&mut self, neighbour: NeighbourId, now: u64) {
-        let ended = self.holds.release(neighbour);
-        self.withdraw(ended);
-        for prefix in self.table.drop_neighbour(neighbour) {
-            self.reselect(prefix, now);
+    /// Do not wait for acknowledgments of these neighbours any more.
+    fn release(&mut self, gone: &BTreeSet<NeighbourId>) {
+        if !gone.is_empty() {
+            let ended = self.holds.release(gone);
+            self.withdraw(ended);
         }
+    }
+
+    fn drop_routes_of(&mut self, gone: &BTreeSet<NeighbourId>, now: u64) {
+        self.release(gone);
+        let drop = |n: &NeighbourId| self.table.drop_neighbour(*n);
+        let affected = gone.iter().flat_map(drop).collect();
+        self.reselect_all(affected, now);
     }
 
     // --- Requests -----------------------------------------------------------
@@ -753,10 +795,21 @@ impl Speaker {
         })
     }
 
+    /// [`Speaker::reselect`] for each of `prefixes`, once.
+    fn reselect_all(&mut self, prefixes: BTreeSet<Prefix>, now: u64) {
+        for prefix in prefixes {
+            self.reselect(prefix, now);
+        }
+    }
+
     /// Select a route for `prefix` (§3.6), and do what follows from a change: install
     /// it, send a triggered update (§3.7.2), request a new sequence number if only
     /// unfeasible routes are left (§3.8.2.1).
     fn reselect(&mut self, prefix: Prefix, now: u64) {
+        #[cfg(test)]
+        {
+            self.reselections += 1;
+        }
         let originated = self.originated_metric(prefix).is_some();
         let cost = |n: &NeighbourId| self.neighbours.cost(n);
         let new = if originated {
@@ -922,22 +975,18 @@ impl Speaker {
     }
 
     fn housekeeping(&mut self, now: u64) {
-        let before: Vec<_> = self
-            .neighbours
-            .ids()
-            .map(|n| (n, self.neighbours.cost(&n)))
-            .collect();
-        let dead = self.neighbours.expire(now);
-        for (neighbour, cost) in before {
-            self.on_cost_change(neighbour, cost, now);
+        let mut usable: BTreeSet<_> = self.neighbours.reachable().collect();
+        let dead = self.neighbours.expire(now).into_iter().collect();
+        self.drop_routes_of(&dead, now);
+        usable.retain(|n| dead.contains(n));
+        for neighbour in usable {
+            self.report_link(neighbour, false, now);
         }
-        for neighbour in dead {
-            self.drop_routes_of(neighbour, now);
-        }
+        let all = self.neighbours.ids().collect();
+        self.settle_links(all, now);
+
         let expired = self.table.expire(now);
-        for prefix in expired.changed {
-            self.reselect(prefix, now);
-        }
+        self.reselect_all(expired.changed.into_iter().collect(), now);
         for (prefix, n) in expired.refresh {
             let request = Tlv::RouteRequest {
                 prefix: Some(prefix),

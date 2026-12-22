@@ -228,3 +228,70 @@ fn strangers_do_not_disturb_usable_neighbours() {
     assert_eq!(b.s.neighbours.cost(&neighbour(5)), METRIC_INFINITY);
     assert_eq!(b.s.neighbours.reachable().count(), 3);
 }
+
+fn ihu(rxcost: u16) -> Vec<Tlv> {
+    vec![Tlv::Ihu {
+        rxcost,
+        interval: 60_000,
+        address: Some(ll(1).into()),
+    }]
+}
+
+/// An IHU is a few bytes, but if it changes the cost of the link we select again for
+/// every route of the neighbour. So a link that comes and goes is used less often.
+#[test]
+fn an_alternating_cost_does_not_reselect_each_time() {
+    for (one, other) in [(96, METRIC_INFINITY), (96, 97)] {
+        let mut b = Bench::new();
+        b.recv_all(PEER, updates(0..1000, rid(9), 60_000, 0));
+        b.run(1000);
+        b.s.reselections = 0;
+        let mut links = 0;
+        for _ in 0..3000 {
+            b.recv(ihu(other));
+            links += count_links(&b.run(10));
+            b.recv(ihu(one));
+            links += count_links(&b.run(10));
+        }
+        // At most eleven times in a minute, and each time it was lost before.
+        let selected = b.s.reselections;
+        assert!((5000..=22_000).contains(&selected), "{selected}");
+        assert!(links <= 22, "{links}");
+
+        // However often it was lost before, a link is given up at once.
+        b.run(10_000);
+        assert_eq!(b.s.neighbours.cost(&neighbour(PEER)), 96);
+        b.recv(ihu(METRIC_INFINITY));
+        assert_eq!(b.s.table.selected(nth(0)), None);
+        b.recv(ihu(96));
+        b.run(11_000);
+        assert_eq!(b.s.table.selected(nth(0)).unwrap().metric, 96);
+    }
+}
+
+fn count_links(outputs: &[Output]) -> usize {
+    let is_link = |o: &&Output| matches!(o, Output::Link { .. });
+    outputs.iter().filter(is_link).count()
+}
+
+/// When many neighbours vanish together, each prefix is looked at once per tick rather
+/// than once per neighbour, and the log stays readable.
+#[test]
+fn many_neighbours_vanish_in_one_pass() {
+    let mut b = Bench::new();
+    let mut links = 0;
+    for peer in 1000..1100 {
+        b.link_up(IFACE, peer);
+        b.recv_all(peer, updates(0..200, rid(9), 60_000, 0));
+        links += count_links(&b.s.take_outputs());
+    }
+    assert_eq!(b.s.table.entry_count(), 20_000);
+    b.hellos.retain(|(_, peer), _| *peer == PEER);
+    b.s.reselections = 0;
+    links += count_links(&b.run(211_000));
+    assert_eq!(b.s.neighbours.ids().count(), 1);
+    assert_eq!(b.s.table.entry_count(), 0);
+    let selected = b.s.reselections;
+    assert!((200..=1000).contains(&selected), "{selected}");
+    assert!((20..=70).contains(&links), "{links} of 200");
+}

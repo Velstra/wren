@@ -172,12 +172,12 @@ impl Holds {
         ended
     }
 
-    /// Do not wait for `neighbour` any more: it is gone. Returns the prefixes whose
+    /// Do not wait for the neighbours in `gone` any more. Returns the prefixes whose
     /// hold that ends.
-    pub fn release(&mut self, neighbour: NeighbourId) -> Vec<Prefix> {
+    pub fn release(&mut self, gone: &BTreeSet<NeighbourId>) -> Vec<Prefix> {
         let mut ended = Vec::new();
         for (prefix, h) in &mut self.holds {
-            h.waiting.remove(&neighbour);
+            h.waiting.retain(|n| !gone.contains(n));
             if h.waiting.is_empty() {
                 ended.push(*prefix);
             }
