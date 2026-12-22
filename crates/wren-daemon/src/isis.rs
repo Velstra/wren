@@ -2138,7 +2138,9 @@ impl Isis {
     }
 
     /// Run the SPF of each level and choose the route to every prefix that others
-    /// advertise. Keeps the attached bit up to date.
+    /// advertise. It can be one without a usable next hop: the others count on us to
+    /// take that path, and a router on a worse one could send the packets back to us.
+    /// Keeps the attached bit up to date.
     async fn best_routes(&mut self) -> BTreeMap<Prefix, BestRoute> {
         let mut best: BTreeMap<Prefix, BestRoute> = BTreeMap::new();
         // The default routes to the attached routers of our area, for want of a better.
@@ -2156,7 +2158,7 @@ impl Isis {
                 // Our own connected prefixes are announced as Connected already.
                 let connected =
                     self.v4_reach.contains(&route.prefix) || self.v6_reach.contains(&route.prefix);
-                if connected || route.nexthops.is_empty() {
+                if connected || (route.own && route.nexthops.is_empty()) {
                     continue;
                 }
                 let new = BestRoute { level, route };
@@ -2215,15 +2217,15 @@ impl Isis {
         l2_changed || l1_changed
     }
 
-    /// The prefixes and metrics of the `wanted` routes, without any prefix that we
-    /// redistribute: those are in both LSPs already.
+    /// The prefixes and metrics of the `wanted` routes that lead somewhere, without any
+    /// prefix that we redistribute: those are in both LSPs already.
     fn leaked_from(
         &self,
         best: &BTreeMap<Prefix, BestRoute>,
         wanted: impl Fn(&BestRoute) -> bool,
     ) -> BTreeMap<Prefix, u32> {
         best.values()
-            .filter(|b| wanted(b))
+            .filter(|b| wanted(b) && !b.route.nexthops.is_empty())
             .map(|b| (b.route.prefix, b.route.cost))
             .filter(|(p, _)| !self.ext_v4.contains_key(p) && !self.ext_v6.contains_key(p))
             .collect()
@@ -3040,6 +3042,39 @@ mod tests {
             }
             let routes = announced_by(&mut isis, &mut rx).await;
             assert_eq!(route(&routes, FAR).unwrap().metric, want);
+        }
+    }
+
+    /// The best path is over router 2, which has no usable address. What router 3
+    /// leaked is no way out: its path can lead through us.
+    #[tokio::test]
+    async fn a_path_without_a_next_hop_is_not_replaced_by_a_worse_one() {
+        for (level, worse) in [(IsLevel::L2, IsLevel::L1), (IsLevel::L1, IsLevel::L2)] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.cfg.leak_l2_to_l1 = true;
+            let mut iface = linked_instance(IsLevel::L1L2).0.ifaces.remove(0);
+            let nbr = iface.neighbors.drain().next().unwrap().1;
+            iface.neighbors.insert(lan_router(3), nbr);
+            iface.name = "isist-absent1".into();
+            isis.ifaces.push(iface);
+            isis.dbs[lidx(level)].install(lsp_with(level, FAR, 10, false));
+            let mut leaked = lsp_with(worse, FAR, 1, worse == IsLevel::L1);
+            leaked.lsp_id = LspId::new(lan_router(3), 0, 0);
+            isis.dbs[lidx(worse)].install(leaked);
+            let routes = announced_by(&mut isis, &mut rx).await;
+            let used = &route(&routes, FAR).unwrap().nexthops[0];
+            assert_eq!(used.iface.as_deref(), Some("isist-absent0"));
+
+            let two = isis.ifaces[0].neighbors.get_mut(&lan_router(2)).unwrap();
+            two.addrs.v4 = None;
+            assert_eq!(route(&announced_by(&mut isis, &mut rx).await, FAR), None);
+            assert_eq!(advertised(&isis, worse, FAR), None, "nor do we leak it");
+
+            // Without router 2 the other path is the best.
+            isis.dbs[lidx(level)].remove(&LspId::new(lan_router(2), 0, 0));
+            let routes = announced_by(&mut isis, &mut rx).await;
+            let used = &route(&routes, FAR).unwrap().nexthops[0];
+            assert_eq!(used.iface.as_deref(), Some("isist-absent1"));
         }
     }
 

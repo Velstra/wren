@@ -123,14 +123,17 @@ pub struct SpfRoute {
     /// Whether the prefix came down from a higher level (the up/down bit, RFC 5302
     /// §2). It must not go up again, and comes after any other path to the prefix.
     pub down: bool,
-    /// The next hops, each with its gateway and interface. Empty means the prefix is
-    /// one the root advertises itself.
+    /// Whether the root advertises the prefix itself.
+    pub own: bool,
+    /// The next hops, each with its gateway and interface. Empty for a prefix of the
+    /// root's own, and where no neighbour on the path has a usable address. The latter
+    /// still is the path, and a worse one of the other level must not replace it.
     pub nexthops: Vec<NextHop>,
 }
 
 impl SpfRoute {
     /// Convert into a [`wren_core::Route`] tagged [`Protocol::Isis`], with the cost
-    /// as the metric; `None` for a prefix of the root's own.
+    /// as the metric; `None` without a next hop.
     pub fn to_route(&self) -> Option<Route> {
         (!self.nexthops.is_empty()).then(|| {
             Route::new(
@@ -430,10 +433,9 @@ fn default_v6() -> Prefix {
     Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("valid default")
 }
 
-/// The routes by prefix while they are collected, with whether the root advertises
-/// the prefix itself.
+/// The routes by prefix while they are collected.
 #[derive(Default)]
-struct RouteTable(BTreeMap<Prefix, (SpfRoute, bool)>);
+struct RouteTable(BTreeMap<Prefix, SpfRoute>);
 
 impl RouteTable {
     /// Insert or fold a route in: a strictly lower cost replaces, an equal cost
@@ -446,29 +448,26 @@ impl RouteTable {
             prefix,
             cost,
             down,
+            own,
             nexthops: nexthops.to_vec(),
         };
         let rank = (down, cost);
         match self.0.get_mut(&prefix) {
             None => {
-                self.0.insert(prefix, (new, own));
+                self.0.insert(prefix, new);
             }
-            Some(existing) if rank < (existing.0.down, existing.0.cost) => *existing = (new, own),
-            Some(existing) if rank == (existing.0.down, existing.0.cost) => {
-                merge(&mut existing.0.nexthops, nexthops);
-                existing.1 |= own;
+            Some(existing) if rank < (existing.down, existing.cost) => *existing = new,
+            Some(existing) if rank == (existing.down, existing.cost) => {
+                merge(&mut existing.nexthops, nexthops);
+                existing.own |= own;
             }
             Some(_) => {}
         }
     }
 
-    /// The routes in prefix order, without those that have no usable next hop.
+    /// The routes in prefix order.
     fn finish(self) -> Vec<SpfRoute> {
-        self.0
-            .into_values()
-            .filter(|(route, own)| *own || !route.nexthops.is_empty())
-            .map(|(route, _)| route)
-            .collect()
+        self.0.into_values().collect()
     }
 }
 
@@ -628,8 +627,10 @@ mod tests {
         db
     }
 
+    /// Whether there is a route to install.
     fn has(res: &SpfResult, prefix: &str) -> bool {
-        res.routes.iter().any(|r| r.prefix.to_string() == prefix)
+        let mut routes = res.routes.iter().filter_map(SpfRoute::to_route);
+        routes.any(|r| r.prefix.to_string() == prefix)
     }
 
     #[test]
@@ -1059,6 +1060,7 @@ mod tests {
                 prefix: default_v4(),
                 cost: 10,
                 down: true,
+                own: false,
                 nexthops: vec![via4(2, "eth0")],
             }]
         );

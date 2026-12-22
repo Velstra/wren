@@ -397,7 +397,8 @@ follows [Semantic Versioning](https://semver.org/).
   the level it came from, and two such routers also did it with each other's. The
   prefix stayed advertised, and routes pointed at it, for as long as one of them ran.
   Wren now leaks only the route it uses itself, and never sends a prefix up again that
-  came down to level 1 (RFC 5302 §3.1).
+  came down to level 1 (RFC 5302 §3.1). Nor does it fall back to a leaked prefix when
+  its better path has no usable next hop: the two routers could send packets in a loop.
 - **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
   designated router names the LAN in its Hellos only after it has elected itself.
   A neighbour whose adjacency came up before that took the empty ID and never
