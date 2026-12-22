@@ -63,7 +63,7 @@ for type in "$@"; do
     set -euo pipefail
     setsid unshare -n -- sleep 300 & B=$!
     setsid unshare -n -- sleep 300 & C=$!
-    sleep 0.3
+    smoke_wait_netns $B $C
     in_b() { nsenter -t $B -n "$@"; }
     in_c() { nsenter -t $C -n "$@"; }
     ip link add ab1 type veth peer name ba1 netns $B

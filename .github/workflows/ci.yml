@@ -183,6 +183,7 @@ jobs:
             ripng-redistribute-smoke.sh    # RIPng
             isis-nexthop-smoke.sh          # IS-IS next hops, ECMP, default route
             isis-dis-smoke.sh              # IS-IS LAN while its DIS dies
+            isis-leak-withdraw-smoke.sh    # IS-IS leaking between the levels
             config-hotreload-smoke.sh      # full-config SIGHUP hot-reload
             pim-sm-smoke.sh                # PIM-SM sparse-mode multicast
           )

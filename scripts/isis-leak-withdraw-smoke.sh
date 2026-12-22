@@ -62,7 +62,7 @@ smoke_ns --timeout 200 bash -c '
   set -euo pipefail
   declare -A NS PID
   for r in x p q b; do setsid unshare -n -- sleep 300 & NS[$r]=$!; done
-  sleep 0.3
+  smoke_wait_netns "${NS[@]}"
   in_r() { local r=$1; shift; nsenter -t "${NS[$r]}" -n "$@"; }
   # link A B NET: A is .1 and B .2; the interfaces are named ab and ba
   link() {
