@@ -244,8 +244,8 @@ pub struct SpbBvid {
     pub ect: Option<u8>,
     /// SPBV only, and required there: this bridge's SPVID for the Base VID,
     /// `1..=4094`, distinct from every Base VID and every other SPVID; or
-    /// `"auto"` to have one allocated from [`SPB_DEFAULT_SPVID_POOL`]
-    /// (IEEE 802.1Q-2022 §27.10).
+    /// `"auto"` to have one allocated from `spvid-pool` (IEEE 802.1Q-2022
+    /// §27.10).
     pub spvid: Option<AutoOr<u16>>,
 }
 
@@ -687,6 +687,15 @@ impl Spb {
             }
             None => (Vec::new(), false),
         };
+        if spvid_pool.is_empty() {
+            if let Some(b) = bvids.iter().find(|b| b.spvid_auto) {
+                return Err(invalid(format!(
+                    "bvid {}: spvid = \"auto\" needs a VID to allocate, and spvid-pool \
+                     is empty (IEEE 802.1Q §27.10)",
+                    b.vid
+                )));
+            }
+        }
         Ok(SpbRegionSettings {
             mcid_name,
             mcid_revision: self.mcid_revision.unwrap_or(0),

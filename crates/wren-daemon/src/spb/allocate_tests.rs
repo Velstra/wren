@@ -3,7 +3,7 @@
 //! to the claims of other bridges.
 
 use tokio::sync::{mpsc, watch};
-use wren_config::spb::{SpbBvidSettings, SpbMode, SpbPortSettings, SpbSettings};
+use wren_config::spb::{SpbBvidSettings, SpbMode, SpbPortSettings, SpbRegionSettings, SpbSettings};
 use wren_isis::adjacency::{AdjEvent, Adjacency};
 use wren_isis::mt::{MtCap, MtField};
 use wren_isis::pdu::{Csnp, Lsp};
@@ -60,7 +60,15 @@ fn settings(auto_src: bool, auto_vids: &[u16]) -> SpbSettings {
         bvids,
         services: vec![],
         spbv_macs: vec![],
-        region: Default::default(),
+        // The default pool of a bridge with SPBV (IEEE 802.1Q-2022 §13.8).
+        region: SpbRegionSettings {
+            spvid_pool: if auto_vids.is_empty() {
+                vec![]
+            } else {
+                vec![(3600, 3999)]
+            },
+            ..Default::default()
+        },
     }
 }
 
@@ -518,4 +526,24 @@ async fn an_exhausted_spvid_pool_leaves_the_base_vid_at_0_and_keeps_held_values(
     r.allocate().await;
     assert_eq!(r.cfg.bvids[2].spvid, Some(3999));
     assert!(r.alloc.exhausted.is_empty());
+}
+
+/// SPVIDs come from the region's `spvid-pool`, gaps between its ranges
+/// excluded; a reload that shrinks the pool gives up the held SPVIDs outside
+/// it.
+#[tokio::test]
+async fn auto_spvids_come_from_the_configured_pool() {
+    let mut cfg = settings(false, &[100, 200]);
+    cfg.region.spvid_pool = vec![(201, 202), (301, 302)];
+    cfg.region.spvid_pool_configured = true;
+    let mut r = runner(cfg);
+    r.now = 10;
+    r.allocate().await;
+    // Four free VIDs, Bridge ID mod 4 = 1: the second (202); then three
+    // left, mod 3 = 0: the first (201).
+    let got = |r: &Runner| (r.cfg.bvids[1].spvid, r.cfg.bvids[2].spvid);
+    assert_eq!(got(&r), (Some(202), Some(201)));
+    r.cfg.region.spvid_pool = vec![(301, 302)];
+    r.allocate().await;
+    assert_eq!(got(&r), (Some(302), Some(301)));
 }

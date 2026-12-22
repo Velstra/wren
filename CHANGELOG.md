@@ -121,7 +121,8 @@ follows [Semantic Versioning](https://semver.org/).
   bridge without adjacencies waits one holding time); until then SPSourceID 0
   and SPVID 0 are advertised, and a value already held is kept. The
   candidate is the §27.10 one, Bridge ID modulo the number of free values,
-  from `1`–`0xfffff` and from the 400-VID SPVID pool `3600`–`3999` of §13.8.
+  from `1`–`0xfffff` and from the region's `spvid-pool` (by default the 400
+  VIDs `3600`–`3999` of §13.8); `spvid = "auto"` needs a non-empty pool.
   Once the database is acquired, a value lost to another bridge is replaced at
   once, without a hold-down, and values held by a purged or aged-out LSP are
   free again. An auto-allocated

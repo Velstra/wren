@@ -520,6 +520,25 @@ fn pool_rules() {
 }
 
 #[test]
+fn auto_spvids_need_a_pool() {
+    let auto = base_with("spvid = 101", "spvid = \"auto\"");
+    let e = err(&auto.replacen("enabled = true", "enabled = true\nspvid-pool = \"\"", 1));
+    assert!(e.contains("spvid-pool is empty"), "{e}");
+    let s = resolve(&auto.replacen(
+        "enabled = true",
+        "enabled = true\nspvid-pool = \"201-202\"",
+        1,
+    ))
+    .unwrap();
+    assert_eq!(s.region.spvid_pool, vec![(201, 202)]);
+    // Unset with SPBV: the default pool.
+    assert_eq!(
+        resolve(&auto).unwrap().region.spvid_pool,
+        vec![(3600, 3999)]
+    );
+}
+
+#[test]
 fn mcid_name_revision_and_check() {
     let s = resolve(&spb_with(
         "mcid-name = \"campus-a\"\nmcid-revision = 7\nmcid-check = \"ignore\"",

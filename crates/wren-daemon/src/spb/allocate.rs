@@ -29,8 +29,10 @@
 //!   claim (see [`wren_spb::allocation`]).
 //! * **Freed with the LSPs**: claims are read from live LSPs only, so a purged
 //!   or aged-out bridge's values become candidates again.
-//! * SPVIDs come from [`SPB_DEFAULT_SPVID_POOL`], minus every Base VID and
-//!   every SPVID in use. One is allocated for every `spvid = "auto"` Base VID
+//! * SPVIDs come from the region's `spvid-pool` (resolved in
+//!   `SpbSettings::region`: by default 3600-3999 less any configured VID),
+//!   minus every Base VID and every SPVID in use. A held SPVID outside the
+//!   pool is given up. One is allocated for every `spvid = "auto"` Base VID
 //!   (wren treats itself as a potential source on each, §27.10 b 1). With the
 //!   pool exhausted the Base VID keeps SPVID 0: the bridge roots no tree for
 //!   it, and allocations already held are kept (§27.10).
@@ -41,7 +43,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 use tracing::{info, warn};
-use wren_config::spb::SPB_DEFAULT_SPVID_POOL;
 use wren_isis::lsdb::{Lsdb, SyncAction};
 use wren_isis::tlv::LspEntry;
 use wren_isis::LspId;
@@ -316,7 +317,7 @@ impl Runner {
         // Never an SPVID: a VID outside the pool, any Base VID (ours or
         // another bridge's, §27.11 b) or one of our configured SPVIDs.
         // An empty pool is an empty space: nothing is ever picked from it.
-        let (space, mut reserved) = spvid_space(&[SPB_DEFAULT_SPVID_POOL])
+        let (space, mut reserved) = spvid_space(&self.cfg.region.spvid_pool)
             .unwrap_or_else(|| (RangeInclusive::new(1, 0), BTreeSet::new()));
         reserved.extend(others.base_vids.iter().map(|&v| u32::from(v)));
         for b in &self.cfg.bvids {
@@ -335,7 +336,8 @@ impl Runner {
                     .filter_map(|&j| self.cfg.bvids[j].spvid.map(u32::from)),
             );
             let b = self.cfg.bvids[i];
-            let current = b.spvid.map(u32::from);
+            // Gaps in the pool are reserved; outside its span is checked here.
+            let current = b.spvid.map(u32::from).filter(|v| space.contains(v));
             let new =
                 allocation::step(me, current, space.clone(), &others.spvids, &taken, acquired)
                     .map(|v| v as u16);
