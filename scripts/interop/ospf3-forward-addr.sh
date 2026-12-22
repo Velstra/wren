@@ -22,7 +22,6 @@ PEER_EXT_VIA=2001:db8::9
 ospf_start
 ip neigh replace 2001:db8::9 lladdr 02:00:00:00:00:02 dev "$WREN_IF" nud permanent
 in_peer ip neigh replace 2001:db8::9 lladdr 02:00:00:00:00:01 dev "$PEER_IF" nud permanent
-interop_known_fail "fa-fib fa-fwd" "Wren ignores an AS-external LSA with a forwarding address, without a log line" adjacent
 require_within 70 adj "adjacency complete on both sides" adjacent
 check_within 20 fib "Wren: ${PEER_NET[6]} in the FIB" in_wren_fib 6 "${PEER_NET[6]}"
 check_within 20 fa-fib "Wren: ${PEER_EXT[6]} via the forwarding address in the FIB" \

@@ -22,8 +22,6 @@ PEER_EXT_VIA=10.0.0.9
 ospf_start
 ip neigh replace 10.0.0.9 lladdr 02:00:00:00:00:02 dev "$WREN_IF" nud permanent
 in_peer ip neigh replace 10.0.0.9 lladdr 02:00:00:00:00:01 dev "$PEER_IF" nud permanent
-interop_known_fail "fa-fib fa-fwd" "Wren ignores an AS-external LSA with a forwarding address, without a log line" \
-  out_has "as-external .*id ${PEER_EXT[4]%/*} adv-router ${PEER_RID//./\\.} " wren_cli show ospf database
 require_within 40 adj "adjacency complete on both sides" adjacent
 check_within 20 fa-lsa "Wren: the AS-external LSA of ${PEER_EXT[4]} is in the database" \
   out_has "as-external .*id ${PEER_EXT[4]%/*} adv-router ${PEER_RID//./\\.} " wren_cli show ospf database

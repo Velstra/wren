@@ -20,14 +20,6 @@ OSPF_AREA=0.0.0.1 OSPF_AREA_KIND=nssa
 # --- the peer is the border router -------------------------------------------------
 PEER_STUB_AREA=0.0.0.0
 ospf_start
-known="wren-abr-type7 wren-abr-fwd-ext"
-what="Wren ignores an external LSA with a forwarding address, which every translatable type-7 LSA has (RFC 3101 section 2.3)"
-if [[ "$PEER" == frr ]]; then
-  known+=" peer-abr-type5"
-  what+="; its own type-7 LSA asks for translation (P-bit) with forwarding address 0.0.0.0, so FRR does not translate it"
-fi
-interop_known_fail "$known" "$what" \
-  out_has "nssa-external id ${PEER_EXT[4]%/*} adv-router ${PEER_RID//./\\.} " wren_cli show ospf database
 require_within 40 peer-abr-adj "adjacency complete on both sides" adjacent
 check_within 20 peer-abr-fib "Wren: inter-area ${PEER_NET[4]} in the FIB" in_wren_fib 4 "${PEER_NET[4]}"
 check_within 20 peer-abr-type7 "peer: Wren's external ${WREN_EXT[4]} in RIB and FIB" in_peer_all 4 "${WREN_EXT[4]}"
