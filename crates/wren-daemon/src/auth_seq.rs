@@ -59,21 +59,26 @@ pub(crate) struct SeqStore {
 }
 
 impl SeqStore {
-    /// The numbers kept as `name`, for example `ospf-auth-seq-10.0.0.1`. Without a
-    /// call to [`set_dir`] nothing is kept.
-    pub(crate) fn open(name: &str) -> Self {
+    /// The numbers kept as `name`, for example `ospf-auth-seq-10.0.0.1`, for a protocol
+    /// whose largest one is `max`. Without a call to [`set_dir`] nothing is kept.
+    pub(crate) fn open(name: &str, max: u64) -> Self {
         DIR.get().map_or_else(Self::default, |dir| {
             let _ = std::fs::create_dir_all(dir);
-            Self::at(dir.join(name))
+            Self::at(dir.join(name), max)
         })
     }
 
-    fn at(path: PathBuf) -> Self {
+    fn at(path: PathBuf, max: u64) -> Self {
         let floor = match std::fs::read_to_string(&path) {
-            Ok(text) => text.trim().parse().unwrap_or_else(|_| {
-                warn!(file = %path.display(), "no OSPF authentication sequence number in the file, starting from the clock");
-                0
-            }),
+            Ok(text) => match text.trim().parse() {
+                // The clock gets into the last sixteenth in the year 2097. A number there
+                // is damaged, and would leave none for the packets to come.
+                Ok(seq) if seq <= max - max / 16 => seq,
+                _ => {
+                    warn!(file = %path.display(), "no usable OSPF authentication sequence number in the file, starting from the clock");
+                    0
+                }
+            },
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
                     warn!(file = %path.display(), error = %e, "reading the OSPF authentication sequence number, starting from the clock");
@@ -128,15 +133,26 @@ impl Drop for SeqStore {
     }
 }
 
-/// Replace the file at `path`, so that it holds the old or the new number at any time.
+/// The name a new version of the file at `path` is written under. The end of the name is
+/// kept, it is a part of the router ID.
+fn new_file(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".new");
+    name.into()
+}
+
+/// Replace the file at `path`, so that it holds the old or the new number at any time,
+/// also after a power failure.
 /// The new file is created exclusively, which does not follow a link planted there.
 fn write(path: &Path, seq: u64) -> io::Result<()> {
-    let new = path.with_extension("new");
+    let new = new_file(path);
     match std::fs::remove_file(&new) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    writeln!(std::fs::File::create_new(&new)?, "{seq}")?;
+    let mut file = std::fs::File::create_new(&new)?;
+    writeln!(file, "{seq}")?;
+    file.sync_all()?;
     std::fs::rename(&new, path)
 }
 
@@ -156,7 +172,7 @@ mod tests {
         }
 
         fn store(&self) -> SeqStore {
-            SeqStore::at(self.0.clone())
+            SeqStore::at(self.0.clone(), MAX)
         }
     }
 
@@ -225,10 +241,31 @@ mod tests {
         std::fs::write(&file.0, "not a number").unwrap();
         assert_eq!(file.store().next(&AtomicU64::new(0), 100, MAX), 100);
 
-        let store = SeqStore::at(PathBuf::from("/nonexistent/wren/seq"));
+        let store = SeqStore::at(PathBuf::from("/nonexistent/wren/seq"), MAX);
         let last = AtomicU64::new(0);
         assert_eq!(store.next(&last, 100, MAX), 100);
         assert_eq!(store.next(&last, 100, MAX), 101);
+    }
+
+    #[test]
+    fn a_number_close_to_the_largest_is_taken_for_garbage() {
+        let file = TempFile::new("largest");
+        for stored in [MAX - 1000, MAX, MAX + 256, u64::MAX] {
+            std::fs::write(&file.0, stored.to_string()).unwrap();
+            let next = file.store().next(&AtomicU64::new(0), 100, MAX);
+            assert_eq!(next, 100, "{stored}");
+        }
+        // The clock is far below that until the end of the century.
+        std::fs::write(&file.0, "4000000000").unwrap();
+        let next = file.store().next(&AtomicU64::new(0), 100, MAX);
+        assert_eq!(next, 4_000_000_001);
+    }
+
+    #[test]
+    fn the_new_files_of_two_routers_are_separate() {
+        let new = |name: &str| new_file(Path::new(name));
+        assert_ne!(new("seq-10.0.0.1"), new("seq-10.0.0.2"));
+        assert_eq!(new("/run/seq-10.0.0.1"), Path::new("/run/seq-10.0.0.1.new"));
     }
 
     #[test]
@@ -236,7 +273,7 @@ mod tests {
         let file = TempFile::new("link");
         let target = TempFile::new("target");
         std::fs::write(&target.0, "untouched").unwrap();
-        std::os::unix::fs::symlink(&target.0, file.0.with_extension("new")).unwrap();
+        std::os::unix::fs::symlink(&target.0, file.0.with_extension("1.new")).unwrap();
         file.store().next(&AtomicU64::new(0), 100, MAX);
         assert_eq!(std::fs::read_to_string(&target.0).unwrap(), "untouched");
         assert_eq!(std::fs::read_to_string(&file.0).unwrap(), "100\n");

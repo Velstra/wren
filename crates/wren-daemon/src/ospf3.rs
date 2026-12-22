@@ -598,7 +598,7 @@ pub async fn run(
     drop(pkt_tx);
 
     let seq_store = match cfg.auth {
-        Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id)),
+        Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id), u64::MAX),
         Auth::None => SeqStore::default(),
     };
     let local = LocalAddrs::read(&ifaces[0].name);

@@ -816,7 +816,9 @@ pub async fn run(
         })
         .collect();
     let seq_store = match cfg.auth {
-        Auth::Md5 { .. } => SeqStore::open(&format!("ospf-auth-seq-{}", cfg.router_id)),
+        Auth::Md5 { .. } => {
+            SeqStore::open(&format!("ospf-auth-seq-{}", cfg.router_id), u32::MAX.into())
+        }
         _ => SeqStore::default(),
     };
     let local = LocalAddrs::read(&ifaces[0].name);
