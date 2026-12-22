@@ -268,6 +268,12 @@ follows [Semantic Versioning](https://semver.org/).
   minute. wren has no multihop BFD (RFC 5883): `bfd = true` on a BGP neighbour behind
   another router worked by accident, stays down now, and is warned about where the
   configuration shows it.
+- **BGP: a session no longer resets itself with "bad BGP marker" under load.** The
+  session waits for the next message beside its timers and its command queue. When
+  one of those was ready first, the part of a message already read was thrown away,
+  so the rest of it was taken for the next header. A peer sending many UPDATEs hit
+  this within milliseconds and could loop for good. Received bytes now stay in the
+  session's buffer.
 - **BFD: a session no longer drops 0.9 s after coming Up against a peer that
   polls.** wren answered a Poll with its next periodic packet instead of at once
   (RFC 5880 §6.8.7), and kept the 1 s interval of the peer's Down state for that

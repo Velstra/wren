@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
@@ -65,8 +65,8 @@ use wren_bgp::sr_policy_rib::{SrPolicyEntry, SrPolicyRib, SrPolicyRibEvent};
 use wren_bgp::srv6::{behavior, build_service_sid, Srv6ServiceSid, Srv6ServiceTlv, Srv6Sid};
 use wren_bgp::vpn::{decode_vpn_next_hop, encode_vpn_next_hop, VpnKey, VpnNlri, SAFI_MPLS_VPN};
 use wren_bgp::{
-    AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, HEADER_LEN, MARKER, MAX_MESSAGE_LEN, PORT, SAFI_EVPN,
-    SAFI_FLOWSPEC, SAFI_UNICAST, VERSION,
+    AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, MAX_MESSAGE_LEN, PORT, SAFI_EVPN, SAFI_FLOWSPEC,
+    SAFI_UNICAST, VERSION,
 };
 
 use wren_core::{Prefix, Protocol, Route};
@@ -80,6 +80,9 @@ use crate::router::{Redistribution, RouteUpdate};
 mod evpn_mh;
 pub(crate) use evpn_mh::resolve_segments;
 pub use evpn_mh::EvpnSegmentCfg;
+// Splitting a session's byte stream into messages.
+mod reader;
+use reader::MessageReader;
 
 /// How long to wait for an outgoing TCP connection before retrying.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -5937,7 +5940,8 @@ async fn drive_session(
     let local_hold = peer.hold_time.unwrap_or(local.hold_time);
     // Bound stuck transmissions by it until the OPEN exchange settles the real one.
     apply_user_timeout(&stream, local_hold);
-    let (mut rd, wr) = stream.into_split();
+    let (rd, wr) = stream.into_split();
+    let mut rd = MessageReader::new(rd);
 
     // The central task pushes origination commands (advertise/withdraw) down this
     // channel once we report Established; we hand it the sender then — the only one,
@@ -6019,7 +6023,7 @@ async fn drive_session(
         let four = sess.four_octet;
         let ap_recv = AddPath::ipv4(sess.add_path_recv);
         let step = tokio::select! {
-            r = read_message(&mut rd, four, ap_recv) => match r {
+            r = rd.next(four, ap_recv) => match r {
                 Ok(msg) => match &msg {
                     Message::Open(o) => {
                         let peer_as = o.effective_as();
@@ -7700,36 +7704,6 @@ impl Session<'_> {
     }
 }
 
-/// Read one length-prefixed BGP message: the 19-byte header gives the total
-/// length, then the remaining body follows. `four_octet` is the session's
-/// negotiated AS_PATH width for decoding an UPDATE (RFC 6793).
-async fn read_message(
-    rd: &mut OwnedReadHalf,
-    four_octet: bool,
-    add_path: AddPath,
-) -> Result<Message> {
-    let mut hdr = [0u8; HEADER_LEN];
-    rd.read_exact(&mut hdr)
-        .await
-        .context("reading BGP header")?;
-    if hdr[..16] != MARKER {
-        anyhow::bail!("bad BGP marker");
-    }
-    let len = u16::from_be_bytes([hdr[16], hdr[17]]) as usize;
-    if !(HEADER_LEN..=MAX_MESSAGE_LEN).contains(&len) {
-        anyhow::bail!("bad BGP length {len}");
-    }
-    let mut buf = vec![0u8; len];
-    buf[..HEADER_LEN].copy_from_slice(&hdr);
-    if len > HEADER_LEN {
-        rd.read_exact(&mut buf[HEADER_LEN..])
-            .await
-            .context("reading BGP body")?;
-    }
-    Message::decode(&buf, four_octet, add_path)
-        .map_err(|e| anyhow::anyhow!("decoding BGP message: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9049,6 +9023,9 @@ mod tests {
         }
     }
 
+    /// The test peer's read half.
+    type PeerReader = MessageReader<tokio::net::tcp::OwnedReadHalf>;
+
     /// Write one BGP message from the test peer's side of the connection.
     async fn peer_send(wr: &mut OwnedWriteHalf, msg: &Message) {
         wr.write_all(&msg.encode(true, AddPath::ipv4(false)))
@@ -9061,7 +9038,7 @@ mod tests {
     /// so the session's 3 s hold timer never expires on its own. Returns the peer's
     /// read half, the session's event channel, its command Sender and connection id.
     async fn established_session() -> (
-        OwnedReadHalf,
+        PeerReader,
         mpsc::Receiver<PeerMsg>,
         mpsc::Sender<SessionCmd>,
         u64,
@@ -9090,7 +9067,35 @@ mod tests {
         peer: PeerInfo,
         peer_open: Open,
     ) -> (
-        OwnedReadHalf,
+        PeerReader,
+        mpsc::Receiver<PeerMsg>,
+        mpsc::Sender<SessionCmd>,
+        u64,
+        Open,
+    ) {
+        let (rd, mut wr, rx, cmd_tx, conn_id, our_open) =
+            quiet_established_session(local, peer, peer_open).await;
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                let ka = Message::Keepalive.encode(true, AddPath::ipv4(false));
+                if wr.write_all(&ka).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (rd, rx, cmd_tx, conn_id, our_open)
+    }
+
+    /// [`established_session_with`] a test peer that sends nothing on its own: also
+    /// returns its write half. The session's hold timer runs out after 3 s of silence.
+    async fn quiet_established_session(
+        local: Local,
+        peer: PeerInfo,
+        peer_open: Open,
+    ) -> (
+        PeerReader,
+        OwnedWriteHalf,
         mpsc::Receiver<PeerMsg>,
         mpsc::Sender<SessionCmd>,
         u64,
@@ -9111,11 +9116,9 @@ mod tests {
         tokio::spawn(async move {
             let _ = drive_session(ours, peer, &local, &tx, false).await;
         });
-        let (mut rd, mut wr) = theirs.into_split();
-        let Message::Open(our_open) = read_message(&mut rd, true, AddPath::ipv4(false))
-            .await
-            .unwrap()
-        else {
+        let (rd, mut wr) = theirs.into_split();
+        let mut rd = MessageReader::new(rd);
+        let Message::Open(our_open) = rd.next(true, AddPath::ipv4(false)).await.unwrap() else {
             panic!("expected our OPEN first");
         };
         peer_send(&mut wr, &Message::Open(peer_open)).await;
@@ -9127,29 +9130,49 @@ mod tests {
         else {
             panic!("expected Established");
         };
-        tokio::spawn(async move {
-            loop {
-                sleep(Duration::from_secs(1)).await;
-                let ka = Message::Keepalive.encode(true, AddPath::ipv4(false));
-                if wr.write_all(&ka).await.is_err() {
-                    return;
-                }
+        (rd, wr, rx, cmd_tx, conn_id, our_open)
+    }
+
+    #[tokio::test]
+    async fn a_command_in_the_middle_of_a_received_message_costs_no_bytes() {
+        // While a large UPDATE is still arriving, the central task keeps handing the
+        // session commands. Each one used to drop the part already read, so the rest
+        // of the message was taken for a header and the session reset itself.
+        let (_rd, mut wr, mut rx, cmd_tx, _, _) = quiet_established_session(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
+        for k in 0..20u8 {
+            let withdrawn = vec![Prefix::new(ip([10, k, 0, 0]), 16).unwrap()];
+            let update = Message::Update(Update {
+                withdrawn: withdrawn.clone(),
+                ..Default::default()
+            });
+            let wire = update.encode(true, AddPath::ipv4(false));
+            for part in wire.chunks(10) {
+                wr.write_all(part).await.unwrap();
+                sleep(Duration::from_millis(2)).await;
+                cmd_tx.try_send(SessionCmd::Withdraw(vec![])).unwrap();
+                sleep(Duration::from_millis(2)).await;
             }
-        });
-        (rd, rx, cmd_tx, conn_id, our_open)
+            match timeout(Duration::from_secs(2), rx.recv()).await.unwrap() {
+                Some(PeerMsg::Update { update, .. }) => assert_eq!(update.withdrawn, withdrawn),
+                Some(PeerMsg::Down { .. }) => panic!("the session reset itself"),
+                _ => panic!("expected the UPDATE"),
+            }
+        }
     }
 
     /// The next UPDATE the session sends (skipping KEEPALIVEs), or the first other
     /// non-KEEPALIVE message as `Err`.
-    async fn next_update(rd: &mut OwnedReadHalf) -> std::result::Result<Update, Message> {
+    async fn next_update(rd: &mut PeerReader) -> std::result::Result<Update, Message> {
         loop {
-            let msg = timeout(
-                Duration::from_secs(5),
-                read_message(rd, true, AddPath::ipv4(false)),
-            )
-            .await
-            .expect("a message arrives")
-            .unwrap();
+            let msg = timeout(Duration::from_secs(5), rd.next(true, AddPath::ipv4(false)))
+                .await
+                .expect("a message arrives")
+                .unwrap();
             match msg {
                 Message::Keepalive => continue,
                 Message::Update(u) => return Ok(u),
@@ -9383,13 +9406,10 @@ mod tests {
         // Everything up to the IPv6 End-of-RIB — the last thing queued — is IPv6.
         let mut saw_v6_route = false;
         loop {
-            let msg = timeout(
-                Duration::from_secs(5),
-                read_message(&mut rd, true, AddPath::ipv4(false)),
-            )
-            .await
-            .expect("the session sends the queued UPDATEs")
-            .unwrap();
+            let msg = timeout(Duration::from_secs(5), rd.next(true, AddPath::ipv4(false)))
+                .await
+                .expect("the session sends the queued UPDATEs")
+                .unwrap();
             let Message::Update(u) = msg else { continue };
             assert!(u.nlri.is_empty(), "IPv4 NLRI sent: {:?}", u.nlri);
             assert!(
@@ -9428,10 +9448,7 @@ mod tests {
             .expect("the session reports Down");
         assert!(matches!(down, Some(PeerMsg::Down { conn_id: c, .. }) if c == conn_id));
         loop {
-            match read_message(&mut rd, true, AddPath::ipv4(false))
-                .await
-                .unwrap()
-            {
+            match rd.next(true, AddPath::ipv4(false)).await.unwrap() {
                 Message::Notification(n) => {
                     assert_eq!((n.code, n.subcode), (CODE_CEASE, CEASE_OUT_OF_RESOURCES));
                     break;
