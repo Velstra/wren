@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use wren_config::spb::SpbPortSettings;
+use wren_config::spb::{SpbMcidCheck, SpbPortSettings};
 use wren_isis::adjacency::{AdjEvent, Adjacency};
 use wren_isis::pdu::{P2pHello, Pdu, PduBody};
 use wren_isis::tlv::Tlv;
 use wren_isis::{IsLevel, LspId, SystemId, ALL_L1_ISS};
+use wren_spb::region::{self, HelloSpb, OperDown};
 
 use super::show::AdjInfo;
 use super::{hello, LogLimit, Runner};
@@ -33,6 +34,36 @@ pub(super) struct Nbr {
     pub(super) holding: u16,
     /// The neighbour's Extended Local Circuit ID, echoed in our three-way TLV.
     pub(super) ext_id: Option<u32>,
+    /// What the neighbour's last Hello said about its region.
+    pub(super) spb: HelloSpb,
+    /// A Base VID the neighbour altered while in use (802.1Q §28.2 f), until
+    /// released.
+    pub(super) latched: Option<u16>,
+    /// Whether the link is "SPB Operationally up" (802.1Q §28.2); starts down
+    /// (§28.2 b) and is decided on every Hello and every change of ours.
+    pub(super) oper: Result<(), OperDown>,
+}
+
+impl Nbr {
+    /// A neighbour first heard now, its link SPB operationally down.
+    pub(super) fn new(system_id: SystemId, snpa: [u8; 6], now: u64, holding: u16) -> Self {
+        Nbr {
+            system_id,
+            snpa,
+            adj: Adjacency::new(system_id, IsLevel::L1),
+            last_seen: now,
+            holding,
+            ext_id: None,
+            spb: HelloSpb::default(),
+            latched: None,
+            oper: Err(OperDown::NoMcid),
+        }
+    }
+
+    /// The adjacency is up and the link SPB operationally up.
+    pub(super) fn spb_up(&self) -> bool {
+        self.adj.is_up() && self.oper.is_ok()
+    }
 }
 
 /// An open port's socket and the task receiving on it.
@@ -108,6 +139,11 @@ impl Port {
 
     pub(super) fn up(&self) -> bool {
         self.nbr.as_ref().is_some_and(|n| n.adj.is_up())
+    }
+
+    /// The adjacency is up and the link may carry SPB traffic.
+    pub(super) fn spb_up(&self) -> bool {
+        self.nbr.as_ref().is_some_and(Nbr::spb_up)
     }
 }
 
@@ -285,9 +321,10 @@ impl Runner {
                 .refuse(idx, src, "circuit type without level 1".into())
                 .await;
         }
-        if let Err(reason) = hello::check_hello(&self.cfg, &self.keys, &h.tlvs) {
-            return self.refuse(idx, src, reason).await;
-        }
+        let spb = match hello::check_hello(&self.cfg, &h.tlvs) {
+            Ok(spb) => spb,
+            Err(reason) => return self.refuse(idx, src, reason).await,
+        };
         let Some((their_ext, echoed)) = three_way(&h.tlvs) else {
             let reason = "no three-way TLV (RFC 6329 §7 requires RFC 5303)";
             return self.refuse(idx, src, reason.into()).await;
@@ -313,24 +350,115 @@ impl Runner {
             Some((sys, ext)) if sys == me.0 && ext == our_ext => AdjEvent::HelloTwoWay,
             _ => AdjEvent::HelloOneWay,
         };
-        let nbr = port.nbr.get_or_insert_with(|| Nbr {
-            system_id: h.source_id,
-            snpa: src,
-            adj: Adjacency::new(h.source_id, IsLevel::L1),
-            last_seen: now,
-            holding: h.holding_time,
-            ext_id: None,
-        });
+        let nbr = port
+            .nbr
+            .get_or_insert_with(|| Nbr::new(h.source_id, src, now, h.holding_time));
         nbr.snpa = src;
         nbr.last_seen = now;
         nbr.holding = h.holding_time;
         nbr.ext_id = Some(their_ext);
+        // 802.1Q §28.2 e, f: on a link in SPB use, the neighbour must not
+        // change a Base VID's ECT-ALGORITHM or mode while it is in use.
+        if nbr.spb_up() && nbr.latched.is_none() {
+            nbr.latched = region::altered_in_use(&self.tuples, &nbr.spb.tuples, &spb.tuples);
+        }
+        nbr.spb = spb;
         let was_up = nbr.adj.is_up();
         nbr.adj.handle(event);
         let up_now = nbr.adj.is_up();
+        if !up_now {
+            // A latch lasts no longer than the adjacency it was found on.
+            nbr.latched = None;
+        }
         let sys = nbr.system_id;
+        let oper_changed = self.update_oper(idx);
         if was_up != up_now {
             self.adjacency_changed(idx, sys, up_now).await;
+        } else if up_now && oper_changed {
+            self.oper_changed(idx).await;
+        }
+    }
+
+    /// Decide again whether port `idx`'s link is SPB operationally up, from
+    /// the neighbour's last Hello and our current MCID and tuples. Releases a
+    /// §28.2 f latch whose Use-Flags are both clear now. Whether it changed.
+    pub(super) fn update_oper(&mut self, idx: usize) -> bool {
+        let local = region::Local {
+            mcid: &self.mcid,
+            aux_mcid: &self.mcid,
+            tuples: &self.tuples,
+            check_mcid: self.cfg.region.mcid_check == SpbMcidCheck::Strict,
+        };
+        let Some(nbr) = self.ports[idx].nbr.as_mut() else {
+            return false;
+        };
+        if let Some(vid) = nbr.latched {
+            if region::latch_released(vid, local.tuples, &nbr.spb.tuples) {
+                nbr.latched = None;
+            }
+        }
+        let oper = region::oper_state(&local, &nbr.spb, nbr.latched);
+        if oper == nbr.oper {
+            return false;
+        }
+        nbr.oper = oper;
+        true
+    }
+
+    /// The SPB operational state of an up adjacency changed: log it, and
+    /// re-originate (the SPB-Metric changed) and recompute.
+    pub(super) async fn oper_changed(&mut self, idx: usize) {
+        self.log_oper(idx);
+        self.dirty = true;
+        self.reoriginate().await;
+    }
+
+    /// The database changed: recompute the region's Use-Flags (802.1Q
+    /// §28.12.4 e). If that changes our ECT-VID tuples, rebuild the Hello,
+    /// decide every link's SPB state again, and send the new Hello at once so
+    /// the neighbours decide again too.
+    pub(super) async fn refresh_region(&mut self) {
+        let mut flags = region::region_use_flags(&self.db, self.cfg.mt_id);
+        flags.extend(hello::own_use_flags(&self.cfg));
+        if flags == self.use_flags {
+            return;
+        }
+        self.use_flags = flags;
+        let tuples = hello::local_bvid_tuples(&self.cfg, &self.use_flags);
+        if tuples == self.tuples {
+            return;
+        }
+        self.tuples = tuples;
+        self.hello_base = hello::hello_tlvs(&self.cfg, &self.mcid, &self.tuples);
+        let mut changed = false;
+        for idx in 0..self.ports.len() {
+            if self.update_oper(idx) && self.ports[idx].up() {
+                self.log_oper(idx);
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.reoriginate().await;
+        }
+        self.send_hellos().await;
+    }
+
+    fn log_oper(&self, idx: usize) {
+        let port = &self.ports[idx];
+        let Some(nbr) = &port.nbr else { return };
+        match &nbr.oper {
+            Ok(()) => info!(port = %port.name, neighbor = %nbr.system_id,
+                "SPB link operationally up"),
+            Err(why) => {
+                // The part before any ':' is ours; what follows may be the
+                // neighbour's and goes to debug and `show` only.
+                let text = why.to_string();
+                let kind = text.split(':').next().unwrap_or_default().to_string();
+                info!(port = %port.name, neighbor = %nbr.system_id, reason = %kind,
+                    "SPB link operationally down (SPB-Metric 2^24-1)");
+                debug!(port = %port.name, reason = %text, "SPB link operationally down");
+            }
         }
     }
 
@@ -341,6 +469,9 @@ impl Runner {
         info!(port = %self.ports[idx].name, neighbor = %nbr,
             state = if up { "Up" } else { "Down" }, "SPB adjacency changed");
         self.ports[idx].requested.clear();
+        if up && !self.ports[idx].spb_up() {
+            self.log_oper(idx);
+        }
         self.dirty = true;
         self.reoriginate().await;
         if up {
@@ -421,12 +552,13 @@ impl Runner {
         }
     }
 
-    /// The port → neighbour map of the up adjacencies.
+    /// The port → neighbour map of the up adjacencies whose link is SPB
+    /// operationally up: the ports SPB traffic may use.
     pub(super) fn up_ports(&self) -> BTreeMap<String, SystemId> {
         self.ports
             .iter()
             .filter_map(|p| {
-                let n = p.nbr.as_ref().filter(|n| n.adj.is_up())?;
+                let n = p.nbr.as_ref().filter(|n| n.spb_up())?;
                 Some((p.name.clone(), n.system_id))
             })
             .collect()
@@ -445,6 +577,11 @@ impl Runner {
                         u64::from(n.holding).saturating_sub(self.now.saturating_sub(n.last_seen));
                     (n.system_id, n.snpa, n.adj.state, left)
                 }),
+                spb_oper: p
+                    .nbr
+                    .as_ref()
+                    .filter(|n| n.adj.is_up())
+                    .map(|n| n.oper.as_ref().map_err(ToString::to_string).copied()),
                 refused: p.refused.clone(),
             })
             .collect()

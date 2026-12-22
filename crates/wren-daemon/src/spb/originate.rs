@@ -50,7 +50,8 @@ const MAX_FRAGMENTS: usize = 256;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct AdjAdvert {
     pub neighbor: SystemId,
-    /// The SPB-LINK-METRIC of the port.
+    /// The SPB-LINK-METRIC of the port, or `2^24 - 1` while the link is SPB
+    /// operationally down (IEEE 802.1Q-2022 §28.2 b).
     pub metric: u32,
     /// The IEEE port identifier of the port.
     pub port_id: u16,

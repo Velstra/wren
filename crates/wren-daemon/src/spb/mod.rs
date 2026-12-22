@@ -12,11 +12,14 @@
 //!
 //! * **Ports** ([`port`]): every port that exists is opened at start; a missing
 //!   one is retried with backoff. One neighbour per port.
-//! * **Hellos** ([`hello`]) carry NLPID `0xC1` and an MT-Port-Cap TLV with the
-//!   ECT-VID tuples. An adjacency forms only with another bridge that lists
-//!   `0xC1`, shares the area and advertises the same (ECT-ALGORITHM, Base VID,
-//!   mode) set. Until the agreement protocol exists the MCID is sent all zero
-//!   and not compared, and no SPB-Digest is sent (RFC 6329 §13.2).
+//! * **Hellos** ([`hello`]) carry NLPID `0xC1`, the bridge's MCID (IEEE
+//!   802.1Q-2022 §13.8) in an MT-Port-Cap TLV of MTID 0, and the ECT-VID
+//!   tuples. An IS-IS adjacency forms with any bridge that lists `0xC1` and
+//!   shares the area (§27.4.1). The link carries SPB traffic only while it is
+//!   "SPB Operationally up" ([`wren_spb::region`]: matching MCIDs, Base VIDs
+//!   in use assigned alike); otherwise this bridge advertises it with
+//!   SPB-Metric `2^24 - 1` and no bridge's computation uses it (§28.2). No
+//!   SPB-Digest is sent until the agreement protocol exists (RFC 6329 §13.2).
 //! * **LSPs** ([`originate`], [`lsdb`]) carry SPB-Inst, SPBM-SI, SPBV-ADDR and
 //!   one SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
 //!   never cut. Sequence numbers never wrap (ISO 10589 §7.3.16.1). The database
@@ -44,19 +47,19 @@ mod show;
 #[cfg(test)]
 mod smoke_tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use wren_config::spb::{SpbAuth, SpbSettings};
 use wren_isis::auth::IsisAuth;
 use wren_isis::lsdb::Lsdb;
-use wren_isis::spb::BvidTuple;
+use wren_isis::spb::{BvidTuple, Mcid};
 use wren_isis::tlv::Tlv;
 use wren_isis::{LspId, SystemId};
 use wren_spb::ForwardingState;
@@ -65,7 +68,7 @@ use crate::isis::RxFrame;
 use crate::monitor::{Feed, Subscriber};
 use compute::{ComputeInput, ComputeOutput};
 use feed::{FeedState, LocalInfo};
-use hello::BvidKey;
+use hello::UseFlags;
 use port::Port;
 
 pub(crate) use feed::{format_spb_event, SpbEvent};
@@ -193,7 +196,13 @@ impl LogLimit {
 struct Runner {
     cfg: SpbSettings,
     me: SystemId,
-    keys: BTreeSet<BvidKey>,
+    /// This bridge's MCID, sent as MCID and as Aux MCID.
+    mcid: Mcid,
+    /// The (Base VID, ECT-ALGORITHM) pairs in use in the region, from the
+    /// database (and our own configuration).
+    use_flags: UseFlags,
+    /// Our ECT-VID tuples with those Use-Flags, as the Hellos carry them.
+    tuples: Vec<BvidTuple>,
     auth: Option<IsisAuth>,
     /// Every Hello TLV but the per-port three-way TLV.
     hello_base: Vec<Tlv>,
@@ -244,12 +253,16 @@ impl Runner {
         frames: mpsc::Sender<RxFrame>,
         compute: watch::Sender<Option<Arc<ComputeInput>>>,
     ) -> Self {
-        let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg);
+        let use_flags = hello::own_use_flags(&cfg);
+        let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg, &use_flags);
+        let mcid = hello::local_mcid(&cfg);
         Runner {
             me: SystemId(cfg.system_id),
-            keys: hello::bvid_keys(&tuples),
+            hello_base: hello::hello_tlvs(&cfg, &mcid, &tuples),
+            mcid,
+            use_flags,
+            tuples,
             auth: cfg.auth.as_ref().map(isis_auth),
-            hello_base: hello::hello_tlvs(&cfg, &tuples),
             holding: cfg.hello_interval.saturating_mul(cfg.hello_multiplier),
             ports: cfg
                 .interfaces
@@ -375,7 +388,15 @@ pub(crate) async fn run(
     let limits = compute::Limits::default();
     let (compute_tx, mut results) = compute::start(limits, Default::default(), Duration::ZERO);
     let mut r = Runner::new(cfg, frames, compute_tx);
-    info!(system_id = %r.me, mt = r.cfg.mt_id, "SPB instance starting");
+    info!(system_id = %r.me, mt = r.cfg.mt_id,
+        mcid_name = %r.cfg.region.mcid_name, mcid_revision = r.cfg.region.mcid_revision,
+        mcid_digest = %wren_spb::mcid::hex(&r.mcid.digest), "SPB instance starting");
+    let outside = r.cfg.spvids_outside_pool();
+    if !outside.is_empty() {
+        warn!(spvids = ?outside, pool = ?r.cfg.region.spvid_pool,
+            "SPB: SPVIDs outside the SPVID pool (IEEE 802.1Q §12.25.4.1.2); set spvid-pool \
+             to the same range on every bridge of the region");
+    }
     r.open_ports();
     r.reoriginate().await;
     r.send_hellos().await;
