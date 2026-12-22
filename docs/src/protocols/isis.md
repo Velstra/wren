@@ -51,6 +51,16 @@ The next hop of an IS-IS route is the address the neighbour announces in its Hel
 
 Several links with the same neighbour, or several neighbours at the same distance, give one next hop each. The [next-hop test](https://github.com/Velstra/wren/blob/main/scripts/isis-nexthop-smoke.sh) checks this in the kernel with two parallel links.
 
+## Change of the designated router on a LAN {#dis-change}
+
+On a broadcast network the router with the highest `priority`, then with the highest MAC address, is the designated router (DIS). `wren show isis interfaces` shows it. A better router takes the role over as soon as it is up.
+
+The other routers keep reaching each other while the role moves. The DIS sends a Hello every third of `hello-interval`, at most once per second, and announces a holding time that is just as much shorter. With the default of 10 seconds its failure is noticed after 9 seconds instead of 30.
+
+This holds between Wren routers. Traffic to and from an FRR router on the LAN can stop for up to its `lsp-gen-interval`, 30 seconds by default, when it becomes the DIS or loses the role: FRR removes the old LAN at once, but goes on listing it in its own LSP until that interval is over. With `lsp-gen-interval 1` in FRR the interruption took 3 seconds at most in our tests.
+
+[Lab source](https://github.com/Velstra/wren/blob/main/scripts/isis-dis-smoke.sh).
+
 ## Default route of a level-1 router {#attached-bit}
 
 A level-1-2 router sets the attached bit in its level-1 LSP while its level 2 reaches a router in another `area`. A router without a level-2 adjacency installs a default route to the nearest router that sets the bit, for each address family that router supports, unless a default route is advertised. A router with a level-2 adjacency never does.

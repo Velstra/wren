@@ -278,21 +278,26 @@ impl Spf<'_> {
     /// The next hops for one address family over the given first hops; those
     /// without an address of the family are left out.
     fn nexthops(&self, hops: &[usize], ipv4: bool) -> Vec<NextHop> {
-        hops.iter()
-            .filter_map(|&i| {
-                let h = &self.first_hops[i];
-                let gateway = if ipv4 {
-                    h.v4.map(IpAddr::V4)
-                } else {
-                    h.v6.map(IpAddr::V6)
-                }?;
-                Some(NextHop {
-                    gateway: Some(gateway),
-                    iface: Some(h.iface.clone()),
-                    weight: 1,
-                })
-            })
-            .collect()
+        let mut out = Vec::new();
+        for h in hops.iter().map(|&i| &self.first_hops[i]) {
+            let gateway = if ipv4 {
+                h.v4.map(IpAddr::V4)
+            } else {
+                h.v6.map(IpAddr::V6)
+            };
+            // A neighbour on two pseudonodes of one LAN is still one next hop.
+            merge(
+                &mut out,
+                gateway
+                    .map(|gateway| NextHop {
+                        gateway: Some(gateway),
+                        iface: Some(h.iface.clone()),
+                        weight: 1,
+                    })
+                    .as_slice(),
+            );
+        }
+        out
     }
 
     /// Build the route set from the settled tree: every node's dual-stack IP
@@ -674,6 +679,21 @@ mod tests {
             let far = find(&res, &format!("192.168.{n}.0/24"));
             assert_eq!(far.nexthops, vec![via4(3, "eth0")]);
         }
+    }
+
+    #[test]
+    fn two_pseudonodes_of_one_lan_are_one_next_hop() {
+        // The DIS of the LAN changes: R1 and R2 list the old and the new pseudonode.
+        let (old, new) = (nid(3, 1), nid(2, 1));
+        let db = database(vec![
+            router(1, &[(new, 10), (old, 10)]),
+            router(2, &[(new, 10), (old, 10)]),
+            pseudonode(3, 1, &[1, 2, 3]),
+            pseudonode(2, 1, &[1, 2]),
+        ]);
+        let hops = [hop(2, Some(new), "eth0"), hop(2, Some(old), "eth0")];
+        let res = compute(&db, sid(1), IsLevel::L2, &hops);
+        assert_eq!(find(&res, "192.168.2.0/24").nexthops, [via4(2, "eth0")]);
     }
 
     #[test]

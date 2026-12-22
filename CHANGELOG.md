@@ -374,6 +374,14 @@ follows [Semantic Versioning](https://semver.org/).
   over that link. Whether it happened depended on the timing of the first Hellos.
   Wren now follows the LAN ID the designated router announces, and its own LSP
   follows every change of the designated router.
+- **IS-IS on a LAN: a change of the designated router no longer interrupts the traffic
+  of the others.** All routes over the LAN were withdrawn until the new one had named
+  the LAN in a Hello, for 11 s in a test with the default interval. Wren now keeps the
+  LAN ID of the former designated router until the new one has named its own, and then
+  lists both until every neighbour uses the new one. A Hello goes out at once when a
+  neighbour appears or disappears or the LAN ID changes, and the designated router
+  sends its Hellos three times as often, with a third of the holding time, so that its
+  failure is noticed sooner (ISO 10589 §8.4.3).
 - **HA witness: a commit that takes longer than the lease no longer fences
   both members.** If the owner was busy applying a configuration until its lease
   had expired, the witness refused it because its policy had changed. With an
