@@ -7,7 +7,7 @@
 //! them, so neither a VRF nor a route has to exist before that.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -160,6 +160,25 @@ impl Net {
             self.listeners.insert((table, v6), listener);
         }
         transmit(to, device, port)
+    }
+
+    /// Close the receive sockets that serve none of `targets`.
+    pub fn close_unused(&mut self, targets: impl Iterator<Item = Target>) {
+        let used: HashSet<_> = targets
+            .map(|to| (self.socket_table(to), to.peer.is_ipv6()))
+            .collect();
+        self.listeners.retain(|key, l| {
+            let keep = used.contains(key);
+            if !keep {
+                info!(
+                    port = CONTROL_PORT,
+                    ipv6 = key.1,
+                    table = l.table,
+                    "BFD no longer listening"
+                );
+            }
+            keep
+        });
     }
 
     /// Open a receive socket next to the ones there are. To the kernel, a socket bound to a
@@ -411,6 +430,32 @@ mod tests {
         assert!(e.to_string().contains("no VRF device"), "{e:#}");
         assert!(net.listeners.is_empty());
         assert!(!net.in_vrf(to("127.0.0.1", 0x7fff_fff0), 1));
+    }
+
+    #[tokio::test]
+    async fn the_receive_socket_goes_with_the_last_session_it_serves() {
+        let mut net = net(None);
+        for key in [(100, false), (100, true), (200, false)] {
+            let sock = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let listener = Listener {
+                table: key.0,
+                device: 0,
+                sock: UdpSocket::from_std(sock).unwrap(),
+            };
+            net.listeners.insert(key, listener);
+        }
+        for (left, open) in [
+            (vec![to("10.0.0.2", 100), to("10.0.0.2", 200)], 2),
+            (vec![to("10.0.0.3", 200)], 1),
+            (vec![], 0),
+        ] {
+            net.close_unused(left.iter().copied());
+            assert_eq!(net.listeners.len(), open);
+            assert!(left
+                .iter()
+                .all(|to| net.listeners.contains_key(&(to.table, false))));
+        }
     }
 
     #[test]

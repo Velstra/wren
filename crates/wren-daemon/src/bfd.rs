@@ -63,6 +63,11 @@ const ECHO_WINDOW: u64 = 1024;
 /// them), long enough that a subscriber which stays behind does not spin the runner.
 const DOWN_RETRY: Duration = Duration::from_millis(10);
 
+/// How long a session that is not Up keeps its transmit socket. A little less than the
+/// shortest interval at which it sends of its own accord, so that this opens it again, and
+/// a peer that makes us answer more often does not.
+const REOPEN_AFTER: Duration = Duration::from_millis(700);
+
 /// How many packets tell a peer that a session was removed. One is enough, and a peer that
 /// gets none of them runs into its detection time, as if nothing had been sent.
 const GOODBYES: u8 = 3;
@@ -204,6 +209,8 @@ struct PeerSession {
     /// Its source port, kept for the life of the session (RFC 5881 §4); `0` before the
     /// first one.
     tx_port: u16,
+    /// When it was opened, or that was tried, last.
+    tx_opened: Option<Instant>,
     /// Whether the last attempt to open it failed.
     tx_failed: bool,
     /// When to transmit the next Control packet.
@@ -393,6 +400,7 @@ pub async fn run(
 
     let mut buf = [0u8; 128];
     loop {
+        let before = sessions.len();
         // Wake at the nearest of every session's transmit and detection deadlines.
         let goodbyes = leaving.values().map(|l| l.s.next_tx);
         let wake = goodbyes.chain(next_wakeup(&sessions)).min();
@@ -446,6 +454,9 @@ pub async fn run(
         // Forget the subscriptions of engine generations that have ended, then service
         // every session: fire detection timeouts, then due transmits.
         retire_gone_subscribers(&mut sessions);
+        if sessions.len() < before {
+            net.close_unused(sessions.keys().copied());
+        }
         service(&mut sessions, &mut |to, port| {
             let tx = net.open(to, port)?;
             // Without a socket to send them on, Echoes would be due for ever.
@@ -633,6 +644,7 @@ fn handle_command(
                     auth_seq_until: None,
                     tx: None,
                     tx_port: 0,
+                    tx_opened: None,
                     tx_failed: false,
                     next_tx: Instant::now(), // begin the handshake immediately
                     last_tx: None,
@@ -1002,7 +1014,7 @@ fn service(
 }
 
 /// Send a Control packet, opening the transmit socket first if there is none. Until the
-/// session is Up that is done for every packet: the socket keeps the source address the
+/// session is Up that is done again every [`REOPEN_AFTER`]: the socket keeps the source address the
 /// routes gave it when it was opened, and it may be one the peer does not know us by.
 fn transmit(
     key: PeerKey,
@@ -1012,7 +1024,14 @@ fn transmit(
     let peer = s.peer;
     let up = s.sess.state() == State::Up;
     if !up {
-        s.tx = None;
+        let now = Instant::now();
+        let recent = |t| now.duration_since(t) < REOPEN_AFTER;
+        if !s.tx_opened.is_some_and(recent) {
+            s.tx = None;
+            s.tx_opened = Some(now);
+        } else if s.tx_failed {
+            return;
+        }
     }
     if s.tx.is_none() {
         match open(key, s.tx_port) {
@@ -1307,6 +1326,7 @@ mod tests {
         let mut ports = Vec::new();
         let heard = [None, Some(State::Down), Some(State::Down), Some(State::Up)];
         for state in heard.into_iter().chain([Some(State::Up); 2]) {
+            tokio::time::advance(REOPEN_AFTER).await;
             if let Some(state) = state {
                 let discr = u32::from(state == State::Up);
                 on_receive(&mut sessions, &peer_packet(state, false, discr, 300), key);
@@ -1324,6 +1344,33 @@ mod tests {
             ports[1..].iter().all(|p| *p != 0),
             "the port in use is asked for"
         );
+    }
+
+    /// A peer can ask for an answer at any rate, and each is sent at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_polls_does_not_have_the_socket_opened_for_each_answer() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = at(peer);
+        for reachable in [true, false] {
+            let (notify, _rx) = mpsc::channel(1);
+            let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
+            let far = receiver();
+            let mut opened = 0;
+            for _ in 0..200 {
+                on_receive(&mut sessions, &peer_packet(State::Down, true, 0, 300), key);
+                service(&mut sessions, &mut |_, _| {
+                    opened += 1;
+                    match reachable {
+                        true => connected(&far),
+                        false => bail!("no route"),
+                    }
+                });
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            assert_eq!(opened, 3, "in two seconds, reachable: {reachable}");
+            let answers = std::iter::from_fn(|| far.recv(&mut [0; 64]).ok()).count();
+            assert_eq!(answers, if reachable { 200 } else { 0 });
+        }
     }
 
     #[test]
@@ -1358,6 +1405,7 @@ mod tests {
             auth_seq_until: None,
             tx: None,
             tx_port: 0,
+            tx_opened: None,
             tx_failed: false,
             next_tx: Instant::now() + Duration::from_secs(3600),
             last_tx: None,

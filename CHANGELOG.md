@@ -320,6 +320,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **Removing a BFD session no longer looks like a failure to the peer.** Wren stopped
   sending without a word, so the peer ran into its detection time and took down
   whatever used the session. It now gets the state `AdminDown` (RFC 5880 §6.8.16).
+- **BFD opens fewer sockets.** A session that is not up opened a new one for every
+  packet, which a peer could cause at any rate; now at most every 700 ms. The receive
+  sockets of a VRF are closed after its last session.
 - **A BFD failure takes down the neighbour on its own link only.** Two links can have
   a neighbour with the same link-local address. OSPFv3, IS-IS and Babel were told the
   address only and dropped the neighbour on both links when one failed.
