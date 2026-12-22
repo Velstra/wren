@@ -186,6 +186,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **HA witness: a commit that takes longer than the lease no longer fences
+  both members.** If the owner was busy applying a configuration until its lease
+  had expired, the witness refused it because its policy had changed. With an
+  empty peer, which cannot take over, nobody forwarded until an agent was
+  restarted. The owner is now granted its new policy as long as it holds the
+  state of the current term.
 - **IS-IS and SPB: neighbours no longer keep an LSP from before a restart.**
   After a restart the sequence numbers begin again and soon meet the ones the
   neighbours still hold. At an equal number they keep the copy with the larger
