@@ -46,6 +46,7 @@ use wren_bfd::{AuthConfig, AuthState, ControlPacket, Diag, Session, SessionConfi
 
 use crate::bfd_echo::{self, EchoSock, ECHO_PORT};
 use crate::bfd_rx::{self, Links, Received};
+use crate::bfd_vrf;
 use crate::sockopt::setsockopt_int;
 
 /// The well-known UDP port for single-hop BFD Control packets (RFC 5881 §4).
@@ -348,6 +349,10 @@ pub async fn run(
     let mut next_discr: u32 = 1;
     let mut discards = Discards::default();
     let mut links = Links::default();
+    // Whether each receive socket belongs to one VRF, as with `ip vrf exec`.
+    let bound =
+        |s: &Option<UdpSocket>| s.as_ref().is_some_and(|s| bfd_vrf::is_bound(s.as_raw_fd()));
+    let (bound4, bound6) = (bound(&rx4), bound(&rx6));
 
     // The shared Echo sockets (RFC 5880 §6.4), opened only when Echo is configured — one
     // per family, since an AF_PACKET socket delivers only frames of its bound ethertype.
@@ -402,14 +407,14 @@ pub async fn run(
             r = recv_from_opt(&rx4, &mut buf4) => {
                 if let Some(rx) = r {
                     on_datagram(&mut sessions, &mut discards, &buf4[..rx.len], &rx, &mut |peer, ifindex| {
-                        links.accept(peer, ifindex, bfd_rx::link_addrs)
+                        links.accept(peer, ifindex, bound4, &bfd_rx::Kernel)
                     });
                 }
             }
             r = recv_from_opt(&rx6, &mut buf6) => {
                 if let Some(rx) = r {
                     on_datagram(&mut sessions, &mut discards, &buf6[..rx.len], &rx, &mut |peer, ifindex| {
-                        links.accept(peer, ifindex, bfd_rx::link_addrs)
+                        links.accept(peer, ifindex, bound6, &bfd_rx::Kernel)
                     });
                 }
             }
@@ -1808,15 +1813,24 @@ mod tests {
         let good = arrival("10.0.0.2:49152", Some(255), Some(LINK));
         let bad = arrival("10.0.0.2:49152", Some(255), Some(LINK + 1));
         let key = key_of(good.src);
-        let list = || {
-            Ok(vec![bfd_rx::LinkAddr {
-                ifindex: LINK,
-                addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                prefix_len: 24,
-            }])
-        };
+        struct OneLink;
+        impl bfd_rx::LinkSource for OneLink {
+            fn interfaces(&self) -> io::Result<bfd_rx::Interfaces> {
+                Ok(bfd_rx::Interfaces {
+                    addrs: vec![bfd_rx::LinkAddr {
+                        ifindex: LINK,
+                        addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                        prefix_len: 24,
+                    }],
+                    ..Default::default()
+                })
+            }
+            fn egress(&self, _peer: IpAddr) -> Option<u32> {
+                Some(LINK)
+            }
+        }
         let mut links = Links::default();
-        let mut on_link = |peer: IpAddr, i: u32| links.accept(peer, i, list);
+        let mut on_link = |peer: IpAddr, i: u32| links.accept(peer, i, false, &OneLink);
         for ms in (0..30_000).step_by(100) {
             for _ in 0..3 {
                 assert_eq!(admit(key, &bad, &mut on_link), Err(Discard::Interface));

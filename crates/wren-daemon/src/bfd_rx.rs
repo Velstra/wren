@@ -7,6 +7,7 @@
 //! interface could not serve the others. Both come as ancillary data instead, and a
 //! packet that lacks either is treated like one that fails the check.
 
+use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -20,6 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::bfd_vrf;
 use crate::sockopt::setsockopt_int;
 
 /// Room for the two control messages asked for, with space to spare.
@@ -150,6 +152,68 @@ pub struct LinkAddr {
     pub prefix_len: u32,
 }
 
+/// The addresses of this system and the VRF each interface belongs to.
+#[derive(Clone, Debug, Default)]
+pub struct Interfaces {
+    /// Every configured address.
+    pub addrs: Vec<LinkAddr>,
+    /// The index of the VRF device, for every interface that is in a VRF or is one. An
+    /// interface that is not listed is in the default VRF.
+    pub vrfs: HashMap<u32, u32>,
+}
+
+/// The VRF index of the interfaces that are in no VRF.
+const DEFAULT_VRF: u32 = 0;
+
+impl Interfaces {
+    fn vrf(&self, ifindex: u32) -> u32 {
+        self.vrfs.get(&ifindex).copied().unwrap_or(DEFAULT_VRF)
+    }
+
+    /// Whether a packet from `peer`, a neighbour in `vrf`, may arrive on interface
+    /// `ifindex`: it may on the interface whose connected prefix holds the peer (the
+    /// longest one; several interfaces can share it). Only the prefixes in that VRF count,
+    /// as another one can use the same addresses for something else. A peer on no
+    /// connected prefix — loopback peering, an unnumbered link — is tied to its VRF, but
+    /// not to an interface: only the TTL vouches for it.
+    fn arrives_on_link(&self, vrf: u32, peer: IpAddr, ifindex: u32) -> bool {
+        if self.vrf(ifindex) != vrf {
+            return false;
+        }
+        let holding = || {
+            self.addrs
+                .iter()
+                .filter(|a| self.vrf(a.ifindex) == vrf && same_prefix(a.addr, peer, a.prefix_len))
+        };
+        let longest = holding().map(|a| a.prefix_len).max();
+        longest.is_none_or(|len| holding().any(|a| a.prefix_len == len && a.ifindex == ifindex))
+    }
+}
+
+/// Where [`Links`] gets its knowledge from.
+pub trait LinkSource {
+    /// The addresses and VRFs as they are now.
+    fn interfaces(&self) -> io::Result<Interfaces>;
+    /// The interface packets to `peer` leave through, if there is a route.
+    fn egress(&self, peer: IpAddr) -> Option<u32>;
+}
+
+/// The running system.
+pub struct Kernel;
+
+impl LinkSource for Kernel {
+    fn interfaces(&self) -> io::Result<Interfaces> {
+        Ok(Interfaces {
+            addrs: link_addrs()?,
+            vrfs: bfd_vrf::vrf_of_interfaces()?,
+        })
+    }
+
+    fn egress(&self, peer: IpAddr) -> Option<u32> {
+        bfd_vrf::egress_ifindex(peer)
+    }
+}
+
 /// How long the listed addresses are used without reading them again.
 const LINKS_MAX_AGE: Duration = Duration::from_secs(10);
 
@@ -162,45 +226,70 @@ const LINKS_RETRY_AGE: Duration = Duration::from_secs(1);
 /// per second and leaves the answer for the right interface alone.
 #[derive(Default)]
 pub struct Links {
-    /// The addresses as last read; `None` until that has worked once.
-    addrs: Option<Vec<LinkAddr>>,
+    /// The interfaces as last read; `None` until that has worked once.
+    interfaces: Option<Interfaces>,
+    /// The VRF each peer was found to be reached through since then.
+    peers: HashMap<IpAddr, u32>,
     /// When they were last read, or tried to be.
     read_at: Option<Instant>,
 }
 
 impl Links {
     /// Whether a packet from `peer` may arrive on interface `ifindex` (see
-    /// [`arrives_on_link`]); no while the addresses could never be read. `list` reads them.
+    /// [`Interfaces::arrives_on_link`]); no while the addresses could never be read.
+    ///
+    /// `bound` tells whether the receiving socket is bound to a VRF: then every packet on
+    /// it arrived there. An unbound one receives from the default VRF, and with
+    /// `net.ipv4.udp_l3mdev_accept` set from all others too. The peer is then in the VRF
+    /// that packets to it leave through, which a leaked route can make another one.
     pub fn accept(
         &mut self,
         peer: IpAddr,
         ifindex: u32,
-        list: impl Fn() -> io::Result<Vec<LinkAddr>>,
+        bound: bool,
+        source: &impl LinkSource,
     ) -> bool {
-        self.refresh(LINKS_MAX_AGE, &list);
-        if self.matches(peer, ifindex) {
+        self.refresh(LINKS_MAX_AGE, source);
+        if self.matches(peer, ifindex, bound, source) {
             return true;
         }
-        self.refresh(LINKS_RETRY_AGE, &list) && self.matches(peer, ifindex)
+        self.refresh(LINKS_RETRY_AGE, source) && self.matches(peer, ifindex, bound, source)
     }
 
-    fn matches(&self, peer: IpAddr, ifindex: u32) -> bool {
-        self.addrs
-            .as_ref()
-            .is_some_and(|addrs| arrives_on_link(addrs, peer, ifindex))
+    fn matches(
+        &mut self,
+        peer: IpAddr,
+        ifindex: u32,
+        bound: bool,
+        source: &impl LinkSource,
+    ) -> bool {
+        let Some(interfaces) = &self.interfaces else {
+            return false;
+        };
+        let vrf = if bound {
+            interfaces.vrf(ifindex)
+        } else {
+            *self.peers.entry(peer).or_insert_with(|| {
+                source
+                    .egress(peer)
+                    .map_or(DEFAULT_VRF, |egress| interfaces.vrf(egress))
+            })
+        };
+        interfaces.arrives_on_link(vrf, peer, ifindex)
     }
 
     /// Read the addresses again if they are at least `age` old. A failure keeps the ones
     /// known so far. Returns whether they were read.
-    fn refresh(&mut self, age: Duration, list: impl Fn() -> io::Result<Vec<LinkAddr>>) -> bool {
+    fn refresh(&mut self, age: Duration, source: &impl LinkSource) -> bool {
         let now = Instant::now();
         if self.read_at.is_some_and(|t| now.duration_since(t) < age) {
             return false;
         }
         self.read_at = Some(now);
-        match list() {
-            Ok(addrs) => {
-                self.addrs = Some(addrs);
+        self.peers.clear();
+        match source.interfaces() {
+            Ok(interfaces) => {
+                self.interfaces = Some(interfaces);
                 true
             }
             Err(e) => {
@@ -209,21 +298,6 @@ impl Links {
             }
         }
     }
-}
-
-/// Whether a packet from `peer` may arrive on interface `ifindex`: it may on the
-/// interface whose connected prefix holds the peer (the longest one; several interfaces
-/// can share it). A peer on no connected prefix — loopback peering, an unnumbered link —
-/// is not tied to an interface by its address, and only the TTL vouches for it.
-pub fn arrives_on_link(addrs: &[LinkAddr], peer: IpAddr, ifindex: u32) -> bool {
-    let holds = |a: &&LinkAddr| same_prefix(a.addr, peer, a.prefix_len);
-    let Some(longest) = addrs.iter().filter(holds).map(|a| a.prefix_len).max() else {
-        return true;
-    };
-    addrs
-        .iter()
-        .filter(holds)
-        .any(|a| a.prefix_len == longest && a.ifindex == ifindex)
 }
 
 fn same_prefix(a: IpAddr, b: IpAddr, len: u32) -> bool {
@@ -240,7 +314,7 @@ fn same_prefix(a: IpAddr, b: IpAddr, len: u32) -> bool {
 }
 
 /// Every address configured in this network namespace.
-pub fn link_addrs() -> io::Result<Vec<LinkAddr>> {
+fn link_addrs() -> io::Result<Vec<LinkAddr>> {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a list into `head`; checked here and freed below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -317,6 +391,104 @@ mod tests {
         }
     }
 
+    fn interfaces(addrs: &[LinkAddr], vrfs: &[(u32, u32)]) -> Interfaces {
+        Interfaces {
+            addrs: addrs.to_vec(),
+            vrfs: vrfs.iter().copied().collect(),
+        }
+    }
+
+    fn arrives_on_link(addrs: &[LinkAddr], peer: IpAddr, ifindex: u32) -> bool {
+        interfaces(addrs, &[]).arrives_on_link(DEFAULT_VRF, peer, ifindex)
+    }
+
+    /// A system as the test wants it: its interfaces (`None`: unreadable), the interface
+    /// every peer is reached through, and how often it was read.
+    #[derive(Default)]
+    struct Fake {
+        interfaces: std::cell::RefCell<Option<Interfaces>>,
+        egress: std::cell::Cell<Option<u32>>,
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl Fake {
+        fn new(interfaces: Interfaces, egress: Option<u32>) -> Fake {
+            Fake {
+                interfaces: Some(interfaces).into(),
+                egress: egress.into(),
+                ..Fake::default()
+            }
+        }
+
+        /// Whether fresh [`Links`] accept a packet from 10.0.0.2.
+        fn accepts(&self, ifindex: u32, bound: bool) -> bool {
+            Links::default().accept("10.0.0.2".parse().unwrap(), ifindex, bound, self)
+        }
+    }
+
+    impl LinkSource for Fake {
+        fn interfaces(&self) -> io::Result<Interfaces> {
+            self.reads.set(self.reads.get() + 1);
+            let interfaces = self.interfaces.borrow().clone();
+            interfaces.ok_or_else(|| io::ErrorKind::Other.into())
+        }
+
+        fn egress(&self, _peer: IpAddr) -> Option<u32> {
+            self.egress.get()
+        }
+    }
+
+    const BLUE: u32 = 10;
+    const RED: u32 = 20;
+    const VRFS: [(u32, u32); 5] = [(3, BLUE), (5, BLUE), (BLUE, BLUE), (4, RED), (RED, RED)];
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prefix_in_another_vrf_does_not_count() {
+        // The same addresses in three VRFs, more specific in red than in the others.
+        let addrs = [
+            link(2, "10.0.0.1", 24),
+            link(3, "10.0.0.1", 24),
+            link(4, "10.0.0.3", 28),
+        ];
+        let on = |egress| Fake::new(interfaces(&addrs, &VRFS), egress);
+        // A socket for one VRF: whatever it receives arrived in that VRF.
+        let system = on(None);
+        assert!(system.accepts(3, true) && system.accepts(4, true));
+        assert!(!system.accepts(5, true), "blue, wrong interface");
+        assert!(!system.accepts(RED, true), "red, wrong interface");
+        // The unbound socket, for a peer in the default VRF. No route: the same.
+        for system in [on(Some(2)), on(None)] {
+            assert!(system.accepts(2, false));
+            assert!(!system.accepts(6, false), "wrong interface");
+            assert!(!system.accepts(3, false), "blue is another VRF");
+            assert!(
+                !system.accepts(4, false),
+                "the longer prefix does not help red"
+            );
+        }
+        // The unbound socket, for a peer reached through a route leaked from blue: by its
+        // port, or by the VRF device.
+        for system in [on(Some(3)), on(Some(BLUE))] {
+            assert!(system.accepts(3, false));
+            assert!(!system.accepts(5, false), "blue, wrong interface");
+            assert!(!system.accepts(2, false), "the default VRF is another one");
+            assert!(!system.accepts(4, false), "red is another one");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_on_no_connected_prefix_is_tied_to_its_vrf_only() {
+        // Its address is connected in red alone, where it is another host.
+        let all = interfaces(&[link(4, "10.0.0.3", 28)], &VRFS);
+        let system = Fake::new(all.clone(), Some(2));
+        assert!(system.accepts(2, false) && system.accepts(6, false));
+        assert!(!system.accepts(3, false) && !system.accepts(4, false));
+        assert!(system.accepts(3, true) && system.accepts(5, true));
+        let leaked = Fake::new(all, Some(3));
+        assert!(leaked.accepts(3, false) && leaked.accepts(5, false));
+        assert!(!leaked.accepts(2, false) && !leaked.accepts(4, false));
+    }
+
     #[test]
     fn a_connected_peer_is_tied_to_its_interface() {
         let addrs = [
@@ -356,42 +528,58 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_addresses_are_read_again_when_old_or_when_a_packet_does_not_match() {
         let peer: IpAddr = "10.0.0.2".parse().unwrap();
-        let reads = std::cell::Cell::new(0);
-        let on = std::cell::Cell::new(2);
-        let list = || {
-            reads.set(reads.get() + 1);
-            Ok(vec![link(on.get(), "10.0.0.1", 24)])
-        };
+        let on = |ifindex| interfaces(&[link(ifindex, "10.0.0.1", 24)], &[]);
+        let system = Fake::new(on(2), Some(2));
         let mut links = Links::default();
         for _ in 0..50 {
-            assert!(links.accept(peer, 2, list));
-            assert!(!links.accept(peer, 3, list));
+            assert!(links.accept(peer, 2, false, &system));
+            assert!(!links.accept(peer, 3, false, &system));
         }
-        assert_eq!(reads.get(), 1);
+        assert_eq!(system.reads.get(), 1);
         // The address moves: the new interface is accepted within a second.
-        on.set(3);
+        system.interfaces.replace(Some(on(3)));
         tokio::time::advance(LINKS_RETRY_AGE).await;
-        assert!(links.accept(peer, 3, list));
-        assert!(!links.accept(peer, 2, list));
-        assert_eq!(reads.get(), 2);
+        assert!(links.accept(peer, 3, false, &system));
+        assert!(!links.accept(peer, 2, false, &system));
+        assert_eq!(system.reads.get(), 2);
         // Nothing but matching packets: read again once they are old.
-        on.set(2);
+        system.interfaces.replace(Some(on(2)));
         tokio::time::advance(LINKS_MAX_AGE).await;
-        assert!(!links.accept(peer, 3, list));
-        assert_eq!(reads.get(), 3);
+        assert!(!links.accept(peer, 3, false, &system));
+        assert_eq!(system.reads.get(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_way_to_the_peer_is_looked_up_again_too() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let addrs = [link(2, "10.0.0.1", 24), link(3, "10.0.0.1", 24)];
+        let system = Fake::new(interfaces(&addrs, &VRFS), Some(2));
+        let mut links = Links::default();
+        assert!(links.accept(peer, 2, false, &system));
+        system.egress.set(Some(3));
+        assert!(
+            !links.accept(peer, 3, false, &system),
+            "not for every packet"
+        );
+        tokio::time::advance(LINKS_RETRY_AGE).await;
+        assert!(links.accept(peer, 3, false, &system));
+        assert!(!links.accept(peer, 2, false, &system));
     }
 
     #[tokio::test(start_paused = true)]
     async fn unreadable_addresses_accept_nothing_or_keep_the_last_ones() {
         let peer: IpAddr = "10.0.0.2".parse().unwrap();
-        let fail = || Err(io::Error::from(io::ErrorKind::Other));
+        let system = Fake::default();
         let mut links = Links::default();
-        assert!(!links.accept(peer, 2, fail));
+        assert!(!links.accept(peer, 2, false, &system));
         tokio::time::advance(LINKS_RETRY_AGE).await;
-        assert!(links.accept(peer, 2, || Ok(vec![link(2, "10.0.0.1", 24)])));
+        let readable = Some(interfaces(&[link(2, "10.0.0.1", 24)], &[]));
+        system.interfaces.replace(readable);
+        assert!(links.accept(peer, 2, false, &system));
         tokio::time::advance(LINKS_MAX_AGE).await;
-        assert!(links.accept(peer, 2, fail));
-        assert!(!links.accept(peer, 3, fail));
+        system.interfaces.replace(None);
+        assert!(links.accept(peer, 2, false, &system));
+        assert!(!links.accept(peer, 3, false, &system));
     }
 
     #[test]

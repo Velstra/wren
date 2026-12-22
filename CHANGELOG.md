@@ -208,7 +208,8 @@ follows [Semantic Versioning](https://semver.org/).
   discarded, over IPv4 and IPv6 and for authenticated sessions too. So is one that
   arrives on another interface than the one whose connected prefix holds the peer; a
   peer on no connected prefix (loopback peering, an unnumbered link) is checked by
-  TTL alone. Returned Echo packets are recognised by address, interface, TTL and an
+  TTL alone. Only packets and prefixes in the peer's own VRF count, as another VRF can
+  reuse the address. Returned Echo packets are recognised by address, interface, TTL and an
   outstanding, unpredictable sequence number; before, a neighbour's own Echo could
   pass for one of ours, so a neighbour that did not return Echoes went unnoticed.
   `show bfd` counts the discarded packets and the log mentions them at most once a

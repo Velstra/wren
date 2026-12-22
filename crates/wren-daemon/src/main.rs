@@ -15,6 +15,7 @@ mod babel;
 mod bfd;
 mod bfd_echo;
 mod bfd_rx;
+mod bfd_vrf;
 mod bgp;
 mod bgp_vpn;
 mod bmp;

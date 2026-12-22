@@ -62,7 +62,7 @@ A neighbor that takes BFD **administratively** down (`shutdown` on its BFD sessi
 Wren runs single-hop BFD only. It discards a Control packet unless both hold (RFC 5881 §5 and §9), with or without authentication:
 
 - It arrived with a TTL or Hop Limit of 255. Every router on the way lowers the value, so 255 proves that the packet was sent on the link.
-- It arrived on the interface whose connected prefix holds the peer. A peer on no connected prefix, such as a loopback address or an unnumbered link, is checked by TTL alone. Do not peer with such an address if it lies inside the connected prefix of some other interface: its packets are then expected there and discarded.
+- It arrived on the interface whose connected prefix holds the peer. Only prefixes in the peer's VRF count, so another VRF may reuse the address. That is the VRF of Wren's socket, or without one the VRF of the route to the peer. A peer on no connected prefix, such as a loopback address or an unnumbered link, is checked by TTL alone. Do not peer with such an address if it lies inside the connected prefix of some other interface in the VRF: its packets are then expected there and discarded.
 
 Discarded packets never touch the session. `show bfd` ends with their number once there are any, and the log mentions them at most once a minute:
 
