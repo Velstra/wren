@@ -382,8 +382,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **IS-IS: IPv6 routes through wren reach the kernel of an FRR router.** Wren listed
   all IPv6 addresses of an interface in its Hellos, a global one first. FRR took that
   one as next hop and did not install the route. A Hello now lists the link-local
-  addresses only, and an LSP all others (RFC 5308 §3). Routers with older wren versions
-  and this one understand each other.
+  addresses only, and an LSP all others (RFC 5308 §3). Older wren versions still take
+  their next hop from the LSP: give an upgraded router a global IPv6 address on one of
+  its IS-IS interfaces, or an older neighbour has no IPv6 routes through it.
 - **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
   designated router names the LAN in its Hellos only after it has elected itself.
   A neighbour whose adjacency came up before that took the empty ID and never
