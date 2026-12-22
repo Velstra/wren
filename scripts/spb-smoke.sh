@@ -31,6 +31,10 @@
 #     on both ends (§28.2 d: B-VID 4052 is in use and the ECT algorithms
 #     differ): c and f advertise it with SPB-Metric 2^24-1 and every FDB below
 #     is the one computed without f.
+#  1c. On every port of the square the agreement protocol (IEEE 802.1Q
+#     §13.17) declares a topology match, and nothing stays withheld: the
+#     Agreement Digest (§28.4) is Format 0, convention loop-free-both, 10
+#     edges (the 8 of the square and c-f advertised both ways).
 #  2. Port ae is missing when a starts; a runs on without it and opens it once
 #     the link exists. Bridge e there, with the wrong key, never gets an
 #     adjacency: both ends refuse its PDUs as failing authentication. When the
@@ -47,16 +51,21 @@
 #  4. `monitor spb` on a sends the snapshot (equal to the expectation), then,
 #     when link b-c goes down, moves a→c on B-VID 4051 to port ad, and moves it
 #     back to ab when the link returns (twice); afterwards every FDB is the
-#     expected one again and no port stopped receiving.
+#     expected one again and no port stopped receiving. `monitor spb` on b
+#     shows the agreement at work: when b-c returns, a's I-SID 10000 tree is
+#     first published at b with no replicate-to port (b waits for c to agree
+#     on the new topology), then with port bc.
 #  5. Wireshark's dissector reads the Hellos and LSPs captured on a's port ab
 #     as configured (NLPID 0xC1, B-VIDs and ECT algorithms with their
 #     Use-Flags, SPSourceID and its V bit (clear on a, set on d's flooded
 #     LSP), I-SIDs with T/R, SPB-Metric and port IDs, SPVIDs) with no
 #     expert-info or malformed item; the Hellos carry the MCID of the
 #     fixtures' VID allocation (IEEE 802.1Q §13.8, the digest computed
-#     offline) as MCID and Aux MCID, and no SPB-Digest; c's LSP, flooded to a,
-#     advertises the link to f with SPB-Metric 0xffffff. Skipped (not passed)
-#     without tshark and tcpdump.
+#     offline) as MCID and Aux MCID; every Hello carries the SPB-Digest
+#     sub-TLV, the last ones in both directions a's Agreement Digest with V set
+#     and each end acknowledging the other's Agreement Number; c's LSP,
+#     flooded to a, advertises the link to f with SPB-Metric 0xffffff. Skipped
+#     (not passed) without tshark and tcpdump.
 #
 # Rootless: everything runs inside throwaway user+network namespaces
 # (`smoke_ns`); the host's interfaces are never touched.
@@ -169,6 +178,25 @@ smoke_ns --timeout 300 bash -c '
     fail "c-f: not adjacency-up with the link SPB operationally down"
     show c adjacency; show f adjacency
   fi
+  # 1c. The agreement on every port of the square.
+  agreed() {
+    local np
+    for np in $SQUARE; do
+      show "${np%%:*}" adjacency | grep "^${np#*:} " | grep -q " digest same match yes " || return 1
+    done
+    for n in a b c d; do show $n | grep -q "agreement convention loop-free-both .* withheld 0$" || return 1; done
+  }
+  if wait_for 30 agreed; then
+    echo "ok    every port of the square agreed on the topology; nothing withheld"
+  else
+    fail "the square did not reach agreement on every port"
+    for n in a b c d; do show $n adjacency; show $n | grep agreement; done
+  fi
+  if show a | grep -q "agreement convention loop-free-both digest 0020000a0000000000000000[0-9a-f]\{40\} edges 10 "; then
+    echo "ok    a: Agreement Digest format 0, convention 2, 10 edges"
+  else
+    fail "a: unexpected Agreement Digest: $(show a | grep agreement)"
+  fi
   show c | grep -q "spb-oper-up 2 of 3 adjacencies" \
     && echo "ok    c: show spb counts 2 of 3 adjacencies in SPB use" \
     || fail "c: show spb does not count 2 of 3 adjacencies in SPB use"
@@ -245,6 +273,8 @@ smoke_ns --timeout 300 bash -c '
   # 4. monitor spb: snapshot, then the diffs of a link failure and repair.
   on a "$WREN" --socket "$WORK/a.sock" monitor spb >"$WORK/mon.out" 2>&1 &
   MON=$!
+  on b "$WREN" --socket "$WORK/b.sock" monitor spb >"$WORK/monb.out" 2>&1 &
+  MONB=$!
   wait_for 10 grep -q "^% end-of-dump" "$WORK/mon.out" || fail "monitor spb sent no end-of-dump"
   snap_entries="$(sed -n "/^+ spb local /,/^% end-of-dump/p" "$WORK/mon.out" \
     | grep -Ev "^(\+ spb (local|port) |% end-of-dump)" | sed "s/^+ spb //")"
@@ -260,6 +290,9 @@ smoke_ns --timeout 300 bash -c '
 
   via_d="+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:03"
   via_b="+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:03"
+  tree_a="+ spb mcast bvid 4051 isid 10000 source 02:00:5e:00:00:01 da 03:00:01:00:27:10 spsrc 0x00001 in ba"
+  # line_of FILE FROM LINE — the first line number at or after FROM holding LINE.
+  line_of() { tail -n +"$2" "$1" | grep -nxF "$3" | head -1 | cut -d: -f1; }
   # Twice: a link going down reports ENETDOWN once on the port`s socket, to
   # the send or the receive side, whichever asks first; a receiver that died
   # on it would leave the port deaf after the first flap.
@@ -272,17 +305,31 @@ smoke_ns --timeout 300 bash -c '
       fail "a: flap $flap: monitor spb did not move a→c on B-VID 4051 to port ad"
     fi
     MARK="$(wc -l <"$WORK/mon.out")"
+    MARKB="$(( $(wc -l <"$WORK/monb.out") + 1 ))"
     on b ip link set dev bc up
     if wait_for 30 bash -c "tail -n +$((MARK + 1)) \"$WORK/mon.out\" | grep -qxF \"$via_b\""; then
       echo "ok    a: flap $flap: link b-c back moved B-VID 4051 a→c back to port ab (monitor spb)"
     else
       fail "a: flap $flap: monitor spb did not move a→c on B-VID 4051 back to port ab"
     fi
+    restored() { [[ -n "$(line_of "$WORK/monb.out" "$MARKB" "$tree_a out bc local no")" ]]; }
+    if wait_for 30 restored; then
+      held="$(line_of "$WORK/monb.out" "$MARKB" "$tree_a out - local no")"
+      back="$(line_of "$WORK/monb.out" "$MARKB" "$tree_a out bc local no")"
+      if [[ -n "$held" && "$held" -lt "$back" ]]; then
+        echo "ok    b: flap $flap: the tree from a held back from bc until c agreed, then restored (monitor spb)"
+      else
+        fail "b: flap $flap: the tree from a went to bc without first being held back"
+        tail -n +"$MARKB" "$WORK/monb.out"
+      fi
+    else
+      fail "b: flap $flap: monitor spb did not restore the tree from a to port bc"
+    fi
   done
   echo "=== a: monitor spb after the snapshot ==="; since_dump
   wait_for 30 all_expected && echo "ok    every FDB is the expected one again" \
     || fail "the FDBs did not return to the expectation after the link came back"
-  kill $MON 2>/dev/null || true
+  kill $MON $MONB 2>/dev/null || true
   if grep -lE "receive failed|giving up on the interface" "$WORK"/?.log; then
     fail "a receiver stopped (see the logs above)"
   fi
@@ -319,17 +366,28 @@ smoke_ns --timeout 300 bash -c '
     # The MCID (IEEE 802.1Q §13.8): format 0, "IEEE802.1 SPB Default" NUL
     # padded to 32 bytes, revision 0, and the HMAC-MD5 digest of the table
     # 4051,4052 -> 0xFFC, 100 -> 0xFFD, 101-110 -> 0xFFF (computed offline,
-    # crates/wren-spb/src/mcid.rs); the same as Aux MCID. No SPB-Digest
-    # sub-TLV in any Hello (RFC 6329 §13.2: no digest loop prevention with a
-    # bridge that does not send one).
+    # crates/wren-spb/src/mcid.rs); the same as Aux MCID.
     MCID="00494545453830322e31205350422044656661756c74$(printf "00%.0s" {1..11})0000"
     MCID="${MCID}0060a6c59a9396d70bf88bfd7a2963f4"
     tcheck "$A_IIH" isis.hello.mcid "$MCID"
     tcheck "$A_IIH" isis.hello.aux_mcid "$MCID"
     tcheck "$B_IIH" isis.hello.mcid "$MCID"
+    # The SPB-Digest (IEEE 802.1Q §28.12.3) in every Hello; at the end both
+    # ends send a`s Agreement Digest with V set, and each one`s D is the
+    # other`s A plus one (the agreement acknowledged).
+    hellos="$(tf isis.hello frame.number | wc -l)"
     digests="$(tf "isis.hello && isis.hello.digest" frame.number | wc -l)"
-    if [[ $digests == 0 ]]; then echo "ok    no SPB-Digest in any Hello"
-    else fail "$digests Hello(s) carry an SPB-Digest"; fi
+    if [[ $hellos -gt 0 && $digests == "$hellos" ]]; then echo "ok    every Hello ($hellos) carries an SPB-Digest"
+    else fail "$digests of $hellos Hellos carry an SPB-Digest"; fi
+    A_DIGEST="$(show a | grep -o "digest [0-9a-f]\{64\}" | cut -d" " -f2)"
+    tcheck "$A_IIH" isis.hello.digest "$A_DIGEST"
+    tcheck "$B_IIH" isis.hello.digest "$A_DIGEST"
+    tcheck "$A_IIH" isis.hello.digest.v 1
+    tcheck "$B_IIH" isis.hello.digest.v 1
+    a_an="$(tf "$A_IIH" isis.hello.digest.a | tail -1)"
+    b_an="$(tf "$B_IIH" isis.hello.digest.a | tail -1)"
+    tcheck "$A_IIH" isis.hello.digest.d "$(( (b_an + 1) % 4 ))"
+    tcheck "$B_IIH" isis.hello.digest.d "$(( (a_an + 1) % 4 ))"
     tcheck "$A_LSP" isis.lsp.checksum.status 1
     tcheck "$A_LSP" isis.lsp.clv_nlpid.nlpid 0xc1
     tcheck "$A_LSP" isis.lsp.mt_cap.spsourceid 0x00000001
