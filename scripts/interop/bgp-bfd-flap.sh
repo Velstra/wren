@@ -91,7 +91,6 @@ igp_topology
 igp_peer_start bfdd
 pcap_start
 wren_start
-if [[ "$PEER" == frr ]]; then interop_known_fail "up-routes up-bfd flap-bfd flap-routes" "$BFD_LATE_FINAL" bfd_came_up_twice; fi
 require_within 40 up-routes "routes of both sides in RIB and FIB, forwarding" igp_routes_back
 # FRR replaces its BFD session when BGP comes up (new discriminator), so the first
 # start may show one more transition than a flap.

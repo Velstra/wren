@@ -19,7 +19,6 @@ source "$INTEROP_LIB_DIR/ospf-lib.sh"
 IGP=ospf FAMS=4 IGP_EXT=0
 OSPF_DEAD=40
 ospf_start
-interop_known_fail reinstall "Wren puts routes that the kernel dropped with the link back only at its next periodic pass, up to 15 s later, or when the adjacency has formed again"
 adjacent_with_route() { adjacent && in_wren_fib 4 "${PEER_NET[4]}"; }
 # Right after the link came up, both ends can still show the old adjacency.
 settled() { adjacent_with_route && sleep 5 && adjacent_with_route; }

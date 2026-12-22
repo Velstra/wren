@@ -66,16 +66,9 @@ bfd_silence() {
 }
 bfd_resume() { in_peer nft delete table inet interop; }
 
-# More transitions to Up than sessions: at least one was lost again.
-bfd_came_up_twice() { (( $(bfd_ups) > $(wc -w <<<"$FAMS") )); }
-
-BFD_LATE_FINAL="Wren answers FRR's Poll only with its next periodic packet, so the BFD session is lost again right after coming Up"
-
 ospf_bfd_case() {
   local t0
   ospf_start bfdd
-  if [[ "$PEER" == frr ]]; then interop_known_fail "up-bfd flap-bfd flap-routes" "$BFD_LATE_FINAL"; fi
-  ospf3_known_dd up-adj
   igp_converged up 60
   check up-bfd "BFD came Up once on both ends and stayed" bfd_settles 0
   require_within 40 up-bfd-both "BFD session Up on both ends" bfd_both_up

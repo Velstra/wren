@@ -155,17 +155,6 @@ protocol ospf $v dut {
 CONF
 }
 
-# The adjacency hangs in the database exchange.
-ospf_stuck() {
-  out_has 'state (ExStart|Exchange|Loading)' wren_cli show "$IGP" neighbors
-}
-# OSPFv3 with FRR fails at the first Database Description packet, in every case.
-ospf3_known_dd() {  # <check id of the adjacency>
-  [[ "$IGP/$PEER" == ospf3/frr ]] || return 0
-  interop_known_fail "$1" \
-    "Wren describes its own OSPFv3 LSAs with length 0, FRR rejects the packet as malformed and the adjacency never reaches Full" \
-    grep -q 'malformed LSA header .*declared length is 0 B' "$CASE_DIR/frr/ospf6d.log"
-}
 ospf_start() {  # [extra FRR daemons]
   igp_topology
   # shellcheck disable=SC2046
@@ -272,11 +261,10 @@ ospf_loopback_case() {
   igp_peer_start
   pcap_start
   wren_start
-  ospf3_known_dd adj
-  if [[ $f == 6 && "$PEER" == bird ]]; then
+  if [[ $f == 6 ]]; then
     interop_known_fail "lo-peer lo-fwd" "Wren skips lo in OSPFv3, because it has no link-local address there, and announces no route for it" \
       grep -q 'no link-local IPv6 address' "$CASE_DIR/wren.log"
-  elif [[ $f == 4 ]]; then
+  else
     interop_known_fail "lo-peer lo-fwd lo-no-127" "Wren announces lo as its first address, 127.0.0.0/8, and not as the host route 10.255.0.1/32" \
       in_peer_lsdb_127
   fi

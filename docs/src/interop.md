@@ -26,7 +26,7 @@ The results are those of the pinned FRR and BIRD 3. BIRD 2 gives the same result
 | `evpn` | iBGP L2VPN EVPN with FRR as the VTEP control plane. Type 2 (MAC and MAC/IP), type 3 (IMET) and type 5 (IP prefix) are checked in both directions. Wren's MAC-VRF, IP-VRF and `monitor evpn` stream are checked. So are FRR's kernel FDB entries for Wren's MAC, its flood entry toward Wren's VTEP (from Wren's PMSI Tunnel attribute), and its tenant VRF route with Wren's router MAC. | PASS | N/A |
 | `withdraw` | The peer withdraws and re-announces one prefix per family, over sessions that stay up. Wren removes its redistributed statics with a live reload. Each direction is checked in the RIB, the FIB and the forwarding path, with no session reset. | PASS | PASS |
 | `restart` | The peer's BGP process is killed. Without graceful restart, Wren withdraws at once and relearns after the restart. With graceful restart (RFC 4724), Wren keeps both families in its RIB and FIB while the peer is away, and the restart completes on End-of-RIB. | PASS | PASS |
-| `bgp-bfd-flap` | BGP with BFD at 200 ms × 3 over one IPv4 and one IPv6 session. The link goes down for 3 s, three times at each end. Each time every BFD session comes Up once and stays Up, and the routes return. | XFAIL | PASS |
+| `bgp-bfd-flap` | BGP with BFD at 200 ms × 3 over one IPv4 and one IPv6 session. The link goes down for 3 s, three times at each end. Each time every BFD session comes Up once and stays Up, and the routes return. | PASS | PASS |
 
 ### Interior protocols {#matrix-igp}
 
@@ -36,16 +36,16 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | --- | --- | --- | --- |
 | `ospf-p2p` | OSPFv2 on a point-to-point link: life cycle, with external routes. | PASS | PASS |
 | `ospf-broadcast` | OSPFv2 on a broadcast link: the life cycle, once with Wren and once with the peer as designated router. Both sides name the same router. | PASS | PASS |
-| `ospf-mtu9000` | OSPFv2 at MTU 9000: adjacency, routes, and a 9000-byte packet that may not be fragmented. | XFAIL | XFAIL |
-| `ospf-rid-order` | OSPFv2 when the router with the lower address has the higher Router ID. | XFAIL | XFAIL |
+| `ospf-mtu9000` | OSPFv2 at MTU 9000: adjacency, routes, and a 9000-byte packet that may not be fragmented. | PASS | PASS |
+| `ospf-rid-order` | OSPFv2 when the router with the lower address has the higher Router ID. | PASS | PASS |
 | `ospf-auth-text`, `ospf-auth-md5` | OSPFv2 with a password or an MD5 key. A wrong key keeps the adjacency and the routes away, and the right one brings them back. | PASS, XFAIL | PASS, PASS |
 | `ospf-stub` | A stub area: the default route arrives, external routes do not. | PASS | PASS |
 | `ospf-nssa` | An NSSA: external routes of either side as type-7 LSAs, and their translation for the backbone. | XFAIL | XFAIL |
 | `ospf-forward-addr` | An AS-external LSA whose forwarding address is not zero. | XFAIL | XFAIL |
 | `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | XFAIL | XFAIL |
-| `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | XFAIL | PASS |
-| `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | XFAIL | PASS |
-| `ospf3-mtu9000` | OSPFv3 at MTU 9000. | XFAIL | XFAIL |
+| `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | PASS | PASS |
+| `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
+| `ospf3-mtu9000` | OSPFv3 at MTU 9000. | PASS | PASS |
 | `ospf3-auth` | OSPFv3 with the authentication trailer (RFC 7166, HMAC-SHA-256), right and wrong key. | XFAIL | XFAIL |
 | `rip`, `ripng` | RIPv2 and RIPng: life cycle, with external routes. | PASS | PASS |
 | `babel` | Babel with IPv6 routes: exchange, restart of Wren and of BIRD. | PASS | XFAIL |
@@ -54,7 +54,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `babel-flap` | The link goes down for 3 s at either end, and for 20 s. | XFAIL | XFAIL |
 | `isis` | IS-IS level 2 on a point-to-point link, IPv4 and IPv6: life cycle. BIRD has no IS-IS. | XFAIL | N/A |
 | `isis-v6` | The same with IPv6 only. | XFAIL | N/A |
-| `reinstall` | After the link was down for 3 s, the routes are back in the kernel within 3 s. | XFAIL | XFAIL |
+| `reinstall` | After the link was down for 3 s, the routes are back in the kernel within 3 s. | PASS | PASS |
 
 `N/A` means the case does not apply to that peer by design. The EVPN case is defined against FRR only. Neither peer has Shortest Path Bridging, so there is no case for it.
 
@@ -155,15 +155,10 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 
 | Defect | Cases |
 | --- | --- |
-| Wren names MTU 1500 in its Database Description packets, whatever the link has. | `ospf-mtu9000`, `ospf3-mtu9000` |
-| Wren compares its Router ID with the neighbour's address to choose the master of the database exchange. | `ospf-rid-order` |
-| Wren describes its own OSPFv3 LSAs with length 0. FRR rejects the packet. | every `ospf3-` case with FRR |
 | The OSPFv3 authentication key lacks the Cryptographic Protocol ID (RFC 7166 section 4.5). | `ospf3-auth` |
 | The OSPFv2 sequence number for MD5 is the time in seconds, so two packets can carry the same one. RFC 2328 allows that; FRR drops the second. | `ospf-auth-md5` |
 | Wren ignores an external route with a forwarding address. Its own type-7 LSAs have none, so FRR does not translate them. | `ospf-forward-addr`, `ospf-nssa` |
 | Wren announces `lo` as 127.0.0.0/8 in OSPFv2, and leaves it out of OSPFv3. | `ospf-loopback`, `ospf3-loopback` |
-| Wren answers a BFD Poll only with its next periodic packet. FRR then drops the session right after it came Up. | `ospf-bfd`, `ospf3-bfd`, `bgp-bfd-flap` |
-| Wren restores the routes that the kernel removed with a link only at its next periodic pass. | `reinstall` |
 | Babel: IPv4 updates carry no Next Hop TLV, and a received one is applied to IPv6 routes too. | `babel-dual` |
 | Babel: a route that was lost once is not accepted again with the same sequence number, and Wren does not request a new one. | `babel`, `babel-flap` |
 | Babel: a retraction without a Router-ID is ignored, and routes never expire. | `babel-withdraw` |

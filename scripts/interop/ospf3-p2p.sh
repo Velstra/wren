@@ -22,6 +22,5 @@ source "$INTEROP_LIB_DIR/ospf-lib.sh"
 
 IGP=ospf3 FAMS=6
 ospf_start
-ospf3_known_dd up-adj
 igp_lifecycle 60
 interop_finish

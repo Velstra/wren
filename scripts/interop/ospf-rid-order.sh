@@ -18,6 +18,5 @@ source "$INTEROP_LIB_DIR/ospf-lib.sh"
 IGP=ospf FAMS=4
 OSPF_TYPE=broadcast WREN_RID=5.5.5.5 PEER_RID=1.1.1.1
 ospf_start
-interop_known_fail up-adj "Wren compares its Router ID with the neighbour's address to choose the master: both sides claim the same role and the adjacency never leaves ExStart/Exchange" ospf_stuck
 igp_converged up 40
 interop_finish
