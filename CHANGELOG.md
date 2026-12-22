@@ -228,6 +228,11 @@ follows [Semantic Versioning](https://semver.org/).
   every level-2 adjacency. To keep a default route, redistribute one into IS-IS on the
   router that leads out (a static `0.0.0.0/0` or `::/0` and
   `redistribute = ["static"]`), or give the backbone routers an `area` of their own.
+- **IS-IS prefers level 1 to level 2, whatever the metric.** A level-1-2 router took
+  the lower metric of the two. Now a level-1 path comes first, then level 2, then a
+  prefix that another router leaked down from level 2; only between equals does the
+  metric decide (RFC 5302 §3.2, RFC 5308 §5). **Upgrading:** where a prefix is known at
+  both levels, a level-1-2 router may use another path than before.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -387,6 +392,12 @@ follows [Semantic Versioning](https://semver.org/).
   their next hop from the LSP: give an upgraded router a global IPv6 address on each
   link to an older neighbour, or that one has no IPv6 routes through it. An address on
   a loopback is not enough.
+- **IS-IS: a leaked prefix disappears when its router is gone.** With
+  `l2-to-l1-leaking = true`, a level-1-2 router leaked its own copy of a prefix back to
+  the level it came from, and two such routers also did it with each other's. The
+  prefix stayed advertised, and routes pointed at it, for as long as one of them ran.
+  Wren now leaks only the route it uses itself, and never sends a prefix up again that
+  came down to level 1 (RFC 5302 §3.1).
 - **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
   designated router names the LAN in its Hellos only after it has elected itself.
   A neighbour whose adjacency came up before that took the empty ID and never

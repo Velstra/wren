@@ -29,8 +29,7 @@
 //! point-to-point, L1/L2). Deliberately left for later, all without reshaping this
 //! code: the point-to-point three-way-handshake TLV (p2p adjacencies come up
 //! classic two-way here), SRM/SSN retransmit lists (flooding is reflood-on-change
-//! plus periodic CSNP reconciliation), LSP fragmentation (one fragment per node),
-//! and L1↔L2 route leaking beyond the attached-bit default the SPF already emits.
+//! plus periodic CSNP reconciliation) and LSP fragmentation (one fragment per node).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
@@ -2094,53 +2093,21 @@ impl Isis {
     // --- SPF → RIB ---------------------------------------------------------
 
     async fn run_spf_and_announce(&mut self) {
-        let mut chosen: BTreeMap<Prefix, Route> = BTreeMap::new();
-        // Keep each level's SPF route set so the inter-level leaking stage can
-        // re-advertise one level's learned prefixes into the other (RFC 5302).
-        let mut per_level: [Vec<spf::SpfRoute>; 2] = [Vec::new(), Vec::new()];
-        // The default routes to the attached routers of our area, for want of a better.
-        let mut attached_defaults = Vec::new();
-        let mut attached = false;
-        for level in self.active_levels() {
-            let li = lidx(level);
-            let hops = self.first_hops(level);
-            let result = spf::compute(&self.dbs[li], self.cfg.system_id, level, &hops);
-            for r in result.routes.iter().filter_map(spf::SpfRoute::to_route) {
-                // Our own connected prefixes are announced as Connected already.
-                if self.v4_reach.contains(&r.prefix) || self.v6_reach.contains(&r.prefix) {
-                    continue;
-                }
-                match chosen.get(&r.prefix) {
-                    Some(existing) if existing.metric <= r.metric => {}
-                    _ => {
-                        chosen.insert(r.prefix, r);
-                    }
-                }
+        // What we leak into a level is in our own LSP there, and can hide the path of
+        // another router to the prefix. So once that changes, look again. (It settles:
+        // what goes up depends on nothing that we leak, and what goes down only on what
+        // goes up.)
+        let best = loop {
+            let best = self.best_routes().await;
+            if !self.update_leaks(&best).await {
+                break best;
             }
-            if level == IsLevel::L2 {
-                attached = self.cfg.level.has_l1() && self.reaches_other_area(&result);
-            }
-            attached_defaults.extend(result.attached_defaults);
-            per_level[li] = result.routes;
-        }
-        // Only a router that has no working Level 2 follows the attached bit (ISO
-        // 10589 §7.2.9): two that have one would send each other what neither knows.
-        // An adjacency is enough here, since other implementations set the bit for
-        // that alone, also where all routers are in one area.
-        if !self.have_l2_adjacency() {
-            for r in attached_defaults.iter().filter_map(spf::SpfRoute::to_route) {
-                chosen.entry(r.prefix).or_insert(r);
-            }
-        }
-        if attached != self.attached {
-            info!(attached, "IS-IS attachment to other areas changed");
-            self.attached = attached;
-            self.reoriginate(IsLevel::L1).await;
-        }
-
-        // Recompute the leaked prefix sets and re-originate any changed LSP before
-        // reconciling the RIB, so the LSDB and the announced routes stay in step.
-        self.update_leaks(&per_level).await;
+        };
+        let chosen: BTreeMap<Prefix, Route> = best
+            .into_values()
+            .filter_map(|b| b.route.to_route())
+            .map(|r| (r.prefix, r))
+            .collect();
 
         let current: HashSet<Prefix> = chosen.keys().copied().collect();
         let vrf_table = self.cfg.vrf_table;
@@ -2170,51 +2137,117 @@ impl Isis {
         self.announced = current;
     }
 
-    /// Recompute the inter-level (L1↔L2) leaked prefix sets from the per-level SPF
-    /// results and re-originate any LSP whose leaked prefixes changed (RFC 5302).
-    /// Only an L1L2 router leaks: L1 intra-area prefixes go up into L2 by default,
-    /// and — when `leak_l2_to_l1` is set — L2 backbone prefixes go down into L1 with
-    /// the up/down bit set. `per_level` is indexed by [`lidx`] ([L1, L2]).
-    async fn update_leaks(&mut self, per_level: &[Vec<spf::SpfRoute>; 2]) {
-        if self.cfg.level != IsLevel::L1L2 {
-            return;
+    /// Run the SPF of each level and choose the route to every prefix that others
+    /// advertise. Keeps the attached bit up to date.
+    async fn best_routes(&mut self) -> BTreeMap<Prefix, BestRoute> {
+        let mut best: BTreeMap<Prefix, BestRoute> = BTreeMap::new();
+        // The default routes to the attached routers of our area, for want of a better.
+        let mut attached_defaults = Vec::new();
+        let mut attached = false;
+        for level in self.active_levels() {
+            let li = lidx(level);
+            let hops = self.first_hops(level);
+            let result = spf::compute(&self.dbs[li], self.cfg.system_id, level, &hops);
+            if level == IsLevel::L2 {
+                attached = self.cfg.level.has_l1() && self.reaches_other_area(&result);
+            }
+            attached_defaults.extend(result.attached_defaults);
+            for route in result.routes {
+                // Our own connected prefixes are announced as Connected already.
+                let connected =
+                    self.v4_reach.contains(&route.prefix) || self.v6_reach.contains(&route.prefix);
+                if connected || route.nexthops.is_empty() {
+                    continue;
+                }
+                let new = BestRoute { level, route };
+                match best.get(&new.route.prefix) {
+                    Some(known) if known.rank() <= new.rank() => {}
+                    _ => {
+                        best.insert(new.route.prefix, new);
+                    }
+                }
+            }
         }
-        // L1 → L2 (always on): the area's internal prefixes, so other areas reach them.
-        let into_l2 = self.leak_candidates(&per_level[lidx(IsLevel::L1)]);
-        if into_l2 != self.leaked_into_l2 {
-            self.leaked_into_l2 = into_l2;
-            self.reoriginate(IsLevel::L2).await;
+        // Only a router that has no working Level 2 follows the attached bit (ISO
+        // 10589 §7.2.9): two that have one would send each other what neither knows.
+        // An adjacency is enough here, since other implementations set the bit for
+        // that alone, also where all routers are in one area.
+        if !self.have_l2_adjacency() {
+            for route in attached_defaults {
+                best.entry(route.prefix).or_insert(BestRoute {
+                    level: IsLevel::L1,
+                    route,
+                });
+            }
         }
-        // L2 → L1 (opt-in): backbone prefixes pushed down into the area.
-        let into_l1 = if self.cfg.leak_l2_to_l1 {
-            self.leak_candidates(&per_level[lidx(IsLevel::L2)])
-        } else {
-            BTreeMap::new()
-        };
-        if into_l1 != self.leaked_into_l1 {
-            self.leaked_into_l1 = into_l1;
+        if attached != self.attached {
+            info!(attached, "IS-IS attachment to other areas changed");
+            self.attached = attached;
             self.reoriginate(IsLevel::L1).await;
         }
+        best
     }
 
-    /// The prefixes eligible to leak from one level's SPF routes: the lowest metric
-    /// per prefix, excluding any we already originate natively (connected or
-    /// redistributed — those are in both LSPs already and must not be double-counted).
-    fn leak_candidates(&self, routes: &[spf::SpfRoute]) -> BTreeMap<Prefix, u32> {
-        let mut out: BTreeMap<Prefix, u32> = BTreeMap::new();
-        for sr in routes {
-            if self.v4_reach.contains(&sr.prefix)
-                || self.v6_reach.contains(&sr.prefix)
-                || self.ext_v4.contains_key(&sr.prefix)
-                || self.ext_v6.contains_key(&sr.prefix)
-            {
-                continue;
-            }
-            out.entry(sr.prefix)
-                .and_modify(|m| *m = (*m).min(sr.cost))
-                .or_insert(sr.cost);
+    /// Recompute the inter-level (L1↔L2) leaked prefix sets from the routes in use and
+    /// re-originate any LSP whose leaked prefixes changed (RFC 5302). Only an L1L2
+    /// router leaks: L1 prefixes go up into L2, but none that came down from there, and
+    /// — when `leak_l2_to_l1` is set — L2 prefixes go down into L1 with the up/down bit
+    /// set. Returns whether anything changed.
+    async fn update_leaks(&mut self, best: &BTreeMap<Prefix, BestRoute>) -> bool {
+        if self.cfg.level != IsLevel::L1L2 {
+            return false;
         }
-        out
+        let into_l2 = self.leaked_from(best, |b| b.level == IsLevel::L1 && !b.route.down);
+        let down = self.cfg.leak_l2_to_l1;
+        let into_l1 = self.leaked_from(best, |b| down && b.level == IsLevel::L2);
+        let (l2_changed, l1_changed) = (
+            into_l2 != self.leaked_into_l2,
+            into_l1 != self.leaked_into_l1,
+        );
+        self.leaked_into_l2 = into_l2;
+        self.leaked_into_l1 = into_l1;
+        if l2_changed {
+            self.reoriginate(IsLevel::L2).await;
+        }
+        if l1_changed {
+            self.reoriginate(IsLevel::L1).await;
+        }
+        l2_changed || l1_changed
+    }
+
+    /// The prefixes and metrics of the `wanted` routes, without any prefix that we
+    /// redistribute: those are in both LSPs already.
+    fn leaked_from(
+        &self,
+        best: &BTreeMap<Prefix, BestRoute>,
+        wanted: impl Fn(&BestRoute) -> bool,
+    ) -> BTreeMap<Prefix, u32> {
+        best.values()
+            .filter(|b| wanted(b))
+            .map(|b| (b.route.prefix, b.route.cost))
+            .filter(|(p, _)| !self.ext_v4.contains_key(p) && !self.ext_v6.contains_key(p))
+            .collect()
+    }
+}
+
+/// The route in use for a prefix, and the level it was found at.
+struct BestRoute {
+    level: IsLevel,
+    route: spf::SpfRoute,
+}
+
+impl BestRoute {
+    /// The order of preference, the lowest first (RFC 5302 §3.2, RFC 5308 §5): the
+    /// level and the up/down bit come before the metric. A level-1 path stays inside
+    /// the area; a prefix that came down is preferably reached over level 2 itself.
+    fn rank(&self) -> (u8, u32) {
+        let order = match (self.level, self.route.down) {
+            (IsLevel::L1, false) => 1,
+            (_, false) => 2,
+            (IsLevel::L1, true) => 4,
+            (_, true) => 3,
+        };
+        (order, self.route.cost)
     }
 }
 
@@ -2923,6 +2956,104 @@ mod tests {
                 onlink: false,
             }]
         );
+    }
+
+    /// The LSP of router 2, our neighbour, with only this prefix.
+    fn lsp_with(level: IsLevel, prefix: &str, metric: u32, up_down: bool) -> Lsp {
+        let mut lsp = router_lsp(level, 2, 0x49, false, &[1]);
+        let prefix: Prefix = prefix.parse().unwrap();
+        lsp.tlvs
+            .retain(|t| !matches!(t, Tlv::ExtendedIpReachability(_)));
+        lsp.tlvs.push(Tlv::ExtendedIpReachability(vec![ExtIpReach {
+            metric,
+            up_down,
+            prefix_len: prefix.len(),
+            prefix: as_v4(prefix.addr()),
+            sub_tlvs: None,
+        }]));
+        lsp
+    }
+
+    /// The metric and the up/down bit of a prefix in our own LSP.
+    fn advertised(isis: &Isis, level: IsLevel, prefix: &str) -> Option<(u32, bool)> {
+        let prefix: Prefix = prefix.parse().unwrap();
+        let id = LspId::new(isis.cfg.system_id, 0, 0);
+        let lsp = isis.dbs[lidx(level)].get(&id)?;
+        lsp.tlvs.iter().find_map(|t| match t {
+            Tlv::ExtendedIpReachability(r) => r
+                .iter()
+                .find(|r| r.prefix_len == prefix.len() && r.prefix == as_v4(prefix.addr()))
+                .map(|r| (r.metric, r.up_down)),
+            _ => None,
+        })
+    }
+
+    const FAR: &str = "192.168.7.0/24";
+
+    /// We run both levels and leak both ways; router 2 has `FAR` at one of them.
+    #[tokio::test]
+    async fn a_leaked_prefix_goes_when_its_router_is_gone() {
+        for (from, into) in [(IsLevel::L1, IsLevel::L2), (IsLevel::L2, IsLevel::L1)] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.cfg.leak_l2_to_l1 = true;
+            isis.dbs[lidx(from)].install(lsp_with(from, FAR, 10, false));
+            for _ in 0..3 {
+                announced_by(&mut isis, &mut rx).await;
+                assert_eq!(
+                    advertised(&isis, into, FAR),
+                    Some((20, into == IsLevel::L1))
+                );
+                assert_eq!(advertised(&isis, from, FAR), None, "back where it is from");
+            }
+            isis.dbs[lidx(from)].remove(&LspId::new(lan_router(2), 0, 0));
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert_eq!(route(&routes, FAR), None);
+            assert_eq!(advertised(&isis, into, FAR), None);
+            assert_eq!(advertised(&isis, from, FAR), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_that_came_down_does_not_go_up_again() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+        isis.cfg.leak_l2_to_l1 = true;
+        isis.dbs[0].install(lsp_with(IsLevel::L1, FAR, 10, true));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        assert_eq!(route(&routes, FAR).unwrap().metric, 20, "used all the same");
+        assert_eq!(advertised(&isis, IsLevel::L2, FAR), None);
+        assert_eq!(advertised(&isis, IsLevel::L1, FAR), None);
+    }
+
+    /// Level 1, then level 2, then what another router leaked down; the metric only
+    /// counts between equals.
+    #[tokio::test]
+    async fn the_level_of_a_route_comes_before_its_metric() {
+        for (l1, l2, want) in [
+            ((500, false), Some(1), 510),
+            ((1, true), Some(500), 510),
+            ((1, true), None, 11),
+        ] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.dbs[0].install(lsp_with(IsLevel::L1, FAR, l1.0, l1.1));
+            if let Some(metric) = l2 {
+                isis.dbs[1].install(lsp_with(IsLevel::L2, FAR, metric, false));
+            }
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert_eq!(route(&routes, FAR).unwrap().metric, want);
+        }
+    }
+
+    /// Our own leaked copy must not hide the path that takes over.
+    #[tokio::test]
+    async fn the_other_level_takes_over_at_once() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+        isis.dbs[0].install(lsp_with(IsLevel::L1, FAR, 10, false));
+        isis.dbs[1].install(lsp_with(IsLevel::L2, FAR, 300, false));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        assert_eq!(route(&routes, FAR).unwrap().metric, 20);
+        isis.dbs[0].remove(&LspId::new(lan_router(2), 0, 0));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        assert_eq!(route(&routes, FAR).unwrap().metric, 310);
     }
 
     #[tokio::test]

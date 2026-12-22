@@ -120,6 +120,9 @@ pub struct SpfRoute {
     pub prefix: Prefix,
     /// The total IS-IS metric from the root.
     pub cost: u32,
+    /// Whether the prefix came down from a higher level (the up/down bit, RFC 5302
+    /// §2). It must not go up again, and comes after any other path to the prefix.
+    pub down: bool,
     /// The next hops, each with its gateway and interface. Empty means the prefix is
     /// one the root advertises itself.
     pub nexthops: Vec<NextHop>,
@@ -321,14 +324,16 @@ impl Spf<'_> {
                     Tlv::ExtendedIpReachability(reaches) => {
                         for r in reaches {
                             if let Ok(prefix) = Prefix::new(IpAddr::V4(r.prefix), r.prefix_len) {
-                                routes.add(prefix, info.dist.saturating_add(r.metric), &v4, own);
+                                let cost = info.dist.saturating_add(r.metric);
+                                routes.add((prefix, r.up_down), cost, &v4, own);
                             }
                         }
                     }
                     Tlv::Ipv6Reachability(reaches) => {
                         for r in reaches {
                             if let Ok(prefix) = Prefix::new(IpAddr::V6(r.prefix), r.prefix_len) {
-                                routes.add(prefix, info.dist.saturating_add(r.metric), &v6, own);
+                                let cost = info.dist.saturating_add(r.metric);
+                                routes.add((prefix, r.up_down), cost, &v6, own);
                             }
                         }
                     }
@@ -337,11 +342,12 @@ impl Spf<'_> {
             }
 
             if self.level == IsLevel::L1 && !own && self.attached(*node) {
+                // It leads to level 2, so level 2 has no use for it.
                 if self.supports(*node, NLPID_IPV4) {
-                    defaults.add(default_v4(), info.dist, &v4, false);
+                    defaults.add((default_v4(), true), info.dist, &v4, false);
                 }
                 if self.supports(*node, NLPID_IPV6) {
-                    defaults.add(default_v6(), info.dist, &v6, false);
+                    defaults.add((default_v6(), true), info.dist, &v6, false);
                 }
             }
         }
@@ -431,21 +437,24 @@ struct RouteTable(BTreeMap<Prefix, (SpfRoute, bool)>);
 
 impl RouteTable {
     /// Insert or fold a route in: a strictly lower cost replaces, an equal cost
-    /// merges next hops (ECMP), a higher cost is dropped. A route without a usable
-    /// next hop takes part like any other: a longer path in its place could lead
-    /// through a router that sends the packets straight back here.
-    fn add(&mut self, prefix: Prefix, cost: u32, nexthops: &[NextHop], own: bool) {
+    /// merges next hops (ECMP), a higher cost is dropped. Before the cost comes the
+    /// up/down bit: a prefix that came down a level loses to any other. A route
+    /// without a usable next hop takes part like any other: a longer path in its place
+    /// could lead through a router that sends the packets straight back here.
+    fn add(&mut self, (prefix, down): (Prefix, bool), cost: u32, nexthops: &[NextHop], own: bool) {
         let new = SpfRoute {
             prefix,
             cost,
+            down,
             nexthops: nexthops.to_vec(),
         };
+        let rank = (down, cost);
         match self.0.get_mut(&prefix) {
             None => {
                 self.0.insert(prefix, (new, own));
             }
-            Some(existing) if cost < existing.0.cost => *existing = (new, own),
-            Some(existing) if cost == existing.0.cost => {
+            Some(existing) if rank < (existing.0.down, existing.0.cost) => *existing = (new, own),
+            Some(existing) if rank == (existing.0.down, existing.0.cost) => {
                 merge(&mut existing.0.nexthops, nexthops);
                 existing.1 |= own;
             }
@@ -705,6 +714,34 @@ mod tests {
             }
             assert!(families[1]);
         }
+    }
+
+    #[test]
+    fn a_prefix_that_came_down_a_level_loses_to_any_other() {
+        // R2 and R3 both have 10.9.0.0/16: R2 from level 2, at a much lower metric.
+        let with = |n: u8, metric, up_down| {
+            let mut l = router(n, &[(nid(1, 0), 10)]);
+            l.tlvs.push(Tlv::ExtendedIpReachability(vec![ExtIpReach {
+                metric,
+                up_down,
+                prefix_len: 16,
+                prefix: Ipv4Addr::new(10, 9, 0, 0),
+                sub_tlvs: None,
+            }]));
+            l
+        };
+        let hops = [hop(2, None, "eth0"), hop(3, None, "eth1")];
+        let root = router(1, &[(nid(2, 0), 10), (nid(3, 0), 10)]);
+        let db = database(vec![root.clone(), with(2, 1, true), with(3, 500, false)]);
+        let res = compute(&db, sid(1), IsLevel::L1, &hops);
+        let best = find(&res, "10.9.0.0/16");
+        assert_eq!((best.cost, best.down), (510, false));
+        assert_eq!(best.nexthops, [via4(3, "eth1")]);
+        // Alone it is used, and says where it came from.
+        let db = database(vec![root, with(2, 1, true), router(3, &[(nid(1, 0), 10)])]);
+        let res = compute(&db, sid(1), IsLevel::L1, &hops);
+        let best = find(&res, "10.9.0.0/16");
+        assert_eq!((best.cost, best.down), (11, true));
     }
 
     #[test]
@@ -1021,6 +1058,7 @@ mod tests {
             vec![SpfRoute {
                 prefix: default_v4(),
                 cost: 10,
+                down: true,
                 nexthops: vec![via4(2, "eth0")],
             }]
         );

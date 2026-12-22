@@ -45,6 +45,20 @@ The lab checks that `0000.0000.0002` reaches `Up` at level 1 and that `veth0` is
 
 Use the [three-way handshake test](https://github.com/Velstra/wren/blob/main/scripts/isis-threeway-smoke.sh) for point-to-point adjacency and the [L1/L2 leak test](https://github.com/Velstra/wren/blob/main/scripts/isis-l1l2-leak-smoke.sh) for cross-level prefix policy. The [redistribution](https://github.com/Velstra/wren/blob/main/scripts/isis-redistribute-smoke.sh) and [authentication](https://github.com/Velstra/wren/blob/main/scripts/isis-auth-smoke.sh) fixtures include both endpoints.
 
+### Leak prefixes between the levels {#leaking}
+
+A level-1-2 router advertises the level-1 prefixes of its area in level 2. With `l2-to-l1-leaking = true` it also advertises the level-2 prefixes in its area, marked as coming from above, so that no router sends them up again. It leaks a prefix only while it uses that route itself.
+
+If a prefix is known in several ways, the router takes the first of these, and compares the metric only between equals:
+
+1. a level-1 path inside the area;
+2. a level-2 path;
+3. a prefix that another router leaked down into the area.
+
+**With FRR in the same area:** FRR (tested with 10.7.1) swaps the last two, and takes the leaked prefix although it has a level-2 path. If an FRR level-1-2 router lies on the level-2 path of a Wren router that leaks, the two send the packets back and forth, and the prefix is unreachable. Leave `l2-to-l1-leaking` off there. FRR itself cannot leak prefixes.
+
+The [withdrawal test](https://github.com/Velstra/wren/blob/main/scripts/isis-leak-withdraw-smoke.sh) covers two routers that leak in both directions.
+
 ## Next hops {#next-hops}
 
 The next hop of an IS-IS route is the address the neighbour announces in its Hellos on the link between you, together with the outgoing interface: an IPv4 address on a network you share, and the IPv6 link-local address. The interface addresses in an LSP, such as a loopback, are not used. A neighbour that announces no address of a family gives no routes for that family; for IPv6, the interface needs a link-local address. On a LAN, an IPv4 address outside your networks on the link is not used either; Wren logs one warning per adjacency about it.
