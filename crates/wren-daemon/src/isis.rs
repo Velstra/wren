@@ -534,6 +534,10 @@ pub async fn run(
 ) -> Result<()> {
     let mut ifaces = Vec::with_capacity(cfg.interfaces.len());
     for (i, ic) in cfg.interfaces.iter().enumerate() {
+        // A loopback has no neighbours; its addresses are advertised all the same.
+        if connected::is_loopback(&ic.name) {
+            continue;
+        }
         let (ifindex, snpa, sock) = open_isis_socket(&ic.name)
             .with_context(|| format!("opening IS-IS socket on {:?}", ic.name))?;
         let (v4, v6) = iface_ips(&ic.name);
@@ -554,7 +558,7 @@ pub async fn run(
         });
     }
     if ifaces.is_empty() {
-        warn!("IS-IS is enabled but no interfaces are configured — nothing to do");
+        warn!("IS-IS is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
 

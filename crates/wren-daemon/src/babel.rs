@@ -235,6 +235,10 @@ pub async fn run(
     let bfd = cfg.bfd;
     let mut ifaces = Vec::with_capacity(cfg.interfaces.len());
     for name in &cfg.interfaces {
+        // A loopback has no neighbours; its addresses are advertised all the same.
+        if connected::is_loopback(name) {
+            continue;
+        }
         let (ifindex, std_sock) =
             open_babel_socket(name).with_context(|| format!("opening Babel socket on {name:?}"))?;
         let sock =
@@ -249,7 +253,7 @@ pub async fn run(
         });
     }
     if ifaces.is_empty() {
-        warn!("Babel is enabled but no interfaces are configured — nothing to do");
+        warn!("Babel is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
 

@@ -7,6 +7,7 @@
 //! socket-option plumbing is the IPv6 analogue of the RIP runner and reuses its
 //! `setsockopt` helpers.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io;
 use std::mem;
@@ -26,7 +27,7 @@ use wren_core::{NextHop, Protocol, Route};
 use wren_rip::{ng, Advert, Command, RipEvent, RipTable, METRIC_INFINITY, UPDATE_SECS};
 
 use crate::connected;
-use crate::rip::{render_rip_routes, RipQuery, RipQueryRequest};
+use crate::rip::{add_connected, render_rip_routes, RipQuery, RipQueryRequest};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 
@@ -66,6 +67,10 @@ pub async fn run(
 ) -> Result<()> {
     let mut ifaces = Vec::with_capacity(interfaces.len());
     for name in &interfaces {
+        // A loopback has no neighbours; its addresses are advertised all the same.
+        if connected::is_loopback(name) {
+            continue;
+        }
         let (ifindex, std_sock) =
             open_ripng_socket(name).with_context(|| format!("opening RIPng socket on {name:?}"))?;
         let sock =
@@ -78,7 +83,7 @@ pub async fn run(
         });
     }
     if ifaces.is_empty() {
-        warn!("RIPng is enabled but no interfaces are configured — nothing to do");
+        warn!("RIPng is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
 
@@ -104,13 +109,13 @@ pub async fn run(
 
     // Redistribute our directly-connected IPv6 networks (see crate::rip for the
     // IPv4 equivalent and the kernel-ownership rationale).
+    let mut own = HashSet::new();
     for net in connected::discover(&interfaces) {
         if net.prefix.is_ipv4() {
             continue; // IPv4 connected networks belong to RIP
         }
-        if let Some(iface) = ifaces.iter().find(|i| i.name == net.ifname) {
-            table.add_connected(net.prefix, iface.ifindex);
-        }
+        let ifindex = ifaces.iter().find(|i| i.name == net.ifname);
+        add_connected(&mut table, net.prefix, ifindex.map(|i| i.ifindex), &mut own);
         info!(prefix = %net.prefix, interface = %net.ifname, "RIPng advertising connected network");
         let route = Route::new(
             net.prefix,

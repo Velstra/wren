@@ -19,3 +19,5 @@ When the link to the gateway fails, Linux removes the route. Wren installs it ag
 ## Interpret connected networks {#connected-direct-networks}
 
 Linux creates a route when it configures a local subnet. Wren can use connected networks for route selection and redistribution. Interface routes stay under kernel ownership; they are omitted from the [forwarding export stream](../monitoring.md#streaming-the-forwarding-table--wren-monitor-routes). Inspect `ip -4 route show proto kernel` to see routes installed by address configuration.
+
+RIP, RIPng, Babel and IS-IS advertise the networks of their own `interfaces` without further configuration. If `lo` is one of them, each of its addresses is advertised as a host route, and no protocol packets are sent on it. `127.0.0.0/8` and `::1` are never advertised. OSPF follows [the same rule](ospf.md#loopback).

@@ -44,7 +44,10 @@ pim = ["dep:wren-pim", "igmp", "_rawsock"]
 spb = ["dep:wren-spb", "isis"]
 # Internal: the connected-network discovery in `connected.rs`, pulled in by every
 # protocol that originates connected routes (RIP/RIPng, Babel, IS-IS). Not a public knob.
-_connected = []
+_connected = ["_ifaddr"]
+# Internal: the interface-address reading in `connected.rs`, for those.
+# Not a public knob.
+_ifaddr = []
 # Internal: the `setsockopt` helpers in `sockopt.rs`, pulled in by every protocol that
 # hand-builds a raw or multicast socket (everything but BGP). Not a public knob.
 _rawsock = []
