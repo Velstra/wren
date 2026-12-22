@@ -6,8 +6,8 @@
 //! has acknowledged the retraction, or, if one does not, until its route has expired.
 //!
 //! Waiting for acknowledgments takes memory and packets for each prefix and neighbour.
-//! Once [`AWAITED_BURST`] of them are spent, a prefix is held for the whole time instead,
-//! which the RFC allows as well.
+//! Once [`AWAITED_BURST`] of them are spent, or [`CAUSED_BURST`] on routes of the same
+//! neighbour, a prefix is held for the whole time instead, which the RFC allows as well.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,11 +24,15 @@ const RETRY_MS: u64 = 1000;
 /// packet.
 const PER_REQUEST: usize = 20;
 /// How many acknowledgments to wait for, counted per prefix and neighbour: this many at
-/// once, enough for a thousand routes and ten neighbours, and one more in each
-/// [`AWAITED_REFILL_MS`]. They count even after they have come. Otherwise a few routes
-/// that come and go all the time would cause a flood of requests.
-pub(crate) const AWAITED_BURST: u64 = 10_000;
+/// once, and one more in each [`AWAITED_REFILL_MS`]. They count even after they have
+/// come. Otherwise a few routes that come and go all the time would cause a flood of
+/// requests.
+const AWAITED_BURST: u64 = 20_000;
 const AWAITED_REFILL_MS: u64 = 5;
+/// The same for the lost routes of one neighbour, so that one whose routes come and go
+/// leaves something for the others. Enough for a thousand routes and ten neighbours.
+const CAUSED_BURST: u64 = 10_000;
+const CAUSED_REFILL_MS: u64 = 20;
 
 /// One prefix that is held unreachable until its retraction is acknowledged.
 struct Hold {
@@ -48,6 +52,8 @@ struct Hold {
 pub(crate) struct Holds {
     holds: BTreeMap<Prefix, Hold>,
     awaited: Budget,
+    /// What is left for the routes of each neighbour. One without an entry has it all.
+    caused: BTreeMap<NeighbourId, Budget>,
     /// The prefixes that are held for the whole time, and when that ends.
     timed: BTreeMap<Prefix, u64>,
     /// What an acknowledgment of a neighbour with a nonce stands for: prefixes, and the
@@ -62,6 +68,7 @@ impl Default for Holds {
         Holds {
             holds: BTreeMap::new(),
             awaited: Budget::new(AWAITED_BURST, AWAITED_REFILL_MS),
+            caused: BTreeMap::new(),
             timed: BTreeMap::new(),
             requests: BTreeMap::new(),
             last_id: 0,
@@ -73,22 +80,36 @@ impl Default for Holds {
 impl Holds {
     /// Hold `prefix` until all of `waiting` have acknowledged its retraction, but not
     /// beyond `until`. The first request is due at `due`. If these are too many to wait
-    /// for at `now`, hold it until `until`. Whether there will be requests.
+    /// for at `now`, hold it until `until`. `cause` is the neighbour whose route was lost,
+    /// if it was not our own. Whether there will be requests.
     pub fn start(
         &mut self,
         prefix: Prefix,
+        cause: Option<NeighbourId>,
         waiting: impl Iterator<Item = NeighbourId>,
         due: u64,
         until: u64,
         now: u64,
     ) -> bool {
-        let room = self.awaited.left(now) as usize;
-        let waiting: BTreeSet<_> = waiting.take(room + 1).collect();
-        if !self.awaited.spend(waiting.len() as u64, now) {
+        let share = || Budget::new(CAUSED_BURST, CAUSED_REFILL_MS);
+        let mut share = cause.map(|n| self.caused.entry(n).or_insert_with(share));
+        let total = self.awaited.left(now);
+        let left = share.as_ref().map_or(total, |s| s.left(now));
+        let room = total.min(left);
+        let waiting: BTreeSet<_> = waiting.take(room as usize + 1).collect();
+        let wanted = waiting.len() as u64;
+        if wanted > room {
             // Leave nothing, or we would count them again for the next prefix.
-            self.awaited.spend(room as u64, now);
+            match &mut share {
+                Some(share) if left < total => share.spend(left, now),
+                _ => self.awaited.spend(total, now),
+            };
             self.timed.insert(prefix, until);
             return false;
+        }
+        self.awaited.spend(wanted, now);
+        if let Some(share) = share {
+            share.spend(wanted, now);
         }
         self.last_id += 1;
         let hold = Hold {
@@ -115,6 +136,11 @@ impl Holds {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.holds.len() + self.timed.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_awaited(&self, prefix: Prefix) -> bool {
+        self.holds.contains_key(&prefix)
     }
 
     #[cfg(test)]
@@ -201,6 +227,8 @@ impl Holds {
             }
             *until > now
         });
+        self.caused
+            .retain(|_, share| share.left(now) < CAUSED_BURST);
         let holds = &self.holds;
         self.requests.retain(|_, prefixes| {
             let is_current = |(p, id): &(Prefix, u64)| holds.get(p).is_some_and(|h| h.id == *id);
@@ -238,13 +266,23 @@ mod tests {
                 .map(id)
                 .inspect(|_| looked_at.set(looked_at.get() + 1))
         };
-        let mut holds = Holds::default();
-        for i in 0..10_000u32 {
-            let prefix = Prefix::new(std::net::Ipv4Addr::from(i).into(), 32).unwrap();
-            holds.start(prefix, neighbours(), 100, 56_000, 0);
+        let one = neighbours().next();
+        // 900 at a time, up to the limit of one neighbour or of all.
+        for (cause, awaited) in [(one, 9900), (None, 19_800)] {
+            looked_at.set(0);
+            let mut holds = Holds::default();
+            for i in 0..10_000u32 {
+                let prefix = Prefix::new(std::net::Ipv4Addr::from(i).into(), 32).unwrap();
+                holds.start(prefix, cause, neighbours(), 100, 56_000, 0);
+            }
+            assert_eq!(holds.len(), 10_000);
+            assert_eq!(holds.awaited(), awaited);
+            assert!(looked_at.get() <= 35_000, "{}", looked_at.get());
+            // What was spent is forgotten once it is refilled.
+            holds.expire(56_000);
+            assert_eq!(holds.caused.len(), usize::from(cause.is_some()));
+            holds.expire(300_000);
+            assert_eq!(holds.caused.len(), 0);
         }
-        assert_eq!(holds.len(), 10_000);
-        assert_eq!(holds.awaited(), 9900);
-        assert!(looked_at.get() <= 25_000, "{}", looked_at.get());
     }
 }

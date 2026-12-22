@@ -87,7 +87,7 @@ These bounds are fixed:
 
 - A neighbor is given up when it is silent for 3.5 of its Hello intervals. Intervals longer than a minute count as a minute.
 - A link that keeps failing is given up at once each time, but after five recoveries in a row it is used again only once in ten seconds. The same holds for changes of its cost.
-- Wren waits for 10,000 acknowledgments of retractions at once and 200 more per second, counted per prefix and neighbor. Prefixes beyond that stay unreachable for the full 56 seconds.
+- Wren waits for 20,000 acknowledgments of retractions at once and 200 more per second, counted per prefix and neighbor. The lost routes of a single neighbor may take 10,000 of them and 50 more per second. Prefixes beyond that stay unreachable for the full 56 seconds.
 - Neighbors that ask for all routes get them four times in a row on an interface, then once in eight seconds. The periodic updates every 16 seconds are not affected.
 - The sequence number goes up at most ten times per second on request.
 

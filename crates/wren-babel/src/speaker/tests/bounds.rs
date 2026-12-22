@@ -365,3 +365,23 @@ fn acknowledgments_do_not_flush_everything() {
     assert_eq!(updates_of(nth(7), &b.run(0)), 0);
     assert_eq!(updates_of(nth(7), &b.run(200)), 1);
 }
+
+/// A neighbour whose routes come and go all the time uses up its own share. When another
+/// one loses a route, that is still over as soon as everybody has acknowledged it.
+#[test]
+fn a_flapping_neighbour_leaves_acknowledgments_for_the_others() {
+    let mut b = Bench::new();
+    for peer in [3, 4, 5] {
+        b.link_up(IFACE, peer);
+    }
+    b.recv_all(3, updates(90_000..90_001, rid(8), 60_000, 0));
+    b.run(1000);
+    for _ in 0..20 {
+        b.recv_all(PEER, updates(0..2000, rid(9), 1600, 0));
+        b.run(400);
+        b.recv(vec![RETRACT_ALL]);
+    }
+    b.recv_from(IFACE, 3, vec![RETRACT_ALL]);
+    assert!(b.s.holds.is_awaited(nth(90_000)));
+    assert!(!b.s.holds.is_awaited(nth(1999)));
+}

@@ -891,7 +891,7 @@ impl Speaker {
                     metric: s.metric,
                 });
             }
-            None if is_lost && self.hold(prefix, now) => {}
+            None if is_lost && self.hold(prefix, old.map(|s| s.neighbour), now) => {}
             None if was_held || old.is_some() => self.outputs.push(Output::Withdraw(prefix)),
             _ => {}
         }
@@ -907,8 +907,8 @@ impl Speaker {
     }
 
     /// Make a prefix that we have lost unreachable, if a neighbour may still use us for
-    /// it (§3.5.4). `false` if none does.
-    fn hold(&mut self, prefix: Prefix, now: u64) -> bool {
+    /// it (§3.5.4). `cause` is the neighbour whose route it was. `false` if none does.
+    fn hold(&mut self, prefix: Prefix, cause: Option<NeighbourId>, now: u64) -> bool {
         if self.holds.contains(prefix) {
             return true;
         }
@@ -923,7 +923,7 @@ impl Speaker {
         }
         let due = now + BATCH_MS;
         let until = now + RETRACTED_MS;
-        if self.holds.start(prefix, waiting, due, until, now) {
+        if self.holds.start(prefix, cause, waiting, due, until, now) {
             self.flush_by(due);
         }
         self.outputs.push(Output::Unreachable(prefix));
