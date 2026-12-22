@@ -25,13 +25,16 @@ pub mod limits;
 pub mod neighbor;
 pub mod old_neighbor;
 pub mod old_table;
+pub mod speaker;
 pub mod table;
 pub mod tlv;
+mod writer;
 
 pub use limits::{Limit, Limits};
 pub use neighbor::NeighbourId;
 pub use old_neighbor::NeighbourTable;
 pub use old_table::{BabelEvent, RouteTable};
+pub use speaker::{Output, Speaker};
 pub use table::RouterId;
 pub use tlv::Tlv;
 
