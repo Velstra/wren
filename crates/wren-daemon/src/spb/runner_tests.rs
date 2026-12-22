@@ -47,6 +47,7 @@ fn settings() -> SpbSettings {
         }],
         services: vec![],
         spbv_macs: vec![],
+        region: Default::default(),
     }
 }
 
@@ -58,14 +59,16 @@ fn runner(cfg: SpbSettings) -> Runner {
     let mut adj = Adjacency::new(PEER, IsLevel::L1);
     adj.handle(AdjEvent::HelloTwoWay);
     assert!(adj.is_up());
-    r.ports[0].nbr = Some(Nbr {
-        system_id: PEER,
-        snpa: PEER_SNPA,
-        adj,
-        last_seen: 0,
-        holding: 3,
-        ext_id: Some(1),
-    });
+    let mut nbr = Nbr::new(PEER, PEER_SNPA, 0, 3);
+    nbr.adj = adj;
+    nbr.ext_id = Some(1);
+    // A neighbour in our region with our Base VIDs: SPB operationally up.
+    nbr.spb = wren_spb::region::HelloSpb {
+        mcids: Some((r.mcid, r.mcid)),
+        tuples: r.tuples.clone(),
+    };
+    nbr.oper = Ok(());
+    r.ports[0].nbr = Some(nbr);
     r
 }
 
@@ -526,4 +529,304 @@ fn a_port_is_reopened_when_its_receiver_ended_or_its_interface_changed() {
         link_stale(false, 7, 9).is_some(),
         "deleted and created again"
     );
+}
+
+// --- SPB Operationally up / down (IEEE 802.1Q-2022 §28.2) -----------------------
+
+/// [`settings`] for a bridge `sys` with B-VID 4051 under ECT `ect`, with a
+/// service on it (so its U bit is set) or without.
+fn bridge(sys: [u8; 6], ect: u8, service: bool) -> SpbSettings {
+    let mut cfg = settings();
+    cfg.system_id = sys;
+    cfg.bvids[0].ect = ect;
+    if service {
+        cfg.services = vec![wren_config::spb::SpbServiceSettings {
+            isid: 10000,
+            bvid: 4051,
+            transmit: true,
+            receive: true,
+        }];
+    }
+    cfg
+}
+
+/// A runner for `cfg` with no neighbour yet.
+fn alone(cfg: SpbSettings) -> Runner {
+    let mut r = runner(cfg);
+    r.ports[0].nbr = None;
+    r
+}
+
+/// A Hello `from` sends on port 0 that reports our System ID and circuit
+/// back (the three-way handshake completes).
+fn two_way_hello(from: &Runner) -> RxFrame {
+    let mut tlvs = from.hello_base.clone();
+    tlvs.push(Tlv::P2pThreeWay {
+        adj_state: 0,
+        ext_local_circuit_id: 1,
+        neighbor: Some((ME, 1)),
+    });
+    let pdu = from.encode(Pdu {
+        max_area_addresses: 0,
+        body: PduBody::P2pHello(P2pHello {
+            circuit_type: IsLevel::L1,
+            source_id: from.me,
+            holding_time: 3,
+            local_circuit_id: 1,
+            tlvs,
+        }),
+    });
+    let mut data = vec![0xfe, 0xfe, 0x03];
+    data.extend_from_slice(&pdu);
+    RxFrame {
+        idx: 0,
+        src: PEER_SNPA,
+        data,
+    }
+}
+
+/// The SPB-Metric our fragment zero advertises towards `nbr`.
+fn advertised_metric(r: &Runner, nbr: SystemId) -> Option<u32> {
+    own(r, 0).tlvs.iter().find_map(|t| match t {
+        Tlv::ExtendedIsReachability(reach) => reach
+            .iter()
+            .find(|e| e.neighbor_id[..6] == nbr.0)
+            .and_then(|e| e.spb_link_metric())
+            .map(|m| m.metric),
+        _ => None,
+    })
+}
+
+/// Install the LSP `cfg` would originate with an up adjacency to us.
+fn install_peer_lsp(r: &mut Runner, cfg: &SpbSettings) {
+    let adj = super::originate::AdjAdvert {
+        neighbor: SystemId(ME),
+        metric: 10,
+        port_id: 0x8001,
+    };
+    let frags = super::originate::lsp_fragments(cfg, &[adj]).unwrap();
+    let mut l = lsp(LspId::new(SystemId(cfg.system_id), 0, 0), 1, 1200);
+    l.tlvs = frags.into_iter().next().unwrap();
+    r.db.install(l);
+}
+
+fn spf_cost(r: &Runner) -> Option<u32> {
+    wren_spb::SpbTopology::from_lsdb(&r.db, 0).link_cost(SystemId(ME), PEER)
+}
+
+#[tokio::test]
+async fn an_ect_mismatch_in_use_keeps_the_adjacency_but_not_the_spb_link() {
+    // Both ends use B-VID 4051, under different ECT algorithms.
+    let mut r = alone(bridge(ME, 1, true));
+    let peer = alone(bridge(PEER.0, 2, true));
+    r.handle_frame(two_way_hello(&peer)).await;
+    assert!(
+        r.ports[0].up(),
+        "the IS-IS adjacency forms (802.1Q §27.4.1)"
+    );
+    assert!(!r.ports[0].spb_up());
+    assert!(matches!(
+        r.ports[0].nbr.as_ref().unwrap().oper,
+        Err(wren_spb::region::OperDown::BaseVid { vid: 4051, .. })
+    ));
+    assert!(r.ports[0].refused.is_none());
+    // Advertised as SPB operationally down: 2^24 - 1 (§28.2 b) ...
+    assert_eq!(advertised_metric(&r, PEER), Some(0x00ff_ffff));
+    // ... so no bridge's computation uses the link, and the FDB has no port.
+    install_peer_lsp(&mut r, &bridge(PEER.0, 2, true));
+    assert_eq!(spf_cost(&r), None);
+    assert!(r.up_ports().is_empty());
+    let shown = r.answer(SpbQuery::Adjacency);
+    assert!(
+        shown.contains("state Up")
+            && shown.contains("spb-oper down \"Base VID 4051 differs with a Use-Flag set"),
+        "{shown}"
+    );
+    let summary = r.answer(SpbQuery::Summary);
+    assert!(
+        summary.contains("spb-oper-up 0 of 1 adjacencies"),
+        "{summary}"
+    );
+
+    // The neighbour is reconfigured to ECT 1: the link comes up at once.
+    let fixed = alone(bridge(PEER.0, 1, true));
+    r.handle_frame(two_way_hello(&fixed)).await;
+    assert!(r.ports[0].spb_up());
+    assert_eq!(advertised_metric(&r, PEER), Some(10));
+    install_peer_lsp(&mut r, &bridge(PEER.0, 1, true));
+    assert_eq!(spf_cost(&r), Some(10));
+    assert_eq!(r.up_ports().len(), 1);
+    assert!(r.answer(SpbQuery::Adjacency).contains("spb-oper up"));
+}
+
+#[tokio::test]
+async fn an_ect_mismatch_with_every_use_flag_clear_is_matched() {
+    // 802.1Q §28.2 d, §28.9: a Base VID nobody uses may be moved to another
+    // algorithm bridge by bridge without taking the link out of service.
+    let mut r = alone(bridge(ME, 1, false));
+    let peer = alone(bridge(PEER.0, 2, false));
+    r.handle_frame(two_way_hello(&peer)).await;
+    assert!(r.ports[0].spb_up());
+    assert_eq!(advertised_metric(&r, PEER), Some(10));
+}
+
+#[tokio::test]
+async fn an_mcid_mismatch_is_a_region_boundary_unless_ignored() {
+    let mut other = bridge(PEER.0, 1, true);
+    other.region.mcid_name = "elsewhere".into();
+    let peer = alone(other);
+
+    let mut r = alone(bridge(ME, 1, true));
+    r.handle_frame(two_way_hello(&peer)).await;
+    assert!(r.ports[0].up() && !r.ports[0].spb_up());
+    assert!(matches!(
+        r.ports[0].nbr.as_ref().unwrap().oper,
+        Err(wren_spb::region::OperDown::McidMismatch { .. })
+    ));
+    assert_eq!(advertised_metric(&r, PEER), Some(0x00ff_ffff));
+    assert!(r.answer(SpbQuery::Adjacency).contains(
+        "spb-oper down \"MCID mismatch (region boundary): ours 'IEEE802.1 SPB Default' rev 0"
+    ));
+
+    let mut lenient = bridge(ME, 1, true);
+    lenient.region.mcid_check = wren_config::spb::SpbMcidCheck::Ignore;
+    let mut r = alone(lenient);
+    r.handle_frame(two_way_hello(&peer)).await;
+    assert!(r.ports[0].spb_up());
+    assert!(r.answer(SpbQuery::Summary).contains("check ignore"));
+}
+
+#[tokio::test]
+async fn the_use_flag_follows_the_database_and_can_take_a_link_down() {
+    // Neither end uses 4051 itself: the ECT mismatch is tolerated ...
+    let mut r = alone(bridge(ME, 1, false));
+    let peer = alone(bridge(PEER.0, 2, false));
+    r.handle_frame(two_way_hello(&peer)).await;
+    assert!(r.ports[0].spb_up());
+    assert!(!r.tuples[0].use_flag);
+    // ... until a third bridge of the region advertises U for (4051, ECT 1):
+    // our Hello Use-Flag is the region's OR (802.1Q §28.12.4 e), and with it
+    // set the mismatch counts.
+    let third = bridge([0x02, 0, 0x5e, 0, 0, 3], 1, true);
+    install_peer_lsp(&mut r, &third);
+    r.dirty = true;
+    r.housekeeping().await;
+    assert!(r.tuples[0].use_flag);
+    let sent = super::hello::hello_spb(0, &r.hello_base);
+    assert!(sent.tuples[0].use_flag, "the Hello carries it");
+    assert!(!r.ports[0].spb_up());
+    assert_eq!(advertised_metric(&r, PEER), Some(0x00ff_ffff));
+    // The third bridge's LSP is purged: the flag clears, the link returns.
+    let id = LspId::new(SystemId([0x02, 0, 0x5e, 0, 0, 3]), 0, 0);
+    r.db.install(lsp(id, 2, 0));
+    r.dirty = true;
+    r.housekeeping().await;
+    assert!(!r.tuples[0].use_flag);
+    assert!(r.ports[0].spb_up());
+    assert_eq!(advertised_metric(&r, PEER), Some(10));
+}
+
+#[tokio::test]
+async fn an_ect_change_in_use_is_latched_until_it_is_undone() {
+    // We do not use 4051; the neighbour does (its Hello Use-Flag is set).
+    let mut r = alone(bridge(ME, 1, false));
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, true))))
+        .await;
+    assert!(r.ports[0].spb_up());
+    // It moves 4051 to ECT 2 while in use (802.1Q §28.2 f) ...
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, true))))
+        .await;
+    assert!(!r.ports[0].spb_up());
+    assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, Some(4051));
+    assert!(matches!(
+        r.ports[0].nbr.as_ref().unwrap().oper,
+        Err(wren_spb::region::OperDown::AlteredInUse { vid: 4051 })
+    ));
+    assert_eq!(advertised_metric(&r, PEER), Some(0x00ff_ffff));
+    assert!(r
+        .answer(SpbQuery::Adjacency)
+        .contains("spb-oper down \"Base VID 4051 changed in use"));
+    // ... and back, still in use (a restarted neighbour comes back the same
+    // way, Down to Up on one Hello): the alteration is undone, the latch is
+    // released and the link is in SPB use again.
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, true))))
+        .await;
+    assert!(r.ports[0].spb_up());
+    assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, None);
+    assert_eq!(advertised_metric(&r, PEER), Some(10));
+}
+
+#[tokio::test]
+async fn an_ect_change_with_every_use_flag_clear_is_released_too() {
+    let mut r = alone(bridge(ME, 1, false));
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, true))))
+        .await;
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, true))))
+        .await;
+    assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, Some(4051));
+    // It stays on ECT 2 but stops using 4051: both Use-Flags are clear, the
+    // VID is matched (§28.2 d, §28.9) and the latch goes.
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, false))))
+        .await;
+    assert!(r.ports[0].spb_up());
+    assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, None);
+}
+
+#[tokio::test]
+async fn moving_an_unused_vid_and_adding_a_service_at_once_is_no_alteration() {
+    // Neither end uses 4051.
+    let mut r = alone(bridge(ME, 1, false));
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, false))))
+        .await;
+    assert!(r.ports[0].spb_up());
+    // One Hello moves it to ECT 2 (allowed while unused, §28.9) and sets its
+    // Use-Flag for a new service: judged by the flags it had before, this is
+    // no §28.2 f alteration. The Base VIDs differ with a Use-Flag set now, so
+    // the link is down by §28.2 d, and comes back once they agree.
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, true))))
+        .await;
+    let nbr = r.ports[0].nbr.as_ref().unwrap();
+    assert_eq!(nbr.latched, None);
+    assert!(matches!(
+        nbr.oper,
+        Err(wren_spb::region::OperDown::BaseVid { vid: 4051, .. })
+    ));
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, false))))
+        .await;
+    assert!(r.ports[0].spb_up());
+}
+
+#[tokio::test]
+async fn a_hello_without_spb_sub_tlvs_still_forms_the_adjacency() {
+    let mut r = alone(bridge(ME, 1, true));
+    let mut peer = alone(bridge(PEER.0, 1, true));
+    peer.hello_base.retain(|t| !matches!(t, Tlv::MtPortCap(_)));
+    r.handle_frame(two_way_hello(&peer)).await;
+    assert!(r.ports[0].up());
+    assert_eq!(
+        r.ports[0].nbr.as_ref().unwrap().oper,
+        Err(wren_spb::region::OperDown::NoMcid)
+    );
+    assert_eq!(advertised_metric(&r, PEER), Some(0x00ff_ffff));
+}
+
+#[test]
+fn a_retiring_runner_cannot_overwrite_its_successors_hello_tuples() {
+    // The only test that touches the process-wide slot.
+    let tuple = |ect| wren_isis::spb::BvidTuple {
+        ect_algorithm: wren_isis::spb::ect_algorithm(ect),
+        base_vid: 4051,
+        use_flag: true,
+        spbm: true,
+        reserved: 0,
+    };
+    let old = super::claim_hello_tuples(&[tuple(1)]);
+    let new = super::claim_hello_tuples(&[tuple(1)]);
+    assert!(new > old);
+    // The old generation's late housekeeping tick is ignored ...
+    super::remember_hello_tuples(old, &[tuple(2)]);
+    assert_eq!(super::last_hello_tuples().1, vec![tuple(1)]);
+    // ... the current generation's is kept.
+    super::remember_hello_tuples(new, &[tuple(3)]);
+    assert_eq!(super::last_hello_tuples().1, vec![tuple(3)]);
 }

@@ -13,6 +13,10 @@
 //! bridge-priority = 32768
 //! sp-source-id = 1               # 20 bits; default: the low 20 bits of system-id
 //! mt-id = 0
+//! mcid-name = "IEEE802.1 SPB Default"   # the region: identical on every bridge
+//! mcid-revision = 0
+//! spvid-pool = "101-199"         # every SPVID of the region is drawn from it
+//! mcid-check = "strict"
 //!
 //! [[spb.interface]]
 //! name = "eth1"
@@ -89,6 +93,14 @@ pub const SPB_MAX_IFNAME_LEN: usize = 15;
 pub const SPB_DEFAULT_MAX_LSPS: u32 = 4096;
 /// The range `max-lsps` may be set in.
 pub const SPB_MAX_LSPS_RANGE: std::ops::RangeInclusive<u32> = 64..=32768;
+/// The default MCID Configuration Name: the SPB default configuration that
+/// IEEE 802.1Q-2022 §13.8 recommends.
+pub const SPB_DEFAULT_MCID_NAME: &str = "IEEE802.1 SPB Default";
+/// The longest MCID Configuration Name, in bytes (IEEE 802.1Q-2022 §13.8 b).
+pub const SPB_MAX_MCID_NAME_LEN: usize = 32;
+/// The default SPVID pool when an SPBV Base VID is configured: the 400 VIDs
+/// of the §13.8 SPB default configuration (also §27.10).
+pub const SPB_DEFAULT_SPVID_POOL: (u16, u16) = (3600, 3999);
 
 /// The `[spb]` section as written.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -114,6 +126,30 @@ pub struct Spb {
     /// The multi-topology ID of the SPB instance. Defaults to 0.
     #[serde(rename = "mt-id")]
     pub mt_id: Option<u16>,
+    /// The Configuration Name of the MCID (IEEE 802.1Q-2022 §13.8), at most
+    /// 32 bytes. Must be the same on every bridge of the SPT Region. Defaults
+    /// to `"IEEE802.1 SPB Default"`.
+    #[serde(rename = "mcid-name")]
+    pub mcid_name: Option<String>,
+    /// The Revision Level of the MCID. Must be the same on every bridge of the
+    /// region. Defaults to 0.
+    #[serde(rename = "mcid-revision")]
+    pub mcid_revision: Option<u16>,
+    /// The region's SPVID pool: the VIDs SPBV SPVIDs are drawn from, mapped to
+    /// the SPVID-Pool MSTID in the MCID (§27.4). Comma-separated VIDs and
+    /// ranges, e.g. `"101-199"` or `"101-105,3600-3999"`; `""` is empty. Must be
+    /// the same on every bridge, must not contain a `[[spb.bvid]]` VID, and
+    /// must contain every configured `spvid`. Defaults to `"3600-3999"` (less
+    /// any configured B-VID or Base VID) when an SPBV Base VID is configured,
+    /// else empty.
+    #[serde(rename = "spvid-pool")]
+    pub spvid_pool: Option<String>,
+    /// How a neighbour's MCID is judged: `"strict"` (IEEE 802.1Q-2022 §28.2 c,
+    /// the default) keeps the link SPB operationally down unless the MCIDs
+    /// match; `"ignore"` skips the comparison (not conformant; for neighbours
+    /// that send an all-zero MCID).
+    #[serde(rename = "mcid-check")]
+    pub mcid_check: Option<SpbMcidCheck>,
     /// The IS-IS area address, as hex (dots ignored). Defaults to `"00"` (RFC
     /// 6329 §9: a stand-alone SPB implementation uses area 0).
     pub area: Option<String>,
@@ -177,6 +213,20 @@ pub enum SpbMode {
     Spbm,
     /// SPB-VID: a Base VID whose frames use per-bridge SPVIDs.
     Spbv,
+}
+
+/// How a neighbour's MCID is judged (`mcid-check`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpbMcidCheck {
+    /// IEEE 802.1Q-2022 §28.2 c: a link whose neighbour advertises neither our
+    /// MCID nor our Aux MCID (in either of its two) is a region boundary and
+    /// stays SPB operationally down.
+    #[default]
+    Strict,
+    /// The MCID is not compared. Not conformant: a bridge with another VID
+    /// allocation can then share SPB traffic with this one.
+    Ignore,
 }
 
 /// One `[[spb.bvid]]`.
@@ -247,6 +297,101 @@ pub struct SpbSettings {
     pub services: Vec<SpbServiceSettings>,
     /// Sorted by (Base VID, MAC).
     pub spbv_macs: Vec<SpbvMacSettings>,
+    /// What the MCID is made of and how a neighbour's is judged.
+    pub region: SpbRegionSettings,
+}
+
+/// The validated SPT Region settings: the MCID's name and revision, the SPVID
+/// pool its table covers, and the MCID check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpbRegionSettings {
+    pub mcid_name: String,
+    pub mcid_revision: u16,
+    /// Inclusive VID ranges, ascending, disjoint and not adjacent.
+    pub spvid_pool: Vec<(u16, u16)>,
+    /// Whether `spvid-pool` was configured; false means the default.
+    pub spvid_pool_configured: bool,
+    pub mcid_check: SpbMcidCheck,
+}
+
+impl Default for SpbRegionSettings {
+    /// The IEEE 802.1Q-2022 §13.8 name and revision, an empty pool, strict.
+    fn default() -> Self {
+        SpbRegionSettings {
+            mcid_name: SPB_DEFAULT_MCID_NAME.into(),
+            mcid_revision: 0,
+            spvid_pool: Vec::new(),
+            spvid_pool_configured: false,
+            mcid_check: SpbMcidCheck::Strict,
+        }
+    }
+}
+
+impl SpbSettings {
+    /// The configured SPVIDs that lie outside the SPVID pool. Only possible
+    /// with the default pool (a configured pool must contain every SPVID): the
+    /// configuration still loads, as it did before the pool existed, but
+    /// IEEE 802.1Q-2022 §12.25.4.1.2 d) wants every SPVID in the pool.
+    pub fn spvids_outside_pool(&self) -> Vec<u16> {
+        self.bvids
+            .iter()
+            .filter_map(|b| b.spvid)
+            .filter(|&v| !in_ranges(&self.region.spvid_pool, v))
+            .collect()
+    }
+}
+
+fn in_ranges(ranges: &[(u16, u16)], vid: u16) -> bool {
+    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&vid))
+}
+
+/// Inclusive ranges, ascending and merged, of a set of VIDs.
+fn to_ranges(vids: &BTreeSet<u16>) -> Vec<(u16, u16)> {
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    for &v in vids {
+        match out.last_mut() {
+            Some((_, hi)) if *hi + 1 == v => *hi = v,
+            _ => out.push((v, v)),
+        }
+    }
+    out
+}
+
+/// Parse an SPVID pool: comma-separated VIDs and `lo-hi` ranges, each within
+/// `1..=4094`. Overlaps and duplicates merge; `""` is the empty pool.
+pub fn parse_vid_ranges(text: &str) -> Result<Vec<(u16, u16)>, String> {
+    let vid = |t: &str| -> Result<u16, String> {
+        let v: u16 = t
+            .trim()
+            .parse()
+            .map_err(|_| format!("{:?} is not a VID", t.trim()))?;
+        if (1..=4094).contains(&v) {
+            Ok(v)
+        } else {
+            Err(format!("{v} is not a usable VID (1..=4094)"))
+        }
+    };
+    let mut set = BTreeSet::new();
+    for item in text.split(',').map(str::trim) {
+        if item.is_empty() {
+            if text.trim().is_empty() {
+                continue;
+            }
+            return Err("an empty item between commas".into());
+        }
+        let (lo, hi) = match item.split_once('-') {
+            Some((a, b)) => (vid(a)?, vid(b)?),
+            None => {
+                let v = vid(item)?;
+                (v, v)
+            }
+        };
+        if lo > hi {
+            return Err(format!("range {lo}-{hi} runs backwards"));
+        }
+        set.extend(lo..=hi);
+    }
+    Ok(to_ranges(&set))
 }
 
 /// A validated `[spb]` authentication scheme and its key.
@@ -415,6 +560,7 @@ impl Spb {
         }
         let services = self.resolve_services(&bvids)?;
         let spbv_macs = self.resolve_spbv_macs(&bvids)?;
+        let region = self.resolve_region(&bvids)?;
         Ok(SpbSettings {
             system_id,
             bridge_priority,
@@ -429,6 +575,63 @@ impl Spb {
             bvids,
             services,
             spbv_macs,
+            region,
+        })
+    }
+
+    /// The MCID name and revision, the SPVID pool and the MCID check.
+    fn resolve_region(&self, bvids: &[SpbBvidSettings]) -> Result<SpbRegionSettings, ConfigError> {
+        let mcid_name = self
+            .mcid_name
+            .clone()
+            .unwrap_or_else(|| SPB_DEFAULT_MCID_NAME.into());
+        if mcid_name.len() > SPB_MAX_MCID_NAME_LEN {
+            return Err(invalid(format!(
+                "mcid-name {mcid_name:?} is {} bytes; at most {SPB_MAX_MCID_NAME_LEN} \
+                 (IEEE 802.1Q §13.8)",
+                mcid_name.len()
+            )));
+        }
+        if mcid_name.contains('\0') {
+            return Err(invalid("mcid-name must not contain a NUL character".into()));
+        }
+        let base: BTreeSet<u16> = bvids.iter().map(|b| b.vid).collect();
+        let (spvid_pool, spvid_pool_configured) = match self.spvid_pool.as_deref() {
+            Some(text) => {
+                let pool = parse_vid_ranges(text)
+                    .map_err(|e| invalid(format!("spvid-pool {text:?}: {e}")))?;
+                if let Some(v) = base.iter().find(|&&v| in_ranges(&pool, v)) {
+                    return Err(invalid(format!(
+                        "spvid-pool {text:?} contains {v}, a [[spb.bvid]] VID: a VID is a \
+                         B-VID, a Base VID or a pool VID, never two (IEEE 802.1Q §27.11)"
+                    )));
+                }
+                if let Some(b) = bvids
+                    .iter()
+                    .find(|b| b.spvid.is_some_and(|s| !in_ranges(&pool, s)))
+                {
+                    return Err(invalid(format!(
+                        "bvid {}: spvid {} is not in spvid-pool {text:?} \
+                         (IEEE 802.1Q §12.25.4.1.2: every SPVID comes from the pool)",
+                        b.vid,
+                        b.spvid.unwrap_or_default()
+                    )));
+                }
+                (pool, true)
+            }
+            None if bvids.iter().any(|b| b.mode == SpbMode::Spbv) => {
+                let (lo, hi) = SPB_DEFAULT_SPVID_POOL;
+                let vids: BTreeSet<u16> = (lo..=hi).filter(|v| !base.contains(v)).collect();
+                (to_ranges(&vids), false)
+            }
+            None => (Vec::new(), false),
+        };
+        Ok(SpbRegionSettings {
+            mcid_name,
+            mcid_revision: self.mcid_revision.unwrap_or(0),
+            spvid_pool,
+            spvid_pool_configured,
+            mcid_check: self.mcid_check.unwrap_or_default(),
         })
     }
 

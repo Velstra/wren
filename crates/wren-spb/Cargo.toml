@@ -15,4 +15,5 @@ authors.workspace = true
 # clock and no third-party dependency; the runner that floods the SPB IS-IS
 # instance and feeds the data plane lives in `wren-daemon`.
 [dependencies]
+wren-core.workspace = true
 wren-isis.workspace = true

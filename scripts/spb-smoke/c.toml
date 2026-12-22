@@ -8,12 +8,21 @@ hello-interval = 1
 auth-type = "hmac-sha256"
 auth-key = "spb-smoke-key"
 auth-key-id = 1
+# The SPT Region: identical on every bridge (the MCID covers it). Every
+# spvid below is drawn from it.
+spvid-pool = "101-110"
 
 [[spb.interface]]
 name = "cb"
 
 [[spb.interface]]
 name = "cd"
+
+# To bridge f, which assigns B-VID 4052 to another ECT algorithm: the IS-IS
+# adjacency comes up, the link stays SPB operationally down (SPB-Metric
+# 2^24-1) and no bridge's computation uses it.
+[[spb.interface]]
+name = "cf"
 
 # Two SPBM B-VIDs over the same bridges, with different ECT algorithms:
 # equal-cost paths split between them.

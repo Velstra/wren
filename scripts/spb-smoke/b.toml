@@ -8,6 +8,9 @@ hello-interval = 1
 auth-type = "hmac-sha256"
 auth-key = "spb-smoke-key"
 auth-key-id = 1
+# The SPT Region: identical on every bridge (the MCID covers it). Every
+# spvid below is drawn from it.
+spvid-pool = "101-110"
 
 [[spb.interface]]
 name = "ba"

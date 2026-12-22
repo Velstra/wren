@@ -12,11 +12,14 @@
 //!
 //! * **Ports** ([`port`]): every port that exists is opened at start; a missing
 //!   one is retried with backoff. One neighbour per port.
-//! * **Hellos** ([`hello`]) carry NLPID `0xC1` and an MT-Port-Cap TLV with the
-//!   ECT-VID tuples. An adjacency forms only with another bridge that lists
-//!   `0xC1`, shares the area and advertises the same (ECT-ALGORITHM, Base VID,
-//!   mode) set. Until the agreement protocol exists the MCID is sent all zero
-//!   and not compared, and no SPB-Digest is sent (RFC 6329 §13.2).
+//! * **Hellos** ([`hello`]) carry NLPID `0xC1`, the bridge's MCID (IEEE
+//!   802.1Q-2022 §13.8) in an MT-Port-Cap TLV of MTID 0, and the ECT-VID
+//!   tuples. An IS-IS adjacency forms with any bridge that lists `0xC1` and
+//!   shares the area (§27.4.1). The link carries SPB traffic only while it is
+//!   "SPB Operationally up" ([`wren_spb::region`]: matching MCIDs, Base VIDs
+//!   in use assigned alike); otherwise this bridge advertises it with
+//!   SPB-Metric `2^24 - 1` and no bridge's computation uses it (§28.2). No
+//!   SPB-Digest is sent until the agreement protocol exists (RFC 6329 §13.2).
 //! * **LSPs** ([`originate`], [`lsdb`]) carry SPB-Inst, SPBM-SI, SPBV-ADDR and
 //!   one SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
 //!   never cut. Sequence numbers never wrap (ISO 10589 §7.3.16.1). The database
@@ -44,19 +47,19 @@ mod show;
 #[cfg(test)]
 mod smoke_tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use wren_config::spb::{SpbAuth, SpbSettings};
 use wren_isis::auth::IsisAuth;
 use wren_isis::lsdb::Lsdb;
-use wren_isis::spb::BvidTuple;
+use wren_isis::spb::{BvidTuple, Mcid};
 use wren_isis::tlv::Tlv;
 use wren_isis::{LspId, SystemId};
 use wren_spb::ForwardingState;
@@ -65,7 +68,7 @@ use crate::isis::RxFrame;
 use crate::monitor::{Feed, Subscriber};
 use compute::{ComputeInput, ComputeOutput};
 use feed::{FeedState, LocalInfo};
-use hello::BvidKey;
+use hello::UseFlags;
 use port::Port;
 
 pub(crate) use feed::{format_spb_event, SpbEvent};
@@ -103,6 +106,53 @@ const MAX_WORKER_RESTART_BACKOFF: u64 = 60;
 /// Consecutive sequence-number holds beyond which the runner says loudly that
 /// someone keeps forcing them.
 const HOLDS_BEFORE_ALARM: u32 = 3;
+
+/// The Hello Base VID tuples (with their Use-Flags) the running SPB instance
+/// last sent, with the generation that wrote them. A configuration reload
+/// stops the runner and starts a new one; the new one reads this to warn
+/// about a Base VID it moves to another ECT-ALGORITHM or mode while that VID
+/// is in use (§28.2 e). A daemon runs at most one SPB instance at a time,
+/// but the supervisor only signals the old generation to stop and does not
+/// wait for it, so the two may overlap briefly: each start takes a new
+/// generation number, and a runner writes only while its number is the
+/// latest, so a retiring runner can never overwrite its successor's tuples.
+static LAST_HELLO_TUPLES: std::sync::Mutex<(u64, Vec<BvidTuple>)> =
+    std::sync::Mutex::new((0, Vec::new()));
+
+fn last_hello_tuples() -> std::sync::MutexGuard<'static, (u64, Vec<BvidTuple>)> {
+    LAST_HELLO_TUPLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Start a generation with `tuples`: warn, without refusing anything, about
+/// each Base VID it gives another ECT-ALGORITHM or mode while the Use-Flag
+/// the previous generation last sent for it was set. §28.2 e forbids that,
+/// and every neighbour that sees it takes its link to this bridge out of SPB
+/// use (§28.2 f) until the change is undone or the VID is unused on both
+/// ends. Returns the new generation's number.
+fn claim_hello_tuples(tuples: &[BvidTuple]) -> u64 {
+    let mut last = last_hello_tuples();
+    let vids = wren_spb::region::reassigned_in_use(&last.1, tuples);
+    if !vids.is_empty() {
+        warn!(base_vids = ?vids,
+            "SPB: ECT-ALGORITHM or mode of a Base VID changed while its Use-Flag is set \
+             (IEEE 802.1Q §28.2 e); neighbours take their links to this bridge out of SPB \
+             use until it is changed back or the VID is unused on both ends");
+    }
+    let generation = last.0 + 1;
+    *last = (generation, tuples.to_vec());
+    generation
+}
+
+/// Record the tuples `generation` sends now, unless a later generation has
+/// started meanwhile.
+fn remember_hello_tuples(generation: u64, tuples: &[BvidTuple]) {
+    let mut last = last_hello_tuples();
+    if last.0 == generation && last.1.as_slice() != tuples {
+        last.1 = tuples.to_vec();
+    }
+}
 
 /// A `show spb …` request.
 pub(crate) type SpbQueryRequest = crate::query::QueryRequest<SpbQuery>;
@@ -193,7 +243,13 @@ impl LogLimit {
 struct Runner {
     cfg: SpbSettings,
     me: SystemId,
-    keys: BTreeSet<BvidKey>,
+    /// This bridge's MCID, sent as MCID and as Aux MCID.
+    mcid: Mcid,
+    /// The (Base VID, ECT-ALGORITHM) pairs in use in the region, from the
+    /// database (and our own configuration).
+    use_flags: UseFlags,
+    /// Our ECT-VID tuples with those Use-Flags, as the Hellos carry them.
+    tuples: Vec<BvidTuple>,
     auth: Option<IsisAuth>,
     /// Every Hello TLV but the per-port three-way TLV.
     hello_base: Vec<Tlv>,
@@ -244,12 +300,16 @@ impl Runner {
         frames: mpsc::Sender<RxFrame>,
         compute: watch::Sender<Option<Arc<ComputeInput>>>,
     ) -> Self {
-        let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg);
+        let use_flags = hello::own_use_flags(&cfg);
+        let tuples: Vec<BvidTuple> = hello::local_bvid_tuples(&cfg, &use_flags);
+        let mcid = hello::local_mcid(&cfg);
         Runner {
             me: SystemId(cfg.system_id),
-            keys: hello::bvid_keys(&tuples),
+            hello_base: hello::hello_tlvs(&cfg, &mcid, &tuples),
+            mcid,
+            use_flags,
+            tuples,
             auth: cfg.auth.as_ref().map(isis_auth),
-            hello_base: hello::hello_tlvs(&cfg, &tuples),
             holding: cfg.hello_interval.saturating_mul(cfg.hello_multiplier),
             ports: cfg
                 .interfaces
@@ -375,7 +435,16 @@ pub(crate) async fn run(
     let limits = compute::Limits::default();
     let (compute_tx, mut results) = compute::start(limits, Default::default(), Duration::ZERO);
     let mut r = Runner::new(cfg, frames, compute_tx);
-    info!(system_id = %r.me, mt = r.cfg.mt_id, "SPB instance starting");
+    info!(system_id = %r.me, mt = r.cfg.mt_id,
+        mcid_name = %r.cfg.region.mcid_name, mcid_revision = r.cfg.region.mcid_revision,
+        mcid_digest = %wren_spb::mcid::hex(&r.mcid.digest), "SPB instance starting");
+    let outside = r.cfg.spvids_outside_pool();
+    if !outside.is_empty() {
+        warn!(spvids = ?outside, pool = ?r.cfg.region.spvid_pool,
+            "SPB: SPVIDs outside the SPVID pool (IEEE 802.1Q §12.25.4.1.2); set spvid-pool \
+             to the same range on every bridge of the region");
+    }
+    let generation = claim_hello_tuples(&r.tuples);
     r.open_ports();
     r.reoriginate().await;
     r.send_hellos().await;
@@ -407,6 +476,7 @@ pub(crate) async fn run(
             _ = house.tick() => {
                 r.now = start.elapsed().as_secs();
                 r.housekeeping().await;
+                remember_hello_tuples(generation, &r.tuples);
                 r.request_compute();
             }
             out = results.recv() => {

@@ -2,9 +2,11 @@
 
 use std::fmt::Write as _;
 
-use wren_config::spb::{SpbAuth, SpbBvidSettings, SpbMode};
+use wren_config::spb::{SpbAuth, SpbBvidSettings, SpbMcidCheck, SpbMode, SpbRegionSettings};
 use wren_isis::adjacency::AdjState;
+use wren_isis::spb::Mcid;
 use wren_isis::SystemId;
+use wren_spb::mcid::hex;
 use wren_spb::{EctAlgorithm, Issue, SpbTopology, Spt};
 
 use super::feed::{entry_line, mac, snapshot, FeedState, LocalInfo, SpbEvent};
@@ -83,6 +85,9 @@ pub(crate) struct AdjInfo {
     /// The neighbour heard on the port, its SNPA, the adjacency state and the
     /// seconds of holding time left.
     pub neighbor: Option<(SystemId, [u8; 6], AdjState, u64)>,
+    /// With the adjacency up: whether the link is SPB operationally up, or
+    /// why it is down (IEEE 802.1Q-2022 §28.2).
+    pub spb_oper: Option<Result<(), String>>,
     /// Why the last Hello on the port was refused, if it was.
     pub refused: Option<String>,
 }
@@ -96,6 +101,11 @@ pub(crate) struct Summary<'a> {
     pub spbv_macs: usize,
     pub ports: usize,
     pub adjacencies_up: usize,
+    /// Of those, the links SPB operationally up.
+    pub spb_oper_up: usize,
+    /// The MCID sent (as MCID and Aux MCID) and the region settings.
+    pub mcid: &'a Mcid,
+    pub region: &'a SpbRegionSettings,
     pub lsps: usize,
     pub max_lsps: u32,
     pub bridges: usize,
@@ -167,6 +177,42 @@ pub(crate) fn render_summary(s: &Summary<'_>) -> String {
         s.max_lsps,
         s.bridges,
         s.auth
+    );
+    let _ = writeln!(
+        out,
+        "  mcid name {:?} revision {} digest {} aux-mcid same check {}",
+        s.region.mcid_name,
+        s.mcid.revision,
+        hex(&s.mcid.digest),
+        match s.region.mcid_check {
+            SpbMcidCheck::Strict => "strict",
+            SpbMcidCheck::Ignore => "ignore",
+        }
+    );
+    let pool = s
+        .region
+        .spvid_pool
+        .iter()
+        .map(|&(lo, hi)| {
+            if lo == hi {
+                lo.to_string()
+            } else {
+                format!("{lo}-{hi}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = writeln!(
+        out,
+        "  spvid-pool {}{} spb-oper-up {} of {} adjacencies",
+        if pool.is_empty() { "none" } else { &pool },
+        if s.region.spvid_pool_configured {
+            ""
+        } else {
+            " (default)"
+        },
+        s.spb_oper_up,
+        s.adjacencies_up
     );
     let _ = writeln!(
         out,
@@ -276,6 +322,13 @@ pub(crate) fn render_adjacencies(adjs: &[AdjInfo]) -> String {
                 );
             }
             None => out.push_str(" neighbor - state Down"),
+        }
+        match &a.spb_oper {
+            Some(Ok(())) => out.push_str(" spb-oper up"),
+            Some(Err(why)) => {
+                let _ = write!(out, " spb-oper down \"{why}\" (metric 16777215 advertised)");
+            }
+            None => {}
         }
         if !a.open {
             out.push_str(" not-open (retrying)");
@@ -395,6 +448,9 @@ impl super::Runner {
                 spbv_macs: self.cfg.spbv_macs.len(),
                 ports: self.ports.len(),
                 adjacencies_up: self.ports.iter().filter(|p| p.up()).count(),
+                spb_oper_up: self.ports.iter().filter(|p| p.spb_up()).count(),
+                mcid: &self.mcid,
+                region: &self.cfg.region,
                 lsps: self.db.len(),
                 max_lsps: self.cfg.max_lsps,
                 bridges: self
@@ -530,6 +586,21 @@ mod tests {
                     AdjState::Up,
                     3,
                 )),
+                spb_oper: Some(Ok(())),
+                refused: None,
+            },
+            AdjInfo {
+                port: "ac".into(),
+                port_id: 0x8003,
+                metric: 10,
+                open: true,
+                neighbor: Some((
+                    SystemId([2, 0, 0x5e, 0, 0, 3]),
+                    [0xaa, 0, 0, 0, 0, 3],
+                    AdjState::Up,
+                    2,
+                )),
+                spb_oper: Some(Err("no SPB-MCID in the neighbour's Hello".into())),
                 refused: None,
             },
             AdjInfo {
@@ -538,12 +609,14 @@ mod tests {
                 metric: 20,
                 open: false,
                 neighbor: None,
+                spb_oper: None,
                 refused: Some("no NLPID 0xC1 (not an SPB bridge)".into()),
             },
         ]);
         assert_eq!(
             s,
-            "ab port-id 0x8001 metric 10 neighbor 0200.5e00.0002 snpa aa:00:00:00:00:02 state Up hold 3s\n\
+            "ab port-id 0x8001 metric 10 neighbor 0200.5e00.0002 snpa aa:00:00:00:00:02 state Up hold 3s spb-oper up\n\
+             ac port-id 0x8003 metric 10 neighbor 0200.5e00.0003 snpa aa:00:00:00:00:03 state Up hold 2s spb-oper down \"no SPB-MCID in the neighbour's Hello\" (metric 16777215 advertised)\n\
              ad port-id 0x8002 metric 20 neighbor - state Down not-open (retrying) refused \"no NLPID 0xC1 (not an SPB bridge)\"\n"
         );
     }

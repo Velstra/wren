@@ -1,20 +1,31 @@
-//! The SPB point-to-point IIH (RFC 6329 §13): what this bridge puts in its
-//! Hellos, and whether a neighbour's Hello may form an SPB adjacency.
+//! The SPB point-to-point IIH (RFC 6329 §13, IEEE 802.1Q-2022 §28.2, §28.12):
+//! what this bridge puts in its Hellos, whether a neighbour's Hello may form an
+//! IS-IS adjacency, and what it says about the neighbour's SPT Region.
 //!
 //! An SPB IIH carries, besides the ordinary Area Addresses and the RFC 5303
-//! three-way TLV, NLPID `0xC1` in Protocols Supported and an MT-Port-Cap TLV
-//! (143) for the SPB instance's MT ID with two sub-TLVs: SPB-MCID and SPB-B-VID
-//! (the ECT-ALGORITHM / Base VID mappings in use).
+//! three-way TLV, NLPID `0xC1` in Protocols Supported and MT-Port-Cap TLVs
+//! (143) with two sub-TLVs:
 //!
-//! # Until the agreement protocol (phase 5)
+//! * SPB-MCID, always in the MT-Port-Cap of **MTID 0**, whatever the SPB
+//!   instance's own MT ID (802.1Q §28.12.2): this bridge's MCID
+//!   ([`wren_spb::mcid`]) and, as Aux MCID, the same value again — wren does
+//!   not migrate MCIDs hitlessly, and outside a migration the Aux MCID equals
+//!   the MCID (§27.4.1).
+//! * SPB-B-VID, in the MT-Port-Cap of the instance's MT ID (§28.12.4): one
+//!   ECT-VID tuple per configured Base VID, whose Use-Flag is the OR of the U
+//!   bits every bridge in the database advertises for that (Base VID,
+//!   ECT-ALGORITHM), this bridge's own included (§28.12.4 e).
 //!
-//! The MCID (IEEE 802.1Q §13.8: an HMAC-MD5 digest over the VID-to-MSTID
-//! table) is not computed yet. MCID and Aux MCID are sent all zero, as at
-//! least one deployed vendor implementation sends them, and are not compared
-//! on receipt. Region
-//! membership is decided by the B-VID tuples instead: an adjacency forms only
-//! when both bridges list exactly the same (ECT-ALGORITHM, Base VID, M) set,
-//! which is the configuration the MCID would summarise.
+//! # Adjacency, and SPB use of the link
+//!
+//! The IS-IS adjacency forms by the IS-IS rules only (§27.4.1): NLPID `0xC1`,
+//! a common area, level 1, the MT listed when it is not 0, the three-way
+//! handshake. Whether the link may carry SPB traffic is decided separately
+//! ([`wren_spb::region`]): a link whose MCIDs or in-use Base VIDs disagree is
+//! "SPB Operationally down", advertised with SPB-Metric `2^24 - 1`, and left out
+//! of every bridge's path computation, while LSPs still flood over it.
+//!
+//! # Not sent: SPB-Digest
 //!
 //! The SPB-Digest sub-TLV (the Agreement Digest of 802.1Q §28.4, loop
 //! prevention) is not sent at all, and a received one is ignored. RFC 6329
@@ -33,69 +44,89 @@ use wren_isis::mt::{MtField, MtPortCap};
 use wren_isis::spb::{ect_algorithm, BvidTuple, Mcid, PortCapSubTlv, MCID_LEN};
 use wren_isis::tlv::Tlv;
 use wren_isis::{AreaAddress, NLPID_SPB};
+use wren_spb::mcid::{self, VidTable};
+use wren_spb::region::HelloSpb;
+
+use super::originate;
 
 /// The largest value of one TLV.
 const TLV_MAX: usize = u8::MAX as usize;
 /// One encoded ECT-VID tuple.
 const BVID_TUPLE_LEN: usize = 6;
 
-/// The (ECT-ALGORITHM, Base VID, M) triple two bridges must agree on.
-pub(crate) type BvidKey = (u32, u16, bool);
+/// The (Base VID, ECT-ALGORITHM) pairs marked in use somewhere in the region.
+pub(crate) type UseFlags = BTreeSet<(u16, u32)>;
+
+/// The (Base VID, ECT-ALGORITHM) pairs this bridge itself uses: the U bits of
+/// its own SPB-Inst sub-TLV.
+pub(crate) fn own_use_flags(cfg: &SpbSettings) -> UseFlags {
+    originate::spb_instance(cfg)
+        .trees
+        .iter()
+        .filter(|t| t.use_flag)
+        .map(|t| (t.base_vid, t.ect_algorithm))
+        .collect()
+}
 
 /// The ECT-VID tuples this bridge advertises, one per configured VID, in VID
-/// order. U is set on every tuple: this bridge uses each VID it configures.
-pub(crate) fn local_bvid_tuples(cfg: &SpbSettings) -> Vec<BvidTuple> {
+/// order. The Use-Flag of each is set if the pair is in `in_use` (the
+/// region's U bits) or this bridge uses it.
+pub(crate) fn local_bvid_tuples(cfg: &SpbSettings, in_use: &UseFlags) -> Vec<BvidTuple> {
+    let own = own_use_flags(cfg);
     cfg.bvids
         .iter()
-        .map(|b| BvidTuple {
-            ect_algorithm: ect_algorithm(b.ect),
-            base_vid: b.vid,
-            use_flag: true,
-            spbm: b.mode == SpbMode::Spbm,
-            reserved: 0,
+        .map(|b| {
+            let pair = (b.vid, ect_algorithm(b.ect));
+            BvidTuple {
+                ect_algorithm: pair.1,
+                base_vid: b.vid,
+                use_flag: own.contains(&pair) || in_use.contains(&pair),
+                spbm: b.mode == SpbMode::Spbm,
+                reserved: 0,
+            }
         })
         .collect()
 }
 
-/// The comparison key of a set of tuples (U and the reserved bits ignored).
-pub(crate) fn bvid_keys(tuples: &[BvidTuple]) -> BTreeSet<BvidKey> {
-    tuples
-        .iter()
-        .map(|t| (t.ect_algorithm, t.base_vid, t.spbm))
-        .collect()
-}
-
-/// The placeholder MCID (see the module docs).
-fn placeholder_mcid() -> Mcid {
-    Mcid {
+/// This bridge's MCID (IEEE 802.1Q-2022 §13.8): the configured name and
+/// revision over the table of its B-VIDs, Base VIDs and SPVID pool. The name
+/// was checked to fit when the configuration was loaded.
+pub(crate) fn local_mcid(cfg: &SpbSettings) -> Mcid {
+    let table = VidTable::spb(
+        cfg.bvids.iter().map(|b| (b.vid, b.mode == SpbMode::Spbm)),
+        &cfg.region.spvid_pool,
+    );
+    mcid::mcid(&cfg.region.mcid_name, cfg.region.mcid_revision, &table).unwrap_or(Mcid {
         format_selector: 0,
         name: [0; 32],
-        revision: 0,
-        digest: [0; 16],
-    }
+        revision: cfg.region.mcid_revision,
+        digest: table.digest(),
+    })
 }
 
-/// The MT-Port-Cap TLV(s) of this bridge's IIH. The first carries SPB-MCID
-/// and as many ECT-VID tuples as still fit in its 255 bytes; the rest of the
-/// tuples follow in further MT-Port-Cap TLVs for the same MT ID, never cut.
-/// No SPB-Digest (see the module docs).
-pub(crate) fn port_cap_tlvs(mt_id: u16, tuples: &[BvidTuple]) -> Vec<Tlv> {
-    let mt = MtField::new(mt_id);
-    // MT field (2) + SPB-MCID (2 + 102).
-    let first_fixed = 2 + (2 + 2 * MCID_LEN);
-    let first_room = (TLV_MAX - first_fixed - 2) / BVID_TUPLE_LEN;
+/// Pack `tuples` into SPB-B-VID sub-TLVs of MT-Port-Cap TLVs for `mt`, the
+/// first of which already holds `first` (and `first_used` bytes of value);
+/// never cut a tuple.
+fn bvid_tlvs(
+    mt: MtField,
+    mut first: Vec<PortCapSubTlv>,
+    first_used: usize,
+    tuples: &[BvidTuple],
+) -> Vec<Tlv> {
+    let first_room = (TLV_MAX - first_used - 2) / BVID_TUPLE_LEN;
     // MT field (2) + sub-TLV header (2).
     let later_room = (TLV_MAX - 4) / BVID_TUPLE_LEN;
-
     let split = first_room.min(tuples.len());
-    let mut subs = vec![PortCapSubTlv::SpbMcid {
-        mcid: placeholder_mcid(),
-        aux_mcid: placeholder_mcid(),
-    }];
     if split > 0 {
-        subs.push(PortCapSubTlv::SpbBvid(tuples[..split].to_vec()));
+        first.push(PortCapSubTlv::SpbBvid(tuples[..split].to_vec()));
     }
-    let mut out = vec![Tlv::MtPortCap(MtPortCap { mt, sub_tlvs: subs })];
+    let mut out = Vec::new();
+    if !first.is_empty() {
+        out.push(Tlv::MtPortCap(MtPortCap {
+            mt,
+            sub_tlvs: first,
+        }));
+    }
     for chunk in tuples[split..].chunks(later_room) {
         out.push(Tlv::MtPortCap(MtPortCap {
             mt,
@@ -105,9 +136,32 @@ pub(crate) fn port_cap_tlvs(mt_id: u16, tuples: &[BvidTuple]) -> Vec<Tlv> {
     out
 }
 
+/// The MT-Port-Cap TLV(s) of this bridge's IIH. SPB-MCID (MCID = Aux MCID)
+/// goes in MTID 0 (802.1Q §28.12.2); the ECT-VID tuples in `mt_id`'s. With
+/// `mt_id` 0 the first TLV carries SPB-MCID and as many tuples as still fit in
+/// its 255 bytes; the rest of the tuples follow in further MT-Port-Cap TLVs
+/// for the same MT ID. No SPB-Digest (see the module docs).
+pub(crate) fn port_cap_tlvs(mt_id: u16, mcid: &Mcid, tuples: &[BvidTuple]) -> Vec<Tlv> {
+    let mcid_sub = PortCapSubTlv::SpbMcid {
+        mcid: *mcid,
+        aux_mcid: *mcid,
+    };
+    // MT field (2) + SPB-MCID (2 + 102).
+    let with_mcid = 2 + (2 + 2 * MCID_LEN);
+    if mt_id == 0 {
+        return bvid_tlvs(MtField::new(0), vec![mcid_sub], with_mcid, tuples);
+    }
+    let mut out = vec![Tlv::MtPortCap(MtPortCap {
+        mt: MtField::new(0),
+        sub_tlvs: vec![mcid_sub],
+    })];
+    out.extend(bvid_tlvs(MtField::new(mt_id), Vec::new(), 2, tuples));
+    out
+}
+
 /// Every TLV of this bridge's IIH except the three-way TLV, which the runner
 /// appends per port.
-pub(crate) fn hello_tlvs(cfg: &SpbSettings, tuples: &[BvidTuple]) -> Vec<Tlv> {
+pub(crate) fn hello_tlvs(cfg: &SpbSettings, mcid: &Mcid, tuples: &[BvidTuple]) -> Vec<Tlv> {
     let mut tlvs = vec![
         Tlv::AreaAddresses(vec![AreaAddress(cfg.area.clone())]),
         Tlv::ProtocolsSupported(vec![NLPID_SPB]),
@@ -115,17 +169,45 @@ pub(crate) fn hello_tlvs(cfg: &SpbSettings, tuples: &[BvidTuple]) -> Vec<Tlv> {
     if cfg.mt_id != 0 {
         tlvs.push(Tlv::MultiTopology(vec![MtField::new(cfg.mt_id)]));
     }
-    tlvs.extend(port_cap_tlvs(cfg.mt_id, tuples));
+    tlvs.extend(port_cap_tlvs(cfg.mt_id, mcid, tuples));
     tlvs
 }
 
-/// Whether a neighbour's Hello may form (or keep) an SPB adjacency. `Err`
-/// names the reason, for the log and `show spb adjacency`.
-pub(crate) fn check_hello(
-    cfg: &SpbSettings,
-    ours: &BTreeSet<BvidKey>,
-    tlvs: &[Tlv],
-) -> Result<(), String> {
+/// The SPB sub-TLVs of the MT-Port-Cap TLVs of `mt_id` in `tlvs`.
+fn port_cap_subs(tlvs: &[Tlv], mt_id: u16) -> impl Iterator<Item = &PortCapSubTlv> {
+    tlvs.iter()
+        .filter_map(move |t| match t {
+            Tlv::MtPortCap(c) if c.mt.mt_id == mt_id => Some(&c.sub_tlvs),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// What a Hello says about the neighbour's region: SPB-MCID from MTID 0
+/// (802.1Q §28.12.2), the ECT-VID tuples from the instance's MT ID.
+pub(crate) fn hello_spb(mt_id: u16, tlvs: &[Tlv]) -> HelloSpb {
+    HelloSpb {
+        mcids: port_cap_subs(tlvs, 0).find_map(|s| match s {
+            PortCapSubTlv::SpbMcid { mcid, aux_mcid } => Some((*mcid, *aux_mcid)),
+            _ => None,
+        }),
+        tuples: port_cap_subs(tlvs, mt_id)
+            .filter_map(|s| match s {
+                PortCapSubTlv::SpbBvid(t) => Some(t.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect(),
+    }
+}
+
+/// Whether a neighbour's Hello may form (or keep) an IS-IS adjacency, by the
+/// IS-IS rules only (802.1Q §27.4.1): NLPID `0xC1`, a common area, and the MT
+/// ID listed when it is not 0. `Ok` carries what the Hello says about SPB,
+/// which decides whether the link may carry SPB traffic; `Err` names the
+/// reason, for the log and `show spb adjacency`.
+pub(crate) fn check_hello(cfg: &SpbSettings, tlvs: &[Tlv]) -> Result<HelloSpb, String> {
     let nlpids: Vec<u8> = tlvs
         .iter()
         .filter_map(|t| match t {
@@ -155,56 +237,14 @@ pub(crate) fn check_hello(
             return Err(format!("MT {} not in the Multi-Topology TLV", cfg.mt_id));
         }
     }
-    let theirs: Vec<BvidTuple> = tlvs
-        .iter()
-        .filter_map(|t| match t {
-            Tlv::MtPortCap(c) if c.mt.mt_id == cfg.mt_id => Some(&c.sub_tlvs),
-            _ => None,
-        })
-        .flatten()
-        .filter_map(|s| match s {
-            PortCapSubTlv::SpbBvid(t) => Some(t.as_slice()),
-            _ => None,
-        })
-        .flatten()
-        .copied()
-        .collect();
-    if theirs.is_empty() {
-        return Err(format!("no SPB-B-VID for MT {}", cfg.mt_id));
-    }
-    let theirs = bvid_keys(&theirs);
-    if &theirs != ours {
-        return Err(format!(
-            "B-VID/ECT sets differ: ours {}, theirs {}",
-            fmt_keys(ours),
-            fmt_keys(&theirs)
-        ));
-    }
-    Ok(())
-}
-
-/// `vid/ect/mode,…`, e.g. `4051/01/m,100/02/v`.
-/// The most tuples a refusal reason lists: a neighbour chooses its set, and
-/// the reason is kept for `show spb adjacency`.
-const MAX_LISTED_KEYS: usize = 8;
-
-fn fmt_keys(keys: &BTreeSet<BvidKey>) -> String {
-    let mut out = keys
-        .iter()
-        .take(MAX_LISTED_KEYS)
-        .map(|(ect, vid, m)| format!("{vid}/{:02x}/{}", ect & 0xff, if *m { "m" } else { "v" }))
-        .collect::<Vec<_>>()
-        .join(",");
-    if keys.len() > MAX_LISTED_KEYS {
-        out.push_str(&format!(",… ({} in all)", keys.len()));
-    }
-    out
+    Ok(hello_spb(cfg.mt_id, tlvs))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wren_config::spb::{SpbBvidSettings, SpbPortSettings};
+    use wren_config::spb::{SpbBvidSettings, SpbPortSettings, SpbServiceSettings};
+    use wren_spb::region::check_base_vids;
 
     fn settings(bvids: &[(u16, SpbMode, u8)]) -> SpbSettings {
         SpbSettings {
@@ -233,6 +273,7 @@ mod tests {
                 .collect(),
             services: vec![],
             spbv_macs: vec![],
+            region: Default::default(),
         }
     }
 
@@ -257,34 +298,46 @@ mod tests {
             .collect()
     }
 
+    fn hello_of(cfg: &SpbSettings) -> Vec<Tlv> {
+        let tuples = local_bvid_tuples(cfg, &UseFlags::new());
+        hello_tlvs(cfg, &local_mcid(cfg), &tuples)
+    }
+
     #[test]
-    fn hello_lists_nlpid_c1_and_one_tuple_per_vid() {
-        let cfg = settings(&[(4051, SpbMode::Spbm, 1), (100, SpbMode::Spbv, 2)]);
-        let tuples = local_bvid_tuples(&cfg);
-        let tlvs = hello_tlvs(&cfg, &tuples);
+    fn hello_lists_nlpid_c1_the_mcid_and_one_tuple_per_vid() {
+        let mut cfg = settings(&[(4051, SpbMode::Spbm, 1), (100, SpbMode::Spbv, 2)]);
+        cfg.services = vec![SpbServiceSettings {
+            isid: 10000,
+            bvid: 4051,
+            transmit: true,
+            receive: true,
+        }];
+        let tlvs = hello_of(&cfg);
         assert!(tlvs.contains(&Tlv::ProtocolsSupported(vec![0xc1])));
         assert!(tlvs.contains(&Tlv::AreaAddresses(vec![AreaAddress(vec![0])])));
         // MT 0: no Multi-Topology TLV.
         assert!(!tlvs.iter().any(|t| matches!(t, Tlv::MultiTopology(_))));
+        // In configuration order (the configuration sorts by VID).
         let got = tuples_of(&tlvs);
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].ect_algorithm, 0x0080_c201);
-        assert!(got[0].spbm && got[0].use_flag);
-        assert_eq!((got[1].base_vid, got[1].spbm), (100, false));
-        assert_eq!(got[1].ect_algorithm, 0x0080_c202);
-        // The all-zero MCID is there; no SPB-Digest is sent (RFC 6329 §13.2:
-        // a bridge without the agreement protocol must not look as if it had
-        // one).
+        assert_eq!((got[0].base_vid, got[0].ect_algorithm), (4051, 0x0080_c201));
+        assert!(got[0].spbm && got[0].use_flag, "a service: in use");
+        assert_eq!((got[1].base_vid, got[1].ect_algorithm), (100, 0x0080_c202));
+        assert!(!got[1].spbm && got[1].use_flag, "SPBV: in use");
+        // The real MCID, sent again as the Aux MCID; no SPB-Digest is sent
+        // (RFC 6329 §13.2: a bridge without the agreement protocol must not
+        // look as if it had one).
         let Tlv::MtPortCap(cap) = &tlvs[2] else {
             panic!("MT-Port-Cap third")
         };
-        assert_eq!(
-            cap.sub_tlvs[0],
-            PortCapSubTlv::SpbMcid {
-                mcid: placeholder_mcid(),
-                aux_mcid: placeholder_mcid(),
-            }
-        );
+        let PortCapSubTlv::SpbMcid { mcid, aux_mcid } = &cap.sub_tlvs[0] else {
+            panic!("SPB-MCID first")
+        };
+        assert_eq!(mcid, aux_mcid);
+        assert_eq!(mcid::name_text(mcid), "IEEE802.1 SPB Default");
+        let table = VidTable::spb([(4051, true), (100, false)], &[]);
+        assert_eq!(mcid.digest, table.digest());
+        assert_ne!(mcid.digest, [0; 16]);
         assert!(matches!(&cap.sub_tlvs[1], PortCapSubTlv::SpbBvid(_)));
         assert_eq!(cap.sub_tlvs.len(), 2);
         assert!(!tlvs
@@ -295,6 +348,59 @@ mod tests {
             })
             .flatten()
             .any(|s| matches!(s, PortCapSubTlv::SpbDigest(_))));
+    }
+
+    #[test]
+    fn the_mcid_covers_bvids_base_vids_and_the_spvid_pool() {
+        let mut cfg = settings(&[(4051, SpbMode::Spbm, 1), (1, SpbMode::Spbv, 1)]);
+        cfg.region.spvid_pool = vec![(3600, 3999)];
+        let m = local_mcid(&cfg);
+        assert_eq!(
+            m.digest,
+            VidTable::spb([(4051, true), (1, false)], &[(3600, 3999)]).digest()
+        );
+        // Without the B-VID it is exactly the 802.1Q §13.8 SPB default.
+        let mut default = settings(&[(1, SpbMode::Spbv, 1)]);
+        default.region.spvid_pool = vec![(3600, 3999)];
+        assert_eq!(
+            mcid::hex(&local_mcid(&default).digest),
+            "fa485b494c7cc1b396a6edb82140d7f6"
+        );
+        // Name and revision come from the configuration.
+        cfg.region.mcid_name = "campus".into();
+        cfg.region.mcid_revision = 3;
+        let m = local_mcid(&cfg);
+        assert_eq!((mcid::name_text(&m).as_str(), m.revision), ("campus", 3));
+        // The SPVIDs in use are not part of it (802.1Q §27.4.1): another
+        // bridge of the region with another SPVID has the same MCID.
+        let mut other = cfg.clone();
+        other.bvids[0].spvid = Some(3999);
+        assert_eq!(local_mcid(&other), local_mcid(&cfg));
+    }
+
+    #[test]
+    fn the_use_flag_is_the_region_or_of_u_bits() {
+        let mut cfg = settings(&[
+            (4051, SpbMode::Spbm, 1),
+            (4052, SpbMode::Spbm, 2),
+            (100, SpbMode::Spbv, 1),
+        ]);
+        cfg.services = vec![SpbServiceSettings {
+            isid: 10000,
+            bvid: 4051,
+            transmit: true,
+            receive: true,
+        }];
+        // Alone: our own U bits — a B-VID with a service, every SPBV Base VID.
+        let alone = local_bvid_tuples(&cfg, &UseFlags::new());
+        let flags: Vec<(u16, bool)> = alone.iter().map(|t| (t.base_vid, t.use_flag)).collect();
+        assert_eq!(flags, vec![(4051, true), (4052, false), (100, true)]);
+        // Another bridge uses 4052 under ECT 2: our flag is set too; one using
+        // it under ECT 3 is another pair and does not set it.
+        let region = UseFlags::from([(4052, ect_algorithm(3))]);
+        assert!(!local_bvid_tuples(&cfg, &region)[1].use_flag);
+        let region = UseFlags::from([(4052, ect_algorithm(2))]);
+        assert!(local_bvid_tuples(&cfg, &region)[1].use_flag);
     }
 
     #[test]
@@ -312,12 +418,13 @@ mod tests {
                 reserved: 0,
             })
             .collect();
-        let tlvs = port_cap_tlvs(7, &tuples);
+        let mcid = local_mcid(&settings(&[(4051, SpbMode::Spbm, 1)]));
+        let tlvs = port_cap_tlvs(0, &mcid, &tuples);
         assert_eq!(tlvs.len(), 2);
         for t in &tlvs {
             assert!(encoded_len(t) <= 255, "{} bytes", encoded_len(t));
             let Tlv::MtPortCap(c) = t else { panic!() };
-            assert_eq!(c.mt.mt_id, 7);
+            assert_eq!(c.mt.mt_id, 0);
         }
         assert_eq!(tuples_of(&tlvs), tuples);
         // And the wire form decodes back to the same 40.
@@ -331,61 +438,107 @@ mod tests {
         assert_eq!(tuples_of(&tlvs[1..]).len(), 16);
         // 24 exactly fill the first TLV (108 + 24 * 6 = 252 bytes); a 25th
         // starts a second one.
-        assert_eq!(port_cap_tlvs(0, &tuples[..24]).len(), 1);
-        assert_eq!(port_cap_tlvs(0, &tuples[..25]).len(), 2);
-        assert_eq!(encoded_len(&port_cap_tlvs(0, &tuples[..24])[0]), 252);
+        assert_eq!(port_cap_tlvs(0, &mcid, &tuples[..24]).len(), 1);
+        assert_eq!(port_cap_tlvs(0, &mcid, &tuples[..25]).len(), 2);
+        assert_eq!(encoded_len(&port_cap_tlvs(0, &mcid, &tuples[..24])[0]), 252);
+        // In MT 7 the MCID has a TLV of its own in MTID 0, and the 40 tuples
+        // share 41-tuple TLVs of MT 7: one.
+        let mt7 = port_cap_tlvs(7, &mcid, &tuples);
+        assert_eq!(mt7.len(), 2);
+        assert_eq!(tuples_of(&mt7), tuples);
+        for t in &mt7 {
+            assert!(encoded_len(t) <= 255, "{} bytes", encoded_len(t));
+        }
     }
 
     #[test]
-    fn adjacency_needs_nlpid_c1_area_and_the_same_bvid_set() {
+    fn the_mcid_goes_in_mtid_0_whatever_the_instance_mt() {
+        // 802.1Q §28.12.2: SPB-MCID in the MT-Port-Cap with MTID 0; the
+        // ECT-VID tuples in the topology's own (§28.12.4).
+        let mut cfg = settings(&[(4051, SpbMode::Spbm, 1)]);
+        cfg.mt_id = 9;
+        let tlvs = hello_of(&cfg);
+        assert!(tlvs.contains(&Tlv::MultiTopology(vec![MtField::new(9)])));
+        let caps: Vec<&MtPortCap> = tlvs
+            .iter()
+            .filter_map(|t| match t {
+                Tlv::MtPortCap(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].mt.mt_id, 0);
+        assert!(matches!(
+            caps[0].sub_tlvs.as_slice(),
+            [PortCapSubTlv::SpbMcid { .. }]
+        ));
+        assert_eq!(caps[1].mt.mt_id, 9);
+        assert!(matches!(
+            caps[1].sub_tlvs.as_slice(),
+            [PortCapSubTlv::SpbBvid(_)]
+        ));
+        // And it is read from there.
+        let got = check_hello(&cfg, &tlvs).expect("an IS-IS adjacency");
+        assert_eq!(got.mcids.map(|m| m.0), Some(local_mcid(&cfg)));
+        assert_eq!(got.tuples.len(), 1);
+        // An MCID in the instance's own MT does not count.
+        let mut misplaced = tlvs.clone();
+        misplaced.retain(|t| !matches!(t, Tlv::MtPortCap(c) if c.mt.mt_id == 0));
+        let Some(Tlv::MtPortCap(c)) = misplaced
+            .iter_mut()
+            .find(|t| matches!(t, Tlv::MtPortCap(_)))
+        else {
+            panic!()
+        };
+        let m = local_mcid(&cfg);
+        c.sub_tlvs.insert(
+            0,
+            PortCapSubTlv::SpbMcid {
+                mcid: m,
+                aux_mcid: m,
+            },
+        );
+        assert_eq!(check_hello(&cfg, &misplaced).unwrap().mcids, None);
+    }
+
+    #[test]
+    fn the_isis_adjacency_needs_only_nlpid_c1_and_the_area() {
         let cfg = settings(&[(4051, SpbMode::Spbm, 1), (4052, SpbMode::Spbm, 2)]);
-        let tuples = local_bvid_tuples(&cfg);
-        let ours = bvid_keys(&tuples);
-        let good = hello_tlvs(&cfg, &tuples);
-        assert_eq!(check_hello(&cfg, &ours, &good), Ok(()));
+        let good = hello_of(&cfg);
+        let spb = check_hello(&cfg, &good).expect("adjacency");
+        assert_eq!(spb.mcids, Some((local_mcid(&cfg), local_mcid(&cfg))));
 
         // An IP-only IS-IS router.
         let mut ip = good.clone();
         ip[1] = Tlv::ProtocolsSupported(vec![0xcc, 0x8e]);
-        assert!(check_hello(&cfg, &ours, &ip)
-            .unwrap_err()
-            .contains("NLPID 0xC1"));
+        assert!(check_hello(&cfg, &ip).unwrap_err().contains("NLPID 0xC1"));
 
         // Another area.
         let mut area = good.clone();
         area[0] = Tlv::AreaAddresses(vec![AreaAddress(vec![0x49, 0, 1])]);
-        assert!(check_hello(&cfg, &ours, &area)
-            .unwrap_err()
-            .contains("area"));
+        assert!(check_hello(&cfg, &area).unwrap_err().contains("area"));
 
-        // The same VIDs under another ECT algorithm.
+        // The same VIDs under another ECT algorithm, one VID fewer, SPBM vs
+        // SPBV, no MT-Port-Cap at all: the IS-IS adjacency forms all the same
+        // (802.1Q §27.4.1); what the SPB use of the link makes of it is
+        // wren_spb::region's to decide, from what check_hello returns.
+        for other in [
+            settings(&[(4051, SpbMode::Spbm, 1), (4052, SpbMode::Spbm, 3)]),
+            settings(&[(4051, SpbMode::Spbm, 1)]),
+            settings(&[(4051, SpbMode::Spbm, 1), (4052, SpbMode::Spbv, 2)]),
+        ] {
+            let theirs = check_hello(&cfg, &hello_of(&other)).expect("adjacency");
+            assert_eq!(theirs.tuples, local_bvid_tuples(&other, &UseFlags::new()));
+        }
+        let bare = check_hello(&cfg, &good[..2]).expect("adjacency");
+        assert_eq!(bare, HelloSpb::default());
+
+        // With a Use-Flag set the ECT difference makes the link SPB-down.
+        let mut used = local_bvid_tuples(&cfg, &UseFlags::new());
+        used[1].use_flag = true;
         let other = settings(&[(4051, SpbMode::Spbm, 1), (4052, SpbMode::Spbm, 3)]);
-        let theirs = hello_tlvs(&other, &local_bvid_tuples(&other));
-        let e = check_hello(&cfg, &ours, &theirs).unwrap_err();
-        assert!(e.contains("B-VID/ECT sets differ"), "{e}");
-        assert!(e.contains("4052/03/m"), "{e}");
-
-        // One VID fewer.
-        let fewer = settings(&[(4051, SpbMode::Spbm, 1)]);
-        let theirs = hello_tlvs(&fewer, &local_bvid_tuples(&fewer));
-        assert!(check_hello(&cfg, &ours, &theirs).is_err());
-
-        // SPBM vs SPBV on the same VID.
-        let mode = settings(&[(4051, SpbMode::Spbm, 1), (4052, SpbMode::Spbv, 2)]);
-        let theirs = hello_tlvs(&mode, &local_bvid_tuples(&mode));
-        assert!(check_hello(&cfg, &ours, &theirs).is_err());
-
-        // No MT-Port-Cap at all.
-        let bare: Vec<Tlv> = good[..2].to_vec();
-        assert!(check_hello(&cfg, &ours, &bare)
-            .unwrap_err()
-            .contains("SPB-B-VID"));
-
-        // The U bit is not part of the agreement.
-        let mut no_u = local_bvid_tuples(&cfg);
-        no_u[0].use_flag = false;
-        let theirs = hello_tlvs(&cfg, &no_u);
-        assert_eq!(check_hello(&cfg, &ours, &theirs), Ok(()));
+        let theirs = check_hello(&cfg, &hello_of(&other)).unwrap();
+        assert!(check_base_vids(&used, &theirs.tuples).is_err());
 
         // A neighbour that sends an SPB-Digest is neither refused nor
         // compared: the digest is ignored.
@@ -403,33 +556,26 @@ mod tests {
                 digest: vec![0xa5; 32],
             }),
         );
-        assert_eq!(check_hello(&cfg, &ours, &with_digest), Ok(()));
+        assert_eq!(check_hello(&cfg, &with_digest), Ok(spb));
     }
 
     #[test]
-    fn a_nonzero_mt_needs_the_multi_topology_tlv_and_its_own_port_cap() {
+    fn a_nonzero_mt_needs_the_multi_topology_tlv() {
         let mut cfg = settings(&[(4051, SpbMode::Spbm, 1)]);
         cfg.mt_id = 9;
-        let tuples = local_bvid_tuples(&cfg);
-        let ours = bvid_keys(&tuples);
-        let good = hello_tlvs(&cfg, &tuples);
-        assert!(good.contains(&Tlv::MultiTopology(vec![MtField::new(9)])));
-        assert_eq!(check_hello(&cfg, &ours, &good), Ok(()));
+        let good = hello_of(&cfg);
+        assert!(check_hello(&cfg, &good).is_ok());
         let no_mt: Vec<Tlv> = good
             .iter()
             .filter(|t| !matches!(t, Tlv::MultiTopology(_)))
             .cloned()
             .collect();
-        assert!(check_hello(&cfg, &ours, &no_mt)
-            .unwrap_err()
-            .contains("MT 9"));
+        assert!(check_hello(&cfg, &no_mt).unwrap_err().contains("MT 9"));
         // Tuples for another MT do not count.
         let mut zero = cfg.clone();
         zero.mt_id = 0;
-        let mut other_mt = hello_tlvs(&zero, &tuples);
+        let mut other_mt = hello_of(&zero);
         other_mt.push(Tlv::MultiTopology(vec![MtField::new(9)]));
-        assert!(check_hello(&cfg, &ours, &other_mt)
-            .unwrap_err()
-            .contains("no SPB-B-VID for MT 9"));
+        assert!(check_hello(&cfg, &other_mt).unwrap().tuples.is_empty());
     }
 }

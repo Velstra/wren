@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use tracing::{error, info, warn};
 use wren_isis::pdu::{Csnp, Lsp, Pdu, PduBody, Psnp};
+use wren_isis::spb::SPB_MAX_LINK_METRIC;
 use wren_isis::tlv::{LspEntry, Tlv};
 use wren_isis::{IsLevel, LspId};
 
@@ -170,8 +171,8 @@ impl Runner {
 
     // --- origination ---------------------------------------------------------
 
-    /// Rebuild our fragments from the configuration and the up adjacencies,
-    /// re-originate the ones whose content changed and purge the ones no longer
+    /// Rebuild our fragments from the configuration and the up adjacencies
+    /// (SPB-Metric `2^24 - 1` for a link SPB operationally down), re-originate the ones whose content changed and purge the ones no longer
     /// needed.
     pub(super) async fn reoriginate(&mut self) {
         let adjs: Vec<AdjAdvert> = self
@@ -181,7 +182,13 @@ impl Runner {
                 let n = p.nbr.as_ref().filter(|n| n.adj.is_up())?;
                 Some(AdjAdvert {
                     neighbor: n.system_id,
-                    metric: p.metric,
+                    // An SPB operationally down link (802.1Q §28.2 b): the
+                    // maximum, which no bridge's computation uses.
+                    metric: if n.oper.is_ok() {
+                        p.metric
+                    } else {
+                        SPB_MAX_LINK_METRIC
+                    },
                     port_id: p.port_id,
                 })
             })
@@ -427,6 +434,9 @@ impl Runner {
         for f in low {
             let tlvs = self.own[&f].clone();
             self.originate_fragment(f, tlvs).await;
+        }
+        if self.dirty {
+            self.refresh_region().await;
         }
     }
 
