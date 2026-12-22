@@ -410,7 +410,8 @@ pub struct Egress {
 
 /// Find the interface toward `peer`: the one whose IPv4 subnet contains it. Returns
 /// its index, name and our address on it, or `None` if no connected interface matches.
-pub fn egress_for(peer: Ipv4Addr) -> Option<Egress> {
+/// Only interfaces in the peer's VRF, as told by `in_vrf`, count.
+pub fn egress_for(peer: Ipv4Addr, mut in_vrf: impl FnMut(u32) -> bool) -> Option<Egress> {
     let target = u32::from(peer);
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a list into `head`; checked and freed below.
@@ -443,7 +444,7 @@ pub fn egress_for(peer: Ipv4Addr) -> Option<Egress> {
             .to_string_lossy()
             .into_owned();
         let ifindex = name_to_index(&name);
-        if ifindex != 0 {
+        if ifindex != 0 && in_vrf(ifindex) {
             found = Some(Egress {
                 ifindex,
                 ifname: name,
@@ -471,8 +472,12 @@ pub struct EgressV6 {
 /// the interface named by `scope` (its `sin6_scope_id`); we source the Echo from our own
 /// link-local address there. A global/ULA peer is reached on whichever interface has a
 /// matching-prefix (non-link-local) address, which becomes the source. Returns `None`
-/// when no connected interface matches.
-pub fn egress_for_v6(peer: Ipv6Addr, scope: u32) -> Option<EgressV6> {
+/// when no connected interface in the peer's VRF, as told by `in_vrf`, matches.
+pub fn egress_for_v6(
+    peer: Ipv6Addr,
+    scope: u32,
+    mut in_vrf: impl FnMut(u32) -> bool,
+) -> Option<EgressV6> {
     let peer_ll = is_link_local_v6(&peer);
     let target = u128::from(peer);
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
@@ -503,7 +508,7 @@ pub fn egress_for_v6(peer: Ipv6Addr, scope: u32) -> Option<EgressV6> {
             .to_string_lossy()
             .into_owned();
         let ifindex = name_to_index(&name);
-        if ifindex == 0 {
+        if ifindex == 0 || !in_vrf(ifindex) {
             continue;
         }
         let matches = if peer_ll {
@@ -529,7 +534,7 @@ pub fn egress_for_v6(peer: Ipv6Addr, scope: u32) -> Option<EgressV6> {
 }
 
 /// Whether an IPv6 address is link-local (`fe80::/10`).
-fn is_link_local_v6(ip: &Ipv6Addr) -> bool {
+pub fn is_link_local_v6(ip: &Ipv6Addr) -> bool {
     let o = ip.octets();
     o[0] == 0xfe && (o[1] & 0xc0) == 0x80
 }

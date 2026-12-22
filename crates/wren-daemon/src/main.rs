@@ -14,6 +14,7 @@
 mod babel;
 mod bfd;
 mod bfd_echo;
+mod bfd_net;
 mod bfd_rx;
 mod bfd_vrf;
 mod bgp;
@@ -961,6 +962,10 @@ async fn main() -> Result<()> {
                 // Register each `bfd = true` neighbour with the BFD engine (RFC 5880).
                 // When BFD reports the peer down, the engine notifies `bfd_down_tx`,
                 // which the BGP engine reads to tear the session down.
+                let vrf = bgpcfg.vrf.as_deref();
+                let table = vrf
+                    .and_then(|name| cfg.vrf_table(name))
+                    .unwrap_or(wren_core::RT_TABLE_MAIN);
                 for n in &bgpcfg.neighbor {
                     if !n.bfd {
                         continue;
@@ -992,6 +997,7 @@ async fn main() -> Result<()> {
                                 .send(bfd::BfdCommand::Register {
                                     peer,
                                     scope_id: scope.unwrap_or(0),
+                                    table,
                                     consumer: bfd::BfdConsumer::Bgp,
                                     notify: bfd_down_tx.clone(),
                                     auth,

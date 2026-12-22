@@ -2230,6 +2230,7 @@ impl Ospf {
                 .send(crate::bfd::BfdCommand::Register {
                     peer: IpAddr::V6(addr),
                     scope_id: scope,
+                    table: wren_core::RT_TABLE_MAIN,
                     consumer: crate::bfd::BfdConsumer::Ospf3,
                     notify: self.bfd_notify.clone(),
                     auth: None, // OSPFv3 uses the global [bfd] key
@@ -2244,6 +2245,7 @@ impl Ospf {
                 .send(crate::bfd::BfdCommand::Deregister {
                     peer: IpAddr::V6(addr),
                     scope_id: scope,
+                    table: wren_core::RT_TABLE_MAIN,
                     consumer: crate::bfd::BfdConsumer::Ospf3,
                 })
                 .await;

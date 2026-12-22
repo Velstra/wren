@@ -5,14 +5,15 @@
 //! `wren-bfd` (the Control-packet codec and the §6.8.6 FSM); this module does only
 //! the I/O and timekeeping the FSM can't:
 //!
-//! * binds the shared receive sockets on the BFD Control port **3784** — one for
-//!   IPv4 (`0.0.0.0`) and one for IPv6 (`[::]`, `IPV6_V6ONLY` so the two coexist) —
-//!   and, per peer, a connected transmit socket sending with TTL / hop limit 255;
+//! * opens the sockets a session needs (see [`bfd_net`](crate::bfd_net)): a receive socket
+//!   on the BFD Control port **3784**, shared by all sessions in the same VRF, and a
+//!   transmit socket of its own, sending with TTL / hop limit 255. One that cannot be
+//!   opened yet, for want of a route or of the VRF, is tried again with every packet due;
 //! * discards a packet that did not arrive with 255, or not on the interface its peer is
 //!   connected to: it was not sent by a neighbour on the link (RFC 5881 §5, §9);
-//! * demultiplexes received packets to a session by `(source address, scope)`
-//!   — the scope (the receiving interface index) distinguishes IPv6 link-local
-//!   peers, which is exactly how OSPFv3 identifies its neighbours;
+//! * demultiplexes received packets to a session by the source address and the VRF, or, for
+//!   an IPv6 link-local peer, the receiving interface, which is exactly how OSPFv3
+//!   identifies its neighbours;
 //! * drives each session's transmit timer (jittered, sub-second once Up) and its
 //!   detection timer (Detect Mult × the negotiated receive interval);
 //! * reports a session going **down** (after it had come up) to the protocols that
@@ -32,29 +33,22 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::os::unix::io::{AsRawFd, FromRawFd};
-use std::{io, mem};
+use std::io::{self, ErrorKind};
+use std::mem;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 
-use anyhow::{Context, Result};
-use tokio::net::UdpSocket;
+use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Duration, Instant};
 use tracing::{debug, error, info, warn};
 
+use wren_core::RT_TABLE_MAIN;
+
 use wren_bfd::{AuthConfig, AuthState, ControlPacket, Diag, Session, SessionConfig, State};
 
 use crate::bfd_echo::{self, EchoSock, ECHO_PORT};
-use crate::bfd_rx::{self, Links, Received};
-use crate::bfd_vrf;
-use crate::sockopt::setsockopt_int;
-
-/// The well-known UDP port for single-hop BFD Control packets (RFC 5881 §4).
-const CONTROL_PORT: u16 = 3784;
-
-/// The IP TTL / IPv6 hop limit single-hop BFD transmits with, so the receiver can
-/// apply the GTSM check that the neighbour is exactly one hop away (RFC 5881 §5).
-const SINGLE_HOP_TTL: u32 = 255;
+use crate::bfd_net::{Net, Target, SINGLE_HOP_TTL};
+use crate::bfd_rx::Received;
 
 /// How often at most discarded packets are logged. Whoever can send them must not be able
 /// to fill the log as well; the counts in `show bfd` stay exact.
@@ -69,11 +63,21 @@ const ECHO_WINDOW: u64 = 1024;
 /// them), long enough that a subscriber which stays behind does not spin the runner.
 const DOWN_RETRY: Duration = Duration::from_millis(10);
 
-/// How a session is keyed and demultiplexed: the peer's address plus a scope. The
-/// scope is the interface index for an IPv6 **link-local** peer (two links can reuse
-/// the same `fe80::` address — the scope keeps their sessions distinct) and `0`
-/// otherwise. This is exactly the identity OSPFv3 hands us for a neighbour.
-type PeerKey = (IpAddr, u32);
+/// How a session is keyed and demultiplexed: a peer's address means one neighbour only
+/// within a VRF, and a link-local one only on an interface.
+type PeerKey = Target;
+
+/// The key of the session to `peer`. `scope` is the interface of a link-local peer, which
+/// says all there is to say about where the peer is: its VRF is left out of the key, so
+/// that protocols that know it and protocols that do not share the session.
+fn key_for(peer: IpAddr, scope: u32, table: u32) -> PeerKey {
+    let link_local = matches!(peer, IpAddr::V6(v6) if bfd_echo::is_link_local_v6(&v6));
+    Target {
+        peer,
+        scope: if link_local { scope } else { 0 },
+        table: if link_local { RT_TABLE_MAIN } else { table },
+    }
+}
 
 /// The resolved BFD configuration handed to the runner: just the shared session
 /// timing, since sessions are created dynamically by registration.
@@ -138,6 +142,8 @@ pub enum BfdCommand {
         peer: IpAddr,
         /// The interface index for an IPv6 link-local peer, `0` otherwise.
         scope_id: u32,
+        /// The routing table of the VRF the peer is in, `RT_TABLE_MAIN` for the default one.
+        table: u32,
         /// Which protocol is subscribing.
         consumer: BfdConsumer,
         /// Where to report this peer going down.
@@ -160,6 +166,8 @@ pub enum BfdCommand {
         peer: IpAddr,
         /// The interface index for an IPv6 link-local peer, `0` otherwise.
         scope_id: u32,
+        /// The routing table of the VRF the peer is in, `RT_TABLE_MAIN` for the default one.
+        table: u32,
         /// Which protocol is unsubscribing.
         consumer: BfdConsumer,
     },
@@ -183,7 +191,13 @@ struct PeerSession {
     /// Per-session authentication state (RFC 5880 §6.7), `None` for an unauthenticated
     /// session. Holds the transmit/receive sequence numbers, so it lives per peer.
     auth: Option<AuthState>,
-    tx: UdpSocket,
+    /// The transmit socket, `None` until it can be opened.
+    tx: Option<UdpSocket>,
+    /// Its source port, kept for the life of the session (RFC 5881 §4); `0` before the
+    /// first one.
+    tx_port: u16,
+    /// Whether the last attempt to open it failed.
+    tx_failed: bool,
     /// When to transmit the next Control packet.
     next_tx: Instant,
     /// When the last Control packet was transmitted; a changed transmit interval counts
@@ -202,6 +216,12 @@ struct PeerSession {
     pending_down: HashSet<BfdConsumer>,
     /// The Echo function state (RFC 5880 §6.4), `None` unless Echo is enabled and the
     /// peer is IPv4 with a resolvable egress interface.
+    echo: Option<EchoState>,
+}
+
+/// What is opened for a session before it can send.
+struct Opened {
+    tx: UdpSocket,
     echo: Option<EchoState>,
 }
 
@@ -305,6 +325,8 @@ struct SessionInfo {
     diag: Diag,
     /// Whether the Echo function is running for this session.
     echo: bool,
+    /// The routing table of its VRF, `None` for a link-local peer, whose interface says it.
+    table: Option<u32>,
 }
 
 /// Run the BFD engine until the daemon shuts down: create a session per registered
@@ -315,44 +337,12 @@ pub async fn run(
     mut queries: mpsc::Receiver<BfdQueryRequest>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    // The shared receive sockets: every peer sends its Control packets to our 3784.
-    // Bind both families so one engine serves IPv4 (BGP) and IPv6 (OSPFv3) peers; a
-    // family whose bind fails (e.g. IPv6 disabled) is simply not listened on.
-    let rx4 = match bind_rx_v4().await {
-        Ok(s) => Some(s),
-        Err(e) => {
-            warn!(error = %e, "BFD could not bind 0.0.0.0:{CONTROL_PORT}");
-            None
-        }
-    };
-    let rx6 = match bind_rx_v6() {
-        Ok(s) => Some(s),
-        Err(e) => {
-            warn!(error = %e, "BFD could not bind [::]:{CONTROL_PORT}");
-            None
-        }
-    };
-    if rx4.is_none() && rx6.is_none() {
-        anyhow::bail!("BFD could not bind any control socket on port {CONTROL_PORT}");
-    }
-    info!(
-        port = CONTROL_PORT,
-        ipv4 = rx4.is_some(),
-        ipv6 = rx6.is_some(),
-        "BFD listening"
-    );
-
     // Sessions are created on registration. Discriminators come from a per-process
-    // counter — unique on this system, which is all the single-hop demux (by source
-    // address and scope) needs.
+    // counter: unique on this system, which is all the single-hop demultiplexing needs.
     let mut sessions: HashMap<PeerKey, PeerSession> = HashMap::new();
     let mut next_discr: u32 = 1;
     let mut discards = Discards::default();
-    let mut links = Links::default();
-    // Whether each receive socket belongs to one VRF, as with `ip vrf exec`.
-    let bound =
-        |s: &Option<UdpSocket>| s.as_ref().is_some_and(|s| bfd_vrf::is_bound(s.as_raw_fd()));
-    let (bound4, bound6) = (bound(&rx4), bound(&rx6));
+    let mut net = Net::new();
 
     // The shared Echo sockets (RFC 5880 §6.4), opened only when Echo is configured — one
     // per family, since an AF_PACKET socket delivers only frames of its bound ethertype.
@@ -384,8 +374,7 @@ pub async fn run(
         None => (None, None),
     };
 
-    let mut buf4 = [0u8; 128];
-    let mut buf6 = [0u8; 128];
+    let mut buf = [0u8; 128];
     loop {
         // Wake at the nearest of every session's transmit and detection deadlines.
         let wake = next_wakeup(&sessions);
@@ -404,17 +393,10 @@ pub async fn run(
                 info!("BFD shutting down");
                 return Ok(());
             }
-            r = recv_from_opt(&rx4, &mut buf4) => {
-                if let Some(rx) = r {
-                    on_datagram(&mut sessions, &mut discards, &buf4[..rx.len], &rx, &mut |peer, ifindex| {
-                        links.accept(peer, ifindex, bound4, &bfd_rx::Kernel)
-                    });
-                }
-            }
-            r = recv_from_opt(&rx6, &mut buf6) => {
-                if let Some(rx) = r {
-                    on_datagram(&mut sessions, &mut discards, &buf6[..rx.len], &rx, &mut |peer, ifindex| {
-                        links.accept(peer, ifindex, bound6, &bfd_rx::Kernel)
+            r = net.recv(&mut buf) => {
+                if let Ok((table, rx)) = r {
+                    on_datagram(&mut sessions, &mut discards, &buf[..rx.len], table, &rx, &mut |peer, ifindex| {
+                        net.on_link(peer, ifindex)
                     });
                 }
             }
@@ -430,7 +412,7 @@ pub async fn run(
             }
             () = &mut timer => {}
             Some(cmd) = register.recv() => {
-                handle_command(&mut sessions, &mut next_discr, cfg.session, cfg.auth.as_ref(), cfg.echo, cmd).await;
+                handle_command(&mut sessions, &mut next_discr, &cfg, |table| net.table(table), cmd);
             }
             Some(req) = queries.recv() => {
                 let resp = match req.query {
@@ -445,19 +427,17 @@ pub async fn run(
         // Forget the subscriptions of engine generations that have ended, then service
         // every session: fire detection timeouts, then due transmits.
         retire_gone_subscribers(&mut sessions);
-        service(&mut sessions);
+        service(&mut sessions, &mut |to, port| {
+            let tx = net.open(to, port)?;
+            // Without a socket to send them on, Echoes would be due for ever.
+            let echo = family(to.peer, &echo_sock, &echo_sock6)
+                .and(cfg.echo)
+                .and_then(|params| echo_state(params, to, &mut net));
+            Ok(Opened { tx, echo })
+        });
         // Then the Echo function: transmit due Echo packets and fail any session whose
         // looped-back Echo stopped returning.
         service_echo(&mut sessions, &echo_sock, &echo_sock6).await;
-    }
-}
-
-/// Receive on an optional socket, or block forever if it is not bound — so a missing
-/// address family simply never fires its `select!` branch.
-async fn recv_from_opt(sock: &Option<UdpSocket>, buf: &mut [u8]) -> Option<Received> {
-    match sock {
-        Some(s) => bfd_rx::recv(s, buf).await.ok(),
-        None => std::future::pending().await,
     }
 }
 
@@ -545,11 +525,9 @@ async fn service_echo(
         if now < echo.next_tx {
             continue;
         }
-        let sock = match peer {
-            IpAddr::V4(_) => echo_sock.as_ref(),
-            IpAddr::V6(_) => echo_sock6.as_ref(),
+        let Some(sock) = family(peer, echo_sock, echo_sock6) else {
+            continue;
         };
-        let Some(sock) = sock else { continue };
         if echo.dst_mac.is_none() {
             // Resolving the neighbour MAC hits the kernel neighbour cache (a blocking
             // /proc read for IPv4, a blocking netlink dump for IPv6). Run it on the
@@ -585,108 +563,71 @@ async fn service_echo(
     }
 }
 
-/// The session key for a received datagram: its source address, plus the receiving
-/// interface index as the scope for an IPv6 link-local source (the kernel fills
-/// `sin6_scope_id`), `0` otherwise.
-fn key_of(src: SocketAddr) -> PeerKey {
-    match src {
-        SocketAddr::V4(a) => (IpAddr::V4(*a.ip()), 0),
-        SocketAddr::V6(a) => {
-            // `fe80::/10` is link-local: only then does the scope (interface index)
-            // distinguish it. `Ipv6Addr::is_unicast_link_local` is still unstable, so
-            // test the prefix by hand.
-            let o = a.ip().octets();
-            let link_local = o[0] == 0xfe && (o[1] & 0xc0) == 0x80;
-            let scope = if link_local { a.scope_id() } else { 0 };
-            (IpAddr::V6(*a.ip()), scope)
-        }
-    }
+/// The key of the session a datagram that was received in the VRF of `table` is for. The
+/// interface of a link-local source is the receiving one: `sin6_scope_id` is that of the
+/// VRF device if it is in a VRF.
+fn key_of(table: u32, rx: &Received) -> PeerKey {
+    let scope = match rx.src {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(a) => rx.ifindex.unwrap_or(a.scope_id()),
+    };
+    key_for(rx.src.ip(), scope, table)
 }
 
 /// Apply a registration command: create or extend a session on Register, shrink or
-/// remove it on Deregister.
-async fn handle_command(
+/// remove it on Deregister. `table_of` gives the table that stands for a configured one.
+fn handle_command(
     sessions: &mut HashMap<PeerKey, PeerSession>,
     next_discr: &mut u32,
-    session_cfg: SessionConfig,
-    auth_cfg: Option<&AuthConfig>,
-    echo_cfg: Option<EchoParams>,
+    cfg: &BfdConfig,
+    table_of: impl Fn(u32) -> u32,
     cmd: BfdCommand,
 ) {
     match cmd {
         BfdCommand::Register {
             peer,
             scope_id,
+            table,
             consumer,
             notify,
             auth,
         } => {
-            let key = (peer, scope_id);
+            let key = key_for(peer, scope_id, table_of(table));
             if let Some(s) = sessions.get_mut(&key) {
                 s.subscribers.insert(consumer, notify);
                 debug!(%peer, ?consumer, "BFD subscription added to existing session");
                 return;
             }
             // A per-session key wins over the global `[bfd]` default.
-            let effective_auth = auth.or_else(|| auth_cfg.cloned());
-            let tx = match build_tx_socket(peer, scope_id).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(%peer, error = %e, "BFD could not open transmit socket; not tracking");
-                    return;
-                }
-            };
+            let auth = auth.or_else(|| cfg.auth.clone());
             let discr = *next_discr;
             *next_discr += 1;
-            let mut subscribers = HashMap::new();
-            subscribers.insert(consumer, notify);
-            // Set up Echo (RFC 5880 §6.4) for a peer (v4 or v6) with a resolvable egress
-            // interface; the neighbour MAC is resolved lazily once Echo starts.
-            let echo = echo_cfg.and_then(|params| {
-                let (ifindex, ifname, our_ip) = match peer {
-                    IpAddr::V4(v4) => {
-                        let e = bfd_echo::egress_for(v4)?;
-                        (e.ifindex, e.ifname, IpAddr::V4(e.our_ip))
-                    }
-                    IpAddr::V6(v6) => {
-                        let e = bfd_echo::egress_for_v6(v6, scope_id)?;
-                        (e.ifindex, e.ifname, IpAddr::V6(e.our_ip))
-                    }
-                };
-                Some(EchoState {
-                    ifindex,
-                    ifname,
-                    our_ip,
-                    dst_mac: None,
-                    seq: RandomState::new().build_hasher().finish(),
-                    next_tx: Instant::now(),
-                    last_rx: None,
-                    params,
-                })
-            });
-            info!(%peer, ?consumer, auth = effective_auth.is_some(), echo = echo.is_some(), "BFD session started");
+            info!(%peer, table, ?consumer, auth = auth.is_some(), "BFD session started");
             sessions.insert(
                 key,
                 PeerSession {
                     peer,
-                    sess: Session::new(discr, session_cfg),
-                    auth: effective_auth.map(|a| a.new_state(session_cfg.detect_mult)),
-                    tx,
+                    sess: Session::new(discr, cfg.session),
+                    auth: auth.map(|a| a.new_state(cfg.session.detect_mult)),
+                    tx: None,
+                    tx_port: 0,
+                    tx_failed: false,
                     next_tx: Instant::now(), // begin the handshake immediately
                     last_tx: None,
                     detect_deadline: None,
-                    subscribers,
+                    subscribers: HashMap::from([(consumer, notify)]),
                     pending_down: HashSet::new(),
-                    echo,
+                    echo: None,
                 },
             );
         }
         BfdCommand::Deregister {
             peer,
             scope_id,
+            table,
             consumer,
         } => {
-            let key = (peer, scope_id);
+            let key = key_for(peer, scope_id, table_of(table));
             if let Some(s) = sessions.get_mut(&key) {
                 s.subscribers.remove(&consumer);
                 s.pending_down.remove(&consumer);
@@ -699,83 +640,38 @@ async fn handle_command(
     }
 }
 
-/// Bind the shared IPv4 receive socket on `0.0.0.0:3784`, reporting each packet's TTL
-/// and interface.
-async fn bind_rx_v4() -> Result<UdpSocket> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, CONTROL_PORT)).await?;
-    bfd_rx::request_metadata_v4(sock.as_raw_fd())?;
-    Ok(sock)
-}
-
-/// Bind the shared IPv6 receive socket on `[::]:3784` with `IPV6_V6ONLY`, so it can
-/// coexist with the IPv4 socket already bound to the same port. Hand-built because
-/// the option must be set before `bind`.
-fn bind_rx_v6() -> Result<UdpSocket> {
-    // SAFETY: a UDP socket; the fd is taken into ownership immediately below.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_INET6,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error()).context("socket(AF_INET6, DGRAM)");
-    }
-    // SAFETY: `fd` was just returned by socket() and is owned by nobody else.
-    let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
-    setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1).context("IPV6_V6ONLY")?;
-    bfd_rx::request_metadata_v6(fd)?;
-    // SAFETY: a zeroed sockaddr_in6 is a valid "any address" once family/port are set.
-    let mut sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
-    sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-    sa.sin6_port = CONTROL_PORT.to_be();
-    // SAFETY: `sa` is a valid sockaddr_in6 of the declared length for the call.
-    let rc = unsafe {
-        libc::bind(
-            fd,
-            &sa as *const _ as *const libc::sockaddr,
-            mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error()).context("bind [::]:3784");
-    }
-    UdpSocket::from_std(std_sock).context("registering v6 control socket with tokio")
-}
-
-/// Open a connected transmit socket for `peer`: an ephemeral local port (RFC 5881
-/// §4 requires the source port be ephemeral) connected to the peer's 3784, sending
-/// with TTL / hop limit 255. For an IPv6 link-local peer the `scope_id` (interface
-/// index) pins the source interface.
-async fn build_tx_socket(peer: IpAddr, scope_id: u32) -> Result<UdpSocket> {
+/// The socket for the address family of `peer`, if there is one.
+fn family<'a, T>(peer: IpAddr, v4: &'a Option<T>, v6: &'a Option<T>) -> Option<&'a T> {
     match peer {
+        IpAddr::V4(_) => v4.as_ref(),
+        IpAddr::V6(_) => v6.as_ref(),
+    }
+}
+
+/// Set up Echo (RFC 5880 §6.4) for a peer with a resolvable egress interface; the
+/// neighbour's MAC is resolved lazily once Echo starts.
+fn echo_state(params: EchoParams, to: Target, net: &mut Net) -> Option<EchoState> {
+    let in_vrf = |ifindex| net.in_vrf(to, ifindex);
+    let (ifindex, ifname, our_ip) = match to.peer {
         IpAddr::V4(v4) => {
-            let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                .await
-                .context("binding tx socket")?;
-            sock.set_ttl(SINGLE_HOP_TTL).context("setting TTL 255")?;
-            sock.connect((v4, CONTROL_PORT))
-                .await
-                .context("connecting tx socket")?;
-            Ok(sock)
+            let e = bfd_echo::egress_for(v4, in_vrf)?;
+            (e.ifindex, e.ifname, IpAddr::V4(e.our_ip))
         }
         IpAddr::V6(v6) => {
-            let sock = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-                .await
-                .context("binding v6 tx socket")?;
-            setsockopt_int(
-                sock.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_UNICAST_HOPS,
-                SINGLE_HOP_TTL as i32,
-            )
-            .context("setting IPV6_UNICAST_HOPS 255")?;
-            let dst = SocketAddrV6::new(v6, CONTROL_PORT, 0, scope_id);
-            sock.connect(dst).await.context("connecting v6 tx socket")?;
-            Ok(sock)
+            let e = bfd_echo::egress_for_v6(v6, to.scope, in_vrf)?;
+            (e.ifindex, e.ifname, IpAddr::V6(e.our_ip))
         }
-    }
+    };
+    Some(EchoState {
+        ifindex,
+        ifname,
+        our_ip,
+        dst_mac: None,
+        seq: RandomState::new().build_hasher().finish(),
+        next_tx: Instant::now(),
+        last_rx: None,
+        params,
+    })
 }
 
 /// Drop the subscriptions of protocol engine generations that have ended — each
@@ -901,16 +797,15 @@ fn deliver_pending_down(s: &mut PeerSession) {
 fn admit(
     key: PeerKey,
     rx: &Received,
-    on_link: &mut dyn FnMut(IpAddr, u32) -> bool,
+    on_link: &mut dyn FnMut(Target, u32) -> bool,
 ) -> Result<(), Discard> {
-    let (peer, scope) = key;
-    if rx.ttl.map(u32::from) != Some(SINGLE_HOP_TTL) {
+    if rx.ttl != Some(SINGLE_HOP_TTL) {
         return Err(Discard::Ttl);
     }
     match rx.ifindex {
         // A link-local peer's session is keyed by the receiving interface already.
-        Some(_) if scope != 0 => Ok(()),
-        Some(ifindex) if on_link(peer, ifindex) => Ok(()),
+        Some(_) if key.scope != 0 => Ok(()),
+        Some(ifindex) if on_link(key, ifindex) => Ok(()),
         _ => Err(Discard::Interface),
     }
 }
@@ -921,23 +816,24 @@ fn on_datagram(
     sessions: &mut HashMap<PeerKey, PeerSession>,
     discards: &mut Discards,
     buf: &[u8],
+    table: u32,
     rx: &Received,
-    on_link: &mut dyn FnMut(IpAddr, u32) -> bool,
+    on_link: &mut dyn FnMut(Target, u32) -> bool,
 ) {
-    let key = key_of(rx.src);
+    let key = key_of(table, rx);
     if !sessions.contains_key(&key) {
         return;
     }
     match admit(key, rx, on_link) {
         Ok(()) => on_receive(sessions, buf, key),
         Err(why) => {
-            discards.note(why, key.0, rx);
+            discards.note(why, key.peer, rx);
         }
     }
 }
 
-/// Handle a received datagram: decode it, demultiplex by `(source, scope)` to the
-/// matching session, fold it into the FSM, and (re)arm that session's detection
+/// Handle a received datagram: decode it, demultiplex it to the session
+/// keyed `key`, fold it into the FSM, and (re)arm that session's detection
 /// timer. A transition out of Up to Down notifies the subscribers, unless the neighbour
 /// is administratively down: that says nothing about the path, and every subscriber has
 /// a liveness mechanism of its own (RFC 5882 §3.2, §4.2).
@@ -996,10 +892,14 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
 
 /// Fire any elapsed detection timeout, then send any due Control packet, for every
 /// session. A detection timeout on a session that had been up notifies subscribers;
-/// a Down a subscriber could not take earlier is retried first.
-fn service(sessions: &mut HashMap<PeerKey, PeerSession>) {
+/// a Down a subscriber could not take earlier is retried first. `open` opens the sockets for
+/// a session, with the source port it had before, if any.
+fn service(
+    sessions: &mut HashMap<PeerKey, PeerSession>,
+    open: &mut dyn FnMut(Target, u16) -> Result<Opened>,
+) {
     let now = Instant::now();
-    for s in sessions.values_mut() {
+    for (key, s) in sessions.iter_mut() {
         if !s.pending_down.is_empty() {
             deliver_pending_down(s);
         }
@@ -1016,22 +916,71 @@ fn service(sessions: &mut HashMap<PeerKey, PeerSession>) {
             }
         }
         if now >= s.next_tx {
-            let mand = s.sess.build_control().encode();
-            // Append the Authentication Section (and set the A bit) when configured;
-            // otherwise the bare 24-octet mandatory packet goes on the wire.
-            match &mut s.auth {
-                Some(st) => {
-                    let _ = s.tx.try_send(&st.append(&mand));
-                }
-                None => {
-                    let _ = s.tx.try_send(&mand);
-                }
-            }
+            transmit(*key, s, open);
             let iv = s.sess.transmit_interval_us();
             s.last_tx = Some(now);
             s.next_tx = now + Duration::from_micros(iv);
         }
     }
+}
+
+/// Send a Control packet, opening the transmit socket first if there is none. Until the
+/// session is Up that is done for every packet: the socket keeps the source address the
+/// routes gave it when it was opened, and it may be one the peer does not know us by.
+fn transmit(
+    key: PeerKey,
+    s: &mut PeerSession,
+    open: &mut dyn FnMut(Target, u16) -> Result<Opened>,
+) {
+    let peer = s.peer;
+    let up = s.sess.state() == State::Up;
+    if !up {
+        s.tx = None;
+    }
+    if s.tx.is_none() {
+        match open(key, s.tx_port) {
+            Ok(opened) => {
+                s.tx_port = opened.tx.local_addr().map_or(0, |a| a.port());
+                s.tx = Some(opened.tx);
+                // Not while Up, where it would forget the Echoes that are outstanding.
+                if !up || s.echo.is_none() {
+                    s.echo = opened.echo;
+                }
+                if mem::take(&mut s.tx_failed) {
+                    info!(%peer, "BFD can send to the peer now");
+                }
+            }
+            Err(e) => {
+                if !mem::replace(&mut s.tx_failed, true) {
+                    warn!(%peer, error = %format!("{e:#}"), "BFD cannot send to the peer yet; trying again");
+                }
+                return;
+            }
+        }
+    }
+    let Some(tx) = &s.tx else { return };
+    let mand = s.sess.build_control().encode();
+    // Append the Authentication Section (and set the A bit) when configured; otherwise the
+    // bare 24-octet mandatory packet goes on the wire.
+    let sent = match &mut s.auth {
+        Some(st) => tx.send(&st.append(&mand)),
+        None => tx.send(&mand),
+    };
+    if let Err(e) = sent {
+        debug!(%peer, error = %e, "BFD packet not sent");
+        if !is_passing(&e) {
+            s.tx = None;
+        }
+    }
+}
+
+/// Whether a send error says nothing about the socket: no room for the packet, one refused
+/// by a filter, or the peer's answer that nobody listens there.
+fn is_passing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock | ErrorKind::ConnectionRefused | ErrorKind::PermissionDenied
+    ) || e.raw_os_error() == Some(libc::ENOBUFS)
 }
 
 /// The earliest deadline across all sessions (transmit or detection), or `None`
@@ -1066,8 +1015,8 @@ fn next_wakeup(sessions: &HashMap<PeerKey, PeerSession>) -> Option<Instant> {
 /// sorted by peer for a stable listing.
 fn snapshot(sessions: &HashMap<PeerKey, PeerSession>) -> Vec<SessionInfo> {
     let mut out: Vec<SessionInfo> = sessions
-        .values()
-        .map(|s| SessionInfo {
+        .iter()
+        .map(|(key, s)| SessionInfo {
             peer: s.peer,
             state: s.sess.state(),
             local_discr: s.sess.local_discr(),
@@ -1076,9 +1025,10 @@ fn snapshot(sessions: &HashMap<PeerKey, PeerSession>) -> Vec<SessionInfo> {
             detect_ms: s.sess.detection_time_us() / 1000,
             diag: s.sess.local_diag(),
             echo: s.echo.is_some(),
+            table: (key.scope == 0).then_some(key.table),
         })
         .collect();
-    out.sort_by_key(|a| a.peer);
+    out.sort_by_key(|a| (a.peer, a.table, a.local_discr));
     out
 }
 
@@ -1090,13 +1040,13 @@ fn render_bfd_sessions(rows: &[SessionInfo]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<28} {:<10} {:>11} {:>12} {:>8} {:>8} {:<22} {:<5}",
-        "peer", "state", "local-discr", "remote-discr", "tx", "detect", "diag", "echo"
+        "{:<28} {:<10} {:>11} {:>12} {:>8} {:>8} {:<22} {:<5} {:<5}",
+        "peer", "state", "local-discr", "remote-discr", "tx", "detect", "diag", "echo", "table"
     );
     for r in rows {
         let _ = writeln!(
             out,
-            "{:<28} {:<10} {:>11} {:>12} {:>6}ms {:>6}ms {:<22} {:<5}",
+            "{:<28} {:<10} {:>11} {:>12} {:>6}ms {:>6}ms {:<22} {:<5} {:<5}",
             r.peer.to_string(),
             r.state.label(),
             r.local_discr,
@@ -1105,6 +1055,11 @@ fn render_bfd_sessions(rows: &[SessionInfo]) -> String {
             r.detect_ms,
             diag_label(r.diag),
             if r.echo { "yes" } else { "no" },
+            match r.table {
+                None => "-".to_string(),
+                Some(RT_TABLE_MAIN) => "main".to_string(),
+                Some(table) => table.to_string(),
+            },
         );
     }
     out
@@ -1135,6 +1090,10 @@ fn diag_label(d: Diag) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV6};
+
+    use anyhow::bail;
+
     use super::*;
 
     #[test]
@@ -1149,12 +1108,14 @@ mod tests {
             detect_ms: 900,
             diag: Diag::EchoFunctionFailed,
             echo: true,
+            table: Some(100),
         }];
         let out = render_bfd_sessions(&rows);
         assert!(out.contains("10.0.0.2"));
         assert!(out.contains("Up"));
         assert!(out.contains("900ms"));
         assert!(out.contains("echo-failed"));
+        assert!(out.contains(" yes   100 "), "{out}");
     }
 
     #[test]
@@ -1168,6 +1129,7 @@ mod tests {
             detect_ms: 600,
             diag: Diag::None,
             echo: false,
+            table: None,
         }];
         let out = render_bfd_sessions(&rows);
         assert!(out.contains("fe80::1"));
@@ -1175,20 +1137,127 @@ mod tests {
     }
 
     #[test]
-    fn keys_distinguish_family_and_scope() {
-        let v4: SocketAddr = "10.0.0.2:3784".parse().unwrap();
-        assert_eq!(key_of(v4), (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 0));
-        // A link-local source carries its receiving interface as the scope.
-        let v6 = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 3784, 0, 7));
-        assert_eq!(key_of(v6), (IpAddr::V6("fe80::1".parse().unwrap()), 7));
-        // A global IPv6 source is unscoped.
-        let g = SocketAddr::V6(SocketAddrV6::new(
-            "2001:db8::1".parse().unwrap(),
-            3784,
-            0,
-            7,
-        ));
-        assert_eq!(key_of(g), (IpAddr::V6("2001:db8::1".parse().unwrap()), 0));
+    fn keys_distinguish_family_vrf_and_interface() {
+        let from = |src: SocketAddr, table| {
+            let rx = Received {
+                len: 24,
+                src,
+                ttl: Some(255),
+                ifindex: Some(7),
+            };
+            let key = key_of(table, &rx);
+            (key.peer.to_string(), key.scope, key.table)
+        };
+        let v6 = |ip: &str, scope| SocketAddrV6::new(ip.parse().unwrap(), 49152, 0, scope).into();
+        let v4: SocketAddr = "10.0.0.2:49152".parse().unwrap();
+        assert_eq!(from(v4, 254), ("10.0.0.2".into(), 0, 254));
+        assert_eq!(from(v4, 100), ("10.0.0.2".into(), 0, 100));
+        assert_eq!(
+            from(v6("2001:db8::1", 7), 100),
+            ("2001:db8::1".into(), 0, 100)
+        );
+        // A link-local source is keyed by the receiving interface alone. The scope the
+        // kernel reports is another one, that of the VRF device, on a port of a VRF.
+        assert_eq!(from(v6("fe80::1", 7), 254), ("fe80::1".into(), 7, 254));
+        assert_eq!(from(v6("fe80::1", 10), 100), ("fe80::1".into(), 7, 254));
+        // However the protocols register it.
+        let ll: IpAddr = "fe80::1".parse().unwrap();
+        assert_eq!(key_for(ll, 7, 100), key_for(ll, 7, RT_TABLE_MAIN));
+    }
+
+    /// The key of a session to `peer` in the default VRF.
+    fn at(peer: IpAddr) -> PeerKey {
+        key_for(peer, 0, RT_TABLE_MAIN)
+    }
+
+    /// One pass of the runner, for sessions whose packets nobody looks at.
+    fn pass(sessions: &mut HashMap<PeerKey, PeerSession>) {
+        let nobody = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        service(sessions, &mut |_, _| connected(&nobody));
+    }
+
+    /// A transmit socket to `peer`.
+    fn connected(peer: &UdpSocket) -> Result<Opened> {
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        tx.connect(peer.local_addr()?)?;
+        Ok(Opened { tx, echo: None })
+    }
+
+    /// A socket that receives what a session sends.
+    fn receiver() -> UdpSocket {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        sock
+    }
+
+    /// The engine used to give a session up for good if there was no route to the
+    /// peer when it was registered, as at boot.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_starts_once_its_peer_can_be_reached() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (notify, _rx) = mpsc::channel(1);
+        let mut session = session_for(peer, 1, notify).await;
+        session.next_tx = Instant::now();
+        let mut sessions = HashMap::from([(at(peer), session)]);
+        let far = receiver();
+        for _ in 0..3 {
+            service(&mut sessions, &mut |_, _| bail!("no route"));
+            assert!(sessions[&at(peer)].tx_failed);
+            let wake = next_wakeup(&sessions).unwrap();
+            assert!(wake > Instant::now(), "no busy loop");
+            tokio::time::advance(wake - Instant::now()).await;
+        }
+        service(&mut sessions, &mut |_, _| connected(&far));
+        assert!(!sessions[&at(peer)].tx_failed);
+        assert!(far.recv(&mut [0; 64]).is_ok(), "sent at once");
+    }
+
+    /// The socket is opened again until the session is Up, even if the peer is heard: it may
+    /// have been opened when the routes led elsewhere, with a source address the peer does
+    /// not know us by. The port stays the same.
+    #[tokio::test(start_paused = true)]
+    async fn the_socket_is_opened_again_until_the_session_is_up() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = at(peer);
+        let (notify, _rx) = mpsc::channel(1);
+        let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
+        let far = receiver();
+        let mut ports = Vec::new();
+        let heard = [None, Some(State::Down), Some(State::Down), Some(State::Up)];
+        for state in heard.into_iter().chain([Some(State::Up); 2]) {
+            if let Some(state) = state {
+                let discr = u32::from(state == State::Up);
+                on_receive(&mut sessions, &peer_packet(state, false, discr, 300), key);
+            }
+            sessions.get_mut(&key).unwrap().next_tx = Instant::now();
+            service(&mut sessions, &mut |_, port| {
+                ports.push(port);
+                connected(&far)
+            });
+        }
+        assert_eq!(sessions[&key].sess.state(), State::Up);
+        // Three times before it was Up; the last of these sockets is kept.
+        assert_eq!((ports.len(), ports[0]), (3, 0), "asked for: {ports:?}");
+        assert!(
+            ports[1..].iter().all(|p| *p != 0),
+            "the port in use is asked for"
+        );
+    }
+
+    #[test]
+    fn only_errors_about_the_socket_or_the_route_open_it_again() {
+        let passing = |errno| is_passing(&io::Error::from_raw_os_error(errno));
+        for errno in [libc::EAGAIN, libc::ECONNREFUSED, libc::EPERM, libc::ENOBUFS] {
+            assert!(passing(errno), "{errno}");
+        }
+        for errno in [
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::ENODEV,
+            libc::EINVAL,
+        ] {
+            assert!(!passing(errno), "{errno}");
+        }
     }
 
     /// A fresh session for `peer` with a single BGP subscriber reporting to `notify`.
@@ -1204,7 +1273,9 @@ mod tests {
             peer,
             sess: Session::new(discr, cfg),
             auth: None,
-            tx: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+            tx: None,
+            tx_port: 0,
+            tx_failed: false,
             next_tx: Instant::now() + Duration::from_secs(3600),
             last_tx: None,
             detect_deadline: None,
@@ -1252,10 +1323,14 @@ mod tests {
     async fn a_down_reaches_the_generation_that_replaced_the_subscriber() {
         let kept = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
         let dropped = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
-        let session_cfg = SessionConfig {
-            desired_min_tx_us: 300_000,
-            required_min_rx_us: 300_000,
-            detect_mult: 3,
+        let cfg = BfdConfig {
+            session: SessionConfig {
+                desired_min_tx_us: 300_000,
+                required_min_rx_us: 300_000,
+                detect_mult: 3,
+            },
+            auth: None,
+            echo: None,
         };
         let mut sessions = HashMap::new();
         let mut discr = 1;
@@ -1263,7 +1338,7 @@ mod tests {
         async fn generation(
             sessions: &mut HashMap<PeerKey, PeerSession>,
             next_discr: &mut u32,
-            session_cfg: SessionConfig,
+            cfg: &BfdConfig,
             peers: &[IpAddr],
         ) -> mpsc::Receiver<IpAddr> {
             let (notify, down) = mpsc::channel(4);
@@ -1271,30 +1346,31 @@ mod tests {
                 let register = BfdCommand::Register {
                     peer,
                     scope_id: 0,
+                    table: RT_TABLE_MAIN,
                     consumer: BfdConsumer::Ospf,
                     notify: notify.clone(),
                     auth: None,
                 };
-                handle_command(sessions, next_discr, session_cfg, None, None, register).await;
+                handle_command(sessions, next_discr, cfg, |table| table, register);
             }
             down
         }
-        let startup = generation(&mut sessions, &mut discr, session_cfg, &[kept, dropped]).await;
+        let startup = generation(&mut sessions, &mut discr, &cfg, &[kept, dropped]).await;
         // Reloads: each replaces the running generation, which then ends.
         let mut running = startup;
         for _ in 0..3 {
-            let next = generation(&mut sessions, &mut discr, session_cfg, &[kept]).await;
+            let next = generation(&mut sessions, &mut discr, &cfg, &[kept]).await;
             drop(running);
             running = next;
             retire_gone_subscribers(&mut sessions);
             let tracked: Vec<_> = sessions.keys().copied().collect();
-            assert_eq!(tracked, [(kept, 0)], "only the running generation's peer");
-            assert_eq!(sessions[&(kept, 0)].subscribers.len(), 1);
+            assert_eq!(tracked, [at(kept)], "only the running generation's peer");
+            assert_eq!(sessions[&at(kept)].subscribers.len(), 1);
         }
-        let key = (kept, 0);
+        let key = at(kept);
         bring_up(&mut sessions, key);
         expire(&mut sessions, key);
-        service(&mut sessions);
+        pass(&mut sessions);
         let down = running.try_recv().ok();
         assert_eq!(down, Some(kept), "the Down reaches the running generation");
         // The protocol is disabled by a reload: its last generation ends.
@@ -1312,18 +1388,18 @@ mod tests {
         let filler = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
         let (notify, mut rx) = mpsc::channel(1);
         notify.try_send(filler).unwrap(); // the subscriber is behind: its queue is full
-        let key = (peer, 0);
+        let key = at(peer);
         let mut sessions = HashMap::new();
         sessions.insert(key, session_for(peer, 1, notify).await);
         bring_up(&mut sessions, key);
 
         expire(&mut sessions, key);
-        service(&mut sessions);
+        pass(&mut sessions);
         assert_eq!(sessions[&key].sess.state(), State::Down);
 
         // The subscriber catches up; the runner's next pass hands it the Down.
         assert_eq!(rx.try_recv().ok(), Some(filler));
-        service(&mut sessions);
+        pass(&mut sessions);
         assert_eq!(rx.try_recv().ok(), Some(peer));
     }
 
@@ -1338,26 +1414,26 @@ mod tests {
         stuck_tx.try_send(filler).unwrap();
         let (free_tx, mut free_rx) = mpsc::channel(1);
         let mut sessions = HashMap::new();
-        sessions.insert((stuck, 0), session_for(stuck, 1, stuck_tx).await);
-        sessions.insert((free, 0), session_for(free, 2, free_tx).await);
-        bring_up(&mut sessions, (stuck, 0));
-        bring_up(&mut sessions, (free, 0));
+        sessions.insert(at(stuck), session_for(stuck, 1, stuck_tx).await);
+        sessions.insert(at(free), session_for(free, 2, free_tx).await);
+        bring_up(&mut sessions, at(stuck));
+        bring_up(&mut sessions, at(free));
 
-        expire(&mut sessions, (stuck, 0));
-        expire(&mut sessions, (free, 0));
-        service(&mut sessions);
+        expire(&mut sessions, at(stuck));
+        expire(&mut sessions, at(free));
+        pass(&mut sessions);
         assert_eq!(free_rx.try_recv().ok(), Some(free));
 
         // The stuck peer comes back and fails again before its subscriber drained.
-        bring_up(&mut sessions, (stuck, 0));
-        expire(&mut sessions, (stuck, 0));
-        service(&mut sessions);
-        assert_eq!(sessions[&(stuck, 0)].sess.state(), State::Down);
+        bring_up(&mut sessions, at(stuck));
+        expire(&mut sessions, at(stuck));
+        pass(&mut sessions);
+        assert_eq!(sessions[&at(stuck)].sess.state(), State::Down);
 
         assert_eq!(stuck_rx.try_recv().ok(), Some(filler));
-        service(&mut sessions);
+        pass(&mut sessions);
         assert_eq!(stuck_rx.try_recv().ok(), Some(stuck));
-        service(&mut sessions);
+        pass(&mut sessions);
         assert!(
             stuck_rx.try_recv().is_err(),
             "one owed Down, delivered once"
@@ -1370,7 +1446,7 @@ mod tests {
     /// that is not Up until the Final arrives. With `polls` off it announces the same
     /// timers without a Poll and uses them at once.
     struct SimulatedPeer {
-        sock: std::net::UdpSocket,
+        sock: UdpSocket,
         state: State,
         polls: bool,
         polling: bool,
@@ -1481,18 +1557,12 @@ mod tests {
         run_for: Duration,
     ) -> (SimulatedPeer, usize, State, State) {
         let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let key = (addr, 0);
-        let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        sock.set_nonblocking(true).unwrap();
+        let key = at(addr);
+        let sock = receiver();
+        let far = sock.try_clone().unwrap();
+        let mut open = |_: Target, _: u16| connected(&far);
         let (notify, mut down) = mpsc::channel(64);
         let mut session = session_for(addr, discr, notify).await;
-        session
-            .tx
-            .connect(sock.local_addr().unwrap())
-            .await
-            .unwrap();
-        // Let the reactor see the socket, or the first `try_send` would be refused.
-        session.tx.writable().await.unwrap();
         session.next_tx = Instant::now();
         let mut sessions = HashMap::from([(key, session)]);
         let mut peer = SimulatedPeer {
@@ -1511,7 +1581,7 @@ mod tests {
         if setup.peer_first {
             on_receive(&mut sessions, &peer.packet(false), key);
         }
-        service(&mut sessions);
+        service(&mut sessions, &mut open);
         let mut up_from = sessions[&key].sess.state();
         loop {
             // Deliver everything in flight before the clock moves.
@@ -1525,7 +1595,7 @@ mod tests {
                         up_from = sessions[&key].sess.state();
                     }
                     on_receive(&mut sessions, &a, key);
-                    service(&mut sessions);
+                    service(&mut sessions, &mut open);
                 }
             }
             let next = next_wakeup(&sessions).unwrap().min(peer.next_tx).min(end);
@@ -1541,7 +1611,7 @@ mod tests {
                 }
                 on_receive(&mut sessions, &pkt, key);
             }
-            service(&mut sessions);
+            service(&mut sessions, &mut open);
         }
         let mut downs = 0;
         while down.try_recv().is_ok() {
@@ -1637,7 +1707,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_changed_receive_interval_reschedules_the_next_transmission() {
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let key = (peer, 0);
+        let key = at(peer);
         let (notify, _rx) = mpsc::channel(1);
         let mut sessions = HashMap::from([(key, session_for(peer, 16, notify).await)]);
         // Discriminator 16 has a jitter factor of 75 %.
@@ -1647,7 +1717,7 @@ mod tests {
             key,
         );
         let sent = Instant::now();
-        service(&mut sessions);
+        pass(&mut sessions);
         assert_eq!(sessions[&key].next_tx, sent + Duration::from_millis(750));
 
         tokio::time::advance(Duration::from_millis(100)).await;
@@ -1669,7 +1739,7 @@ mod tests {
     #[tokio::test]
     async fn a_packet_for_a_former_session_is_discarded() {
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let key = (peer, 0);
+        let key = at(peer);
         let (notify, _rx) = mpsc::channel(1);
         let mut sessions = HashMap::from([(key, session_for(peer, 8, notify).await)]);
         for state in [State::Init, State::Up] {
@@ -1689,7 +1759,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_elapsed_detection_time_on_a_down_session_does_not_spin_the_runner() {
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let key = (peer, 0);
+        let key = at(peer);
         let (notify, _rx) = mpsc::channel(1);
         let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
         on_receive(
@@ -1699,7 +1769,7 @@ mod tests {
         );
         assert_eq!(sessions[&key].sess.state(), State::Down);
         tokio::time::advance(Duration::from_secs(2)).await;
-        service(&mut sessions);
+        pass(&mut sessions);
         assert_eq!(sessions[&key].sess.remote_discr(), 0, "§6.8.1");
         assert!(next_wakeup(&sessions).unwrap() > Instant::now());
     }
@@ -1709,7 +1779,7 @@ mod tests {
     #[tokio::test]
     async fn a_neighbour_going_admin_down_is_not_reported_as_a_failure() {
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let key = (peer, 0);
+        let key = at(peer);
         let (notify, mut rx) = mpsc::channel(4);
         let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
         bring_up(&mut sessions, key);
@@ -1741,9 +1811,9 @@ mod tests {
     /// Feed a session that is Up a forged Down as it arrives in `rx`; returns the state
     /// after it, whether the Detection Time was extended, and the two discard counts.
     async fn forge_down(rx: Received, auth: Option<AuthState>) -> (State, bool, (u64, u64)) {
-        let key = key_of(rx.src);
+        let key = key_of(RT_TABLE_MAIN, &rx);
         let (notify, mut down) = mpsc::channel(4);
-        let mut session = session_for(key.0, 1, notify).await;
+        let mut session = session_for(key.peer, 1, notify).await;
         session.auth = auth;
         // Up without a packet of its own, so an authenticated session needs no digest.
         session
@@ -1755,9 +1825,14 @@ mod tests {
         let mut sessions = HashMap::from([(key, session)]);
         let mut discards = Discards::default();
         let pkt = peer_packet(State::Down, false, 1, 300);
-        on_datagram(&mut sessions, &mut discards, &pkt, &rx, &mut |_, i| {
-            i == LINK
-        });
+        on_datagram(
+            &mut sessions,
+            &mut discards,
+            &pkt,
+            RT_TABLE_MAIN,
+            &rx,
+            &mut |_, i| i == LINK,
+        );
         let s = &sessions[&key];
         assert_eq!(s.sess.state() == State::Down, down.try_recv().is_ok());
         (
@@ -1812,12 +1887,13 @@ mod tests {
     async fn a_flood_on_another_interface_does_not_shut_the_peer_out() {
         let good = arrival("10.0.0.2:49152", Some(255), Some(LINK));
         let bad = arrival("10.0.0.2:49152", Some(255), Some(LINK + 1));
-        let key = key_of(good.src);
+        let key = key_of(RT_TABLE_MAIN, &good);
+        use crate::bfd_rx::{Interfaces, LinkAddr, Links};
         struct OneLink;
-        impl bfd_rx::LinkSource for OneLink {
-            fn interfaces(&self) -> io::Result<bfd_rx::Interfaces> {
-                Ok(bfd_rx::Interfaces {
-                    addrs: vec![bfd_rx::LinkAddr {
+        impl crate::bfd_rx::LinkSource for OneLink {
+            fn interfaces(&self) -> io::Result<Interfaces> {
+                Ok(Interfaces {
+                    addrs: vec![LinkAddr {
                         ifindex: LINK,
                         addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
                         prefix_len: 24,
@@ -1830,7 +1906,7 @@ mod tests {
             }
         }
         let mut links = Links::default();
-        let mut on_link = |peer: IpAddr, i: u32| links.accept(peer, i, false, &OneLink);
+        let mut on_link = |to: Target, i: u32| links.accept(to.peer, i, None, &OneLink);
         for ms in (0..30_000).step_by(100) {
             for _ in 0..3 {
                 assert_eq!(admit(key, &bad, &mut on_link), Err(Discard::Interface));
@@ -1864,7 +1940,7 @@ mod tests {
     async fn only_our_own_returned_echo_keeps_the_echo_function_alive() {
         let ours = Ipv4Addr::new(10, 0, 0, 1);
         let peer = Ipv4Addr::new(10, 0, 0, 2);
-        let key = (IpAddr::V4(peer), 0);
+        let key = at(IpAddr::V4(peer));
         let returned = |from: Ipv4Addr, discr: u32, seq: u64, ttl: u8, ifindex: u32| {
             let mut pkt = bfd_echo::build_echo(from, discr, seq);
             pkt[8] = ttl; // the checksum is the kernel's business, not the parser's
@@ -1912,7 +1988,7 @@ mod tests {
         ];
         for ((pkt, ifindex), counts, what) in cases {
             let (notify, _rx) = mpsc::channel(1);
-            let mut s = session_for(key.0, 1, notify).await;
+            let mut s = session_for(key.peer, 1, notify).await;
             s.echo = Some(EchoState {
                 ifindex: LINK,
                 ifname: "test".into(),
@@ -1938,12 +2014,12 @@ mod tests {
         let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let (notify, _rx) = mpsc::channel(1);
         notify.try_send(peer).unwrap();
-        let key = (peer, 0);
+        let key = at(peer);
         let mut sessions = HashMap::new();
         sessions.insert(key, session_for(peer, 1, notify).await);
         bring_up(&mut sessions, key);
         expire(&mut sessions, key);
-        service(&mut sessions);
+        pass(&mut sessions);
         assert!(sessions[&key].pending_down.contains(&BfdConsumer::Bgp));
 
         // The retry, not the (slow, pre-Up) transmit interval, sets the next wake-up.

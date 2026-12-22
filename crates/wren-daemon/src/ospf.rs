@@ -2814,6 +2814,7 @@ impl Ospf {
                 .send(crate::bfd::BfdCommand::Register {
                     peer: std::net::IpAddr::V4(peer),
                     scope_id: 0,
+                    table: self.cfg.vrf_table,
                     consumer: crate::bfd::BfdConsumer::Ospf,
                     notify: self.bfd_notify.clone(),
                     auth: None, // OSPF uses the global [bfd] key
@@ -2827,6 +2828,7 @@ impl Ospf {
                 .send(crate::bfd::BfdCommand::Deregister {
                     peer: std::net::IpAddr::V4(peer),
                     scope_id: 0,
+                    table: self.cfg.vrf_table,
                     consumer: crate::bfd::BfdConsumer::Ospf,
                 })
                 .await;

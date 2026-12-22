@@ -237,6 +237,22 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **BFD in a VRF.** With `vrf` set on a protocol, its BFD sessions never came up:
+  the packets left through, and were received from, the default VRF. BFD now
+  opens sockets of its own in every VRF it has a session in, which also works
+  with `net.ipv4.udp_l3mdev_accept` off, and the same peer address in two VRFs is
+  two sessions. Sessions to a link-local address on an interface in a VRF did not
+  come up either. `show bfd` has a new last column with the VRF's routing table.
+- **BFD gave up on a peer it could not reach at first.** Without a route to the
+  peer when the session was created, as at boot, the session was not tracked at
+  all until the daemon restarted. It is now listed as Down and tried again with
+  every packet due. Its socket is opened anew until the session is Up, and later
+  when it can no longer send, so that a new route, source address or VRF device is
+  used. The first packet no longer waits for a
+  second, and the source port is one of those RFC 5881 §4 reserves (49152 and up).
+- **BFD used a whole CPU when Echo was configured but not possible.** Without
+  `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
+  a session was Up. Such sessions now run without Echo, and `show bfd` says so.
 - **Security: BFD accepts single-hop packets from the link only.** wren sent its
   Control packets with a TTL / Hop Limit of 255 but did not check it on packets it
   received, as RFC 5881 §5 requires, so a packet forged from beyond the link could

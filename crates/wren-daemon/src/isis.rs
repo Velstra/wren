@@ -1652,6 +1652,7 @@ impl Isis {
                 .send(crate::bfd::BfdCommand::Register {
                     peer: addr,
                     scope_id: scope,
+                    table: self.cfg.vrf_table,
                     consumer: crate::bfd::BfdConsumer::Isis,
                     notify: self.bfd_notify.clone(),
                     auth: None, // IS-IS uses the global [bfd] key
@@ -1665,6 +1666,7 @@ impl Isis {
                 .send(crate::bfd::BfdCommand::Deregister {
                     peer: addr,
                     scope_id: scope,
+                    table: self.cfg.vrf_table,
                     consumer: crate::bfd::BfdConsumer::Isis,
                 })
                 .await;

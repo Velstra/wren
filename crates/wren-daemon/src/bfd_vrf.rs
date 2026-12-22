@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 
 const NLMSGHDR_LEN: usize = 16;
@@ -32,35 +32,44 @@ const NLMSG_DONE: u16 = 3;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const IFLA_VRF_TABLE: u16 = 1;
 const IFLA_INFO_SLAVE_KIND: u16 = 4;
 /// The attribute type without the nested / byte-order flag bits.
 const NLA_TYPE_MASK: u16 = 0x3fff;
 /// Larger than the datagrams the kernel builds for a dump.
 const DATAGRAM: usize = 64 * 1024;
 
-/// Whether `fd` is bound to a device. A socket that is receives from that VRF (or
-/// interface) alone; `ip vrf exec` binds every socket a program opens.
-pub fn is_bound(fd: RawFd) -> bool {
-    let mut name = [0u8; libc::IFNAMSIZ];
-    let mut len = name.len() as libc::socklen_t;
-    // SAFETY: `name` is writable for the length passed.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            name.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    rc == 0 && len > 0 && name[0] != 0
+/// The VRFs of this system. A VRF is known by the index of its device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Vrfs {
+    /// The VRF of every interface that is in one, and of the VRF devices themselves.
+    pub members: HashMap<u32, u32>,
+    /// The VRF of each routing table that belongs to one.
+    pub devices: HashMap<u32, u32>,
 }
 
-/// The index of the VRF device for every interface that is in a VRF, and for the VRF
-/// devices themselves.
-pub fn vrf_of_interfaces() -> io::Result<HashMap<u32, u32>> {
+/// The VRF of the interfaces that are in no VRF.
+pub const DEFAULT_VRF: u32 = 0;
+
+impl Vrfs {
+    /// The VRF interface `ifindex` is in.
+    pub fn of(&self, ifindex: u32) -> u32 {
+        self.members.get(&ifindex).copied().unwrap_or(DEFAULT_VRF)
+    }
+
+    /// The routing table of the VRF interface `ifindex` is in, if it is in one.
+    pub fn table_of(&self, ifindex: u32) -> Option<u32> {
+        let vrf = self.of(ifindex);
+        let mut devices = self.devices.iter();
+        devices.find(|(_, d)| **d == vrf).map(|(table, _)| *table)
+    }
+}
+
+/// Read the VRFs from the kernel.
+pub fn read() -> io::Result<Vrfs> {
     let sock = request(RTM_GETLINK, NLM_F_DUMP, &[0; IFINFOMSG_LEN])?;
-    let mut out = HashMap::new();
+    let mut out = Vrfs::default();
     let mut buf = vec![0u8; DATAGRAM];
     loop {
         let n = receive(&sock, &mut buf)?;
@@ -155,7 +164,7 @@ fn read_route(data: &[u8]) -> Option<u32> {
 }
 
 /// Add the links in one dump datagram to `out`. Returns whether the dump is complete.
-fn read_links(mut data: &[u8], out: &mut HashMap<u32, u32>) -> io::Result<bool> {
+fn read_links(mut data: &[u8], out: &mut Vrfs) -> io::Result<bool> {
     let malformed = || io::Error::from(io::ErrorKind::InvalidData);
     if data.is_empty() {
         return Err(malformed());
@@ -171,8 +180,7 @@ fn read_links(mut data: &[u8], out: &mut HashMap<u32, u32>) -> io::Result<bool> 
             NLMSG_DONE => return Ok(true),
             NLMSG_ERROR => return Err(io::Error::other("the link dump failed")),
             RTM_NEWLINK => {
-                let (ifindex, vrf) = read_link(message).ok_or_else(malformed)?;
-                out.extend(vrf.map(|vrf| (ifindex, vrf)));
+                read_link(message, out).ok_or_else(malformed)?;
             }
             _ => {}
         }
@@ -181,20 +189,28 @@ fn read_links(mut data: &[u8], out: &mut HashMap<u32, u32>) -> io::Result<bool> 
     Ok(false)
 }
 
-/// One link's index and the index of its VRF device, if it is in a VRF or is one.
-fn read_link(message: &[u8]) -> Option<(u32, Option<u32>)> {
+/// Add one link to `out`, if it is in a VRF or is one.
+fn read_link(message: &[u8], out: &mut Vrfs) -> Option<()> {
     let header = message.get(..IFINFOMSG_LEN)?;
     let ifindex = u32::from_ne_bytes(header[4..8].try_into().ok()?);
-    let (mut master, mut is_vrf, mut in_vrf) = (None, false, false);
+    let number = |value: &[u8]| value.try_into().ok().map(u32::from_ne_bytes);
+    let (mut master, mut table, mut is_vrf, mut in_vrf) = (None, None, false, false);
     for (kind, value) in attributes(&message[IFINFOMSG_LEN..]) {
         match kind {
-            IFLA_MASTER => master = value.try_into().ok().map(u32::from_ne_bytes),
+            IFLA_MASTER => master = number(value),
             IFLA_LINKINFO => {
                 for (kind, value) in attributes(value) {
                     let names_vrf = value.strip_suffix(b"\0").unwrap_or(value) == b"vrf";
                     match kind {
                         IFLA_INFO_KIND => is_vrf = names_vrf,
                         IFLA_INFO_SLAVE_KIND => in_vrf = names_vrf,
+                        // Its meaning depends on the kind; only a VRF's is used.
+                        IFLA_INFO_DATA => {
+                            let mut data = attributes(value);
+                            table = data
+                                .find(|(kind, _)| *kind == IFLA_VRF_TABLE)
+                                .and_then(|(_, value)| number(value));
+                        }
                         _ => {}
                     }
                 }
@@ -202,12 +218,13 @@ fn read_link(message: &[u8]) -> Option<(u32, Option<u32>)> {
             _ => {}
         }
     }
-    let vrf = if is_vrf {
-        Some(ifindex)
-    } else {
-        master.filter(|_| in_vrf)
-    };
-    Some((ifindex, vrf))
+    if is_vrf {
+        out.members.insert(ifindex, ifindex);
+        out.devices.extend(table.map(|table| (table, ifindex)));
+    } else if let Some(master) = master.filter(|_| in_vrf) {
+        out.members.insert(ifindex, master);
+    }
+    Some(())
 }
 
 /// The attributes in `data`, up to the first malformed one.
@@ -260,7 +277,17 @@ mod tests {
         let nested = IFLA_LINKINFO | 0x8000;
         let data = [
             link(1, &[attr(3, b"lo\0")]),
-            link(10, &[attr(nested, &attr(IFLA_INFO_KIND, b"vrf\0"))]),
+            link(
+                10,
+                &[attr(
+                    nested,
+                    &[
+                        attr(IFLA_INFO_KIND, b"vrf\0"),
+                        attr(IFLA_INFO_DATA, &attr(IFLA_VRF_TABLE, &100u32.to_ne_bytes())),
+                    ]
+                    .concat(),
+                )],
+            ),
             // A VLAN in the VRF: its own kind, then what it is to its master.
             link(
                 3,
@@ -270,6 +297,7 @@ mod tests {
                         nested,
                         &[
                             attr(IFLA_INFO_KIND, b"vlan\0"),
+                            attr(IFLA_INFO_DATA, &attr(1, &10u32.to_ne_bytes())),
                             attr(IFLA_INFO_SLAVE_KIND, b"vrf\0"),
                         ]
                         .concat(),
@@ -286,15 +314,18 @@ mod tests {
             ),
         ]
         .concat();
-        let mut out = HashMap::new();
+        let mut out = Vrfs::default();
         assert!(!read_links(&data, &mut out).unwrap());
-        assert_eq!(out, HashMap::from([(10, 10), (3, 10)]));
+        assert_eq!(out.members, HashMap::from([(10, 10), (3, 10)]));
+        assert_eq!(out.devices, HashMap::from([(100, 10)]));
+        assert_eq!((out.of(3), out.of(4)), (10, DEFAULT_VRF));
+        assert_eq!((out.table_of(3), out.table_of(4)), (Some(100), None));
         assert!(read_links(&message(NLMSG_DONE, &[0; 4]), &mut out).unwrap());
     }
 
     #[test]
     fn a_failed_or_malformed_dump_is_an_error() {
-        let mut out = HashMap::new();
+        let mut out = Vrfs::default();
         assert!(read_links(&message(NLMSG_ERROR, &[0xff; 4]), &mut out).is_err());
         let whole = link(1, &[]);
         for cut in [0, 3, NLMSGHDR_LEN, whole.len() - 1] {
@@ -307,7 +338,7 @@ mod tests {
         let mut interrupted = link(1, &[]);
         interrupted[6..8].copy_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
         assert!(read_links(&interrupted, &mut out).is_err());
-        assert!(out.is_empty());
+        assert_eq!(out, Vrfs::default());
     }
 
     #[test]
@@ -330,16 +361,10 @@ mod tests {
     #[test]
     fn reads_the_links_of_this_system() {
         // Loopback is in no VRF, and every VRF named is an interface of its own.
-        let vrfs = vrf_of_interfaces().unwrap();
+        let vrfs = read().unwrap();
         let lo = crate::bfd_echo::name_to_index("lo");
-        assert!(!vrfs.contains_key(&lo));
-        assert!(vrfs.values().all(|vrf| vrfs.get(vrf) == Some(vrf)));
-    }
-
-    #[test]
-    fn an_ordinary_socket_is_not_bound() {
-        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert!(!is_bound(sock.as_raw_fd()));
-        assert!(!is_bound(-1));
+        assert_eq!((vrfs.of(lo), vrfs.table_of(lo)), (DEFAULT_VRF, None));
+        assert!(vrfs.members.values().all(|vrf| vrfs.of(*vrf) == *vrf));
+        assert!(vrfs.devices.values().all(|vrf| vrfs.of(*vrf) == *vrf));
     }
 }

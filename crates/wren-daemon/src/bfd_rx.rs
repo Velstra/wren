@@ -21,7 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use tracing::debug;
 
-use crate::bfd_vrf;
+use crate::bfd_vrf::{self, Vrfs, DEFAULT_VRF};
 use crate::sockopt::setsockopt_int;
 
 /// Room for the two control messages asked for, with space to spare.
@@ -53,10 +53,10 @@ pub fn request_metadata_v6(fd: RawFd) -> Result<()> {
     setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1).context("IPV6_RECVPKTINFO")
 }
 
-/// Receive one datagram into `buf`. Cancel safe, like [`UdpSocket::recv_from`].
-pub async fn recv(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
+/// Receive one datagram into `buf`, if there is one.
+pub fn try_recv(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<Received> {
     let fd = sock.as_raw_fd();
-    sock.async_io(Interest::READABLE, || recvmsg(fd, buf)).await
+    sock.try_io(Interest::READABLE, || recvmsg(fd, buf))
 }
 
 fn recvmsg(fd: RawFd, buf: &mut [u8]) -> io::Result<Received> {
@@ -157,19 +157,11 @@ pub struct LinkAddr {
 pub struct Interfaces {
     /// Every configured address.
     pub addrs: Vec<LinkAddr>,
-    /// The index of the VRF device, for every interface that is in a VRF or is one. An
-    /// interface that is not listed is in the default VRF.
-    pub vrfs: HashMap<u32, u32>,
+    /// The VRFs they are in.
+    pub vrfs: Vrfs,
 }
 
-/// The VRF index of the interfaces that are in no VRF.
-const DEFAULT_VRF: u32 = 0;
-
 impl Interfaces {
-    fn vrf(&self, ifindex: u32) -> u32 {
-        self.vrfs.get(&ifindex).copied().unwrap_or(DEFAULT_VRF)
-    }
-
     /// Whether a packet from `peer`, a neighbour in `vrf`, may arrive on interface
     /// `ifindex`: it may on the interface whose connected prefix holds the peer (the
     /// longest one; several interfaces can share it). Only the prefixes in that VRF count,
@@ -177,13 +169,13 @@ impl Interfaces {
     /// connected prefix — loopback peering, an unnumbered link — is tied to its VRF, but
     /// not to an interface: only the TTL vouches for it.
     fn arrives_on_link(&self, vrf: u32, peer: IpAddr, ifindex: u32) -> bool {
-        if self.vrf(ifindex) != vrf {
+        if self.vrfs.of(ifindex) != vrf {
             return false;
         }
         let holding = || {
-            self.addrs
-                .iter()
-                .filter(|a| self.vrf(a.ifindex) == vrf && same_prefix(a.addr, peer, a.prefix_len))
+            self.addrs.iter().filter(|a| {
+                self.vrfs.of(a.ifindex) == vrf && same_prefix(a.addr, peer, a.prefix_len)
+            })
         };
         let longest = holding().map(|a| a.prefix_len).max();
         longest.is_none_or(|len| holding().any(|a| a.prefix_len == len && a.ifindex == ifindex))
@@ -205,7 +197,7 @@ impl LinkSource for Kernel {
     fn interfaces(&self) -> io::Result<Interfaces> {
         Ok(Interfaces {
             addrs: link_addrs()?,
-            vrfs: bfd_vrf::vrf_of_interfaces()?,
+            vrfs: bfd_vrf::read()?,
         })
     }
 
@@ -238,44 +230,73 @@ impl Links {
     /// Whether a packet from `peer` may arrive on interface `ifindex` (see
     /// [`Interfaces::arrives_on_link`]); no while the addresses could never be read.
     ///
-    /// `bound` tells whether the receiving socket is bound to a VRF: then every packet on
-    /// it arrived there. An unbound one receives from the default VRF, and with
-    /// `net.ipv4.udp_l3mdev_accept` set from all others too. The peer is then in the VRF
-    /// that packets to it leave through, which a leaked route can make another one.
+    /// `table` is the table of the VRF the peer is configured in, `None` for the default
+    /// one. The socket there is not bound to a VRF: it receives from the default one, and
+    /// with `net.ipv4.udp_l3mdev_accept` set from all that have no socket of their own. The
+    /// peer is then in the VRF that packets to it leave through, which a leaked route can
+    /// make another one.
     pub fn accept(
         &mut self,
         peer: IpAddr,
         ifindex: u32,
-        bound: bool,
+        table: Option<u32>,
         source: &impl LinkSource,
     ) -> bool {
         self.refresh(LINKS_MAX_AGE, source);
-        if self.matches(peer, ifindex, bound, source) {
+        if self.matches(peer, ifindex, table, source) {
             return true;
         }
-        self.refresh(LINKS_RETRY_AGE, source) && self.matches(peer, ifindex, bound, source)
+        self.refresh(LINKS_RETRY_AGE, source) && self.matches(peer, ifindex, table, source)
     }
 
     fn matches(
         &mut self,
         peer: IpAddr,
         ifindex: u32,
-        bound: bool,
+        table: Option<u32>,
         source: &impl LinkSource,
     ) -> bool {
-        let Some(interfaces) = &self.interfaces else {
-            return false;
+        self.vrf(peer, table, source)
+            .zip(self.interfaces.as_ref())
+            .is_some_and(|(vrf, i)| i.arrives_on_link(vrf, peer, ifindex))
+    }
+
+    /// The VRF packets from and to `peer` are in, as described for [`Self::accept`].
+    fn vrf(&mut self, peer: IpAddr, table: Option<u32>, source: &impl LinkSource) -> Option<u32> {
+        let vrfs = &self.interfaces.as_ref()?.vrfs;
+        if let Some(table) = table {
+            return vrfs.devices.get(&table).copied();
+        }
+        let vrf = self.peers.entry(peer).or_insert_with(|| {
+            let egress = source.egress(peer);
+            egress.map_or(DEFAULT_VRF, |egress| vrfs.of(egress))
+        });
+        Some(*vrf)
+    }
+
+    /// Whether interface `ifindex` is in the same VRF as `peer`, which is on the interface
+    /// `scope` if that is not `0`.
+    pub fn shares_vrf(
+        &mut self,
+        peer: IpAddr,
+        scope: u32,
+        table: Option<u32>,
+        ifindex: u32,
+        source: &impl LinkSource,
+    ) -> bool {
+        self.refresh(LINKS_RETRY_AGE, source);
+        let vrf = match (scope, &self.interfaces) {
+            (0, _) => self.vrf(peer, table, source),
+            (_, interfaces) => interfaces.as_ref().map(|i| i.vrfs.of(scope)),
         };
-        let vrf = if bound {
-            interfaces.vrf(ifindex)
-        } else {
-            *self.peers.entry(peer).or_insert_with(|| {
-                source
-                    .egress(peer)
-                    .map_or(DEFAULT_VRF, |egress| interfaces.vrf(egress))
-            })
-        };
-        interfaces.arrives_on_link(vrf, peer, ifindex)
+        let interfaces = self.interfaces.as_ref();
+        vrf.is_some() && vrf == interfaces.map(|i| i.vrfs.of(ifindex))
+    }
+
+    /// The interfaces as they were less than [`LINKS_RETRY_AGE`] ago, if they can be read.
+    pub fn interfaces(&mut self, source: &impl LinkSource) -> Option<&Interfaces> {
+        self.refresh(LINKS_RETRY_AGE, source);
+        self.interfaces.as_ref()
     }
 
     /// Read the addresses again if they are at least `age` old. A failure keeps the ones
@@ -394,7 +415,10 @@ mod tests {
     fn interfaces(addrs: &[LinkAddr], vrfs: &[(u32, u32)]) -> Interfaces {
         Interfaces {
             addrs: addrs.to_vec(),
-            vrfs: vrfs.iter().copied().collect(),
+            vrfs: Vrfs {
+                members: vrfs.iter().copied().collect(),
+                devices: HashMap::from([(BLUE_TABLE, BLUE), (RED_TABLE, RED)]),
+            },
         }
     }
 
@@ -421,8 +445,8 @@ mod tests {
         }
 
         /// Whether fresh [`Links`] accept a packet from 10.0.0.2.
-        fn accepts(&self, ifindex: u32, bound: bool) -> bool {
-            Links::default().accept("10.0.0.2".parse().unwrap(), ifindex, bound, self)
+        fn accepts(&self, ifindex: u32, table: Option<u32>) -> bool {
+            Links::default().accept("10.0.0.2".parse().unwrap(), ifindex, table, self)
         }
     }
 
@@ -438,6 +462,8 @@ mod tests {
         }
     }
 
+    const BLUE_TABLE: u32 = 100;
+    const RED_TABLE: u32 = 200;
     const BLUE: u32 = 10;
     const RED: u32 = 20;
     const VRFS: [(u32, u32); 5] = [(3, BLUE), (5, BLUE), (BLUE, BLUE), (4, RED), (RED, RED)];
@@ -451,28 +477,39 @@ mod tests {
             link(4, "10.0.0.3", 28),
         ];
         let on = |egress| Fake::new(interfaces(&addrs, &VRFS), egress);
-        // A socket for one VRF: whatever it receives arrived in that VRF.
+        // A peer configured in a VRF.
+        let (blue, red) = (Some(BLUE_TABLE), Some(RED_TABLE));
         let system = on(None);
-        assert!(system.accepts(3, true) && system.accepts(4, true));
-        assert!(!system.accepts(5, true), "blue, wrong interface");
-        assert!(!system.accepts(RED, true), "red, wrong interface");
-        // The unbound socket, for a peer in the default VRF. No route: the same.
+        assert!(system.accepts(3, blue) && system.accepts(4, red));
+        assert!(!system.accepts(5, blue), "blue, wrong interface");
+        assert!(!system.accepts(RED, red), "red, wrong interface");
+        assert!(!system.accepts(3, red) && !system.accepts(4, blue));
+        assert!(!system.accepts(2, blue), "not in a VRF at all");
+        assert!(!system.accepts(3, Some(300)), "no such VRF");
+        let shares = |scope, table, ifindex| {
+            let peer = "10.0.0.2".parse().unwrap();
+            Links::default().shares_vrf(peer, scope, table, ifindex, &system)
+        };
+        assert!(shares(0, blue, 3) && !shares(0, blue, 4) && !shares(0, blue, 2));
+        assert!(shares(4, None, 4) && !shares(4, None, 3), "link-local");
+        assert!(!shares(0, Some(300), 3));
+        // One configured in the default VRF, and reached there. No route: the same.
         for system in [on(Some(2)), on(None)] {
-            assert!(system.accepts(2, false));
-            assert!(!system.accepts(6, false), "wrong interface");
-            assert!(!system.accepts(3, false), "blue is another VRF");
+            assert!(system.accepts(2, None));
+            assert!(!system.accepts(6, None), "wrong interface");
+            assert!(!system.accepts(3, None), "blue is another VRF");
             assert!(
-                !system.accepts(4, false),
+                !system.accepts(4, None),
                 "the longer prefix does not help red"
             );
         }
-        // The unbound socket, for a peer reached through a route leaked from blue: by its
+        // One configured in the default VRF, and reached through a route leaked from blue: by its
         // port, or by the VRF device.
         for system in [on(Some(3)), on(Some(BLUE))] {
-            assert!(system.accepts(3, false));
-            assert!(!system.accepts(5, false), "blue, wrong interface");
-            assert!(!system.accepts(2, false), "the default VRF is another one");
-            assert!(!system.accepts(4, false), "red is another one");
+            assert!(system.accepts(3, None));
+            assert!(!system.accepts(5, None), "blue, wrong interface");
+            assert!(!system.accepts(2, None), "the default VRF is another one");
+            assert!(!system.accepts(4, None), "red is another one");
         }
     }
 
@@ -481,12 +518,12 @@ mod tests {
         // Its address is connected in red alone, where it is another host.
         let all = interfaces(&[link(4, "10.0.0.3", 28)], &VRFS);
         let system = Fake::new(all.clone(), Some(2));
-        assert!(system.accepts(2, false) && system.accepts(6, false));
-        assert!(!system.accepts(3, false) && !system.accepts(4, false));
-        assert!(system.accepts(3, true) && system.accepts(5, true));
+        assert!(system.accepts(2, None) && system.accepts(6, None));
+        assert!(!system.accepts(3, None) && !system.accepts(4, None));
+        assert!(system.accepts(3, Some(BLUE_TABLE)) && system.accepts(5, Some(BLUE_TABLE)));
         let leaked = Fake::new(all, Some(3));
-        assert!(leaked.accepts(3, false) && leaked.accepts(5, false));
-        assert!(!leaked.accepts(2, false) && !leaked.accepts(4, false));
+        assert!(leaked.accepts(3, None) && leaked.accepts(5, None));
+        assert!(!leaked.accepts(2, None) && !leaked.accepts(4, None));
     }
 
     #[test]
@@ -532,20 +569,20 @@ mod tests {
         let system = Fake::new(on(2), Some(2));
         let mut links = Links::default();
         for _ in 0..50 {
-            assert!(links.accept(peer, 2, false, &system));
-            assert!(!links.accept(peer, 3, false, &system));
+            assert!(links.accept(peer, 2, None, &system));
+            assert!(!links.accept(peer, 3, None, &system));
         }
         assert_eq!(system.reads.get(), 1);
         // The address moves: the new interface is accepted within a second.
         system.interfaces.replace(Some(on(3)));
         tokio::time::advance(LINKS_RETRY_AGE).await;
-        assert!(links.accept(peer, 3, false, &system));
-        assert!(!links.accept(peer, 2, false, &system));
+        assert!(links.accept(peer, 3, None, &system));
+        assert!(!links.accept(peer, 2, None, &system));
         assert_eq!(system.reads.get(), 2);
         // Nothing but matching packets: read again once they are old.
         system.interfaces.replace(Some(on(2)));
         tokio::time::advance(LINKS_MAX_AGE).await;
-        assert!(!links.accept(peer, 3, false, &system));
+        assert!(!links.accept(peer, 3, None, &system));
         assert_eq!(system.reads.get(), 3);
     }
 
@@ -555,15 +592,15 @@ mod tests {
         let addrs = [link(2, "10.0.0.1", 24), link(3, "10.0.0.1", 24)];
         let system = Fake::new(interfaces(&addrs, &VRFS), Some(2));
         let mut links = Links::default();
-        assert!(links.accept(peer, 2, false, &system));
+        assert!(links.accept(peer, 2, None, &system));
         system.egress.set(Some(3));
         assert!(
-            !links.accept(peer, 3, false, &system),
+            !links.accept(peer, 3, None, &system),
             "not for every packet"
         );
         tokio::time::advance(LINKS_RETRY_AGE).await;
-        assert!(links.accept(peer, 3, false, &system));
-        assert!(!links.accept(peer, 2, false, &system));
+        assert!(links.accept(peer, 3, None, &system));
+        assert!(!links.accept(peer, 2, None, &system));
     }
 
     #[tokio::test(start_paused = true)]
@@ -571,15 +608,15 @@ mod tests {
         let peer: IpAddr = "10.0.0.2".parse().unwrap();
         let system = Fake::default();
         let mut links = Links::default();
-        assert!(!links.accept(peer, 2, false, &system));
+        assert!(!links.accept(peer, 2, None, &system));
         tokio::time::advance(LINKS_RETRY_AGE).await;
         let readable = Some(interfaces(&[link(2, "10.0.0.1", 24)], &[]));
         system.interfaces.replace(readable);
-        assert!(links.accept(peer, 2, false, &system));
+        assert!(links.accept(peer, 2, None, &system));
         tokio::time::advance(LINKS_MAX_AGE).await;
         system.interfaces.replace(None);
-        assert!(links.accept(peer, 2, false, &system));
-        assert!(!links.accept(peer, 3, false, &system));
+        assert!(links.accept(peer, 2, None, &system));
+        assert!(!links.accept(peer, 3, None, &system));
     }
 
     #[test]
@@ -602,7 +639,8 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        let r = recv(&rx, &mut buf).await.unwrap();
+        rx.readable().await.unwrap();
+        let r = try_recv(&rx, &mut buf).unwrap();
         assert_eq!(&buf[..r.len], b"hello");
         assert_eq!(r.src, tx.local_addr().unwrap());
         r
