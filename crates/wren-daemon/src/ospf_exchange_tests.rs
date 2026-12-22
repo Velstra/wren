@@ -520,3 +520,63 @@ async fn an_answer_with_another_checksum_completes_the_request() {
         sent();
     }
 }
+
+/// Two authenticated speakers in ExStart, and nothing underway.
+async fn authenticated_link() -> Link {
+    let mut link = Link::new(1500, [150, 200]).await;
+    link.sides.iter_mut().for_each(authenticate);
+    link.wire.clear();
+    link
+}
+
+/// Some implementations drop a packet whose cryptographic sequence number is not
+/// above the last one, although OSPFv2 allows equal numbers (RFC 2328 §D.3).
+#[tokio::test]
+async fn every_authenticated_packet_has_a_higher_number_than_the_last() {
+    let mut link = authenticated_link().await;
+    let mut packets: [Vec<u64>; 2] = Default::default();
+    for _ in 0..8 {
+        for side in 0..2 {
+            link.sides[side].send_hellos().await;
+            link.collect(side);
+        }
+        link.tick().await;
+        while let Some((to, packet)) = link.wire.front() {
+            packets[1 - to].push(number(packet).expect("an authenticated packet"));
+            link.step(1).await;
+        }
+    }
+    assert!(link.converged(), "{}", link.describe());
+    for numbers in packets {
+        assert!(numbers.len() > 15, "{numbers:?}");
+        assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+    }
+}
+
+/// A replayed packet is dropped while its neighbour is known. A neighbour that comes
+/// back with lower numbers, after losing its clock for example, is a new one as soon
+/// as the old one is gone.
+#[tokio::test]
+async fn lower_numbers_are_dropped_only_while_the_neighbour_is_known() {
+    let mut low = speaker(LOW, HIGH, 1500, 1).await;
+    let mut high = speaker(HIGH, LOW, 1500, 1).await;
+    authenticate(&mut low);
+    authenticate(&mut high);
+    sent();
+    high.send_hellos().await;
+    let old = sent().remove(0);
+    high.send_hellos().await;
+    let new = sent().remove(0);
+    assert!(number(&old) < number(&new));
+
+    low.handle_packet(&raw(&new), 10, false).await;
+    assert_eq!(neighbor(&low).last_seen, 10);
+    low.handle_packet(&raw(&old), 20, false).await;
+    assert_eq!(neighbor(&low).last_seen, 10, "a replay was accepted");
+
+    low.age_neighbors(10 + u64::from(low.cfg.dead_interval))
+        .await;
+    assert!(low.ifaces[0].neighbors.is_empty());
+    low.handle_packet(&raw(&old), 60, false).await;
+    assert_eq!(neighbor(&low).last_seen, 60);
+}

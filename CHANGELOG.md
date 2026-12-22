@@ -605,6 +605,17 @@ follows [Semantic Versioning](https://semver.org/).
   skipped instead of making the packet invalid, and a Hello or Database Description
   without the AT-bit is dropped (§4.6). BIRD treats keys of 31 to 62 bytes
   differently from the RFC; use a key of at most 30 bytes with it.
+- **OSPFv2 with MD5 authentication reaches Full with FRR.** The sequence number was
+  the time in seconds, so all packets of one second had the same. RFC 2328 §D.3 allows
+  that, but FRR drops them as replays and the adjacency stayed in ExStart. The number
+  now rises with every packet, per interface. OSPFv2 and OSPFv3 also keep the highest
+  number in a file, in `$STATE_DIRECTORY` or next to the control socket, so that it
+  still rises after a restart when the clock was set back.
+- **An authenticated OSPF neighbour that comes back with lower sequence numbers is
+  accepted again.** OSPFv2 and OSPFv3 kept the last number of a neighbour for ever and
+  dropped everything below it until wren was restarted. The number now goes with the
+  neighbour, after the dead interval. OSPFv3 also keeps one per packet type (RFC 7166
+  §4.1), so a Hello that overtakes another packet no longer makes that one a replay.
 
 - **Babel works with other implementations, and its routes come back.** The
   protocol was rewritten after RFC 8966 and tested against FRR 10.7.1 and BIRD

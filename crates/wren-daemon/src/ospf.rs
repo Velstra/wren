@@ -27,6 +27,7 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,7 @@ use wren_ospf::{
     OPT_E, OPT_NP,
 };
 
+use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
@@ -213,6 +215,10 @@ struct OspfNeighbor {
     /// the neighbour's database diverges permanently (there is no other repair path
     /// on a stable adjacency).
     retransmit_list: HashMap<LsaKey, Lsa>,
+    /// The cryptographic sequence number of the last packet accepted from this
+    /// neighbour (RFC 2328 §D.3): one with a lower number is a replay. It goes with the
+    /// neighbour, so one that lost its numbers is accepted again after the dead interval.
+    crypto_seq: Option<u32>,
 }
 
 impl OspfNeighbor {
@@ -230,6 +236,7 @@ impl OspfNeighbor {
             request_list: BTreeMap::new(),
             requested: Vec::new(),
             retransmit_list: HashMap::new(),
+            crypto_seq: None,
         }
     }
 
@@ -329,6 +336,10 @@ struct Iface {
     /// A passive interface: its subnet is advertised (stub link) but no Hellos are
     /// sent or processed, so no adjacency forms.
     passive: bool,
+    /// The cryptographic sequence number of the last packet sent here. Neighbours on
+    /// different interfaces do not compare them, and one counter for all would outrun
+    /// the clock on a router with many interfaces.
+    crypto_seq: AtomicU64,
 }
 
 impl Iface {
@@ -439,12 +450,8 @@ struct Ospf {
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
     bfd_registered: HashSet<Ipv4Addr>,
-    /// The highest cryptographic sequence number accepted from each neighbour, keyed
-    /// by `(ifindex, source address)`, for RFC 2328 §D.3 anti-replay. A received MD5
-    /// packet with a lower sequence is a replay and is dropped. Empty (and unused)
-    /// unless [`OspfConfig::auth`] is MD5 and [`OspfConfig::auth_replay_protection`]
-    /// is set.
-    crypto_seqs: HashMap<(u32, Ipv4Addr), u32>,
+    /// Keeps the cryptographic sequence numbers we send rising across restarts.
+    seq_store: SeqStore,
     /// Graceful-restart helper state (RFC 3623 §3): for each neighbour we are helping
     /// through a restart. While an entry is live the neighbour is not torn down on
     /// inactivity, so its LSAs stay in the database and forwarding continues across the
@@ -745,6 +752,7 @@ pub async fn run(
             neighbors: HashMap::new(),
             wait_deadline: Some(cfg.dead_interval as u64),
             passive,
+            crypto_seq: AtomicU64::new(0),
         });
     }
     if ifaces.is_empty() {
@@ -769,6 +777,10 @@ pub async fn run(
         .iter()
         .map(|r| (r.prefix, r.metric))
         .collect();
+    let seq_store = match cfg.auth {
+        Auth::Md5 { .. } => SeqStore::open(&format!("ospf-auth-seq-{}", cfg.router_id)),
+        _ => SeqStore::default(),
+    };
     let mut ospf = Ospf {
         cfg,
         ifaces,
@@ -788,7 +800,7 @@ pub async fn run(
         bfd_register,
         bfd_notify,
         bfd_registered: HashSet::new(),
-        crypto_seqs: HashMap::new(),
+        seq_store,
         helping: HashMap::new(),
     };
     ospf.originate_externals().await;
@@ -1023,23 +1035,6 @@ impl Ospf {
                 return;
             }
         };
-        // RFC 2328 §D.3 anti-replay: the keyed digest is already verified, but a
-        // captured packet replays with a valid digest — reject it if its cryptographic
-        // sequence number regressed against the highest we have seen from this source.
-        if self.cfg.auth_replay_protection {
-            if let Some(seq) = wren_ospf::packet::crypto_seq(ospf) {
-                let key = (pkt.ifindex, pkt.src);
-                match self.crypto_seqs.get(&key) {
-                    Some(&last) if seq < last => {
-                        debug!(src = %pkt.src, seq, last, "dropping replayed OSPF packet (stale crypto sequence)");
-                        return;
-                    }
-                    _ => {
-                        self.crypto_seqs.insert(key, seq);
-                    }
-                }
-            }
-        }
         let Some(idx) = self.iface_index(pkt.ifindex) else {
             return;
         };
@@ -1096,6 +1091,19 @@ impl Ospf {
         if acks_only && !matches!(&packet.body, Body::LinkStateAck(_)) {
             return;
         }
+        // RFC 2328 §D.3: a captured packet has a valid digest, but its number is below
+        // the last one of the neighbour. An equal one is allowed.
+        let seq = wren_ospf::packet::crypto_seq(ospf).filter(|_| self.cfg.auth_replay_protection);
+        let last = self.ifaces[idx]
+            .neighbors
+            .get(&nbr_id)
+            .and_then(|n| n.crypto_seq);
+        if let (Some(seq), Some(last)) = (seq, last) {
+            if seq < last {
+                debug!(src = %pkt.src, seq, last, "dropping replayed OSPF packet (stale crypto sequence)");
+                return;
+            }
+        }
         match packet.body {
             Body::Hello(h) => {
                 self.handle_hello(idx, nbr_id, router_id, pkt.src, &h, now)
@@ -1105,6 +1113,10 @@ impl Ospf {
             Body::LinkStateRequest(req) => self.handle_lsr(idx, nbr_id, &req).await,
             Body::LinkStateUpdate(upd) => self.handle_lsu(idx, nbr_id, upd, now).await,
             Body::LinkStateAck(ack) => self.handle_lsack(idx, nbr_id, &ack),
+        }
+        // Only now: the first Hello is what creates the neighbour.
+        if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
+            n.crypto_seq = seq.or(n.crypto_seq);
         }
     }
 
@@ -1291,30 +1303,29 @@ impl Ospf {
         let seq = self.alloc_dd_seq();
         let area = self.ifaces[idx].area;
         let options = self.area_options(area);
-        let (sock, dst, bytes) = {
-            let iface = &mut self.ifaces[idx];
-            let Some(n) = iface.neighbors.get_mut(&nbr_id) else {
-                return;
-            };
-            n.dd_seq = seq;
-            n.master = true; // tentatively, until negotiation
-            n.summary_list.clear();
-            n.last_dd = None;
-            n.last_received_dd = None;
-            n.request_list.clear();
-            n.requested.clear();
-            n.retransmit_list.clear();
-            let dd = DatabaseDescription {
-                interface_mtu: iface.mtu.get(),
-                options,
-                flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
-                dd_sequence: seq,
-                lsa_headers: vec![],
-            };
-            (iface.sock.clone(), n.addr, self.dd_packet(area, dd))
+        let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) else {
+            return;
         };
+        n.dd_seq = seq;
+        n.master = true; // tentatively, until negotiation
+        n.summary_list.clear();
+        n.last_dd = None;
+        n.last_received_dd = None;
+        n.request_list.clear();
+        n.requested.clear();
+        n.retransmit_list.clear();
+        let dst = n.addr;
+        let iface = &self.ifaces[idx];
+        let dd = DatabaseDescription {
+            interface_mtu: iface.mtu.get(),
+            options,
+            flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
+            dd_sequence: seq,
+            lsa_headers: vec![],
+        };
+        let bytes = self.dd_packet(iface, dd);
         info!(neighbor = %nbr_id, seq, "OSPF starting Database Exchange");
-        send(&sock, dst, &bytes).await;
+        send(&iface.sock, dst, &bytes).await;
     }
 
     async fn handle_dd(&mut self, idx: usize, nbr_id: Ipv4Addr, dd: &DatabaseDescription) {
@@ -1474,7 +1485,7 @@ impl Ospf {
                 interface_mtu: iface.mtu.get(),
                 ..dd.clone()
             };
-            let bytes = self.dd_packet(iface.area, dd);
+            let bytes = self.dd_packet(iface, dd);
             send(&iface.sock, n.addr, &bytes).await;
         }
     }
@@ -1528,7 +1539,7 @@ impl Ospf {
         let addr = n.addr;
         let iface = &self.ifaces[idx];
         let body = Body::LinkStateRequest(LinkStateRequest { entries });
-        let bytes = self.packet(iface.area, body);
+        let bytes = self.packet(iface, body);
         send(&iface.sock, addr, &bytes).await;
     }
 
@@ -2472,7 +2483,7 @@ impl Ospf {
                 }),
             };
             let bytes = self.packet(
-                iface.area,
+                iface,
                 Body::LinkStateUpdate(LinkStateUpdate { lsas: vec![lsa] }),
             );
             let mut sent = 0;
@@ -2524,57 +2535,43 @@ impl Ospf {
     /// it on each recipient's retransmission list (§13.5) so it is resent until
     /// acknowledged.
     async fn flood_lsa_except(&mut self, area: Ipv4Addr, lsa: &Lsa, except: Ipv4Addr) {
-        let bytes = self.packet(
-            area,
-            Body::LinkStateUpdate(LinkStateUpdate {
-                lsas: vec![lsa.clone()],
-            }),
-        );
-        let key = lsa.key();
-        for iface in self.ifaces.iter_mut().filter(|i| i.area == area) {
-            for n in iface.neighbors.values_mut() {
-                if n.takes_flooded(&lsa.header) && n.addr != except {
-                    send(&iface.sock, n.addr, &bytes).await;
-                    n.retransmit_list.insert(key, lsa.clone());
-                }
+        for idx in 0..self.ifaces.len() {
+            if self.ifaces[idx].area == area {
+                self.flood_on(idx, lsa, except).await;
             }
         }
     }
 
     /// Flood an AS-external (type-5) LSA AS-wide: to every neighbour that needs it in
     /// every area except the one at `except`, recording it on each recipient's
-    /// retransmission list (§13.5).
+    /// retransmission list (§13.5). Stub and NSSA areas carry no type-5 LSAs.
     async fn flood_external_except(&mut self, lsa: &Lsa, except: Ipv4Addr) {
-        let key = lsa.key();
-        // Build the per-interface packet bytes up front (stub/NSSA areas carry no
-        // type-5 LSAs and get `None`), so the mutable neighbour loop below need not
-        // borrow `&self`.
-        let prepared: Vec<Option<Vec<u8>>> = self
-            .ifaces
-            .iter()
-            .map(|iface| {
-                if self.no_externals(iface.area) {
-                    None
-                } else {
-                    Some(self.packet(
-                        iface.area,
-                        Body::LinkStateUpdate(LinkStateUpdate {
-                            lsas: vec![lsa.clone()],
-                        }),
-                    ))
-                }
-            })
-            .collect();
-        for (iface, bytes_opt) in self.ifaces.iter_mut().zip(prepared) {
-            let Some(bytes) = bytes_opt else {
-                continue;
-            };
-            for n in iface.neighbors.values_mut() {
-                if n.takes_flooded(&lsa.header) && n.addr != except {
-                    send(&iface.sock, n.addr, &bytes).await;
-                    n.retransmit_list.insert(key, lsa.clone());
-                }
+        for idx in 0..self.ifaces.len() {
+            if !self.no_externals(self.ifaces[idx].area) {
+                self.flood_on(idx, lsa, except).await;
             }
+        }
+    }
+
+    /// The part of the flooding that concerns one interface.
+    async fn flood_on(&mut self, idx: usize, lsa: &Lsa, except: Ipv4Addr) {
+        let mut targets = Vec::new();
+        for n in self.ifaces[idx].neighbors.values_mut() {
+            if n.takes_flooded(&lsa.header) && n.addr != except {
+                n.retransmit_list.insert(lsa.key(), lsa.clone());
+                targets.push(n.addr);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let iface = &self.ifaces[idx];
+        let update = LinkStateUpdate {
+            lsas: vec![lsa.clone()],
+        };
+        let bytes = self.packet(iface, Body::LinkStateUpdate(update));
+        for addr in targets {
+            send(&iface.sock, addr, &bytes).await;
         }
     }
 
@@ -2887,7 +2884,7 @@ impl Ospf {
                         dd_sequence: n.dd_seq,
                         lsa_headers: vec![],
                     };
-                    out.push((iface.sock.clone(), n.addr, self.dd_packet(iface.area, dd)));
+                    out.push((iface.sock.clone(), n.addr, self.dd_packet(iface, dd)));
                 }
             }
         }
@@ -2972,11 +2969,7 @@ impl Ospf {
                     .map(|n| n.fsm.router_id)
                     .collect(),
             };
-            let header = Header {
-                router_id: self.cfg.router_id,
-                area_id: iface.area,
-            };
-            let bytes = Packet::hello(header, hello).encode_auth(&self.send_auth());
+            let bytes = self.packet(iface, Body::Hello(hello));
             send(&iface.sock, ALL_SPF_ROUTERS, &bytes).await;
         }
     }
@@ -3118,28 +3111,30 @@ impl Ospf {
         headers
     }
 
-    fn packet(&self, area: Ipv4Addr, body: Body) -> Vec<u8> {
+    /// Encode a packet to send on `iface`. Send what is encoded in the same order: the
+    /// sequence number in it rises.
+    fn packet(&self, iface: &Iface, body: Body) -> Vec<u8> {
         let header = Header {
             router_id: self.cfg.router_id,
-            area_id: area,
+            area_id: iface.area,
         };
-        Packet { header, body }.encode_auth(&self.send_auth())
+        Packet { header, body }.encode_auth(&self.send_auth(iface))
     }
 
-    /// The authentication to stamp on an outgoing packet. Null and simple-password
-    /// auth are used verbatim; for MD5 the configured key is reused but the sequence
-    /// number is set to the current wall-clock seconds, which is non-decreasing across
-    /// the session (RFC 2328 §D.3 requires a monotonic sequence per packet).
-    fn send_auth(&self) -> Auth {
+    /// The authentication to stamp on a packet sent on `iface`: the configured one, for
+    /// MD5 with the next cryptographic sequence number. RFC 2328 §D.3 allows equal
+    /// numbers, but some receivers do not.
+    fn send_auth(&self, iface: &Iface) -> Auth {
         match &self.cfg.auth {
-            Auth::Md5 { key_id, key, .. } => Auth::Md5 {
-                key_id: *key_id,
-                key: key.clone(),
-                seq: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as u32)
-                    .unwrap_or(0),
-            },
+            Auth::Md5 { key_id, key, .. } => {
+                let max = u64::from(u32::MAX);
+                let seq = self.seq_store.next(&iface.crypto_seq, clock_secs(), max);
+                Auth::Md5 {
+                    key_id: *key_id,
+                    key: key.clone(),
+                    seq: seq as u32,
+                }
+            }
             other => other.clone(),
         }
     }
@@ -3153,7 +3148,7 @@ impl Ospf {
     fn update_packets(&self, iface: &Iface, lsas: Vec<Lsa>) -> Vec<Vec<u8>> {
         LinkStateUpdate::split(lsas, self.max_body(iface))
             .into_iter()
-            .map(|u| self.packet(iface.area, Body::LinkStateUpdate(u)))
+            .map(|u| self.packet(iface, Body::LinkStateUpdate(u)))
             .collect()
     }
 
@@ -3161,12 +3156,12 @@ impl Ospf {
     fn ack_packets(&self, iface: &Iface, headers: Vec<LsaHeader>) -> Vec<Vec<u8>> {
         LinkStateAck::split(headers, self.max_body(iface))
             .into_iter()
-            .map(|a| self.packet(iface.area, Body::LinkStateAck(a)))
+            .map(|a| self.packet(iface, Body::LinkStateAck(a)))
             .collect()
     }
 
-    fn dd_packet(&self, area: Ipv4Addr, dd: DatabaseDescription) -> Vec<u8> {
-        self.packet(area, Body::DatabaseDescription(dd))
+    fn dd_packet(&self, iface: &Iface, dd: DatabaseDescription) -> Vec<u8> {
+        self.packet(iface, Body::DatabaseDescription(dd))
     }
 
     fn addr_to_router_id(&self, idx: usize, addr: Ipv4Addr) -> Ipv4Addr {
@@ -3686,6 +3681,7 @@ mod tests {
             neighbors: HashMap::from([(peer, neighbor)]),
             wait_deadline: None,
             passive: false,
+            crypto_seq: AtomicU64::new(0),
         };
         let mut area = Area::new();
         for i in 0..lsas {
@@ -3711,9 +3707,23 @@ mod tests {
             bfd_register: mpsc::channel(1).0,
             bfd_notify: mpsc::channel(1).0,
             bfd_registered: HashSet::new(),
-            crypto_seqs: HashMap::new(),
+            seq_store: SeqStore::default(),
             helping: HashMap::new(),
         }
+    }
+
+    /// Have `speaker` authenticate with a sequence number.
+    pub(super) fn authenticate(speaker: &mut Ospf) {
+        speaker.cfg.auth = Auth::Md5 {
+            key_id: 1,
+            key: b"secret".to_vec(),
+            seq: 0,
+        };
+    }
+
+    /// The cryptographic sequence number of an encoded packet.
+    pub(super) fn number(packet: &[u8]) -> Option<u64> {
+        wren_ospf::packet::crypto_seq(packet).map(u64::from)
     }
 
     /// A route to redistribute.

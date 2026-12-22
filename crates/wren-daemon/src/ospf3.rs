@@ -31,6 +31,7 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,7 @@ use wren_ospfv3::{
     OPT_E, OPT_R, OPT_V6,
 };
 
+use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
@@ -176,6 +178,10 @@ struct Ospf3Neighbor {
     /// [`RXMT_INTERVAL_SECS`] timer resends everything here until a matching Link
     /// State Acknowledgment removes it — the self-healing path for a lost LSU.
     retransmit_list: HashMap<LsaKey, Lsa>,
+    /// The highest cryptographic sequence number accepted from this neighbour, by packet
+    /// type (RFC 7166 §4.1): one that is not above it is a replay. They go with the
+    /// neighbour, so one that lost its numbers is accepted again after the dead interval.
+    crypto_seqs: HashMap<u8, u64>,
 }
 
 impl Ospf3Neighbor {
@@ -193,6 +199,7 @@ impl Ospf3Neighbor {
             request_list: BTreeMap::new(),
             requested: Vec::new(),
             retransmit_list: HashMap::new(),
+            crypto_seqs: HashMap::new(),
         }
     }
 
@@ -379,18 +386,13 @@ struct Ospf {
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
     bfd_registered: HashSet<(Ipv6Addr, u32)>,
-    /// RFC 7166 anti-replay: the highest cryptographic sequence number accepted
-    /// from each `(interface index, neighbour link-local)`. A received packet
-    /// whose sequence does not exceed the stored one is a replay and is dropped.
-    /// Empty (and unused) when `cfg.auth` is [`Auth::None`].
-    crypto_seqs: HashMap<(u32, Ipv6Addr), u64>,
-    /// The next cryptographic sequence number to stamp on an outgoing
-    /// authenticated packet. Seeded from the wall clock (`seconds << 32`) so it is
-    /// strictly increasing *across restarts* — a peer enforcing anti-replay keeps
-    /// accepting us after we restart. Atomic so the single-choke-point `encode`
-    /// (which is `&self`, held across `.await`) can bump it while `&Ospf` stays
-    /// `Sync`/`Send`.
-    next_crypto_seq: std::sync::atomic::AtomicU64,
+    /// The cryptographic sequence number of the last packet sent (RFC 7166 §4.1), the
+    /// one before the first in `crypto_seq_base` (`seconds << 32` at the start, which no
+    /// number of packets catches up with), and the store that keeps them rising when
+    /// the clock was set back before a restart.
+    crypto_seq: AtomicU64,
+    crypto_seq_base: u64,
+    seq_store: SeqStore,
 }
 
 /// Run OSPFv3 on the configured interfaces, announcing SPF routes to `updates`.
@@ -589,6 +591,10 @@ pub async fn run(
     }
     drop(pkt_tx);
 
+    let seq_store = match cfg.auth {
+        Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id)),
+        Auth::None => SeqStore::default(),
+    };
     let mut ospf = Ospf {
         cfg,
         ifaces,
@@ -609,17 +615,9 @@ pub async fn run(
         bfd_register,
         bfd_notify,
         bfd_registered: HashSet::new(),
-        crypto_seqs: HashMap::new(),
-        // Seed the send sequence from the wall clock so it keeps rising across a
-        // restart (RFC 7166 anti-replay). `seconds << 32` leaves 2^32 packets of
-        // per-second headroom before the next second's base.
-        next_crypto_seq: std::sync::atomic::AtomicU64::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-                << 32,
-        ),
+        crypto_seq: AtomicU64::new(0),
+        crypto_seq_base: clock_secs() << 32,
+        seq_store,
     };
     ospf.originate_externals();
     ospf.reoriginate_and_flood().await;
@@ -801,22 +799,23 @@ impl Ospf {
         {
             return;
         }
-        // RFC 7166 anti-replay: an authenticated packet's cryptographic sequence
-        // number must strictly exceed the last one accepted from this neighbour,
-        // so a captured packet cannot be replayed.
-        if self.cfg.auth_replay_protection {
-            if let Some(seq) = Packet::crypto_seq(&pkt.data) {
-                let key = (pkt.ifindex, pkt.src);
-                if self.crypto_seqs.get(&key).is_some_and(|&last| seq <= last) {
-                    debug!(src = %pkt.src, seq, "dropping replayed OSPFv3 packet");
-                    return;
-                }
-                self.crypto_seqs.insert(key, seq);
-            }
-        }
         let nbr_id = packet.header.router_id;
         if acks_only && !matches!(&packet.body, Body::LinkStateAck(_)) {
             return;
+        }
+        // RFC 7166 §4.1: a captured packet has a valid digest, but its number is not
+        // above the last one of the neighbour for this packet type.
+        let kind = pkt.data[1];
+        let seq = Packet::crypto_seq(&pkt.data).filter(|_| self.cfg.auth_replay_protection);
+        let last = self.ifaces[idx]
+            .neighbors
+            .get(&nbr_id)
+            .and_then(|n| n.crypto_seqs.get(&kind).copied());
+        if let (Some(seq), Some(last)) = (seq, last) {
+            if seq <= last {
+                debug!(src = %pkt.src, seq, last, "dropping replayed OSPFv3 packet");
+                return;
+            }
         }
         match packet.body {
             Body::Hello(h) => self.handle_hello(idx, nbr_id, pkt.src, &h, now).await,
@@ -824,6 +823,11 @@ impl Ospf {
             Body::LinkStateRequest(req) => self.handle_lsr(idx, nbr_id, &req).await,
             Body::LinkStateUpdate(upd) => self.handle_lsu(idx, nbr_id, upd, now).await,
             Body::LinkStateAck(ack) => self.handle_lsack(idx, nbr_id, &ack),
+        }
+        // Only now: the first Hello is what creates the neighbour.
+        let neighbor = self.ifaces[idx].neighbors.get_mut(&nbr_id);
+        if let (Some(n), Some(seq)) = (neighbor, seq) {
+            n.crypto_seqs.insert(kind, seq);
         }
     }
 
@@ -2534,21 +2538,17 @@ impl Ospf {
         Packet { header, body }.encode_auth(iface.link_local, dst, &self.send_auth())
     }
 
-    /// The authentication to stamp on an outgoing packet: the configured key and
-    /// Security Association with a fresh, strictly increasing cryptographic
-    /// sequence number (RFC 7166 anti-replay). [`Auth::None`] when auth is off.
+    /// The authentication to stamp on an outgoing packet: the configured one with the
+    /// next cryptographic sequence number.
     fn send_auth(&self) -> Auth {
         match &self.cfg.auth {
-            Auth::Hmac { sa_id, key, .. } => {
-                let seq = self
-                    .next_crypto_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Auth::Hmac {
-                    sa_id: *sa_id,
-                    key: key.clone(),
-                    seq,
-                }
-            }
+            Auth::Hmac { sa_id, key, .. } => Auth::Hmac {
+                sa_id: *sa_id,
+                key: key.clone(),
+                seq: self
+                    .seq_store
+                    .next(&self.crypto_seq, self.crypto_seq_base, u64::MAX),
+            },
             Auth::None => Auth::None,
         }
     }
@@ -2941,6 +2941,45 @@ mod tests {
         assert!(rxmt.is_empty());
     }
 
+    /// A router may let a Hello overtake its other packets, so RFC 7166 §4.1 keeps
+    /// one number per neighbour and packet type.
+    #[tokio::test]
+    async fn a_hello_that_overtakes_another_packet_does_not_make_it_a_replay() {
+        let mut low = speaker(LOW, HIGH, 1500, 0).await;
+        authenticate(&mut low);
+        let packet = |body, seq| {
+            let header = Header {
+                router_id: HIGH,
+                area_id: BACKBONE,
+                instance_id: 0,
+            };
+            let auth = Auth::Hmac {
+                sa_id: 1,
+                key: b"secret".to_vec(),
+                seq,
+            };
+            let src = Ipv6Addr::LOCALHOST;
+            raw(&Packet { header, body }.encode_auth(src, ALL_SPF_ROUTERS, &auth))
+        };
+        let hello = Hello {
+            interface_id: 1,
+            router_priority: 1,
+            options: SELF_OPTIONS | OPTION_AT_BIT,
+            hello_interval: 10,
+            dead_interval: 40,
+            designated_router: Ipv4Addr::UNSPECIFIED,
+            backup_designated_router: Ipv4Addr::UNSPECIFIED,
+            neighbors: vec![LOW],
+        };
+        let mut dd = init_dd(1500, 7);
+        dd.options |= OPTION_AT_BIT;
+        low.handle_packet(&packet(Body::Hello(hello), 9), 10, false)
+            .await;
+        low.handle_packet(&packet(Body::DatabaseDescription(dd), 8), 10, false)
+            .await;
+        assert_eq!(neighbor(&low).fsm.state, NeighborState::Exchange);
+    }
+
     #[test]
     fn to_v3_prefix_rejects_ipv4() {
         let v6: Prefix = "2001:db8::/32".parse().unwrap();
@@ -3015,9 +3054,24 @@ mod tests {
             bfd_register: mpsc::channel(1).0,
             bfd_notify: mpsc::channel(1).0,
             bfd_registered: HashSet::new(),
-            crypto_seqs: HashMap::new(),
-            next_crypto_seq: std::sync::atomic::AtomicU64::new(0),
+            crypto_seq: AtomicU64::new(0),
+            crypto_seq_base: 0,
+            seq_store: SeqStore::default(),
         }
+    }
+
+    /// Have `speaker` authenticate with a sequence number.
+    pub(super) fn authenticate(speaker: &mut Ospf) {
+        speaker.cfg.auth = Auth::Hmac {
+            sa_id: 1,
+            key: b"secret".to_vec(),
+            seq: 0,
+        };
+    }
+
+    /// The cryptographic sequence number of an encoded packet.
+    pub(super) fn number(packet: &[u8]) -> Option<u64> {
+        Packet::crypto_seq(packet)
     }
 
     /// A route to redistribute.

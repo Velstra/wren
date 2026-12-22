@@ -122,6 +122,22 @@ Two old routers also became neighbors when the MTUs of their interfaces differed
 Stub areas suppress external LSAs. An NSSA may originate local externals as type 7. An ABR can inject a default into a plain NSSA. Use the [stub](https://github.com/Velstra/wren/blob/main/scripts/ospf-stub-area-smoke.sh), [NSSA default](https://github.com/Velstra/wren/blob/main/scripts/ospf-nssa-default-smoke.sh), or [totally stubby](https://github.com/Velstra/wren/blob/main/scripts/ospf-totally-stubby-smoke.sh) lab to check what each router learns.
 
 <a id="authentication-rfc-2328-d"></a>
+
+## Authenticate the packets {#authentication}
+
+Set the same key and key ID on every router of the link. The key has at most 16 bytes.
+
+```toml
+[ospf]
+auth-type = "md5"
+auth-key = "a-secret-key"
+auth-key-id = 1
+```
+
+Every packet carries a sequence number that starts from the clock and rises with each packet. A neighbor drops lower ones as replays, so the numbers must not fall back when Wren restarts, even if the clock was set back in the meantime. Wren therefore keeps the highest number in a small file, `ospf-auth-seq-<router-id>` (`ospf3-auth-seq-<router-id>` for OSPFv3). It is written to `$STATE_DIRECTORY`, which systemd sets for a unit with `StateDirectory=`, or else to the directory of the control socket. The default there, `/run/wren`, survives a restart of Wren but not a reboot. Use a state directory on a router whose clock may be wrong after a reboot.
+
+If the file is lost and the clock was set back, the neighbors drop Wren's packets until the dead interval is over and then accept it as a new neighbor. Wren treats its neighbors the same way.
+
 <a id="not-yet-implemented"></a>
 
 ## Redistribution and authentication {#redistribution-from-the-rib}

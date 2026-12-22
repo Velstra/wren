@@ -59,6 +59,8 @@ auth-sa-id = 1
 
 This is the Authentication Trailer of RFC 7166 with HMAC-SHA-256, and it works with FRR and BIRD. Use a key of at most 30 bytes if one of the neighbors runs BIRD: it treats keys of 31 to 62 bytes differently from the RFC.
 
+The sequence numbers work [as for OSPFv2](ospf.md#authentication): Wren keeps the highest one in a file, so that it still rises after a restart.
+
 ### Upgrade from Wren 0.6 or older {#authentication-upgrade}
 
 Wren 0.6 and older computes another digest than the RFC requires, so it only works with itself. An old and a new Wren drop each other's packets, and their adjacency stays down until both are upgraded. There is no option for the old digest.
