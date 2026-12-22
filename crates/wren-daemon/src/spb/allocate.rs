@@ -18,8 +18,14 @@
 //!   not count), and in any case once it has been up for
 //!   [`SYNC_CEILING_SECS`]. That covers a CSNP lost or sent before our side
 //!   was up, a neighbour that sends CSNPs only at adjacency-up, an LSP we
-//!   refuse, and a database that keeps growing. With no adjacency up, the bridge allocates once one holding time has
-//!   passed since it started, which lets a first adjacency form first.
+//!   refuse, and a database that keeps growing. An adjacency coming up
+//!   again restarts this for its port, so a port that flaps more often than
+//!   every [`SYNC_FALLBACK_SECS`] never synchronises by the fallback (only by
+//!   a complete CSNP description within one up period) and keeps the whole
+//!   bridge from acquiring the database; values already held are kept
+//!   meanwhile. With no adjacency up, the bridge allocates once one holding
+//!   time has passed since it started, which lets a first adjacency form
+//!   first.
 //! * **Re-evaluated every housekeeping second**, after the database changed or
 //!   not: §27.10 sets no timer (NOTE 3 leaves timing to ISIS-SPB), so there is
 //!   no hold-down. A value held is kept until the database is acquired, even
