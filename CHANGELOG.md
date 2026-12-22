@@ -100,6 +100,17 @@ follows [Semantic Versioning](https://semver.org/).
   Table 13-2 and the §13.8 SPB default configuration are unit tests, and the
   smoke runs a bridge with a mismatched ECT algorithm whose link must be
   adjacency-up but unused, visible as SPB-Metric `0xffffff` in Wireshark.
+  A link held down for a change in use comes back once the neighbour undoes
+  it, the VID is unused on both ends, or the adjacency goes down; a reload
+  that moves a Base VID in use is applied, with a warning.
+  **Upgrading:** earlier releases sent an all-zero MCID, so under the default
+  strict check a rolling upgrade partitions the region. Upgrade all bridges
+  together, or set `mcid-check = "ignore"` on each upgraded bridge until the
+  last one is done, then remove it. Likewise, adding or removing a
+  `[[spb.bvid]]`, changing its mode, or changing `spvid-pool` changes the MCID
+  and isolates each bridge until its neighbours have the same change: there is
+  no migration through the Aux MCID (§27.4.1, §27.10). Make such changes on
+  all bridges of a region at once.
 
 ### Fixed
 

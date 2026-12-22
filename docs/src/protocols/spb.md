@@ -143,11 +143,11 @@ Every Hello carries the MCID, and the same value again as the Aux MCID. The IS-I
 
 1. **MCID.** The neighbour's MCID or Aux MCID must equal this bridge's (§28.2 c). Otherwise the link is a region boundary, and nothing else is checked.
 2. **Base VIDs.** For every Base VID either end lists, if either end's Use-Flag for it is set, both ends must list it with the same ECT algorithm and mode (§28.2 d, §28.9). With both Use-Flags clear, a VID may differ, so an unused VID can be moved to another ECT algorithm one bridge at a time.
-3. **No change in use.** A neighbour that changes the ECT algorithm or mode of a Base VID while a Use-Flag for it is set keeps the link down (§28.2 f), even after it changes back. The standard names no way back. Wren releases the link once both Use-Flags of that VID are clear, or when the adjacency restarts.
+3. **No change in use.** A neighbour that changes the ECT algorithm or mode of a Base VID while a Use-Flag for it is set keeps the link down (§28.2 f). "Set" means our Use-Flag or the one in the neighbour's previous Hello; a flag that first appears together with the change does not count. The standard names no way back. Wren brings the link back when the neighbour lists the VID with this bridge's ECT algorithm and mode again (the change is undone), when both Use-Flags of the VID are clear, or when the adjacency goes down. Released that way, check 3 only takes a link down where check 2 would too; it is reported in preference, so that `show spb adjacency` names the change in use.
 
 A link that fails is advertised with SPB-Metric `16777215` (2^24 - 1, §28.2 b). Every bridge's computation leaves such a link out, so no SPB traffic crosses it, and the port is left out of `monitor spb`. When the link passes again, its configured metric returns.
 
-The **Use-Flag** of a Base VID in the Hello says that some bridge of the region uses it (§28.12.4 e). It is the OR of the U bits that every bridge in the database advertises for that Base VID and ECT algorithm in its SPB-Inst sub-TLV, this bridge's own included. A bridge sets U on an SPBM B-VID with a local `[[spb.service]]` and on every SPBV Base VID. The flags are recomputed whenever the database changes; a change re-checks every link and sends Hellos at once. The database can hold bridges of a neighbouring region, whose U bits then count too. That can only set more flags, which only makes check 2 stricter.
+The **Use-Flag** of a Base VID in the Hello says that some bridge of the region uses it (§28.12.4 e). It is the OR of the U bits that every bridge in the database advertises for that Base VID and ECT algorithm in its SPB-Inst sub-TLV, this bridge's own included. A bridge sets U on an SPBM B-VID with a local `[[spb.service]]` and on every SPBV Base VID. The flags are recomputed whenever the database changes; a change re-checks every link and sends Hellos within a second (on the next housekeeping tick). The database can hold bridges of a neighbouring region, whose U bits then count too. That can only set more flags, which only makes check 2 stricter.
 
 `show spb adjacency` adds `spb-oper up`, or `spb-oper down "<reason>"`, to every up adjacency:
 
@@ -161,6 +161,20 @@ cf port-id 0x8003 metric 10 neighbor 0200.5e00.0006 snpa … state Up hold 2s sp
   mcid name "IEEE802.1 SPB Default" revision 0 digest 0060a6c59a9396d70bf88bfd7a2963f4 aux-mcid same check strict
   spvid-pool 101-110 spb-oper-up 2 of 3 adjacencies
 ```
+
+### Changing a region {#region-changes}
+
+Anything that changes the MCID splits the region until every bridge has the same change. Each of these does:
+
+- adding or removing a `[[spb.bvid]]`, or changing its `mode`;
+- changing `spvid-pool`, or, when it is not set, adding or removing an SPBV VID (the default pool leaves configured VIDs out);
+- changing `mcid-name` or `mcid-revision`.
+
+A bridge with the new MCID is a region boundary to every neighbour that still has the old one: its links are SPB operationally down until the neighbours match. Wren sends its MCID as the Aux MCID too, so there is no hitless migration through the Aux MCID (§27.4.1); extending the SPVID pool affects the MCID in the same way (§27.10). Make such a change on every bridge of the region in one maintenance window.
+
+Changing the `ect` or `mode` of a Base VID whose Use-Flag is set is the error check 3 catches (§28.2 e). Wren still applies such a reload, and logs a warning that names the VIDs. Every neighbour then takes its link to this bridge out of SPB use until the change is undone or the VID is unused on both ends. Move a VID to another ECT algorithm while it is unused (§28.9).
+
+**Upgrading from a release without the MCID.** Earlier wren releases sent an all-zero MCID. Under the default `mcid-check = "strict"` an upgraded bridge sees every not yet upgraded neighbour as a region boundary, so a rolling upgrade partitions the region. Either upgrade all bridges together, or set `mcid-check = "ignore"` on each upgraded bridge until the last one is done, then remove it again.
 
 ### The MCID check {#mcid-check}
 
