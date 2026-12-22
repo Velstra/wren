@@ -80,6 +80,14 @@ igp_topology() {
 }
 
 # The blackhole statics Wren redistributes, for wren_conf.
+# IGP_BFD=1: BFD at 200 ms x 3, for the libraries of RIP, Babel and IS-IS, and for BGP.
+IGP_BFD=0
+wren_bfd() { if (( IGP_BFD )); then printf '[bfd]\nmin-tx = 200\nmin-rx = 200\ndetect-mult = 3\n'; fi; }
+wren_bfd_on() { if (( IGP_BFD )); then echo "bfd = true"; fi; }
+frr_bfd() { if (( IGP_BFD )); then printf '%s\n' bfd ' profile fast' '  receive-interval 200' '  transmit-interval 200' '  detect-multiplier 3' ' exit' "$@" exit; fi; }
+bird_bfd() {  # [neighbor statements]
+  if (( IGP_BFD )); then echo "protocol bfd { interface \"$PEER_IF\" { min rx interval 200 ms; min tx interval 200 ms; multiplier 3; }; ${1:-} }"; fi
+}
 wren_statics() {  # [prefixes...]
   local n
   for n in "$@"; do printf '[[static]]\nprefix = "%s"\nblackhole = true\n' "$n"; done

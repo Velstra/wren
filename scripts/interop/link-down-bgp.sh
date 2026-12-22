@@ -22,7 +22,9 @@ IGP=bgp FAMS=4 IGP_EXT=0
 wren_conf() {
   cat >"$CASE_DIR/wren.toml" <<CONF
 router-id = "$WREN_RID"
+$(wren_bfd)
 [bgp]
+${LINK_DOWN_TIMER:+hold-time = $LINK_DOWN_TIMER}
 enabled = true
 local-as = 65001
 network = ["${WREN_NET[4]}"]
@@ -30,9 +32,11 @@ ebgp-require-policy = false
 [[bgp.neighbor]]
 address = "10.0.0.2"
 remote-as = 65002
+$(wren_bfd_on)
 [[bgp.neighbor]]
 address = "10.0.1.2"
 remote-as = 65003
+$(wren_bfd_on)
 CONF
 }
 peer_conf() {
@@ -42,11 +46,13 @@ peer_conf() {
     cat >"$CASE_DIR/frr/frr.conf" <<CONF
 frr defaults traditional
 hostname peer
+$(frr_bfd)
 router bgp $as
  bgp router-id $PEER_RID
  no bgp ebgp-requires-policy
  neighbor $wren remote-as 65001
  neighbor $wren timers connect 5
+$( (( IGP_BFD )) && echo " neighbor $wren bfd profile fast")
  address-family ipv4 unicast
   network ${PEER_NET[4]}
   network ${BOTH_NET[4]}
@@ -55,10 +61,11 @@ CONF
   else
     {
       bird_base
+      bird_bfd
       cat <<CONF
 protocol bgp dut {
   local $self as $as; neighbor $wren as 65001;
-  connect retry time 5; error wait time 5, 10;
+  connect retry time 5; error wait time 5, 10; $( (( IGP_BFD )) && echo "bfd on;")
   ipv4 { import all; export where source = RTS_DEVICE; };
 }
 CONF
