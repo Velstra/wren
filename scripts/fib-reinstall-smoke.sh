@@ -155,6 +155,7 @@ ip addr del 192.0.2.2/24 dev wan0; gone "the IPv4 default" -4 main; sleep 0.5
 t0=$(smoke_now_ms); ip addr add 192.0.2.2/24 dev wan0
 back "address back: IPv4 default" "$t0" -4 main
 
+rest
 echo "=== routes deleted by hand ==="
 t0=$(smoke_now_ms)
 ip route del default; ip -6 route del default
@@ -214,6 +215,8 @@ if ((p1 - p0 <= bound)); then pass "$((p1 - p0)) passes for 60 flaps in $flap ms
 else fail "$((p1 - p0)) passes for 60 flaps in $flap ms (bound $bound)"; fi
 if ((w1 - w0 <= 10)); then pass "$((w1 - w0)) warnings, $((l1 - l0)) log lines for 60 flaps"
 else fail "$((w1 - w0)) warnings for 60 flaps"; fi
+# The last flap may have left one more pass for later.
+sleep 2
 p0=$(passes); sleep 3; p1=$(passes)
 if ((p1 - p0 <= 1)); then pass "quiet again after the flaps ($((p1 - p0)) passes in 3 s)"
 else fail "$((p1 - p0)) passes in 3 s after the flaps ended"; fi

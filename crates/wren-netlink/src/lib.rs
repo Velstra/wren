@@ -28,7 +28,7 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use wren_core::{Fib, FibChange, FibError, NextHop, Prefix, Protocol, Route};
+use wren_core::{Fib, FibChange, FibError, FibErrorKind, NextHop, Prefix, Protocol, Route};
 
 mod monitor;
 
@@ -286,7 +286,7 @@ fn address_op(
     address_flags: u8,
 ) -> Result<(), FibError> {
     let ifindex =
-        if_index(ifname).ok_or_else(|| FibError(format!("unknown interface {ifname:?}")))?;
+        if_index(ifname).ok_or_else(|| FibError::new(format!("unknown interface {ifname:?}")))?;
     let octets = addr_octets(&addr);
     // struct ifaddrmsg { family, prefixlen, flags, scope, index }
     let mut payload = Vec::with_capacity(8 + 2 * (4 + octets.len()));
@@ -355,8 +355,8 @@ impl InterfaceBindings {
         let mut bindings = Self::default();
         for hop in hops {
             if hop.gateway.is_none() && hop.iface.is_none() {
-                return Err(FibError(
-                    "route nexthop has neither gateway nor interface".into(),
+                return Err(FibError::new(
+                    "route nexthop has neither gateway nor interface",
                 ));
             }
             if let Some(name) = hop.iface.as_deref() {
@@ -364,7 +364,8 @@ impl InterfaceBindings {
                     let index = lookup(name)
                         .filter(|index| *index > 0 && *index <= i32::MAX as u32)
                         .ok_or_else(|| {
-                            FibError(format!("route interface {name:?} is absent or invalid"))
+                            FibError::new(format!("route interface {name:?} is absent or invalid"))
+                                .of_kind(FibErrorKind::Unreachable)
                         })?;
                     bindings.0.insert(name.to_owned(), index);
                 }
@@ -376,7 +377,7 @@ impl InterfaceBindings {
     fn index(&self, name: Option<&str>) -> Result<Option<u32>, FibError> {
         name.map(|name| {
             self.0.get(name).copied().ok_or_else(|| {
-                FibError(format!("route interface {name:?} has no validated binding"))
+                FibError::new(format!("route interface {name:?} has no validated binding"))
             })
         })
         .transpose()
@@ -385,7 +386,7 @@ impl InterfaceBindings {
     fn validate(&self, lookup: &mut impl FnMut(&str) -> Option<u32>) -> Result<(), FibError> {
         for (name, expected) in &self.0 {
             if lookup(name) != Some(*expected) {
-                return Err(FibError(format!("route interface {name:?} disappeared or changed identity; refusing stale request")));
+                return Err(FibError::new(format!("route interface {name:?} disappeared or changed identity; refusing stale request")));
             }
         }
         Ok(())
@@ -587,14 +588,22 @@ const NLM_F_ACK_TLVS: u16 = 0x200;
 
 fn invalid(message: impl Into<String>) -> NetlinkFailure {
     NetlinkFailure {
-        fib: FibError(message.into()),
+        fib: FibError::new(message.into()),
+        errno: None,
+    }
+}
+
+/// A route that names an interface which is not (or no longer) the one it was meant for.
+fn unusable(error: FibError) -> NetlinkFailure {
+    NetlinkFailure {
+        fib: error.of_kind(FibErrorKind::Unreachable),
         errno: None,
     }
 }
 
 fn syscall_error(context: &str, error: io::Error) -> NetlinkFailure {
     NetlinkFailure {
-        fib: FibError(format!("{context}: {error}")),
+        fib: FibError::new(format!("{context}: {error}")),
         errno: error.raw_os_error(),
     }
 }
@@ -686,12 +695,28 @@ fn checked_error(code: i32) -> Result<(), NetlinkFailure> {
         return Err(invalid("invalid positive/overflow netlink error code"));
     }
     if code < 0 {
-        return Err(syscall_error(
-            "netlink",
-            io::Error::from_raw_os_error(-code),
-        ));
+        let error = syscall_error("netlink", io::Error::from_raw_os_error(-code));
+        return Err(NetlinkFailure {
+            fib: error.fib.of_kind(refusal_kind(-code)),
+            ..error
+        });
     }
     Ok(())
+}
+
+/// What the kernel's answer to a route request says about the route. Linux 7.0 gives
+/// `ENETUNREACH` (IPv4) and `EHOSTUNREACH` (IPv6) for a gateway it cannot reach over a
+/// connected network, `ENETDOWN` for an interface that is down, `ENODEV` for one that
+/// is gone, and `EINVAL` for an IPv6 gateway that is an address of this host.
+/// `EINVAL` can also be about the destination, so it says nothing of other routes.
+fn refusal_kind(errno: i32) -> FibErrorKind {
+    match errno {
+        libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::ENODEV => {
+            FibErrorKind::Unreachable
+        }
+        libc::EINVAL => FibErrorKind::Refused,
+        _ => FibErrorKind::Failed,
+    }
 }
 
 fn checked_ack(message: &[u8], request: &[u8]) -> Result<(), NetlinkFailure> {
@@ -706,6 +731,17 @@ fn checked_ack(message: &[u8], request: &[u8]) -> Result<(), NetlinkFailure> {
         return Err(invalid("unexpected netlink ACK flags"));
     }
     let code = i32::from_ne_bytes(message[16..20].try_into().unwrap());
+    // Adding an IPv6 multipath route path by path, Linux clears these two flags in the
+    // request itself after the first path, and echoes it that way.
+    let mut issued = request.to_vec();
+    if u16::from_ne_bytes(request[4..6].try_into().unwrap()) == RTM_NEWROUTE {
+        let sent = u16::from_ne_bytes(request[6..8].try_into().unwrap());
+        let cleared = sent & !(NLM_F_REPLACE | NLM_F_EXCL);
+        if message[26..28] == cleared.to_ne_bytes() {
+            issued[6..8].copy_from_slice(&cleared.to_ne_bytes());
+        }
+    }
+    let request = issued.as_slice();
     if message[20..36] != request[..NLMSGHDR_LEN] {
         return Err(invalid(
             "netlink ACK does not echo the issued request header",
@@ -996,7 +1032,7 @@ impl KernelFib {
             )
         };
         if fd < 0 {
-            return Err(FibError(format!(
+            return Err(FibError::new(format!(
                 "opening netlink socket: {}",
                 io::Error::last_os_error()
             )));
@@ -1016,7 +1052,7 @@ impl KernelFib {
             let err = io::Error::last_os_error();
             // SAFETY: closing the fd we just opened.
             unsafe { libc::close(fd) };
-            return Err(FibError(format!("binding netlink socket: {err}")));
+            return Err(FibError::new(format!("binding netlink socket: {err}")));
         }
         let mut length = mem::size_of_val(&sa) as libc::socklen_t;
         // SAFETY: the sockaddr and its length are writable for this call.
@@ -1026,7 +1062,9 @@ impl KernelFib {
             let error = io::Error::last_os_error();
             // SAFETY: closing the socket owned by this constructor.
             unsafe { libc::close(fd) };
-            return Err(FibError(format!("reading netlink local port: {error}")));
+            return Err(FibError::new(format!(
+                "reading netlink local port: {error}"
+            )));
         }
         if length as usize != mem::size_of_val(&sa)
             || sa.nl_family != libc::AF_NETLINK as u16
@@ -1035,7 +1073,7 @@ impl KernelFib {
         {
             // SAFETY: closing the socket owned by this constructor.
             unsafe { libc::close(fd) };
-            return Err(FibError("unexpected netlink local socket identity".into()));
+            return Err(FibError::new("unexpected netlink local socket identity"));
         }
         let port = sa.nl_pid;
         sa.nl_pid = 0;
@@ -1046,7 +1084,9 @@ impl KernelFib {
             let error = io::Error::last_os_error();
             // SAFETY: closing the socket owned by this constructor.
             unsafe { libc::close(fd) };
-            return Err(FibError(format!("connecting netlink kernel peer: {error}")));
+            return Err(FibError::new(format!(
+                "connecting netlink kernel peer: {error}"
+            )));
         }
         Ok(Self { fd, seq: 1, port })
     }
@@ -1214,10 +1254,20 @@ impl KernelFib {
         expected: Option<&Route>,
         interfaces: &InterfaceBindings,
     ) -> Result<(), FibError> {
+        self.request_retried(msg, expected, interfaces)
+            .map_err(|error| error.fib)
+    }
+
+    fn request_retried(
+        &mut self,
+        msg: &[u8],
+        expected: Option<&Route>,
+        interfaces: &InterfaceBindings,
+    ) -> Result<(), NetlinkFailure> {
         let mut budget = ExchangeBudget::new();
         let mut attempt = 0u32;
         loop {
-            interfaces.validate(&mut if_index)?;
+            interfaces.validate(&mut if_index).map_err(unusable)?;
             if let Some(expected) = expected {
                 // Linux IPv4 treats RTA_PRIORITY=0 as a wildcard even when
                 // the attribute is explicitly present. Check actual existence
@@ -1225,12 +1275,10 @@ impl KernelFib {
                 // An absent zero-metric retry must not remove metric20 instead.
                 // This is not atomic exclusion against concurrent foreign FIB
                 // writers: rtnetlink provides no compare-and-delete for zero.
-                let observed = self
-                    .dump_owned_budget(&mut budget)
-                    .map_err(|error| error.fib)?;
+                let observed = self.dump_owned_budget(&mut budget)?;
                 // Even an apparent absence cannot be trusted as successful
                 // deletion if the selector's interface changed during the dump.
-                interfaces.validate(&mut if_index)?;
+                interfaces.validate(&mut if_index).map_err(unusable)?;
                 if !observed
                     .iter()
                     .any(|route| same_kernel_route(expected, route))
@@ -1250,10 +1298,10 @@ impl KernelFib {
                     attempt += 1;
                     // Linear backoff (20ms, 40ms, 60ms): brief, since these bursts
                     // clear fast, and bounded so the router loop is never stalled long.
-                    let remaining = budget.remaining().map_err(|error| error.fib)?;
+                    let remaining = budget.remaining()?;
                     std::thread::sleep(Duration::from_millis(20 * attempt as u64).min(remaining));
                 }
-                Err(e) => return Err(e.fib),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1274,6 +1322,26 @@ impl KernelFib {
             return Err(invalid("expected exactly one correlated netlink ACK"));
         }
         checked_ack(messages[0], msg)
+    }
+
+    /// Whether this process may change the kernel's routes at all (`CAP_NET_ADMIN` in
+    /// its network namespace). Linux checks that before it looks at the request, so an
+    /// incomplete one shows it without changing anything.
+    pub fn may_write(&mut self) -> Result<bool, FibError> {
+        // An address family and nothing else: less is not even dispatched.
+        let mut request = vec![0u8; NLMSGHDR_LEN + 4];
+        request[0..4].copy_from_slice(&(NLMSGHDR_LEN as u32 + 4).to_ne_bytes());
+        request[NLMSGHDR_LEN] = libc::AF_INET as u8;
+        request[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
+        request[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+        request[8..12].copy_from_slice(&self.next_seq().to_ne_bytes());
+        let mut budget = ExchangeBudget::new();
+        match self.request_once(&request, &mut budget, &InterfaceBindings::default()) {
+            Err(error) if error.errno == Some(libc::EPERM) => Ok(false),
+            Err(error) if error.errno == Some(libc::EINVAL) => Ok(true),
+            Err(error) => Err(error.fib),
+            Ok(()) => Err(FibError::new("an incomplete route request was accepted")),
+        }
     }
 
     fn next_seq(&mut self) -> u32 {
@@ -1340,7 +1408,7 @@ impl KernelFib {
 impl Fib for KernelFib {
     fn remove_owned(&mut self, route: &Route) -> Result<(), FibError> {
         if owned_protocol(rtprot(route.protocol)).is_none() {
-            return Err(FibError("refusing to remove a kernel-owned route".into()));
+            return Err(FibError::new("refusing to remove a kernel-owned route"));
         }
         let seq = self.next_seq();
         let msg = build_route_msg(
@@ -1375,6 +1443,25 @@ impl Fib for KernelFib {
             ),
         }?;
         self.request_guarded(&msg.bytes, None, &msg.interfaces)
+    }
+
+    /// Linux checks the next hops before it looks for a route to collide with, so a
+    /// request to create one that exists already tells whether they are usable.
+    fn accepts(&mut self, route: &Route) -> Result<(), FibError> {
+        let seq = self.next_seq();
+        let (prefix, table) = (&route.prefix, route.table);
+        let msg = build_route_msg(
+            RTM_NEWROUTE,
+            CREATE_ONLY_FLAGS,
+            seq,
+            prefix,
+            table,
+            Some(route),
+        )?;
+        match self.request_retried(&msg.bytes, None, &msg.interfaces) {
+            Err(error) if error.errno != Some(libc::EEXIST) => Err(error.fib),
+            _ => Ok(()),
+        }
     }
 
     fn owned_routes(&mut self) -> Result<Vec<Route>, FibError> {
@@ -1508,7 +1595,7 @@ mod tests {
                         -1
                     },
                 );
-                assert!(retry.unwrap_err().fib.0.contains("changed identity"));
+                assert!(retry.unwrap_err().fib.message.contains("changed identity"));
                 assert_eq!(checks, 2);
                 assert_eq!(sends, 1, "stale interface reached a syscall retry");
             }
@@ -1645,6 +1732,30 @@ mod tests {
         }
         assert!(checked_ack(&reply(NLMSG_DONE, 0, &[0; 20]), &request).is_err());
         assert!(checked_ack(&ack(&request, 0, true), &[]).is_err());
+    }
+
+    #[test]
+    fn ack_may_echo_the_flags_linux_clears_for_an_ipv6_multipath_route() {
+        const SENT: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+        let echoing = |kind: u16, flags: u16, code: i32, capped: bool| {
+            let request = build_route_msg(kind, SENT, 7, &p("2001:db8:99::/48"), 254, None);
+            let mut echo = request.clone();
+            echo[6..8].copy_from_slice(&flags.to_ne_bytes());
+            checked_ack(&ack(&echo, code, capped), &request)
+        };
+        let cleared = SENT & !NLM_F_REPLACE;
+        for capped in [false, true] {
+            echoing(RTM_NEWROUTE, cleared, 0, capped).unwrap();
+            let refused = echoing(RTM_NEWROUTE, cleared, -libc::ENETUNREACH, capped);
+            assert_eq!(refused.unwrap_err().errno, Some(libc::ENETUNREACH));
+        }
+        for (kind, flags) in [
+            (RTM_NEWROUTE, SENT & !NLM_F_CREATE),
+            (RTM_NEWROUTE, cleared & !NLM_F_ACK),
+            (RTM_DELROUTE, cleared),
+        ] {
+            assert_eq!(echoing(kind, flags, 0, true).unwrap_err().errno, None);
+        }
     }
 
     #[test]
@@ -1892,7 +2003,7 @@ mod tests {
             .receive(&mut budget)
             .unwrap_err()
             .fib
-            .0
+            .message
             .contains("deadline"));
         assert!(start.elapsed() < Duration::from_secs(1));
         let mut budget = ExchangeBudget::new();
@@ -2029,12 +2140,12 @@ mod tests {
             assert!(kernel
                 .request_guarded(&removal.bytes, Some(&zero), &removal.interfaces)
                 .unwrap_err()
-                .0
+                .message
                 .contains("changed identity"));
             assert!(kernel
                 .request_guarded(&install.bytes, None, &install.interfaces)
                 .unwrap_err()
-                .0
+                .message
                 .contains("changed identity"));
             let remaining = kernel.dump_owned().unwrap();
             let original = remaining
@@ -2102,7 +2213,7 @@ mod tests {
             "table",
             "42700",
         ]);
-        assert!(kernel.dump_owned().unwrap_err().0.contains("scope"));
+        assert!(kernel.dump_owned().unwrap_err().message.contains("scope"));
         ip(&[
             "route",
             "del",
@@ -2612,6 +2723,85 @@ mod tests {
             Some("2001:db8::2".parse().unwrap()),
             "the IPv6 gateway survives the kernel round trip"
         );
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN; run under unshare -Urn"]
+    fn the_right_to_write_routes_is_recognised() {
+        assert!(KernelFib::new().unwrap().may_write().unwrap());
+    }
+
+    /// Linux adds an IPv6 multipath route path by path and changes the request while
+    /// doing so; its acknowledgement must still count as one.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + d0/d1; run scripts/netlink-kernel-smoke.sh"]
+    fn asking_about_a_route_tells_why_it_is_impossible_and_replaces_nothing() {
+        for (prefix, usable, other, unreachable, own) in [
+            (
+                "10.98.0.0/24",
+                "192.168.1.9",
+                "192.168.2.9",
+                "203.0.113.1",
+                None,
+            ),
+            (
+                "2001:db8:98::/48",
+                "2001:db8::9",
+                "2001:db8:2::9",
+                "2001:db8:9::1",
+                Some("2001:db8::1"),
+            ),
+        ] {
+            let mut kernel = KernelFib::new().unwrap();
+            let via = |gateway: &str| {
+                let hop = NextHop::via(gateway.parse().unwrap());
+                Route::new(p(prefix), Protocol::Static, vec![hop], 20)
+            };
+            let installed = via(usable);
+            kernel
+                .apply(&FibChange::Install(installed.clone()))
+                .unwrap();
+            assert_eq!(kernel.accepts(&installed), Ok(()));
+            assert_eq!(kernel.accepts(&via(other)), Ok(()));
+            let kind = |answer: Result<(), FibError>| answer.unwrap_err().kind;
+            assert_eq!(
+                kind(kernel.accepts(&via(unreachable))),
+                FibErrorKind::Unreachable
+            );
+            if let Some(own) = own {
+                assert_eq!(kind(kernel.accepts(&via(own))), FibErrorKind::Refused);
+            }
+            let mut owned = kernel.owned_routes().unwrap();
+            owned.retain(|route| route.prefix == installed.prefix);
+            assert_eq!(owned.len(), 1);
+            assert_eq!(owned[0].nexthops[0].gateway, installed.nexthops[0].gateway);
+            kernel.remove_owned(&owned[0]).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + 2001:db8{,:2}::/64 on two ifaces; run under unshare -Urn"]
+    fn ipv6_multipath_install_is_acknowledged() {
+        let mut fib = KernelFib::new().unwrap();
+        let gateways = ["2001:db8::2", "2001:db8:2::2"];
+        let hops = |n: usize| {
+            gateways[..n]
+                .iter()
+                .map(|g| NextHop::via(g.parse().unwrap()))
+        };
+        for paths in [2, 1, 2] {
+            let route = Route::new(
+                p("2001:db8:99::/48"),
+                Protocol::Bgp,
+                hops(paths).collect(),
+                20,
+            );
+            fib.apply(&FibChange::Install(route.clone())).unwrap();
+            let back = fib.owned_routes().unwrap();
+            let back: Vec<_> = back.iter().filter(|r| r.prefix == route.prefix).collect();
+            assert_eq!(back.len(), 1);
+            assert!(same_kernel_route(&route, back[0]), "{back:?}");
+        }
     }
 
     /// Kernel-acceptance smoke for ECMP — the one thing the round-trip test can't

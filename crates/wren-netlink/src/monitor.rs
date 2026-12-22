@@ -95,7 +95,7 @@ pub struct KernelMonitor {
 impl KernelMonitor {
     /// Subscribe. Changes from this moment on are queued in the socket.
     pub fn open() -> Result<Self, FibError> {
-        let failed = |what: &str| FibError(format!("{what}: {}", io::Error::last_os_error()));
+        let failed = |what: &str| FibError::new(format!("{what}: {}", io::Error::last_os_error()));
         // SAFETY: a plain socket(2) call; the returned fd is checked.
         let fd = unsafe {
             libc::socket(

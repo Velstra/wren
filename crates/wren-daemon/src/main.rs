@@ -22,6 +22,7 @@ mod bmp;
 mod bmp_feed;
 mod connected;
 mod control;
+mod ecmp;
 mod fib;
 mod fibwatch;
 #[cfg(feature = "igmp")]
@@ -326,11 +327,15 @@ async fn main() -> Result<()> {
     } else {
         args.backend
     };
-    let fib_backend: Box<dyn Fib + Send> = match backend {
+    // A missing privilege never resolves itself, unlike an unreachable gateway.
+    let (fib_backend, may_write): (Box<dyn Fib + Send>, bool) = match backend {
         Backend::Kernel => {
-            Box::new(KernelFib::new().map_err(|e| anyhow::anyhow!("opening kernel FIB: {e}"))?)
+            let opening = |e| anyhow::anyhow!("opening kernel FIB: {e}");
+            let mut kernel = KernelFib::new().map_err(opening)?;
+            let may_write = kernel.may_write().map_err(opening)?;
+            (Box::new(kernel), may_write)
         }
-        Backend::Memory => Box::new(MemoryFib::default()),
+        Backend::Memory => (Box::new(MemoryFib::default()), true),
     };
     // Move the forwarding plane onto its own OS thread (review C7): its blocking
     // netlink syscalls then never run on — and never stall — the async runtime.
@@ -357,20 +362,6 @@ async fn main() -> Result<()> {
         build_vrf_routemaps(&cfg, &by_name).context("resolving vrf route-maps")?;
     let vrfs = build_vrf_infos(&cfg).context("resolving vrfs")?;
     let statics = admit_static_routes(statics, &imports, &vrf_imports);
-    // Do not expose a healthy control socket while a previous instance's
-    // forwarding state is unknown or still installed. A restart is also the
-    // management plane's rollback boundary: warning and continuing here would
-    // falsely acknowledge restoration while candidate-only routes remain live.
-    // Conservatively remove every exact owned identity before reinstalling.
-    // Prefix-only preservation can retain an old metric/protocol sibling or
-    // an export-denied route. Unchanged owned routes briefly withdraw across
-    // restart; foreign/connected routes are never part of this cleanup.
-    let removed = router::reconcile_startup(&fib)
-        .await
-        .context("reconciling forwarding state before startup")?;
-    if removed > 0 {
-        info!(removed, "reconciled stale routes from a previous instance");
-    }
     if !imports.is_empty() {
         info!(protocols = imports.len(), "import filters active");
     }
@@ -384,24 +375,25 @@ async fn main() -> Result<()> {
     // Resolve all RIB best paths before writing the FIB. Export boundaries apply
     // VRF then global policy; retain actual successful post-export writes for the
     // router's snapshots/repair instead of claiming every configured route exists.
+    // A route the kernel cannot take yet (no address, no interface) does not keep the
+    // daemon from starting: the router goes on trying and reports it until then.
     let mut rib = Rib::new();
     // The static routes actually admitted into the RIB (after each VRF import
     // route-map): the baseline the router diffs a SIGHUP reload against.
     let seeded_statics = statics;
-    let startup_exported = router::seed_startup_routes(
-        &mut rib,
-        &fib,
-        &seeded_statics,
-        &vrf_exports,
-        fib_export.as_ref(),
-    )
-    .await
-    .context("programming startup routes")?;
-    let installed = startup_exported.len();
+    let export = fib_export.as_ref();
+    let startup = router::start(&mut rib, &fib, &seeded_statics, &vrf_exports, export)
+        .await
+        .context("programming startup routes")?;
+    anyhow::ensure!(
+        may_write || startup.pending() == 0,
+        "programming startup routes: operation not permitted (CAP_NET_ADMIN is needed)"
+    );
+    let (installed, pending) = (startup.installed(), startup.pending());
     for r in rib.iter_best() {
         info!(prefix = %r.prefix, table = r.table, protocol = r.protocol.name(), metric = r.metric, "best route");
     }
-    info!(prefixes = installed, backend = ?backend, "static routes programmed");
+    info!(prefixes = installed, pending, backend = ?backend, "static routes programmed");
 
     // The router receives updates from every protocol engine. Keep a sender in
     // hand so the channel never closes just because no protocol is enabled — the
@@ -429,8 +421,7 @@ async fn main() -> Result<()> {
     let (reload_tx, reload_rx) = mpsc::channel::<router::RouterReload>(1);
     let (reload_requests_tx, mut reload_requests_rx) =
         mpsc::channel::<tokio::sync::oneshot::Sender<router::ReloadStatus>>(1);
-    let (reload_status, mut reload_progress) =
-        tokio::sync::watch::channel(router::ReloadStatus::startup());
+    let (reload_status, mut reload_progress) = tokio::sync::watch::channel(startup.status());
     // SIGHUP BGP neighbour hot-reload → the BGP task. On SIGHUP the reload task diffs the
     // re-read neighbour set against the running one and sends the add/remove delta here;
     // the BGP engine starts the added peers and tears the removed ones down, leaving
@@ -1556,8 +1547,7 @@ async fn main() -> Result<()> {
         &vrfs,
         queries_rx,
         subscribe_rx,
-        &seeded_statics,
-        startup_exported,
+        startup,
         reload_rx,
         reload_status.clone(),
         &vrf_exports,
@@ -1599,7 +1589,7 @@ async fn main() -> Result<()> {
             }
             Ok(()) = reload_progress.changed() => {
                 let progress = reload_progress.borrow_and_update().clone();
-                if progress.is_complete()
+                if progress.is_adopted()
                     && deferred_reload.as_ref().is_some_and(|(generation, _)| *generation == progress.generation) {
                     let (_, reloaded) = deferred_reload.take().expect("checked pending generation");
                     apply_protocol_reload(reloaded, &bgp_reload_tx, bgp_reconfig_enabled,
@@ -4285,7 +4275,7 @@ mod tests {
                     let _ = entered.send(());
                     self.release
                         .recv_timeout(std::time::Duration::from_secs(2))
-                        .map_err(|_| FibError("test release deadline exceeded".into()))?;
+                        .map_err(|_| FibError::new("test release deadline exceeded"))?;
                 }
                 self.inner.apply(change)
             }
@@ -4324,7 +4314,6 @@ mod tests {
                 &[],
                 queries_rx,
                 subscribe_rx,
-                &[],
                 Default::default(),
                 reload_rx,
                 status.clone(),
@@ -4680,8 +4669,7 @@ default = "reject"
                 &[],
                 qrx,
                 srx,
-                &[],
-                router::ExportedRoutes::new(),
+                router::StartupRoutes::default(),
                 rrx,
                 status,
                 &std::collections::HashMap::new(),

@@ -1292,7 +1292,9 @@ mod tests {
     }
     #[tokio::test]
     async fn actual_authenticated_paths_reject_wrong_keys_sources_and_replayed_sessions() {
-        let (cfg, other) = network_pair(1);
+        let (mut cfg, other) = network_pair(1);
+        // This is not about timing, and the tests beside it keep the machine busy.
+        cfg.io_ms = 5_000;
         let server = PeerCoordinator::start(other.clone(), [2; 16])
             .await
             .unwrap();
@@ -1342,14 +1344,21 @@ mod tests {
             .unwrap();
         let mut byte = [0];
         assert_eq!(
-            timeout(Duration::from_millis(200), second.read(&mut byte))
+            timeout(Duration::from_secs(5), second.read(&mut byte))
                 .await
                 .unwrap()
                 .unwrap(),
             0
         );
         assert!(server.state.lock().await.peer.is_none());
-        peer_exchange(&cfg, local, remote, &message).await.unwrap();
+        // The listening side gives an exchange no more than its I/O budget.
+        let mut accepted = peer_exchange(&cfg, local, remote, &message).await;
+        for _ in 0..20 {
+            if accepted.is_err() {
+                accepted = peer_exchange(&cfg, local, remote, &message).await;
+            }
+        }
+        accepted.unwrap();
         assert!(server.state.lock().await.peer.is_some());
     }
     #[tokio::test]

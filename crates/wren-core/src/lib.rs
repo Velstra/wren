@@ -545,13 +545,43 @@ impl Rib {
 // FIB — the forwarding-plane sink
 // ===========================================================================
 
+/// What an error of the forwarding plane says about the route it was asked to take.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FibErrorKind {
+    /// Nothing: the request itself failed (no memory, no answer, no permission).
+    Failed,
+    /// It does not take this route as things stand.
+    Refused,
+    /// A next hop of the route is out of reach: no such interface, no link, no address
+    /// in the gateway's network. The same goes for every route through that next hop.
+    Unreachable,
+}
+
 /// An error installing a route into the forwarding plane.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct FibError(pub String);
+pub struct FibError {
+    pub message: String,
+    pub kind: FibErrorKind,
+}
+
+impl FibError {
+    /// A request that [`Failed`](FibErrorKind::Failed).
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: FibErrorKind::Failed,
+        }
+    }
+
+    /// The same error, with another meaning for the route.
+    pub fn of_kind(self, kind: FibErrorKind) -> Self {
+        Self { kind, ..self }
+    }
+}
 
 impl fmt::Display for FibError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "fib error: {}", self.0)
+        write!(f, "fib error: {}", self.message)
     }
 }
 
@@ -564,12 +594,19 @@ pub trait Fib {
     /// Apply one change.
     fn apply(&mut self, change: &FibChange) -> Result<(), FibError>;
 
+    /// Whether the plane would take `route` now, on its own. Replaces nothing; if there
+    /// is no route with its prefix and metric yet, `route` may be installed by this.
+    /// The default takes everything, like [`MemoryFib`].
+    fn accepts(&mut self, _route: &Route) -> Result<(), FibError> {
+        Ok(())
+    }
+
     /// Remove this specific previously installed route, not an arbitrary route
     /// sharing its prefix. Kernel FIBs can hold connected and learned routes at
     /// the same destination; reconciliation must preserve their origin, metric,
     /// next hops and table. Backends without exact removal fail closed.
     fn remove_owned(&mut self, _route: &Route) -> Result<(), FibError> {
-        Err(FibError("exact owned-route removal is unsupported".into()))
+        Err(FibError::new("exact owned-route removal is unsupported"))
     }
 
     /// Apply many changes in order (default: one-by-one).

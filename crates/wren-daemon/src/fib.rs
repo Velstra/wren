@@ -23,6 +23,7 @@ use wren_core::{Fib, FibChange, FibError, Route};
 /// One unit of work for the FIB thread, carrying a one-shot channel for its reply.
 enum FibJob {
     Apply(FibChange, oneshot::Sender<Result<(), FibError>>),
+    Accepts(Route, oneshot::Sender<Result<(), FibError>>),
     RemoveOwned(Route, oneshot::Sender<Result<(), FibError>>),
     OwnedRoutes(oneshot::Sender<Result<Vec<Route>, FibError>>),
 }
@@ -37,7 +38,7 @@ pub struct FibHandle {
 
 /// The worker thread stopped (it only stops if it panicked, which it should not).
 fn worker_gone() -> FibError {
-    FibError("FIB worker thread is not running".to_string())
+    FibError::new("FIB worker thread is not running".to_string())
 }
 
 impl FibHandle {
@@ -56,6 +57,15 @@ impl FibHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(FibJob::Apply(change, reply))
+            .map_err(|_| worker_gone())?;
+        rx.await.unwrap_or_else(|_| Err(worker_gone()))
+    }
+
+    /// Whether the forwarding plane would take `route` now (see [`Fib::accepts`]).
+    pub async fn accepts(&self, route: Route) -> Result<(), FibError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(FibJob::Accepts(route, reply))
             .map_err(|_| worker_gone())?;
         rx.await.unwrap_or_else(|_| Err(worker_gone()))
     }
@@ -84,6 +94,9 @@ pub fn spawn(mut fib: Box<dyn Fib + Send>) -> FibHandle {
                 match job {
                     FibJob::RemoveOwned(route, reply) => {
                         let _ = reply.send(fib.remove_owned(&route));
+                    }
+                    FibJob::Accepts(route, reply) => {
+                        let _ = reply.send(fib.accepts(&route));
                     }
                     FibJob::Apply(change, reply) => {
                         let _ = reply.send(fib.apply(&change));

@@ -7,6 +7,7 @@
 | Is my neighbor up? | `wren show bgp neighbors` | Peer AS and state `Established` |
 | Did BGP learn the prefix? | `wren show bgp routes` | Prefix and BGP attributes |
 | Did the router select it? | `wren show routes` | Winning route, protocol and next hop |
+| Did Linux refuse it? | `wren show routes`, `wren show reload` | A line ending in [`pending` or `installed 1/2`](architecture.md#pending-routes) |
 | Did Linux install it? | `ip -4 route show proto bgp` | Kernel route on the expected interface, when using `--backend kernel` |
 
 For a nondefault control socket, specify its path before the subcommand, for example `wren --socket /tmp/lab.sock show routes`.

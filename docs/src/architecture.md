@@ -38,6 +38,31 @@ A burst of changes is answered once, 50 ms after its last change and at most 250
 
 A route the kernel refuses is logged as `route installation pending`, at most once a minute per route and for ten routes per comparison; `pending route installed` marks its return. [Link, address and hand-deletion test](https://github.com/Velstra/wren/blob/main/scripts/fib-reinstall-smoke.sh)
 
+### Routes the kernel does not take {#pending-routes}
+
+A gateway can be unreachable for good reasons: no cable, no DHCP address yet, a tunnel that comes up later. Wren starts anyway, installs the routes that are possible, and adds the others as soon as Linux accepts them. An error in the configuration file still prevents the start, as does a kernel table Wren cannot read or may not change.
+
+Linux accepts a multipath route only if all of its paths are possible. If it refuses one, Wren installs the paths that are, and returns to the full set when the missing one is back.
+
+| Where | A route that is missing | A route with some of its paths |
+| --- | --- | --- |
+| `wren show routes` | line ends with `pending` and the reason | line ends with `installed 2/3` and the reason |
+| `wren show reload` | `failed-route <table> <prefix> <protocol>` | the same |
+| Log | `route installation pending` | `route installed without all of its paths` |
+
+What `show reload` reports, and whether `wren reload` succeeds, depends on what the reload changed:
+
+| Refused route | State | `wren reload` |
+| --- | --- | --- |
+| Learned, or static and unchanged | `degraded`, `detail applied; 2 routes pending` | succeeds |
+| Static, and added or changed by this reload | `pending` | fails after 30 s |
+
+A new static route Linux refuses may be a mistake; an old one has usually lost its link. The comparison is with the last configuration that was applied completely, so repeating a failed reload fails again until the route is installed or Wren restarts. In both cases the rest of the file takes effect, changed protocol settings included; put the previous file back and reload to undo it.
+
+At startup there is nothing to compare with. Refused routes leave the state `degraded`, and a later reload that does not change them succeeds. A service manager sees a running daemon, so check `wren show reload` after a start if something depends on a particular route. It names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
+
+[Startup and reload test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh), [multipath test](https://github.com/Velstra/wren/blob/main/scripts/ecmp-partial-smoke.sh)
+
 ## Compare competing sources {#best-path-selection}
 
 Within a table and prefix, higher administrative preference wins, followed by lower metric. Defaults include Connected 240, Static 200, OSPF 150, IS-IS 145, RIP 120, Babel 115, BGP 100, and Kernel 10. A BGP path first competes with other BGP paths inside the protocol. A configured static administrative `distance` uses the opposite scale: a larger distance makes it a weaker candidate.

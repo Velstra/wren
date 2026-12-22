@@ -12,7 +12,7 @@ via = "192.0.2.1"
 distance = 250
 ```
 
-Save as `fallback.toml` and run `wren check -c fallback.toml`. With the kernel backend, the gateway must resolve through an interface. Check `wren show routes` for the selected path and `ip -4 route show exact 198.51.100.0/24` for the kernel result. A higher administrative distance makes the fallback less preferred.
+Save as `fallback.toml` and run `wren check -c fallback.toml`. With the kernel backend, the gateway must resolve through an interface; until it does, the route is [pending](../architecture.md#pending-routes). Check `wren show routes` for the selected path and `ip -4 route show exact 198.51.100.0/24` for the kernel result. A higher administrative distance makes the fallback less preferred.
 
 When the link to the gateway fails, Linux removes the route. Wren installs it again [as soon as the link and its address are back](../architecture.md#kernel-reconciliation).
 
