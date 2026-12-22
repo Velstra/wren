@@ -44,7 +44,7 @@ Wren implements RFC 8966 and is tested against FRR and BIRD, for IPv4 and IPv6. 
 - **Unreachable for a moment.** When a prefix is lost, wren discards its packets until every neighbor has acknowledged the retraction, instead of sending them along a default route, where they could loop. FRR and BIRD acknowledge at once. Wren 0.6.0 and earlier do not, so with them it takes 56 seconds. `wren show routes` marks such a prefix `hold-down`. A route of another protocol to the same prefix is used at once.
 - **Restarted neighbors.** A router that starts again with a lower sequence number than before is refused at first, because its routes could form a loop. Its routes return after at most three minutes. FRR picks a random number at each start, so this happens after about half of its restarts.
 
-Babel authentication (RFC 8967) is not supported. Run Babel only on links whose neighbors you trust. Limits keep a faulty or hostile neighbor from filling the memory; wren ignores what goes beyond them and logs a warning:
+Babel authentication (RFC 8967) is not supported. Run Babel only on links whose neighbors you trust. Limits keep a faulty or hostile neighbor from exhausting the router; wren ignores what goes beyond them and logs a warning:
 
 ```toml
 [babel]
@@ -53,7 +53,15 @@ max-routes = 400000               # of all neighbors together, selected or not
 max-routes-per-neighbor = 100000
 ```
 
-The values shown are the defaults.
+The values shown are the defaults. A retracted route counts for another 56 seconds. When the neighbor table is full, a new neighbor takes the place of one that never had a working link in both directions. A host that poses as several neighbors can still use up `max-routes`, so lower `max-routes-per-neighbor` if your network is small.
+
+These bounds are fixed:
+
+- A neighbor is given up when it is silent for 3.5 of its Hello intervals. Intervals longer than a minute count as a minute.
+- A link that keeps failing is given up at once each time, but after five recoveries in a row it is used again only once in ten seconds. The same holds for changes of its cost.
+- Wren waits for 10,000 acknowledgments of retractions at once and 200 more per second, counted per prefix and neighbor. Prefixes beyond that stay unreachable for the full 56 seconds.
+- Neighbors that ask for all routes get them four times in a row on an interface, then once in eight seconds. The periodic updates every 16 seconds are not affected.
+- The sequence number goes up at most ten times per second on request.
 
 ### Upgrade from 0.6.0 or earlier {#upgrade}
 

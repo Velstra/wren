@@ -416,9 +416,9 @@ impl Speaker {
                     else {
                         continue;
                     };
-                    // §4.6.9 has us ignore an IPv4 update without an IPv4 next hop.
-                    // Earlier versions of this implementation never send one and mean
-                    // their IPv6 address, as v4-via-v6 does, so that is what we take.
+                    // §4.6.9 has us ignore an IPv4 update without an IPv4 next hop. We
+                    // take it on purpose: earlier versions of this implementation never
+                    // send one and mean their IPv6 address, as v4-via-v6 does.
                     let next_hop = match next_hop_v4 {
                         Some(ip) if prefix.is_ipv4() && !v4_via_v6 => IpAddr::V4(ip),
                         _ => IpAddr::V6(next_hop_v6),

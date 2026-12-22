@@ -535,7 +535,8 @@ follows [Semantic Versioning](https://semver.org/).
     redistributed.
   - The tables are limited: `max-neighbors` (1024), `max-routes` (400,000) and
     `max-routes-per-neighbor` (100,000) in `[babel]`. Wren logs when a limit is
-    reached. Updates of senders without Hellos are ignored.
+    reached. Updates of senders without Hellos are ignored. What a neighbour can
+    make wren send and compute is limited as well, see the Babel chapter.
 
   **Upgrading from 0.6.0 or earlier:** update all routers that speak Babel in one
   maintenance window, from one end of the network to the other. Until both ends
