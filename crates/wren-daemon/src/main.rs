@@ -623,6 +623,10 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Before any engine reads the addresses of its interfaces.
+    #[cfg(feature = "vrrp")]
+    connected::set_virtual_addresses(managed_addresses(&cfg));
+
     // Spawn the VRRP engine if any virtual router is configured.
     #[cfg(feature = "vrrp")]
     if vrrp_enabled {
@@ -1766,6 +1770,7 @@ fn build_ospf_config(
         auth,
         auth_replay_protection: ospf.auth_replay_protection.unwrap_or(true),
         mtu_ignore: ospf.mtu_ignore,
+        secondary_subnets: ospf.secondary_subnets,
         graceful_restart: ospf.graceful_restart,
         grace_period: ospf.graceful_restart_period.unwrap_or(120),
         bfd: ospf.bfd,
@@ -2564,6 +2569,8 @@ fn apply_protocol_reload(
     }
     // Dynamic protocol engines (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP): start,
     // stop, or restart just the ones whose enable flag or effective settings changed.
+    #[cfg(feature = "vrrp")]
+    connected::set_virtual_addresses(managed_addresses(&reloaded.cfg));
     supervisor.apply(&reloaded.cfg);
 }
 
@@ -4144,9 +4151,56 @@ fn build_vrrp_instances(cfg: &wren_config::Config) -> Result<Vec<vrrp::InstanceC
     Ok(out)
 }
 
+/// The addresses VRRP moves between routers, with the interfaces they are put on. The
+/// one of an address owner (priority 255) is its own and stays with it (RFC 5798 §1.3).
+#[cfg(feature = "vrrp")]
+fn managed_addresses(cfg: &wren_config::Config) -> Vec<(String, std::net::IpAddr)> {
+    // An invalid section is reported where the engine is started; it moves nothing.
+    build_vrrp_instances(cfg)
+        .unwrap_or_default()
+        .iter()
+        .filter(|i| i.priority != u8::MAX)
+        .flat_map(|i| {
+            i.addresses
+                .iter()
+                .map(|addr| (i.address_interface.clone(), *addr))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vrrp")]
+    #[test]
+    fn vrrp_manages_every_virtual_address_but_that_of_its_owner() {
+        let cfg = wren_config::Config::from_toml(
+            r#"
+            [[vrrp]]
+            interface = "eth0"
+            vrid = 1
+            virtual-address = ["10.0.0.100", "10.0.0.101"]
+            [[vrrp]]
+            interface = "eth0"
+            address-interface = "eth1"
+            vrid = 2
+            virtual-address = ["2001:db8::100"]
+            [[vrrp]]
+            interface = "eth0"
+            vrid = 3
+            priority = 255
+            virtual-address = ["10.0.0.1"]
+            "#,
+        )
+        .expect("valid config");
+        let managed = managed_addresses(&cfg);
+        let shown: Vec<String> = managed.iter().map(|(n, a)| format!("{n} {a}")).collect();
+        assert_eq!(
+            shown,
+            ["eth0 10.0.0.100", "eth0 10.0.0.101", "eth1 2001:db8::100"]
+        );
+    }
 
     #[cfg(feature = "isis")]
     #[test]

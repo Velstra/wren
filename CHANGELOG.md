@@ -175,6 +175,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **`mtu-ignore` for OSPFv2 and OSPFv3.** With `mtu-ignore = true` in `[ospf]` or
   `[ospf3]`, a neighbour whose Database Description names a larger MTU than the
   interface has is accepted. Off by default.
+- **`secondary-subnets` for OSPFv2.** With `secondary-subnets = false` in `[ospf]`,
+  only the subnet of the first address of an interface is advertised, as in Wren 0.6
+  and older. On by default.
 
 ### Changed
 
@@ -190,6 +193,32 @@ follows [Semantic Versioning](https://semver.org/).
 
   Links with MTU 1500 are not affected. Two wren routers whose interface MTUs differ
   used to become neighbours and no longer do; give both ends the same MTU.
+- **Upgrading: wren advertises other networks than before.** Compare the routes on a
+  neighbour before and after the upgrade of a router. These change (details below and
+  under *Fixed*):
+  - OSPFv2 advertises every subnet of an interface, also of a passive one, and not
+    only that of its first address. A management subnet on such an interface becomes
+    visible to all routers of the area and beyond. Set `secondary-subnets = false` in
+    `[ospf]` to keep the old behaviour.
+  - `127.0.0.0/8` and `::1` disappear from every protocol.
+  - An address on `lo` with a shorter mask, such as `10.255.1.1/24`, becomes a host
+    route, here `10.255.1.1/32`. Give `lo` the single addresses the other routers
+    need, or add a static route for the network and redistribute it.
+  - A `/32` or `/128` inside another subnet of its interface, and an address that a
+    `[[vrrp]]` section manages, disappear from RIP, RIPng, Babel, IS-IS and OSPFv3.
+  - A subnet whose only address is that of a `[[vrrp]]` section is no longer
+    advertised, and OSPFv2 does not run on an interface that has no other address.
+    This includes a router that uses the virtual address as its own. Give each router
+    an address of its own in the subnet, or priority 255 to the one that owns it.
+  - A filter that matches one of these prefixes exactly, for example for
+    `redistribute = ["connected"]`, may stop matching. Adapt it to the new prefix.
+  - OSPFv3 now uses `lo`. If `lo` is in another area than the other interfaces, the
+    router becomes an area border router; move `lo` to their area if it should not.
+- **Addresses on a loopback are advertised as host routes.** With `lo` among the
+  interfaces of OSPFv2, OSPFv3, RIP, RIPng, Babel or IS-IS, each of its addresses
+  is now a `/32` or `/128`, also when it is configured with a shorter mask, and in
+  OSPF its metric is 0. No protocol packets are sent on a loopback any more; RIPng
+  and Babel logged a warning for each one.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -397,6 +426,25 @@ follows [Semantic Versioning](https://semver.org/).
   are at least 50 ms apart; the first one still starts at once. A request for an
   LSA that wren no longer has restarts the exchange (§10.7) instead of leaving the
   neighbour in Loading.
+- **`127.0.0.0/8` and `::1` are never advertised.** With `lo` among its interfaces,
+  OSPFv2 used only the first address, `127.0.0.1/8`: neighbours got a route to
+  `127.0.0.0/8` and none to the router's loopback address, so iBGP between
+  loopbacks did not come up. RIP, RIPng, Babel and IS-IS advertised these networks
+  next to the real ones, and `redistribute = ["connected"]` passed them on.
+- **OSPFv3 advertises the addresses of a loopback.** It skipped `lo` for want of a
+  link-local address. The addresses are now host prefixes with the LA-bit.
+- **OSPFv2 and RIP advertise every subnet of an interface.** OSPFv2 knew only the
+  first address of an interface. RIP and RIPng sent a second subnet to all links but
+  its own, whose routers may not be in it.
+- **A virtual address leaves no route to its former router behind.** Wren reads the
+  addresses of an interface when a protocol starts. One that later moved to another
+  router stayed advertised, as a host route that beats the subnet. A host address
+  inside another subnet of its interface is no longer advertised on its own, and an
+  address of a `[[vrrp]]` section not at all, unless this router owns it (priority
+  255). Applies to OSPFv2, OSPFv3, RIP, RIPng, Babel, IS-IS and
+  `redistribute = ["connected"]`.
+- **An address with a label, such as `lo:1`, is no longer overlooked.** It counted for
+  an interface of that name, not for `lo`.
 
 ## [0.6.0] — 2026-12-17
 

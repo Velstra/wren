@@ -33,13 +33,12 @@
 //! and L1↔L2 route leaking beyond the attached-bit default the SPF already emits.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fmt::Write as _;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
-use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -534,6 +533,10 @@ pub async fn run(
 ) -> Result<()> {
     let mut ifaces = Vec::with_capacity(cfg.interfaces.len());
     for (i, ic) in cfg.interfaces.iter().enumerate() {
+        // A loopback has no neighbours; its addresses are advertised all the same.
+        if connected::is_loopback(&ic.name) {
+            continue;
+        }
         let (ifindex, snpa, sock) = open_isis_socket(&ic.name)
             .with_context(|| format!("opening IS-IS socket on {:?}", ic.name))?;
         let (v4, v6) = iface_ips(&ic.name);
@@ -554,7 +557,7 @@ pub async fn run(
         });
     }
     if ifaces.is_empty() {
-        warn!("IS-IS is enabled but no interfaces are configured — nothing to do");
+        warn!("IS-IS is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
 
@@ -2271,49 +2274,17 @@ pub(crate) fn mac_str(mac: &[u8; 6]) -> String {
         .join(":")
 }
 
-/// Read an interface's host IPv4 and IPv6 addresses (both used as IS-IS interface
-/// addresses, the SPF's next-hop source). IPv6 link-locals are kept.
+/// Read an interface's IPv4 and IPv6 addresses, used as IS-IS interface addresses.
+/// IPv6 link-locals are kept.
 fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`; checked and freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return (v4, v6);
-    }
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() {
-            continue;
-        }
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        if name != ifname {
-            continue;
-        }
-        // SAFETY: reading sa_family from a non-null sockaddr is always valid.
-        let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
-        if family == libc::AF_INET {
-            // SAFETY: family is AF_INET, so this is a sockaddr_in.
-            let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-            let a = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            if !a.is_loopback() && !a.is_unspecified() {
-                v4.push(a);
-            }
-        } else if family == libc::AF_INET6 {
-            // SAFETY: family is AF_INET6, so this is a sockaddr_in6.
-            let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-            let a = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            if !a.is_loopback() && !a.is_unspecified() {
-                v6.push(a);
-            }
+    for a in connected::addresses(ifname) {
+        match a.addr {
+            IpAddr::V4(addr) => v4.push(addr),
+            IpAddr::V6(addr) => v6.push(addr),
         }
     }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
     (v4, v6)
 }
 

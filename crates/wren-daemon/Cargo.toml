@@ -20,11 +20,11 @@ path = "src/main.rs"
 # `default-features = false, features = ["ospf"]`, so unused protocol crates are not
 # compiled at all. BGP + the core (RIB/FIB/filter/config/netlink) are always present.
 default = ["ospf", "ospf3", "rip", "babel", "isis", "vrrp", "igmp", "pim", "spb"]
-ospf = ["dep:wren-ospf", "_rawsock"]
+ospf = ["dep:wren-ospf", "_ifaddr", "_rawsock"]
 # VRRP (RFC 5798) virtual-router redundancy — first-hop HA, used by the Sentinel
 # firewall. Raw IPPROTO_VRRP socket + netlink virtual-IP assignment.
 vrrp = ["dep:wren-vrrp", "_rawsock"]
-ospf3 = ["dep:wren-ospfv3", "_rawsock"]
+ospf3 = ["dep:wren-ospfv3", "_ifaddr", "_rawsock"]
 # `rip` covers both RIPv2 and RIPng (they share the `wren-rip` crate).
 rip = ["dep:wren-rip", "_connected", "_rawsock"]
 babel = ["dep:wren-babel", "_connected", "_rawsock"]
@@ -44,7 +44,10 @@ pim = ["dep:wren-pim", "igmp", "_rawsock"]
 spb = ["dep:wren-spb", "isis"]
 # Internal: the connected-network discovery in `connected.rs`, pulled in by every
 # protocol that originates connected routes (RIP/RIPng, Babel, IS-IS). Not a public knob.
-_connected = []
+_connected = ["_ifaddr"]
+# Internal: the interface-address reading in `connected.rs`, for those and for OSPF.
+# Not a public knob.
+_ifaddr = []
 # Internal: the `setsockopt` helpers in `sockopt.rs`, pulled in by every protocol that
 # hand-builds a raw or multicast socket (everything but BGP). Not a public knob.
 _rawsock = []

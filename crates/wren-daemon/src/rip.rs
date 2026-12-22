@@ -38,7 +38,7 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
-use wren_core::{NextHop, Protocol, Route};
+use wren_core::{NextHop, Prefix, Protocol, Route};
 use wren_rip::{
     Command, Entry, Message, RipEvent, RipTable, RouteInfo, MAX_ENTRIES, METRIC_INFINITY, PORT,
     UPDATE_SECS,
@@ -137,6 +137,10 @@ pub async fn run(
 ) -> Result<()> {
     let mut ifaces = Vec::with_capacity(interfaces.len());
     for name in &interfaces {
+        // A loopback has no neighbours; its addresses are advertised all the same.
+        if connected::is_loopback(name) {
+            continue;
+        }
         let (ifindex, std_sock) =
             open_rip_socket(name).with_context(|| format!("opening RIP socket on {name:?}"))?;
         let sock =
@@ -149,7 +153,7 @@ pub async fn run(
         });
     }
     if ifaces.is_empty() {
-        warn!("RIP is enabled but no interfaces are configured — nothing to do");
+        warn!("RIP is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
 
@@ -175,13 +179,13 @@ pub async fn run(
     // register them in the RIB (where Protocol::Connected outranks everything; the
     // kernel already owns the matching forwarding entry, so the router won't
     // reinstall it).
+    let mut own = HashSet::new();
     for net in connected::discover(&interfaces) {
         if !net.prefix.is_ipv4() {
             continue; // IPv6 connected networks belong to RIPng
         }
-        if let Some(iface) = ifaces.iter().find(|i| i.name == net.ifname) {
-            table.add_connected(net.prefix, iface.ifindex);
-        }
+        let ifindex = ifaces.iter().find(|i| i.name == net.ifname);
+        add_connected(&mut table, net.prefix, ifindex.map(|i| i.ifindex), &mut own);
         info!(prefix = %net.prefix, interface = %net.ifname, "RIP advertising connected network");
         let route = Route::new(
             net.prefix,
@@ -478,6 +482,21 @@ fn iface_by_index(ifaces: &[Iface], ifindex: u32) -> Option<&Iface> {
 // Socket setup — the bits std/tokio don't expose, set via libc setsockopt.
 // ---------------------------------------------------------------------------
 
+/// Put a network of ours in the table. Split horizon keeps the first one of a link
+/// from being sent out on that link, whose routers are in it themselves. They need
+/// not be in a further one, so that goes out everywhere, like a loopback address
+/// (`ifindex` is `None`). `own` holds the links that had their first.
+pub(crate) fn add_connected(
+    table: &mut RipTable,
+    prefix: Prefix,
+    ifindex: Option<u32>,
+    own: &mut HashSet<u32>,
+) {
+    // The table never holds back a route on interface 0.
+    let held_back_on = ifindex.filter(|i| own.insert(*i)).unwrap_or(0);
+    table.add_connected(prefix, held_back_on);
+}
+
 /// Open a non-blocking UDP socket for RIP on `ifname`: reuse-port + bind-to-
 /// device on `0.0.0.0:520`, joined to and sending out via `224.0.0.9` on that
 /// interface. Returns its kernel index and the configured `std` socket.
@@ -560,3 +579,29 @@ fn open_rip_socket(ifname: &str) -> Result<(u32, std::net::UdpSocket)> {
 
 // The `setsockopt_int` / `setsockopt_struct` helpers now live in `crate::sockopt`
 // (shared by every protocol runner) and are imported at the top of this module.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_network_of_a_link_is_held_back_on_it() {
+        let mut table = RipTable::new();
+        let mut own = HashSet::new();
+        for (prefix, ifindex) in [
+            ("10.0.0.0/24", Some(4)),
+            ("10.1.2.0/24", Some(4)),
+            ("10.2.0.0/24", Some(5)),
+            ("10.255.0.1/32", None),
+        ] {
+            add_connected(&mut table, prefix.parse().unwrap(), ifindex, &mut own);
+        }
+        let held_back: Vec<String> = table
+            .adverts(4)
+            .iter()
+            .filter(|a| a.metric == METRIC_INFINITY)
+            .map(|a| a.prefix.to_string())
+            .collect();
+        assert_eq!(held_back, ["10.0.0.0/24"]);
+    }
+}

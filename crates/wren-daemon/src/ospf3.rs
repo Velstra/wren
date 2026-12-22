@@ -46,7 +46,7 @@ use wren_ospfv3::interface::{Candidate, Interface, InterfaceEvent, InterfaceStat
 use wren_ospfv3::lsa::{
     AsExternalLsa, InterAreaPrefixLsa, IntraAreaPrefixLsa, IntraPrefix, LinkLsa, LsType, Lsa,
     LsaBody, LsaHeader, NetworkLsa, Prefix as V3Prefix, RouterLink, RouterLinkType, RouterLsa,
-    RTR_FLAG_B, RTR_FLAG_E,
+    PREFIX_LA, RTR_FLAG_B, RTR_FLAG_E,
 };
 use wren_ospfv3::lsdb::{LsaKey, Lsdb};
 use wren_ospfv3::neighbor::{
@@ -62,6 +62,7 @@ use wren_ospfv3::{
     OPT_E, OPT_R, OPT_V6,
 };
 
+use crate::connected;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -293,6 +294,16 @@ struct Iface {
     link_lsdb: Lsdb,
 }
 
+/// A loopback interface OSPFv3 covers. It has no socket, no neighbours and needs no
+/// link-local address; each of its global addresses is a host prefix of the router
+/// (RFC 5340 §4.4.3.9).
+struct Loopback {
+    name: String,
+    addrs: Vec<Ipv6Addr>,
+    /// The area it belongs to.
+    area: Ipv4Addr,
+}
+
 /// Per-area link-state state. Area-scoped types live here; each area has its own
 /// database and a record of the LSAs this router originates into it.
 struct Area {
@@ -327,6 +338,7 @@ struct RawPacket {
 struct Ospf {
     cfg: Ospf3Config,
     ifaces: Vec<Iface>,
+    loopbacks: Vec<Loopback>,
     /// One link-state database per area.
     areas: BTreeMap<Ipv4Addr, Area>,
     /// The AS-wide database of AS-external LSAs (not area-scoped).
@@ -417,8 +429,8 @@ pub struct Ospf3IfaceInfo {
     pub name: String,
     /// The area it belongs to.
     pub area: Ipv4Addr,
-    /// Our link-local address on the link.
-    pub link_local: Ipv6Addr,
+    /// Our link-local address on the link, or the global address on a loopback.
+    pub addr: Ipv6Addr,
     /// The interface state.
     pub state: InterfaceState,
     /// The elected Designated Router, by Router ID (`0.0.0.0` = none).
@@ -487,7 +499,7 @@ pub fn render_ospf3_interfaces(ifaces: &[Ospf3IfaceInfo]) -> String {
             "{} area {} {} state {} pri {}",
             i.name,
             i.area,
-            i.link_local,
+            i.addr,
             iface_state_name(i.state),
             i.priority,
         );
@@ -514,9 +526,26 @@ pub async fn run(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::new();
+    let mut loopbacks = Vec::new();
     let mut areas: BTreeMap<Ipv4Addr, Area> = BTreeMap::new();
     for ic in &cfg.interfaces {
         let name = &ic.name;
+        if connected::is_loopback(name) {
+            let (_, prefixes) = iface_ipv6(name);
+            let addrs: Vec<Ipv6Addr> = prefixes.into_iter().map(|(addr, _)| addr).collect();
+            if addrs.is_empty() {
+                warn!(interface = %name, "no global IPv6 address — nothing for OSPFv3 to advertise on this loopback");
+                continue;
+            }
+            info!(interface = %name, ?addrs, area = %ic.area, "OSPFv3 advertising loopback addresses");
+            areas.entry(ic.area).or_insert_with(Area::new);
+            loopbacks.push(Loopback {
+                name: name.clone(),
+                addrs,
+                area: ic.area,
+            });
+            continue;
+        }
         let (ifindex, std_sock) = open_ospf3_socket(name)
             .with_context(|| format!("opening OSPFv3 socket on {name:?}"))?;
         let (link_local, prefixes) = iface_ipv6(name);
@@ -563,6 +592,7 @@ pub async fn run(
     let mut ospf = Ospf {
         cfg,
         ifaces,
+        loopbacks,
         areas,
         external_lsdb: Lsdb::new(),
         originated_externals: HashSet::new(),
@@ -719,20 +749,30 @@ impl Ospf {
         out
     }
 
-    /// Snapshot every interface for `show ospf3 interfaces`.
+    /// Snapshot every interface for `show ospf3 interfaces`: the speaking ones, then
+    /// one entry per loopback address.
     fn iface_infos(&self) -> Vec<Ospf3IfaceInfo> {
-        self.ifaces
-            .iter()
-            .map(|iface| Ospf3IfaceInfo {
-                name: iface.name.clone(),
-                area: iface.area,
-                link_local: iface.link_local,
-                state: iface.fsm.state,
-                dr: iface.fsm.dr,
-                bdr: iface.fsm.bdr,
-                priority: iface.fsm.priority,
+        let speaking = self.ifaces.iter().map(|iface| Ospf3IfaceInfo {
+            name: iface.name.clone(),
+            area: iface.area,
+            addr: iface.link_local,
+            state: iface.fsm.state,
+            dr: iface.fsm.dr,
+            bdr: iface.fsm.bdr,
+            priority: iface.fsm.priority,
+        });
+        let loopbacks = self.loopbacks.iter().flat_map(|lo| {
+            lo.addrs.iter().map(|addr| Ospf3IfaceInfo {
+                name: lo.name.clone(),
+                area: lo.area,
+                addr: *addr,
+                state: InterfaceState::Loopback,
+                dr: Ipv4Addr::UNSPECIFIED,
+                bdr: Ipv4Addr::UNSPECIFIED,
+                priority: 0,
             })
-            .collect()
+        });
+        speaking.chain(loopbacks).collect()
     }
 }
 
@@ -1534,7 +1574,8 @@ impl Ospf {
 
     /// The Intra-Area-Prefix-LSA referencing our own Router-LSA (§A.4.9): the
     /// prefixes of interfaces in `area` that are *not* attached to a transit
-    /// network (point-to-point links and stub-like broadcast links). The transit
+    /// network (point-to-point links and stub-like broadcast links), and the
+    /// addresses of its loopbacks as host prefixes with the LA-bit. The transit
     /// prefixes are carried by the DR's Network-referencing LSA instead.
     fn build_router_prefix_lsa(&self, area: Ipv4Addr) -> Lsa {
         let cost = self.cfg.cost;
@@ -1549,6 +1590,12 @@ impl Ospf {
                     prefix: V3Prefix::from_ipv6(*net, *len, 0),
                 });
             }
+        }
+        for lo in self.loopbacks.iter().filter(|lo| lo.area == area) {
+            prefixes.extend(lo.addrs.iter().map(|addr| IntraPrefix {
+                metric: 0,
+                prefix: V3Prefix::from_ipv6(*addr, 128, PREFIX_LA),
+            }));
         }
         Lsa {
             header: self.self_header(LsType::IntraAreaPrefix, Ipv4Addr::UNSPECIFIED),
@@ -2344,10 +2391,11 @@ impl Ospf {
     /// Whether this router has interfaces in more than one area.
     fn is_abr(&self) -> bool {
         let mut seen: Option<Ipv4Addr> = None;
-        for i in &self.ifaces {
+        let loopbacks = self.loopbacks.iter().map(|lo| lo.area);
+        for area in self.ifaces.iter().map(|i| i.area).chain(loopbacks) {
             match seen {
-                None => seen = Some(i.area),
-                Some(a) if a != i.area => return true,
+                None => seen = Some(area),
+                Some(a) if a != area => return true,
                 _ => {}
             }
         }
@@ -2643,62 +2691,25 @@ fn join_group(fd: i32, group: Ipv6Addr, ifindex: u32) -> Result<()> {
     setsockopt_struct(fd, libc::IPPROTO_IPV6, libc::IPV6_ADD_MEMBERSHIP, &mreq)
 }
 
-/// The interface's link-local address and its global IPv6 prefixes (network +
-/// length), via `getifaddrs`.
+/// The interface's link-local address and its other IPv6 networks (address and
+/// length), each once. On a loopback these are its addresses, with length 128.
 fn iface_ipv6(ifname: &str) -> (Option<Ipv6Addr>, Vec<(Ipv6Addr, u8)>) {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`; freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return (None, Vec::new());
+    fn v6(addr: IpAddr) -> Option<Ipv6Addr> {
+        match addr {
+            IpAddr::V6(addr) => Some(addr),
+            IpAddr::V4(_) => None,
+        }
     }
-    let mut link_local = None;
-    let mut prefixes = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
-            continue;
-        }
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        // SAFETY: reading sa_family is valid for any sockaddr.
-        if name != ifname || unsafe { (*ifa.ifa_addr).sa_family } as i32 != libc::AF_INET6 {
-            continue;
-        }
-        // SAFETY: family is AF_INET6, so both sockaddrs are really sockaddr_in6.
-        let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-        let mask = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in6) };
-        let a = Ipv6Addr::from(addr.sin6_addr.s6_addr);
-        if a.octets()[0] == 0xfe && (a.octets()[1] & 0xc0) == 0x80 {
-            link_local.get_or_insert(a);
-            continue;
-        }
-        let len = mask
-            .sin6_addr
-            .s6_addr
-            .iter()
-            .map(|b| b.count_ones())
-            .sum::<u32>() as u8;
-        prefixes.push((network_v6(a, len), len));
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated.
-    unsafe { libc::freeifaddrs(head) };
+    let addrs = connected::addresses(ifname);
+    let link_local = addrs
+        .iter()
+        .find(|a| a.is_link_local())
+        .and_then(|a| v6(a.addr));
+    let prefixes = connected::networks(&addrs)
+        .into_iter()
+        .filter_map(|net| Some((v6(net.addr())?, net.len())))
+        .collect();
     (link_local, prefixes)
-}
-
-/// An IPv6 address with its host bits cleared to `len` bits.
-fn network_v6(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
-    let bits = u128::from(addr);
-    let mask = if len == 0 {
-        0
-    } else if len >= 128 {
-        u128::MAX
-    } else {
-        u128::MAX << (128 - len as u32)
-    };
-    Ipv6Addr::from(bits & mask)
 }
 
 /// What makes two Database Descriptions in a row duplicates (RFC 2328 §10.6): the
@@ -2930,17 +2941,6 @@ mod tests {
     }
 
     #[test]
-    fn network_v6_clears_host_bits() {
-        let a = Ipv6Addr::new(0x2001, 0xdb8, 0xabcd, 0x1234, 0xdead, 0xbeef, 0, 1);
-        assert_eq!(
-            network_v6(a, 64),
-            Ipv6Addr::new(0x2001, 0xdb8, 0xabcd, 0x1234, 0, 0, 0, 0)
-        );
-        assert_eq!(network_v6(a, 0), Ipv6Addr::UNSPECIFIED);
-        assert_eq!(network_v6(a, 128), a);
-    }
-
-    #[test]
     fn to_v3_prefix_rejects_ipv4() {
         let v6: Prefix = "2001:db8::/32".parse().unwrap();
         assert!(to_v3_prefix(v6).is_some());
@@ -2997,6 +2997,7 @@ mod tests {
         Ospf {
             cfg,
             ifaces: vec![iface],
+            loopbacks: Vec::new(),
             areas: BTreeMap::from([(BACKBONE, area)]),
             external_lsdb: Lsdb::new(),
             originated_externals: HashSet::new(),
@@ -3116,5 +3117,44 @@ mod tests {
         low.handle_dd(0, HIGH, &init_dd(9100, 7)).await;
         assert_eq!(neighbor(&low).fsm.state, NeighborState::Exchange);
         assert_eq!(last_dd(&low).interface_mtu, 1500);
+    }
+
+    #[tokio::test]
+    async fn a_loopback_address_is_a_host_prefix_with_the_la_bit() {
+        let other = Ipv4Addr::new(0, 0, 0, 1);
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.ifaces[0].prefixes = vec![("2001:db8:1::".parse().unwrap(), 64)];
+        let addr: Ipv6Addr = "2001:db8:ffff::1".parse().unwrap();
+        speaker.loopbacks = vec![Loopback {
+            name: "lo".into(),
+            addrs: vec![addr],
+            area: BACKBONE,
+        }];
+        let advertised = |speaker: &Ospf, area| {
+            let LsaBody::IntraAreaPrefix(lsa) = speaker.build_router_prefix_lsa(area).body else {
+                panic!("not an intra-area-prefix LSA");
+            };
+            lsa.prefixes
+        };
+        let host = IntraPrefix {
+            metric: 0,
+            prefix: V3Prefix::from_ipv6(addr, 128, PREFIX_LA),
+        };
+        let subnet = IntraPrefix {
+            metric: 10,
+            prefix: V3Prefix::from_ipv6("2001:db8:1::".parse().unwrap(), 64, 0),
+        };
+        assert_eq!(advertised(&speaker, BACKBONE), [subnet, host.clone()]);
+        assert!(!speaker.is_abr());
+        let shown = render_ospf3_interfaces(&speaker.iface_infos());
+        assert!(
+            shown.contains("lo area 0.0.0.0 2001:db8:ffff::1 state Loopback pri 0"),
+            "{shown}"
+        );
+
+        // In an area of its own it makes this router an area border router.
+        speaker.loopbacks[0].area = other;
+        assert_eq!(advertised(&speaker, other), [host]);
+        assert!(speaker.is_abr());
     }
 }
