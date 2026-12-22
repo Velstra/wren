@@ -498,6 +498,9 @@ follows [Semantic Versioning](https://semver.org/).
   neighbour appears or disappears or the LAN ID changes, and the designated router
   sends its Hellos three times as often, with a third of the holding time, so that its
   failure is noticed sooner (ISO 10589 §8.4.3).
+- **OSPF: an AS-external LSA described in a stub or not-so-stubby area restarts the
+  exchange (RFC 2328 §10.6).** Wren asked for it and dropped the answer, so the
+  adjacency stayed in Loading.
 - **OSPF: an update that ends in a bad LSA no longer loses the good ones before it.**
   When a neighbour answered a request with an instance Wren already had, the
   exchange was started over at once. What had been installed from the same packet was
