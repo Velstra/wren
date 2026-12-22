@@ -194,7 +194,6 @@ follows [Semantic Versioning](https://semver.org/).
   minutes). It now originates a newer LSP. `[isis]` does the same for the
   pseudonode LSP of a LAN on which it is the designated router, which it never
   reclaimed before.
-||||||| b51a8d5
 - **HA witness: a healthy member no longer stays fenced because the other one
   is broken but still talks.** After a double fault (one member without its
   data links or its agent, the other restarted and therefore empty) nobody
