@@ -1378,7 +1378,8 @@ fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Option<Redistrib
     }
     Some(match event {
         RedistEvent::Changed(route) => {
-            if route.protocol != t.protocol && t.sources.contains(&route.protocol) {
+            let is_source = route.protocol != t.protocol && t.sources.contains(&route.protocol);
+            if is_source && !route.is_hold_down() {
                 match &t.filter {
                     Some(f) => match f.apply(route) {
                         Decision::Accept(r) => Redistribution::Announce(r),
@@ -1388,7 +1389,8 @@ fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Option<Redistrib
                 }
             } else {
                 // Best path now held by a protocol this target does not
-                // redistribute (or its own): retract any prior origination.
+                // redistribute (or its own), or the prefix is only held unreachable:
+                // retract any prior origination.
                 Redistribution::Withdraw(route.prefix)
             }
         }
@@ -1510,6 +1512,9 @@ pub fn render_routes(
         if route.rib_only {
             out.push_str(" rib-only");
         }
+        if route.is_hold_down() {
+            out.push_str(" hold-down");
+        }
         if let Some(missing) = missing(route) {
             let _ = write!(out, " {missing}");
         }
@@ -1540,8 +1545,10 @@ fn ingest(rib: &mut Rib, update: RouteUpdate, imports: &ImportFilters) -> Option
         RouteUpdate::Announce(route) => {
             let (table, prefix, protocol, source) =
                 (route.table, route.prefix, route.protocol, route.source);
+            // A filter may reject a hold-down, but not make it better than it is.
+            let hold_down = route.is_hold_down().then(|| route.clone());
             match apply_import(imports, route) {
-                Decision::Accept(route) => rib.update(route),
+                Decision::Accept(route) => rib.update(hold_down.unwrap_or(route)),
                 Decision::Reject => {
                     debug!(%prefix, protocol = protocol.name(), "route rejected by import filter");
                     rib.withdraw(table, prefix, protocol, source)
@@ -2494,6 +2501,52 @@ mod tests {
             next_redistribution(&mut rx).await,
             Redistribution::Withdraw(_)
         ));
+    }
+
+    /// RFC 8966 §3.5.4: the placeholder keeps packets off a shorter prefix. It must not
+    /// displace a real route to the prefix, whatever a filter does to Babel routes, nor
+    /// be announced as one.
+    #[tokio::test]
+    async fn a_hold_down_yields_to_every_route_and_is_not_redistributed() {
+        let mut h = Harness::new();
+        let prefer = Filter {
+            rules: vec![],
+            default: Action::Accept,
+        };
+        let mut rule = Rule {
+            matcher: Match::default(),
+            modify: Modify::default(),
+            action: Action::Accept,
+        };
+        rule.modify.set_preference = Some(500);
+        h.imports.insert(
+            Protocol::Babel,
+            Filter {
+                rules: vec![rule],
+                ..prefer
+            },
+        );
+        let prefix: Prefix = "10.1.0.0/24".parse().unwrap();
+        let hold_down = Route::hold_down(prefix, Protocol::Babel);
+        h.announce(hold_down.clone()).await;
+        assert_eq!(h.rib.best(&prefix), Some(&hold_down));
+        assert_eq!(h.exported.values().collect::<Vec<_>>(), vec![&hold_down]);
+        let shown = render_routes(&h.rib, None, |_| None);
+        assert_eq!(shown, "10.1.0.0/24 proto babel metric 65535 hold-down\n");
+
+        let (tx, _rx) = mpsc::channel(1);
+        let target = RedistTarget {
+            protocol: Protocol::Ospf,
+            sources: HashSet::from([Protocol::Babel]),
+            filter: None,
+            table: None,
+            tx,
+        };
+        let message = redistribution_for(&target, &RedistEvent::Changed(hold_down));
+        assert!(matches!(message, Some(Redistribution::Withdraw(p)) if p == prefix));
+
+        h.announce(bgp_route("10.1.0.0/24", 0)).await;
+        assert_eq!(h.rib.best(&prefix).unwrap().protocol, Protocol::Bgp);
     }
 
     #[tokio::test]

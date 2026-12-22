@@ -141,12 +141,13 @@ fn sent_tlvs(outputs: &[Output]) -> Vec<Tlv> {
     sent(outputs).into_iter().map(|(_, _, t)| t).collect()
 }
 
-/// The updates sent for `prefix`, as `(seqno, metric)`.
+/// The updates for `prefix` sent to everybody, as `(seqno, metric)`.
 fn updates_for(outputs: &[Output], prefix: &str) -> Vec<(u16, u16)> {
     let wanted = p(prefix);
-    sent_tlvs(outputs)
+    sent(outputs)
         .into_iter()
-        .filter_map(|t| match t {
+        .filter(|(_, to, _)| to.is_none())
+        .filter_map(|(_, _, t)| match t {
             Tlv::Update {
                 seqno,
                 metric,
@@ -362,7 +363,8 @@ fn a_route_that_is_no_longer_announced_expires() {
     assert!(sent(&out).contains(&(IFACE, Some(ll(PEER)), request)));
     assert!(b.route("2001:db8:2::/64").is_some());
     let out = b.run(3_500);
-    assert!(out.contains(&Output::Withdraw(p("2001:db8:2::/64"))));
+    assert!(out.contains(&Output::Unreachable(p("2001:db8:2::/64"))));
+    assert_eq!(b.route("2001:db8:2::/64"), None);
     assert!(b.route("2001:db8:1::/64").is_some());
 }
 
@@ -711,6 +713,8 @@ struct Net {
     /// The nodes on each link, and whether it is up.
     links: Vec<(Vec<usize>, bool)>,
     fibs: Vec<BTreeMap<Prefix, (IpAddr, u32, u16)>>,
+    /// The prefixes each node holds unreachable.
+    held: Vec<BTreeSet<Prefix>>,
     now: u64,
     /// One packet in this many is lost; 0 for none.
     loss: u64,
@@ -726,6 +730,7 @@ impl Net {
                 .collect(),
             links: links.iter().map(|l| (l.to_vec(), true)).collect(),
             fibs: vec![BTreeMap::new(); count],
+            held: vec![BTreeSet::new(); count],
             now: 0,
             loss: 0,
             packets: 0,
@@ -754,6 +759,7 @@ impl Net {
     fn restart(&mut self, n: usize) {
         self.nodes[n] = Speaker::new(rid(n as u8 + 1), 1, Limits::default(), self.now);
         self.fibs[n].clear();
+        self.held[n].clear();
         self.add_interfaces(n);
     }
 
@@ -797,10 +803,15 @@ impl Net {
                 iface,
                 metric,
             } => {
+                self.held[n].remove(&prefix);
                 self.fibs[n].insert(prefix, (next_hop, iface, metric));
             }
+            Output::Unreachable(prefix) => {
+                self.fibs[n].remove(&prefix);
+                assert!(self.held[n].insert(prefix));
+            }
             Output::Withdraw(prefix) => {
-                assert!(self.fibs[n].remove(&prefix).is_some());
+                assert!(self.fibs[n].remove(&prefix).is_some() || self.held[n].remove(&prefix));
             }
             Output::Link { .. } | Output::LimitReached(_) => {}
         }
@@ -823,13 +834,24 @@ impl Net {
         self.now = end;
     }
 
+    /// The route node `n` uses for `prefix`: its own, or else the default route, unless
+    /// the prefix is held unreachable or the node is where it is.
+    fn lookup(&self, n: usize, prefix: &Prefix) -> Option<IpAddr> {
+        let own = self.fibs[n].get(prefix);
+        let is_final = self.held[n].contains(prefix) || self.nodes[n].originates(*prefix);
+        let default = self.fibs[n].get(&p(DEFAULT)).filter(|_| !is_final);
+        let (next_hop, iface, _) = own.or(default.filter(|_| !prefix.is_ipv4()))?;
+        self.links[*iface as usize - 1].1.then_some(*next_hop)
+    }
+
     /// Following the routes from any node never comes back to it.
     fn check_loops(&self) {
+        let prefixes: BTreeSet<&Prefix> = self.fibs.iter().flat_map(|f| f.keys()).collect();
         for start in 0..self.nodes.len() {
-            for prefix in self.fibs[start].keys() {
+            for prefix in &prefixes {
                 let mut at = start;
                 let mut hops = 0;
-                while let Some((next_hop, _, _)) = self.fibs[at].get(prefix) {
+                while let Some(next_hop) = self.lookup(at, prefix) {
                     at = match next_hop {
                         IpAddr::V4(a) => a.octets()[3] as usize - 1,
                         IpAddr::V6(a) => a.segments()[7] as usize - 1,
@@ -854,6 +876,7 @@ impl Net {
 
 const V4: &str = "10.1.0.0/24";
 const V6: &str = "2001:db8:1::/64";
+const DEFAULT: &str = "::/0";
 
 /// Node 0 originates [`V4`] and [`V6`].
 fn net(links: &[&[usize]]) -> Net {
@@ -1188,4 +1211,169 @@ fn a_goodbye_withdraws_the_installed_routes() {
     b.s.goodbye(b.now);
     let out = b.s.take_outputs();
     assert!(out.contains(&Output::Withdraw(p(V6))), "{out:?}");
+}
+
+// --- Hold time (§3.5.4) -------------------------------------------------------
+
+/// Whether a prefix became unreachable or was removed, in order.
+fn removals(outputs: &[Output], prefix: &str) -> Vec<Output> {
+    let of_prefix =
+        |o: &&Output| **o == Output::Unreachable(p(prefix)) || **o == Output::Withdraw(p(prefix));
+    outputs.iter().filter(of_prefix).cloned().collect()
+}
+
+/// The nonces of the Acknowledgment Requests sent to `peer`, each of which has to
+/// follow a retraction of `prefix` in its packet.
+fn ack_requests(outputs: &[Output], peer: u16, prefix: &str) -> Vec<u16> {
+    let mut nonces = Vec::new();
+    for o in outputs {
+        let Output::Send { to, data, .. } = o else {
+            continue;
+        };
+        let body = Packet::decode(data).unwrap().body;
+        for (i, tlv) in body.iter().enumerate() {
+            if let Tlv::AckReq { nonce, .. } = tlv {
+                assert_eq!(*to, Some(ll(peer)), "only who may still use us is asked");
+                let retracts = |t: &Tlv| {
+                    matches!(t, Tlv::Update { prefix: q, metric, .. }
+                        if *q == p(prefix) && *metric == METRIC_INFINITY)
+                };
+                assert!(body[..i].iter().any(retracts), "{body:?}");
+                nonces.push(*nonce);
+            }
+        }
+    }
+    nonces
+}
+
+/// A bench with a route from `PEER` that has also been advertised to neighbour 3, and
+/// then retracted by `PEER`. With what came of the retraction.
+fn retracted_bench() -> (Bench, Vec<Output>) {
+    let mut b = Bench::new();
+    b.link_up(IFACE, 3);
+    b.recv(vec![Tlv::RouterId(rid(2)), update(V6, 1, 0)]);
+    b.run(2000);
+    b.recv(vec![update(V6, 1, METRIC_INFINITY)]);
+    let out = b.run(200);
+    (b, out)
+}
+
+/// A retracted prefix is unreachable, rather than left to a shorter one, until every
+/// neighbour that may still send us its packets has acknowledged the retraction.
+#[test]
+fn a_retracted_prefix_is_unreachable_until_the_neighbours_know() {
+    let (mut b, out) = retracted_bench();
+    assert_eq!(removals(&out, V6), vec![Output::Unreachable(p(V6))]);
+    let nonces = ack_requests(&out, 3, V6);
+    assert_eq!(nonces.len(), 1);
+    let nonce = nonces[0];
+    // Neither another nonce nor another neighbour will do.
+    let wrong = nonce.wrapping_add(1);
+    b.recv_from(IFACE, 3, vec![Tlv::Ack { nonce: wrong }]);
+    b.recv(vec![Tlv::Ack { nonce }]);
+    assert_eq!(removals(&b.run(100), V6), vec![]);
+    b.recv_from(IFACE, 3, vec![Tlv::Ack { nonce }]);
+    assert_eq!(removals(&b.run(100), V6), vec![Output::Withdraw(p(V6))]);
+    assert_eq!(removals(&b.run(60_000), V6), vec![]);
+}
+
+/// A neighbour that never acknowledges is asked a few times; its route has expired
+/// after the hold time in any case.
+#[test]
+fn without_acknowledgments_a_prefix_is_unreachable_for_the_hold_time() {
+    let (mut b, out) = retracted_bench();
+    let mut asked = ack_requests(&out, 3, V6).len();
+    for _ in 0..13 {
+        b.hello(IFACE, 3);
+        let out = b.run(4000);
+        asked += ack_requests(&out, 3, V6).len();
+        assert_eq!(removals(&out, V6), vec![]);
+    }
+    assert!((2..=5).contains(&asked), "{asked}");
+    let out = b.run(6000);
+    assert_eq!(removals(&out, V6), vec![Output::Withdraw(p(V6))]);
+}
+
+/// Who has retracted the prefix itself does not use us, nor does who is gone.
+#[test]
+fn nobody_who_cannot_use_us_is_waited_for() {
+    let mut b = Bench::new();
+    b.recv(vec![Tlv::RouterId(rid(2)), update(V6, 1, 0)]);
+    b.run(2000);
+    b.recv(vec![update(V6, 1, METRIC_INFINITY)]);
+    let withdrawn = vec![Output::Withdraw(p(V6))];
+    assert_eq!(removals(&b.run(200), V6), withdrawn);
+
+    let (mut b, _) = retracted_bench();
+    b.recv_from(IFACE, 3, vec![update(V6, 1, METRIC_INFINITY)]);
+    assert_eq!(
+        removals(&b.run(200), V6),
+        vec![],
+        "it had no route to retract"
+    );
+    b.s.forget(ll(3), b.now);
+    assert_eq!(removals(&b.run(200), V6), withdrawn);
+}
+
+/// A neighbour that sends our own route back uses us, even if it had retracted another
+/// one before.
+#[test]
+fn a_neighbour_that_uses_our_route_is_waited_for() {
+    let mut b = Bench::new();
+    b.s.originate(p(V6), Origin::Redistributed, 0, b.now);
+    b.recv(vec![Tlv::RouterId(rid(2)), update(V6, 1, 0)]);
+    b.recv(vec![update(V6, 1, METRIC_INFINITY)]);
+    b.run(500);
+    b.recv(vec![Tlv::RouterId(rid(1)), update(V6, 1, 96)]);
+    b.s.stop_originating(p(V6), Origin::Redistributed, b.now);
+    let out = b.run(200);
+    assert_eq!(removals(&out, V6), vec![Output::Unreachable(p(V6))]);
+    assert_eq!(ack_requests(&out, PEER, V6).len(), 1);
+}
+
+/// A route that is found while the prefix is unreachable replaces that, and a late
+/// acknowledgment does no harm, not even in the next hold time.
+#[test]
+fn a_new_route_ends_the_hold_time() {
+    let (mut b, out) = retracted_bench();
+    let nonce = ack_requests(&out, 3, V6)[0];
+    b.recv(vec![Tlv::RouterId(rid(2)), update(V6, 1, 0)]);
+    let out = b.run(2000);
+    assert!(b.route(V6).is_some());
+    assert_eq!(removals(&out, V6), vec![]);
+    assert!(ack_requests(&out, 3, V6).is_empty());
+    b.recv(vec![update(V6, 1, METRIC_INFINITY)]);
+    b.recv_from(IFACE, 3, vec![Tlv::Ack { nonce }]);
+    let out = b.run(200);
+    assert_eq!(removals(&out, V6), vec![Output::Unreachable(p(V6))]);
+
+    b.s.goodbye(b.now);
+    let out = b.s.take_outputs();
+    assert_eq!(removals(&out, V6), vec![Output::Withdraw(p(V6))]);
+}
+
+/// The loop of §3.5.4: 1 has a default route via 0 and a more specific one via 2. If
+/// 2 goes away, 0 still sends the packets for it to 1, which must not send them back.
+/// [`Net::run`] looks for loops at every step.
+#[test]
+fn a_lost_prefix_does_not_loop_through_the_default_route() {
+    for loss in [0, 2, 3, 5] {
+        let mut n = Net::new(&[&[0, 1], &[1, 2]]);
+        n.nodes[0].originate(p(DEFAULT), Origin::Local, 0, 0);
+        n.nodes[2].originate(p(V6), Origin::Local, 0, 0);
+        n.run(12_000);
+        assert_eq!(n.via(0, V6), Some((1, 512)));
+        n.loss = loss;
+        n.nodes[2].stop_originating(p(V6), Origin::Local, n.now);
+        n.run(5000);
+        n.loss = 0;
+        n.run(60_000);
+        assert_eq!(n.via(0, V6), None);
+        assert!(n.held.iter().all(BTreeSet::is_empty));
+        assert_eq!(
+            n.lookup(1, &p(V6)),
+            Some(ll(1).into()),
+            "back to the default"
+        );
+    }
 }

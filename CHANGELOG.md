@@ -528,6 +528,11 @@ follows [Semantic Versioning](https://semver.org/).
     link-local address and port 6696 are accepted.
   - When `[babel]` is removed or changed by a reload, the learned routes are
     withdrawn. They used to stay in the kernel.
+  - A prefix that was lost is unreachable until the neighbours have acknowledged
+    the retraction, at most for 56 seconds (§3.5.4). Its packets used to follow a
+    default route at once and could loop. `show routes` marks it `hold-down`. A
+    route of another protocol to the same prefix is used, and nothing is
+    redistributed.
   - The tables are limited: `max-neighbors` (1024), `max-routes` (400,000) and
     `max-routes-per-neighbor` (100,000) in `[babel]`. Wren logs when a limit is
     reached. Updates of senders without Hellos are ignored.
@@ -535,7 +540,9 @@ follows [Semantic Versioning](https://semver.org/).
   **Older wren neighbours:** on a link with IPv4 addresses, 0.6.0 and this
   version exchange routes in both directions. The older side still has its own
   faults: it does not take back a route that was withdrawn or lost with the
-  link until it is restarted, so update both ends. On a link without an IPv4
+  link until it is restarted, so update both ends. It does not acknowledge
+  retractions either, so a prefix that was lost stays unreachable for the full 56
+  seconds. On a link without an IPv4
   address the older side no longer learns IPv4 routes from this version, because
   it does not know RFC 9229; IPv6 routes are not affected. Give the link an IPv4
   address until both ends are updated.

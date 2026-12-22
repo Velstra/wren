@@ -383,6 +383,10 @@ async fn carry_out(speaker: &mut Speaker, ifaces: &[Iface], rib: &RibSink) {
                     babel_route(prefix, next_hop, metric, &i.name).with_table(rib.vrf_table);
                 let _ = rib.updates.send(RouteUpdate::Announce(route)).await;
             }
+            Output::Unreachable(prefix) => {
+                let route = Route::hold_down(prefix, Protocol::Babel).with_table(rib.vrf_table);
+                let _ = rib.updates.send(RouteUpdate::Announce(route)).await;
+            }
             Output::Withdraw(prefix) => {
                 let withdraw = RouteUpdate::Withdraw {
                     table: rib.vrf_table,

@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use wren_core::Prefix;
 
+use crate::hold::Holds;
 use crate::limits::{Limit, Limits};
 use crate::neighbor::{cs_to_ms, NeighbourId, NeighbourTable};
 use crate::table::{seqno_newer, Learned, Offer, RouteTable, RouterId, Selected};
@@ -54,6 +55,8 @@ const REQUEST_MEMORY_MS: u64 = 1500;
 /// The shortest time between two [`Output::LimitReached`] for the same limit
 /// (milliseconds).
 const LIMIT_REPORT_MS: u64 = 600_000;
+/// How soon a neighbour is to acknowledge a retraction, in centiseconds.
+const ACK_INTERVAL_CS: u16 = 50;
 /// The longest a route is kept without another update, however long the interval the
 /// neighbour announces (milliseconds).
 const MAX_HOLD_MS: u64 = 1_800_000;
@@ -81,6 +84,10 @@ pub enum Output {
         /// The route's metric.
         metric: u16,
     },
+    /// There is no route to the prefix any more, and a neighbour may still use us for
+    /// it: discard its packets rather than let them follow a route to a shorter prefix
+    /// (§3.5.4). An [`Output::Install`] or [`Output::Withdraw`] ends this.
+    Unreachable(Prefix),
     /// There is no route to the prefix any more: remove it.
     Withdraw(Prefix),
     /// The link to a neighbour became usable (`up`), or ceased to be.
@@ -177,6 +184,8 @@ pub struct Speaker {
     /// What our neighbours were last told, by an update on all interfaces.
     advertised: BTreeMap<Prefix, Advertised>,
     retracted: BTreeMap<Prefix, Retracted>,
+    /// The prefixes that are unreachable now (§3.5.4).
+    holds: Holds,
     triggered: BTreeMap<Prefix, Triggered>,
     requests: BTreeMap<(Prefix, RouterId), PendingRequest>,
     /// TLVs waiting to be sent, per interface and destination.
@@ -223,6 +232,7 @@ impl Speaker {
             originated: BTreeMap::new(),
             advertised: BTreeMap::new(),
             retracted: BTreeMap::new(),
+            holds: Holds::default(),
             triggered: BTreeMap::new(),
             requests: BTreeMap::new(),
             queue: BTreeMap::new(),
@@ -280,6 +290,11 @@ impl Speaker {
             self.originated.remove(&prefix);
         }
         self.reselect(prefix, now);
+    }
+
+    /// Whether we originate `prefix`.
+    pub fn originates(&self, prefix: Prefix) -> bool {
+        self.originated.contains_key(&prefix)
     }
 
     /// The neighbour table.
@@ -410,6 +425,10 @@ impl Speaker {
                 self.enqueue(from.iface, Some(from.addr), Tlv::Ack { nonce }, now);
                 self.flush_due = Some(now);
             }
+            Tlv::Ack { nonce } => {
+                let ended = self.holds.acknowledged(from, nonce);
+                self.withdraw(ended);
+            }
             Tlv::RouteRequest { prefix: None } => self.request_dump(from.iface, now),
             Tlv::RouteRequest { prefix: Some(p) } => self.reply(from.iface, p, now),
             Tlv::SeqnoRequest {
@@ -440,7 +459,9 @@ impl Speaker {
         if offer.router_id == self.router_id {
             // Our own route, on its way back. It never leads anywhere else, and the
             // neighbour's earlier route to somewhere else is gone.
-            self.on_retraction(prefix, from, now);
+            if self.table.disregard(prefix, from) {
+                self.reselect(prefix, now);
+            }
             return;
         }
         let before = self.table.offer(prefix, from).copied();
@@ -516,7 +537,10 @@ impl Speaker {
             return;
         }
         self.outputs.push(Output::Link { neighbour, up });
-        if up {
+        if !up {
+            let ended = self.holds.release(neighbour);
+            self.withdraw(ended);
+        } else {
             // Do not wait for the next periodic update, in either direction.
             let request = Tlv::RouteRequest { prefix: None };
             self.enqueue(neighbour.iface, Some(neighbour.addr), request, now);
@@ -540,7 +564,14 @@ impl Speaker {
         }
     }
 
+    fn withdraw(&mut self, prefixes: Vec<Prefix>) {
+        self.outputs
+            .extend(prefixes.into_iter().map(Output::Withdraw));
+    }
+
     fn drop_routes_of(&mut self, neighbour: NeighbourId, now: u64) {
+        let ended = self.holds.release(neighbour);
+        self.withdraw(ended);
         for prefix in self.table.drop_neighbour(neighbour) {
             self.reselect(prefix, now);
         }
@@ -733,8 +764,10 @@ impl Speaker {
         let old = self.table.select(prefix, new);
 
         let forwarding = |s: Selected| (s.next_hop, s.neighbour.iface, s.metric);
+        let is_lost = new.is_none() && !originated;
+        let was_held = !is_lost && self.holds.end(prefix);
         match new {
-            Some(s) if old.map(forwarding) != Some(forwarding(s)) => {
+            Some(s) if was_held || old.map(forwarding) != Some(forwarding(s)) => {
                 self.outputs.push(Output::Install {
                     prefix,
                     next_hop: s.next_hop,
@@ -742,7 +775,8 @@ impl Speaker {
                     metric: s.metric,
                 });
             }
-            None if old.is_some() => self.outputs.push(Output::Withdraw(prefix)),
+            None if is_lost && self.hold(prefix, now) => {}
+            None if was_held || old.is_some() => self.outputs.push(Output::Withdraw(prefix)),
             _ => {}
         }
 
@@ -754,6 +788,30 @@ impl Speaker {
             }
         }
         self.trigger_if_changed(prefix, now);
+    }
+
+    /// Make a prefix that we have lost unreachable, if a neighbour may still use us for
+    /// it (§3.5.4). `false` if none does.
+    fn hold(&mut self, prefix: Prefix, now: u64) -> bool {
+        if self.holds.contains(prefix) {
+            return true;
+        }
+        if !self.advertised.contains_key(&prefix) {
+            return false;
+        }
+        let may_use_us = |n: &NeighbourId| {
+            self.neighbours.cost(n) != METRIC_INFINITY && !self.table.has_retracted(prefix, *n)
+        };
+        let waiting: BTreeSet<_> = self.neighbours.ids().filter(may_use_us).collect();
+        if waiting.is_empty() {
+            return false;
+        }
+        let due = now + BATCH_MS;
+        let until = now + cs_to_ms(UPDATE_INTERVAL_CS) * 7 / 2;
+        self.holds.start(prefix, waiting, due, until);
+        self.flush_by(due);
+        self.outputs.push(Output::Unreachable(prefix));
+        true
     }
 
     /// Compare what there is to advertise with what our neighbours know, and send an
@@ -879,6 +937,8 @@ impl Speaker {
             self.enqueue(n.iface, Some(n.addr), request, now);
         }
         self.run_requests(now);
+        let ended = self.holds.expire(now);
+        self.withdraw(ended);
         self.retracted.retain(|_, r| now < r.until);
     }
 
@@ -1020,9 +1080,40 @@ impl Speaker {
         }
         self.note_advertised(&triggered);
 
+        for (neighbour, nonce, prefixes) in self.holds.take_due(now) {
+            self.send_retractions(neighbour, nonce, &prefixes);
+        }
+
         let repeats = self.triggered.values().map(|t| t.due);
         let dumps = self.ifaces.values().filter_map(|i| i.dump_due);
-        self.flush_due = repeats.chain(dumps).min();
+        let holds = self.holds.next_due();
+        self.flush_due = repeats.chain(dumps).chain(holds).min();
+    }
+
+    /// Retract `prefixes` once more to one neighbour, and ask for an acknowledgment.
+    fn send_retractions(&mut self, to: NeighbourId, nonce: u16, prefixes: &[Prefix]) {
+        let mut writer = PacketWriter::default();
+        for prefix in prefixes {
+            let a = self.retraction(prefix);
+            let context = Context {
+                router_id: a.router_id,
+                next_hop: None,
+            };
+            let update = Tlv::Update {
+                flags: 0,
+                interval: UPDATE_INTERVAL_CS,
+                seqno: a.seqno,
+                metric: a.metric,
+                prefix: *prefix,
+                v4_via_v6: false,
+            };
+            writer.push_update(context, &update);
+        }
+        writer.push(&Tlv::AckReq {
+            nonce,
+            interval: ACK_INTERVAL_CS,
+        });
+        send(&mut self.outputs, to.iface, Some(to.addr), writer);
     }
 
     /// Send updates for `prefixes` on `iface`, retractions for those we have no route
@@ -1074,10 +1165,12 @@ impl Speaker {
     /// installed, before we stop.
     pub fn goodbye(&mut self, now: u64) {
         let installed: Vec<Prefix> = self.table.selected_routes().map(|(p, _)| p).collect();
-        for prefix in installed {
-            self.table.select(prefix, None);
-            self.outputs.push(Output::Withdraw(prefix));
+        for prefix in &installed {
+            self.table.select(*prefix, None);
         }
+        self.withdraw(installed);
+        let held = self.holds.clear();
+        self.withdraw(held);
         let known = std::mem::take(&mut self.advertised);
         self.originated.clear();
         for (prefix, a) in &known {
