@@ -131,13 +131,9 @@ fn service_sub_tlvs(cfg: &SpbSettings) -> Vec<MtCapSubTlv> {
             }));
         }
     }
-    // An auto SPVID not allocated yet has no SPBV-ADDR: under SPVID 0 no
-    // bridge could tie it to the Base VID.
-    for b in cfg
-        .bvids
-        .iter()
-        .filter(|b| b.mode == SpbMode::Spbv && b.spvid.is_some())
-    {
+    // An auto SPVID not allocated yet is advertised as SPVID 0 (IEEE
+    // 802.1Q-2022 §28.12.9 d); receivers act on the addresses once it is.
+    for b in cfg.bvids.iter().filter(|b| b.mode == SpbMode::Spbv) {
         let macs: Vec<SpbvMac> = cfg
             .spbv_macs
             .iter()

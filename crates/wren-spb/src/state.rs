@@ -157,8 +157,9 @@ pub enum Issue {
     /// (§27.10, §28.12.5 g). It is left out of the
     /// computation altogether, transit included, until it advertises one.
     SpSourceIdUnassigned { bridge: SystemId },
-    /// An SPBV-ADDR sub-TLV whose SPVID is 0 or not one its advertiser owns:
-    /// it cannot be tied to a Base VID, so its MACs are skipped.
+    /// An SPBV-ADDR sub-TLV whose SPVID is not one its advertiser owns: it
+    /// cannot be tied to a Base VID, so its MACs are skipped. One with SPVID 0
+    /// (not allocated yet, §28.12.9 d) is skipped without an issue.
     SpbvAddrUnplaced { bridge: SystemId, spvid: u16 },
     /// Two bridges advertise one SPVID; the least Bridge ID keeps it (§27.10),
     /// the other roots no tree with it. The flags are the A bits, as for

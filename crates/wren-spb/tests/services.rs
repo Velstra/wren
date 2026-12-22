@@ -333,6 +333,43 @@ fn spbv_unicast_macs_follow_the_shortest_path_to_their_advertiser() {
 }
 
 #[test]
+fn an_spbv_addr_under_spvid_0_waits_for_the_allocation() {
+    // §28.12.9 d: until :3 has allocated its SPVID, its SPBV-ADDR carries
+    // SPVID 0. Nobody installs state for it, and it is not an issue of its
+    // own: :3's missing SPVID is.
+    const HOST: [u8; 6] = [0x02, 0xaa, 0, 0, 0, 0x01];
+    const GROUP: [u8; 6] = [0x01, 0x00, 0x5e, 0, 0, 9];
+    let line = |spvid: u16| {
+        let mut b: Vec<Bridge> = (1..=2)
+            .map(|n| Bridge::new(sid(n)).spbv(300, 1, 300 + u16::from(n)))
+            .collect();
+        b.push(
+            Bridge::new(sid(3))
+                .spbv_auto(300, 1, spvid)
+                .spbv_mac(spvid, HOST, false, false)
+                .spbv_mac(spvid, GROUP, true, true),
+        );
+        connect(&mut b, 0, 1, 1);
+        connect(&mut b, 1, 2, 1);
+        wren_spb::compute(&topology(&b), sid(1))
+    };
+    let s1 = line(0);
+    assert!(s1.spbv_unicast.is_empty());
+    assert!(s1.spbv_multicast.keys().all(|k| k.group != GROUP));
+    assert_eq!(
+        s1.issues,
+        [Issue::SpvidUnassigned {
+            bridge: sid(3),
+            base_vid: 300,
+        }]
+    );
+    // Allocated: the same addresses are placed.
+    let s1 = line(303);
+    assert_eq!(s1.spbv_unicast[&ukey(300, HOST)].owner, sid(3));
+    assert!(s1.issues.is_empty(), "{:?}", s1.issues);
+}
+
+#[test]
 fn spbv_groups_prune_the_source_tree_to_their_receivers() {
     const GROUP: [u8; 6] = [0x01, 0x00, 0x5e, 0, 0, 9];
     let mut b: Vec<Bridge> = (1..=3)

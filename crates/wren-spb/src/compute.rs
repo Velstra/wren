@@ -455,12 +455,15 @@ fn grant(
     owners
 }
 
-/// Report every SPBV-ADDR that cannot be tied to a Base VID: its SPVID is 0
-/// or is not an SPVID its advertiser owns.
+/// Report every SPBV-ADDR that cannot be tied to a Base VID because its SPVID
+/// is not one its advertiser owns. SPVID 0 is not reported: it is what an
+/// SPBV-ADDR carries until the SPVID is allocated (IEEE 802.1Q-2022 §28.12.9
+/// d), and the bridge's [`Issue::SpvidUnassigned`] already says so. Neither is
+/// acted on.
 fn unplaced_spbv_addrs(topo: &SpbTopology, owner: &BTreeMap<u16, usize>, issues: &mut Vec<Issue>) {
     for (i, node) in topo.nodes().iter().enumerate() {
         for addr in &node.spbv_addrs {
-            if owner.get(&addr.spvid) != Some(&i) {
+            if addr.spvid != 0 && owner.get(&addr.spvid) != Some(&i) {
                 issues.push(Issue::SpbvAddrUnplaced {
                     bridge: node.system_id,
                     spvid: addr.spvid,

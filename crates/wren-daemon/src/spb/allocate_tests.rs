@@ -320,9 +320,9 @@ async fn auto_spvids_take_successive_candidates_and_yield_to_configured_ones() {
 }
 
 #[tokio::test]
-async fn spbv_addresses_wait_for_their_auto_spvid() {
-    // An SPBV-ADDR is tied to its Base VID by the SPVID; under SPVID 0 the
-    // other bridges could not place it, so it is held back until allocated.
+async fn spbv_addresses_carry_spvid_0_until_their_auto_spvid_is_allocated() {
+    // IEEE 802.1Q-2022 §28.12.9 d: an SPBV-ADDR whose SPVID is not allocated
+    // yet carries SPVID 0 (receivers act on it once it has one).
     let mut cfg = settings(false, &[100]);
     cfg.spbv_macs = vec![wren_config::spb::SpbvMacSettings {
         vid: 100,
@@ -347,7 +347,7 @@ async fn spbv_addresses_wait_for_their_auto_spvid() {
             })
             .collect()
     };
-    assert!(addrs(&r).is_empty());
+    assert_eq!(addrs(&r), [0]);
     r.now = 10;
     r.allocate().await;
     assert_eq!(addrs(&r), [FIRST_SPVID]);
