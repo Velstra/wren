@@ -116,17 +116,17 @@ fn a_snapshot_lists_everything_between_local_and_end_of_dump() {
             "+ spb local system-id 02:00:5e:00:00:01 sp-source-id 0x00001 mt 0\n",
             "+ spb port ab neighbor 02:00:5e:00:00:02\n",
             "+ spb port ad neighbor 02:00:5e:00:00:04\n",
-            "+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:03\n",
             "+ spb mcast bvid 4051 isid 10000 source 02:00:5e:00:00:03 da 03:00:03:00:27:10 spsrc 0x00003 in ab out ad local yes\n",
             "+ spb spvid 103 base 100 source 02:00:5e:00:00:03 in ab out ad\n",
             "+ spb spbv-mcast spvid 101 group 01:00:5e:00:00:01 base 100 source 02:00:5e:00:00:01 in local out ab,ad local no\n",
+            "+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:03\n",
             "% end-of-dump\n",
         ]
     );
 }
 
 #[test]
-fn a_link_failure_moves_entries_and_removes_the_port_last() {
+fn a_link_failure_cuts_multicast_before_unicast_and_removes_the_port_last() {
     let before = resolve(&state(), &ports(&[("ab", 2), ("ad", 4)]));
     // Link to 2 gone; the computation now reaches 3 through 4.
     let mut s = state();
@@ -145,11 +145,12 @@ fn a_link_failure_moves_entries_and_removes_the_port_last() {
         .collect();
     assert_eq!(
         lines,
+        // Multicast first (802.1Q §27.14.1 b), then unicast.
         vec![
-            "+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:03\n",
             "- spb mcast bvid 4051 isid 10000 source 02:00:5e:00:00:03\n",
             "+ spb spvid 103 base 100 source 02:00:5e:00:00:03 in ad out -\n",
             "+ spb spbv-mcast spvid 101 group 01:00:5e:00:00:01 base 100 source 02:00:5e:00:00:01 in local out ad local no\n",
+            "+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:03\n",
             "- spb port ab\n",
         ]
     );

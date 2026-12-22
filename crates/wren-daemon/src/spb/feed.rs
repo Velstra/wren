@@ -234,7 +234,10 @@ pub(crate) fn resolve(state: &ForwardingState, ports: &BTreeMap<String, SystemId
 }
 
 /// The events that turn `old` into `new`: ports first (so a consumer knows a
-/// port before an entry names it), then each table in key order.
+/// port before an entry names it), then the multicast tables, then the
+/// unicast ones, each in key order. Multicast leads so that, within one batch,
+/// a multicast tree is cut back before a unicast path that could loop with
+/// it changes (IEEE 802.1Q-2022 §27.14.1 b).
 pub(crate) fn events_between(old: &FeedState, new: &FeedState) -> Vec<SpbEvent> {
     let mut out: Vec<SpbEvent> = Vec::new();
     let ports = diff_map(&old.ports, &new.ports);
@@ -244,11 +247,6 @@ pub(crate) fn events_between(old: &FeedState, new: &FeedState) -> Vec<SpbEvent> 
         .into_iter()
         .partition(|c| matches!(c, Change::Remove(_)));
     out.extend(came.into_iter().map(SpbEvent::Port));
-    out.extend(
-        diff_map(&old.spbm_unicast, &new.spbm_unicast)
-            .into_iter()
-            .map(SpbEvent::Unicast),
-    );
     out.extend(
         diff_map(&old.spbm_multicast, &new.spbm_multicast)
             .into_iter()
@@ -263,6 +261,11 @@ pub(crate) fn events_between(old: &FeedState, new: &FeedState) -> Vec<SpbEvent> 
         diff_map(&old.spbv_multicast, &new.spbv_multicast)
             .into_iter()
             .map(SpbEvent::SpbvMcast),
+    );
+    out.extend(
+        diff_map(&old.spbm_unicast, &new.spbm_unicast)
+            .into_iter()
+            .map(SpbEvent::Unicast),
     );
     out.extend(
         diff_map(&old.spbv_unicast, &new.spbv_unicast)
