@@ -81,11 +81,11 @@ max-routes = 400000               # of all neighbors together, selected or not
 max-routes-per-neighbor = 100000
 ```
 
-The values shown are the defaults. A retracted route counts for another 56 seconds. When the neighbor table is full, a new neighbor takes the place of one that never had a working link in both directions. A host that poses as several neighbors can still use up `max-routes`, so lower `max-routes-per-neighbor` if your network is small.
+The values shown are the defaults. A retracted route counts for another 56 seconds. When the neighbor table is full, a new neighbor takes the place of one that never had a working link in both directions. A host that poses as several neighbors can still use up `max-routes`, so lower `max-routes-per-neighbor` if your network is small. A flood of more than about 250 new addresses per second can still push out an honest neighbor before its link works. Only authentication would prevent either.
 
 These bounds are fixed:
 
-- A neighbor is given up when it is silent for 3.5 of its Hello intervals. Intervals longer than a minute count as a minute.
+- A neighbor is given up when it is silent for 3.5 of its Hello intervals. Intervals longer than a minute count as a minute, so set the Hello interval of every router to less than 60 seconds. With more than 150 seconds, the link is lost and found again with every Hello; with more than 210 seconds, the neighbor is forgotten in between.
 - A link that keeps failing is given up at once each time, but after five recoveries in a row it is used again only once in ten seconds. The same holds for changes of its cost.
 - Wren waits for 20,000 acknowledgments of retractions at once and 200 more per second, counted per prefix and neighbor. The lost routes of a single neighbor may take 10,000 of them and 50 more per second. Prefixes beyond that stay unreachable for the full 56 seconds.
 - Neighbors that ask for all routes get them four times in a row on an interface, then once in eight seconds. The periodic updates every 16 seconds are not affected.
