@@ -822,7 +822,7 @@ pub async fn run(
         }
         _ => SeqStore::default(),
     };
-    let local = LocalAddrs::read(&ifaces[0].name);
+    let local = LocalAddrs::read(ifaces.iter().map(|i| (i.name.clone(), vec![i.addr.into()])));
     let mut ospf = Ospf {
         cfg,
         ifaces,
@@ -4423,6 +4423,26 @@ mod tests {
         let own = own_type_7(&mut speaker, via("10.1.0.9")).await;
         assert_eq!(own, (0, "0.0.0.0".into()));
         assert_eq!(speaker.external_lsdb.iter().count(), 1);
+    }
+
+    /// Only another forwarding address makes a new type-7 LSA, not every look at the
+    /// interfaces.
+    #[tokio::test]
+    async fn a_type_7_is_originated_again_only_with_another_address() {
+        let mut speaker = beside_a_router(NSSA).await;
+        let via = wren_core::NextHop::via("10.1.0.9".parse().unwrap());
+        own_type_7(&mut speaker, via).await;
+        let seq = |speaker: &Ospf| {
+            let mut lsas = speaker.areas[&NSSA].lsdb.iter_type(LsType::Nssa);
+            lsas.next().unwrap().header.ls_seq
+        };
+        let first = seq(&speaker);
+        speaker.local = LocalAddrs::fixed(&["10.1.0.1", "172.17.0.1"], &["test0"]);
+        speaker.originate_nssa().await;
+        assert_eq!(seq(&speaker), first);
+        speaker.local = LocalAddrs::fixed(&["10.1.0.1", "10.1.0.9"], &["test0"]);
+        speaker.originate_nssa().await;
+        assert_eq!(seq(&speaker), first + 1);
     }
 
     /// Two LSAs that need the same Link State ID do not replace each other for ever: two
