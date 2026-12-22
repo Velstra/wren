@@ -146,6 +146,8 @@ pub struct OspfConfig {
     /// Accept a Database Description whatever MTU it names, instead of rejecting one
     /// that names a larger MTU than the interface has (RFC 2328 §10.6).
     pub mtu_ignore: bool,
+    /// Advertise every subnet of an interface, not only that of its first address.
+    pub secondary_subnets: bool,
     /// Act as a graceful-restart (RFC 3623) restarting router: flood a Grace-LSA on a
     /// planned shutdown so neighbours keep forwarding through the restart. Helper
     /// behaviour (honouring a neighbour's Grace-LSA) is always on, independent of this.
@@ -727,7 +729,7 @@ pub async fn run(
                 debug!(interface = %name, ?act, "interface up");
             }
         }
-        let more_subnets = more_subnets(&addrs);
+        let more_subnets = more_subnets(&addrs, cfg.secondary_subnets);
         info!(interface = %name, ifindex, %addr, ?more_subnets, mtu = mtu.get(), area = %ic.area, kind = ?cfg.iface_type, passive, "OSPF up (proto 89)");
         areas.entry(ic.area).or_insert_with(Area::new);
         ifaces.push(Iface {
@@ -3375,8 +3377,11 @@ fn ipv4_addrs(ifname: &str) -> Vec<(Ipv4Addr, connected::IfaceAddr)> {
 }
 
 /// The subnets to advertise for an interface besides that of its first address, the
-/// primary.
-fn more_subnets(addrs: &[(Ipv4Addr, connected::IfaceAddr)]) -> Vec<(Ipv4Addr, u8)> {
+/// primary: all of them, or none if `wanted` is false.
+fn more_subnets(addrs: &[(Ipv4Addr, connected::IfaceAddr)], wanted: bool) -> Vec<(Ipv4Addr, u8)> {
+    if !wanted {
+        return Vec::new();
+    }
     let addrs: Vec<_> = addrs.iter().map(|(_, a)| a.clone()).collect();
     let primary = addrs.first().and_then(|a| a.network());
     connected::networks(&addrs)
@@ -3657,6 +3662,7 @@ mod tests {
             auth: Auth::Null,
             auth_replay_protection: true,
             mtu_ignore: false,
+            secondary_subnets: true,
             graceful_restart: false,
             grace_period: 120,
             bfd: false,
@@ -3910,7 +3916,7 @@ mod tests {
             (addr, on_eth0)
         });
         speaker.ifaces[0].addr = addrs[0].0;
-        speaker.ifaces[0].more_subnets = more_subnets(&addrs);
+        speaker.ifaces[0].more_subnets = more_subnets(&addrs, true);
         let expected = [
             link("10.0.0.0", "255.255.255.0", 10),
             link("10.1.2.0", "255.255.255.0", 10),
@@ -3920,5 +3926,8 @@ mod tests {
 
         speaker.ifaces[0].passive = true;
         assert_eq!(stubs(&speaker, BACKBONE), expected);
+
+        speaker.ifaces[0].more_subnets = more_subnets(&addrs, false);
+        assert_eq!(stubs(&speaker, BACKBONE), expected[..1]);
     }
 }

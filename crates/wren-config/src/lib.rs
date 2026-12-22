@@ -591,6 +591,11 @@ pub struct Ospf {
     /// cannot be made equal. Defaults to false.
     #[serde(default, rename = "mtu-ignore")]
     pub mtu_ignore: bool,
+    /// Advertise every subnet of an interface as a stub network. With `false` only the
+    /// subnet of its first address is, the one OSPF forms adjacencies in. Defaults to
+    /// true.
+    #[serde(default = "default_true", rename = "secondary-subnets")]
+    pub secondary_subnets: bool,
     /// Seconds between Hellos on every OSPF interface (must match a neighbour's).
     /// Defaults to the RFC 2328 recommendation (10 s).
     #[serde(rename = "hello-interval")]
@@ -2635,6 +2640,15 @@ distance = 254
                 _ => cfg.ospf3.expect("ospf3 present").mtu_ignore,
             };
             assert_eq!(got, want, "[{section}] {line}");
+        }
+    }
+
+    #[test]
+    fn ospf_secondary_subnets_are_on_unless_switched_off() {
+        for (line, want) in [("", true), ("secondary-subnets = false", false)] {
+            let toml = format!("router-id = \"10.0.0.1\"\n[ospf]\nenabled = true\n{line}\n");
+            let cfg = Config::from_toml(&toml).expect("valid config");
+            assert_eq!(cfg.ospf.expect("ospf present").secondary_subnets, want);
         }
     }
 

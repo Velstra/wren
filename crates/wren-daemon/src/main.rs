@@ -1771,6 +1771,7 @@ fn build_ospf_config(
         auth,
         auth_replay_protection: ospf.auth_replay_protection.unwrap_or(true),
         mtu_ignore: ospf.mtu_ignore,
+        secondary_subnets: ospf.secondary_subnets,
         graceful_restart: ospf.graceful_restart,
         grace_period: ospf.graceful_restart_period.unwrap_or(120),
         bfd: ospf.bfd,

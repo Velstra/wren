@@ -168,6 +168,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **`mtu-ignore` for OSPFv2 and OSPFv3.** With `mtu-ignore = true` in `[ospf]` or
   `[ospf3]`, a neighbour whose Database Description names a larger MTU than the
   interface has is accepted. Off by default.
+- **`secondary-subnets` for OSPFv2.** With `secondary-subnets = false` in `[ospf]`,
+  only the subnet of the first address of an interface is advertised, as in Wren 0.6
+  and older. On by default.
 
 ### Changed
 
