@@ -279,9 +279,11 @@ follows [Semantic Versioning](https://semver.org/).
   kept with the remaining paths was even withdrawn, so the prefix was
   unreachable although other paths worked. Wren now installs the paths the
   kernel takes, shows them as `installed 1/2` in `show routes`, and returns to
-  the full set with the interface. A route that gains a path is extended in
-  place instead of being withdrawn first. `scripts/ecmp-partial-smoke.sh`
-  checks IPv4 and IPv6.
+  the full set with the interface. No write lacks a path that works, and a
+  request that fails for another reason, such as a lack of memory, leaves the
+  route as it is. A dead next hop is found out once per comparison, not once
+  per route. A route that gains a path is extended in place instead of being
+  withdrawn first. `scripts/ecmp-partial-smoke.sh` checks IPv4 and IPv6.
 - **IPv6 multipath routes are no longer logged as refused although the kernel
   took them.** Linux changes two flags in the request while it adds the paths,
   and wren rejected the acknowledgement because it no longer matched what was

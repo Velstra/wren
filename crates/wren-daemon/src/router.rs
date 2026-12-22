@@ -15,11 +15,11 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use wren_core::{FibChange, Prefix, Protocol, Rib, Route};
+use wren_core::{FibChange, FibErrorKind, Prefix, Protocol, Rib, Route};
 use wren_filter::{Decision, Filter};
 use wren_netlink::KernelEvent;
 
-use crate::ecmp::{install_usable_paths, installed_paths};
+use crate::ecmp::{self, installed_paths, Installed, PathStates};
 use crate::fib::FibHandle;
 use crate::fibwatch::{calls_for_pass, Throttle, Trigger};
 use crate::monitor::{fanout, Feed, Subscriber};
@@ -261,26 +261,48 @@ pub async fn seed_startup_routes(
     Ok(startup)
 }
 
-/// The first pause of [`retry_startup`]; each further one is twice as long.
+/// The first pause of [`start`]; each further one is twice as long.
 const STARTUP_RETRY: Duration = Duration::from_millis(100);
 const STARTUP_ATTEMPTS: usize = 5;
 
-/// Run a step of startup that needs to know the kernel's routes, again if necessary.
-/// They cannot be read while they change, and at boot they often do. An error that
-/// lasts longer than about 1.5 s is final.
-pub async fn retry_startup<T>(
-    mut step: impl AsyncFnMut() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+/// Bring the forwarding plane from whatever a previous instance left to the configured
+/// routes: [`reconcile_startup`], then [`seed_startup_routes`].
+///
+/// Do not expose a healthy control socket while a previous instance's forwarding state
+/// is unknown or still installed. A restart is also the management plane's rollback
+/// boundary: warning and continuing here would falsely acknowledge restoration while
+/// candidate-only routes remain live. So every exact owned identity is removed before
+/// anything is installed: keeping routes by prefix could retain an old metric/protocol
+/// sibling or an export-denied route. Unchanged owned routes briefly withdraw across a
+/// restart; foreign and connected routes are never part of this.
+///
+/// The kernel's routes cannot be read while they change, and at boot they often do; or
+/// someone adds one that looks like ours in between. Both steps are then repeated. An
+/// error that lasts longer than about 1.5 s is final.
+pub async fn start(
+    rib: &mut Rib,
+    fib: &FibHandle,
+    statics: &[Route],
+    vrf_exports: &HashMap<u32, Filter>,
+    fib_export: Option<&Filter>,
+) -> anyhow::Result<StartupRoutes> {
+    let mut attempt = async || {
+        let removed = reconcile_startup(fib).await?;
+        if removed > 0 {
+            info!(removed, "reconciled stale routes from a previous instance");
+        }
+        seed_startup_routes(rib, fib, statics, vrf_exports, fib_export).await
+    };
     let mut pause = STARTUP_RETRY;
     for _ in 1..STARTUP_ATTEMPTS {
-        match step().await {
-            Ok(done) => return Ok(done),
-            Err(error) => warn!("startup step failed, trying again: {error:#}"),
+        match attempt().await {
+            Ok(startup) => return Ok(startup),
+            Err(error) => warn!("startup routes not in place, trying again: {error:#}"),
         }
         tokio::time::sleep(pause).await;
         pause *= 2;
     }
-    step().await
+    attempt().await
 }
 
 /// Connected routes belong to the kernel, and a RIB-only route (an imported
@@ -296,6 +318,17 @@ fn export_route(route: &Route, filter: Option<&Filter>) -> Option<Route> {
         Some(Decision::Accept(route)) => Some(route),
         None => Some(route.clone()),
     }
+}
+
+/// What of `route` belongs into the forwarding plane: after its VRF's export policy,
+/// then the global one.
+fn exported_form(
+    route: &Route,
+    vrf_exports: &HashMap<u32, Filter>,
+    fib_export: Option<&Filter>,
+) -> Option<Route> {
+    export_route(route, vrf_exports.get(&route.table))
+        .and_then(|route| export_route(&route, fib_export))
 }
 
 /// A route the router pushes *out* to a protocol engine for redistribution: the
@@ -561,8 +594,8 @@ pub async fn run(
                     managed.extend(coalesced.keys().copied());
                     let changed: BTreeSet<_> = coalesced.keys().chain(failed.iter()).copied().collect();
                     let desired: ExportedRoutes = changed.iter().filter_map(|(table, prefix)| {
-                        rib.best_in(*table, prefix).and_then(|route| export_route(route, vrf_exports.get(table)))
-                            .and_then(|route| export_route(&route, fib_export.as_ref()))
+                        rib.best_in(*table, prefix)
+                            .and_then(|route| exported_form(route, &vrf_exports, fib_export.as_ref()))
                             .map(|route| ((route.table, route.prefix), route))
                     }).collect();
                     let pass = reconcile_selected(&desired, fib,
@@ -582,8 +615,7 @@ pub async fn run(
                     if !failed.contains(&key) {
                         return None;
                     }
-                    let want = export_route(route, vrf_exports.get(&route.table))
-                        .and_then(|route| export_route(&route, fib_export.as_ref()))?;
+                    let want = exported_form(route, &vrf_exports, fib_export.as_ref())?;
                     missing_from_kernel(&want, exported.get(&key))
                 }));
             }
@@ -649,7 +681,14 @@ pub async fn run(
                 if events.contains(&KernelEvent::Lost) {
                     debug!("kernel notifications lost");
                 }
-                if calls_for_pass(&events, &exported, &failed) {
+                let partly_installed = |key: &(u32, Prefix)| {
+                    let want = rib
+                        .best_in(key.0, &key.1)
+                        .and_then(|route| exported_form(route, &vrf_exports, fib_export.as_ref()));
+                    want.zip(exported.get(key))
+                        .is_some_and(|(want, have)| installed_paths(&want, have).is_some())
+                };
+                if calls_for_pass(&events, &exported, &failed, partly_installed) {
                     trigger.request(Instant::now());
                 }
             }
@@ -684,8 +723,8 @@ async fn next_pass(tick: &mut tokio::time::Interval, due: Option<Instant>) {
 /// kept in proportion.
 #[derive(Debug, Default)]
 struct PassLog {
-    /// The routes whose writes failed in this pass.
-    errors: BTreeSet<(u32, Prefix)>,
+    /// The routes whose writes failed in this pass, and how.
+    errors: BTreeMap<(u32, Prefix), FibErrorKind>,
     refused: Throttle<(u32, Prefix)>,
     restored: Throttle<(u32, Prefix)>,
     problems: Throttle<&'static str>,
@@ -712,7 +751,7 @@ impl PassLog {
     /// The kernel refused to install or remove one route.
     fn refused(&mut self, what: &'static str, route: &Route, error: &wren_core::FibError) {
         let (table, prefix) = (route.table, route.prefix);
-        self.errors.insert((table, prefix));
+        self.errors.insert((table, prefix), error.kind);
         if self.refused.admit((table, prefix), Instant::now()) {
             warn!(%error, %prefix, table, "{what}");
         } else {
@@ -738,16 +777,22 @@ impl PassLog {
         }
     }
 
-    /// Whether the pass leaves nothing to look at again soon. A route that is out of
-    /// place although the kernel refused nothing was changed by someone else during
-    /// the pass.
+    /// Whether the kernel turned down what is wanted for `key`, so that asking again
+    /// is of no use until something changes. A route that is out of place without an
+    /// error was changed by someone else during the pass.
+    fn turned_down(&self, key: &(u32, Prefix)) -> bool {
+        let kind = self.errors.get(key);
+        kind.is_some_and(|kind| *kind != FibErrorKind::Failed)
+    }
+
+    /// Whether the pass leaves nothing to look at again soon.
     fn settled(&self, pass: &Pass) -> bool {
         match pass {
             Pass::Converged => true,
             Pass::Unknown => false,
             Pass::Refused(routes) => routes
                 .iter()
-                .all(|route| self.errors.contains(&(route.table, route.prefix))),
+                .all(|route| self.turned_down(&(route.table, route.prefix))),
         }
     }
 }
@@ -896,8 +941,7 @@ async fn reconcile_desired_checked(
     let desired: ExportedRoutes = rib
         .iter_best()
         .filter_map(|route| {
-            export_route(route, vrf_exports.get(&route.table))
-                .and_then(|route| export_route(&route, fib_export))
+            exported_form(route, vrf_exports, fib_export)
                 .map(|route| ((route.table, route.prefix), route))
         })
         .collect();
@@ -980,23 +1024,24 @@ async fn reconcile_selected(
     }
     let index = inventory_index(&after_removals);
     let mut installed = false;
+    let mut paths = PathStates::default();
     for (key, route) in desired {
         if !index
             .get(key)
             .is_some_and(|routes| routes.iter().any(|have| same_forwarding(route, have)))
         {
             installed = true;
-            if let Err(error) = fib.apply(FibChange::Install(route.clone())).await {
-                writes_ok = false;
-                let have = index.get(key).and_then(|routes| routes.first().copied());
-                let what = match install_usable_paths(fib, route, have).await {
-                    0 => "route installation pending",
-                    _ => "route installed without all of its paths",
-                };
-                log.refused(what, route, &error);
-            } else {
-                log.installed(route);
-            }
+            let have = index.get(key).and_then(|routes| routes.first().copied());
+            let (what, error) = match ecmp::install(fib, route, have, &mut paths).await {
+                Installed::All => {
+                    log.installed(route);
+                    continue;
+                }
+                Installed::Partly(error) => ("route installed without all of its paths", error),
+                Installed::Unchanged(error) => ("route installation pending", error),
+            };
+            writes_ok = false;
+            log.refused(what, route, &error);
         }
     }
     log.end();
@@ -2016,9 +2061,7 @@ mod tests {
             if let FibChange::Install(route) = change {
                 self.attempts.lock().unwrap().push(route.clone());
                 if self.fail {
-                    return Err(wren_core::FibError(
-                        "injected startup install failure".into(),
-                    ));
+                    return Err(wren_core::FibError::new("injected startup install failure"));
                 }
             }
             self.inner.apply(change)
@@ -2069,6 +2112,7 @@ mod tests {
         let accepted = static_route("203.0.113.0/24");
         let fib = crate::fib::spawn(Box::new(RefusingFib {
             inner: MemoryFib::default(),
+            kind: FibErrorKind::Refused,
             refuse: vec![refused.prefix],
         }));
         let mut rib = Rib::new();
@@ -2093,14 +2137,26 @@ mod tests {
             kernel.with(|kernel| kernel.interrupted_dumps = interrupted_dumps);
             let fib = crate::fib::spawn(Box::new(kernel));
             let statics = [static_route("198.51.100.0/24")];
-            let (mut rib, exports) = (Rib::new(), HashMap::new());
-            let seed = async || seed_startup_routes(&mut rib, &fib, &statics, &exports, None).await;
-            let startup = retry_startup(seed).await;
+            let startup = start(&mut Rib::new(), &fib, &statics, &HashMap::new(), None).await;
             assert_eq!(startup.is_ok(), starts);
             if let Ok(startup) = startup {
                 assert_eq!((startup.installed(), startup.pending()), (1, 0));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn startup_removes_a_route_like_ours_that_appears_after_the_cleanup() {
+        let foreign = static_route("203.0.113.0/24");
+        let ours = static_route("198.51.100.0/24");
+        let kernel = SharedKernel::default();
+        kernel.with(|kernel| kernel.added_meanwhile = Some(foreign));
+        let fib = crate::fib::spawn(Box::new(kernel));
+        let statics = std::slice::from_ref(&ours);
+        start(&mut Rib::new(), &fib, statics, &HashMap::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(fib.owned_routes().await.unwrap(), vec![ours]);
     }
 
     #[tokio::test]
@@ -2201,14 +2257,14 @@ mod tests {
 
         fn owned_routes(&mut self) -> Result<Vec<Route>, wren_core::FibError> {
             if std::mem::take(&mut self.fail_inventory) {
-                return Err(wren_core::FibError("injected inventory failure".into()));
+                return Err(wren_core::FibError::new("injected inventory failure"));
             }
             self.inner.owned_routes()
         }
 
         fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
             if std::mem::take(&mut self.fail_delete) {
-                return Err(wren_core::FibError("injected exact delete failure".into()));
+                return Err(wren_core::FibError::new("injected exact delete failure"));
             }
             self.removed.lock().unwrap().push(route.clone());
             self.inner.remove_owned(route)
@@ -2706,14 +2762,14 @@ mod tests {
         fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
             if self.fail_removes > 0 {
                 self.fail_removes -= 1;
-                return Err(wren_core::FibError("transient ENOBUFS on remove".into()));
+                return Err(wren_core::FibError::new("transient ENOBUFS on remove"));
             }
             self.inner.remove_owned(route)
         }
         fn apply(&mut self, change: &FibChange) -> Result<(), wren_core::FibError> {
             if matches!(change, FibChange::Install(_)) && self.fail_installs > 0 {
                 self.fail_installs -= 1;
-                return Err(wren_core::FibError("transient ENOBUFS".into()));
+                return Err(wren_core::FibError::new("transient ENOBUFS"));
             }
             self.inner.apply(change)
         }
@@ -2873,14 +2929,14 @@ mod tests {
             self.routes.push(route.clone());
             self.fail_next_read = std::mem::take(&mut self.fail_read_after_install);
             if std::mem::take(&mut self.error_after_install) {
-                return Err(wren_core::FibError("injected lost ACK after effect".into()));
+                return Err(wren_core::FibError::new("injected lost ACK after effect"));
             }
             Ok(())
         }
         fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
             self.operations.lock().unwrap().push("remove");
             if std::mem::take(&mut self.fail_remove) {
-                return Err(wren_core::FibError("injected failed withdrawal".into()));
+                return Err(wren_core::FibError::new("injected failed withdrawal"));
             }
             self.routes.retain(|old| old != route);
             Ok(())
@@ -2888,7 +2944,7 @@ mod tests {
         fn owned_routes(&mut self) -> Result<Vec<Route>, wren_core::FibError> {
             self.operations.lock().unwrap().push("read");
             if std::mem::take(&mut self.fail_next_read) {
-                return Err(wren_core::FibError("injected failed readback".into()));
+                return Err(wren_core::FibError::new("injected failed readback"));
             }
             Ok(self.routes.clone())
         }
@@ -3412,15 +3468,15 @@ mod tests {
     struct RefusingFib {
         inner: MemoryFib,
         refuse: Vec<Prefix>,
+        kind: FibErrorKind,
     }
 
     impl Fib for RefusingFib {
         fn apply(&mut self, change: &FibChange) -> Result<(), wren_core::FibError> {
             if let FibChange::Install(route) = change {
                 if self.refuse.contains(&route.prefix) {
-                    return Err(wren_core::FibError(
-                        "route nexthop has neither gateway nor interface".into(),
-                    ));
+                    let error = "route nexthop has neither gateway nor interface";
+                    return Err(wren_core::FibError::new(error).of_kind(self.kind));
                 }
             }
             self.inner.apply(change)
@@ -3527,6 +3583,7 @@ mod tests {
         let configured = static_route("198.51.100.0/24");
         let fib = RefusingFib {
             inner: MemoryFib::default(),
+            kind: FibErrorKind::Failed,
             refuse: vec![shared.prefix],
         };
         let (outcome, installed) =
@@ -3555,6 +3612,7 @@ mod tests {
         let configured = static_route("198.51.100.0/24");
         let fib = RefusingFib {
             inner: MemoryFib::default(),
+            kind: FibErrorKind::Failed,
             refuse: vec![configured.prefix],
         };
         let (outcome, installed) = reload_outcome(fib, vec![], vec![configured]).await;
@@ -4006,11 +4064,30 @@ mod tests {
         interrupted_dumps: usize,
         /// A route someone deletes right after the next install.
         deleted_meanwhile: Option<Route>,
+        /// A route someone else adds after the first dump.
+        added_meanwhile: Option<Route>,
         /// Links that are gone: a route with a path over one of them is refused.
         missing_links: Vec<&'static str>,
         dumps: usize,
         installs: usize,
         removals: usize,
+    }
+
+    fn unreachable(message: &str) -> wren_core::FibError {
+        wren_core::FibError::new(message).of_kind(FibErrorKind::Unreachable)
+    }
+
+    impl Kernel {
+        fn reachable(&self, route: &Route) -> Result<(), wren_core::FibError> {
+            let missing = |hop: &NextHop| {
+                let link = hop.iface.as_deref().unwrap_or_default();
+                self.missing_links.contains(&link)
+            };
+            if route.nexthops.iter().any(missing) {
+                return Err(unreachable("route interface is absent"));
+            }
+            Ok(())
+        }
     }
 
     #[derive(Clone, Default)]
@@ -4047,16 +4124,10 @@ mod tests {
             self.with(|kernel| {
                 kernel.installs += 1;
                 if kernel.link_down {
-                    return Err(wren_core::FibError("Network is unreachable".into()));
+                    return Err(unreachable("Network is unreachable"));
                 }
                 if let FibChange::Install(route) = change {
-                    let missing = |hop: &NextHop| {
-                        let link = hop.iface.as_deref().unwrap_or_default();
-                        kernel.missing_links.contains(&link)
-                    };
-                    if route.nexthops.iter().any(missing) {
-                        return Err(wren_core::FibError("route interface is absent".into()));
-                    }
+                    kernel.reachable(route)?;
                 }
                 kernel.inner.apply(change)?;
                 match kernel.deleted_meanwhile.take() {
@@ -4071,10 +4142,18 @@ mod tests {
                 kernel.dumps += 1;
                 if kernel.interrupted_dumps > 0 {
                     kernel.interrupted_dumps -= 1;
-                    return Err(wren_core::FibError("interrupted netlink dump".into()));
+                    return Err(wren_core::FibError::new("interrupted netlink dump"));
                 }
-                kernel.inner.owned_routes()
+                let routes = kernel.inner.owned_routes();
+                if let Some(route) = kernel.added_meanwhile.take() {
+                    kernel.inner.apply(&FibChange::Install(route))?;
+                }
+                routes
             })
+        }
+
+        fn accepts(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
+            self.with(|kernel| kernel.reachable(route))
         }
 
         fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
@@ -4271,6 +4350,35 @@ mod tests {
             assert!(ends.reaches("converged").await);
             assert!(!ends.show_routes().await.contains("installed"));
             assert_eq!(ends.kernel.with(|kernel| kernel.removals), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_partly_installed_route_deleted_by_someone_else_is_put_back() {
+        let kernel = SharedKernel::default();
+        kernel.with(|kernel| kernel.missing_links = vec!["v1"]);
+        with_router(kernel, &multipath_routes(), |ends| async move {
+            let left = over(&["v0", "v2"]);
+            assert!(ends.kernel.holds(&left, PROMPT).await);
+            ends.kernel.with(|kernel| {
+                for route in &left {
+                    kernel.inner.remove_owned(route).unwrap();
+                }
+            });
+            let gone = |route: &Route| {
+                KernelEvent::Route(wren_netlink::RouteChange {
+                    removed: true,
+                    table: route.table,
+                    prefix: route.prefix,
+                    protocol: Some(route.protocol),
+                    route: Some(route.clone()),
+                    on_link: false,
+                })
+            };
+            let events = left.iter().map(gone).collect();
+            ends.events.send(events).await.unwrap();
+            assert!(ends.kernel.holds(&left, PROMPT).await);
         })
         .await;
     }

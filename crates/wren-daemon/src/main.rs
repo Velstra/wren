@@ -360,20 +360,6 @@ async fn main() -> Result<()> {
         build_vrf_routemaps(&cfg, &by_name).context("resolving vrf route-maps")?;
     let vrfs = build_vrf_infos(&cfg).context("resolving vrfs")?;
     let statics = admit_static_routes(statics, &imports, &vrf_imports);
-    // Do not expose a healthy control socket while a previous instance's
-    // forwarding state is unknown or still installed. A restart is also the
-    // management plane's rollback boundary: warning and continuing here would
-    // falsely acknowledge restoration while candidate-only routes remain live.
-    // Conservatively remove every exact owned identity before reinstalling.
-    // Prefix-only preservation can retain an old metric/protocol sibling or
-    // an export-denied route. Unchanged owned routes briefly withdraw across
-    // restart; foreign/connected routes are never part of this cleanup.
-    let removed = router::retry_startup(async || router::reconcile_startup(&fib).await)
-        .await
-        .context("reconciling forwarding state before startup")?;
-    if removed > 0 {
-        info!(removed, "reconciled stale routes from a previous instance");
-    }
     if !imports.is_empty() {
         info!(protocols = imports.len(), "import filters active");
     }
@@ -393,12 +379,10 @@ async fn main() -> Result<()> {
     // The static routes actually admitted into the RIB (after each VRF import
     // route-map): the baseline the router diffs a SIGHUP reload against.
     let seeded_statics = statics;
-    let startup = router::retry_startup(async || {
-        let export = fib_export.as_ref();
-        router::seed_startup_routes(&mut rib, &fib, &seeded_statics, &vrf_exports, export).await
-    })
-    .await
-    .context("programming startup routes")?;
+    let export = fib_export.as_ref();
+    let startup = router::start(&mut rib, &fib, &seeded_statics, &vrf_exports, export)
+        .await
+        .context("programming startup routes")?;
     anyhow::ensure!(
         may_write || startup.pending() == 0,
         "programming startup routes: operation not permitted (CAP_NET_ADMIN is needed)"
@@ -4283,7 +4267,7 @@ mod tests {
                     let _ = entered.send(());
                     self.release
                         .recv_timeout(std::time::Duration::from_secs(2))
-                        .map_err(|_| FibError("test release deadline exceeded".into()))?;
+                        .map_err(|_| FibError::new("test release deadline exceeded"))?;
                 }
                 self.inner.apply(change)
             }

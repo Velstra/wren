@@ -109,7 +109,8 @@ async fn forward(
     }
 }
 
-/// Whether what happened, in this order, calls for a pass.
+/// Whether what happened, in this order, calls for a pass. `partly_installed` tells
+/// which of the `failed` routes the kernel has with some of their paths.
 ///
 /// A route that is announced as gone and then again as the router installed it is in
 /// place. That is what the router's own writes look like when a route gains a path.
@@ -117,10 +118,11 @@ pub fn calls_for_pass(
     events: &[KernelEvent],
     exported: &ExportedRoutes,
     failed: &BTreeSet<(u32, Prefix)>,
+    partly_installed: impl Fn(&(u32, Prefix)) -> bool,
 ) -> bool {
     let mut displaced = BTreeSet::new();
     for event in events {
-        let relevant = is_relevant(event, exported, failed);
+        let relevant = is_relevant(event, exported, failed, &partly_installed);
         let KernelEvent::Route(change) = event else {
             if relevant {
                 return true;
@@ -153,17 +155,19 @@ fn restores(change: &RouteChange, ours: Option<&Route>) -> bool {
 /// The router's own writes are announced like everyone else's. They must not count,
 /// or every pass that changes something would cause another. Nor does a route that is
 /// already known not to be as wanted: if the kernel keeps storing it differently, each
-/// pass would rewrite it and be called again by its own writes.
+/// pass would rewrite it and be called again by its own writes. One that only lacks
+/// paths is not rewritten, and counts with the paths it has.
 fn is_relevant(
     event: &KernelEvent,
     exported: &ExportedRoutes,
     failed: &BTreeSet<(u32, Prefix)>,
+    partly_installed: &impl Fn(&(u32, Prefix)) -> bool,
 ) -> bool {
     match event {
         KernelEvent::Link | KernelEvent::Address | KernelEvent::Lost => true,
         KernelEvent::Route(change) => {
             let key = (change.table, change.prefix);
-            if failed.contains(&key) {
+            if failed.contains(&key) && !partly_installed(&key) {
                 return false;
             }
             // A new interface route can be what a refused gateway was waiting for.
@@ -508,7 +512,12 @@ mod tests {
     #[test]
     fn links_addresses_and_losses_always_count() {
         for event in [KernelEvent::Link, KernelEvent::Address, KernelEvent::Lost] {
-            assert!(is_relevant(&event, &exported(&[]), &BTreeSet::new()));
+            assert!(is_relevant(
+                &event,
+                &exported(&[]),
+                &BTreeSet::new(),
+                &|_| false
+            ));
         }
     }
 
@@ -524,15 +533,22 @@ mod tests {
             assert!(!is_relevant(
                 &change(&new, false),
                 &exported(std::slice::from_ref(&new)),
-                &none
+                &none,
+                &|_| false
             ));
             // The route it replaced, and one withdrawn altogether.
             assert!(!is_relevant(
                 &change(&old, true),
                 &exported(std::slice::from_ref(&new)),
-                &none
+                &none,
+                &|_| false
             ));
-            assert!(!is_relevant(&change(&old, true), &exported(&[]), &none));
+            assert!(!is_relevant(
+                &change(&old, true),
+                &exported(&[]),
+                &none,
+                &|_| false
+            ));
         }
     }
 
@@ -543,7 +559,12 @@ mod tests {
             let old = route(prefix, gateway);
             let mut new = old.clone();
             new.metric = 30;
-            assert!(!is_relevant(&change(&old, true), &exported(&[new]), &none));
+            assert!(!is_relevant(
+                &change(&old, true),
+                &exported(&[new]),
+                &none,
+                &|_| false
+            ));
         }
         // The kernel stores an IPv6 metric of zero as 1024.
         let mut ours = route("::/0", "2001:db8::1");
@@ -553,7 +574,8 @@ mod tests {
         assert!(is_relevant(
             &change(&stored, true),
             &exported(&[ours]),
-            &none
+            &none,
+            &|_| false
         ));
     }
 
@@ -573,24 +595,27 @@ mod tests {
             assert!(!calls_for_pass(
                 &[gone.clone(), back.clone()],
                 &installed,
-                &none
+                &none,
+                |_| false
             ));
             // In the other order the path went away afterwards.
             assert!(calls_for_pass(
                 &[back.clone(), gone.clone()],
                 &installed,
-                &none
+                &none,
+                |_| false
             ));
             // Another prefix or a link change is not made good by it.
             let other = route("203.0.113.0/24", "192.0.2.1");
             let mut both = installed.clone();
             both.insert((other.table, other.prefix), other.clone());
             let events = [change(&other, true), gone.clone(), back.clone()];
-            assert!(calls_for_pass(&events, &both, &none));
+            assert!(calls_for_pass(&events, &both, &none, |_| false));
             assert!(calls_for_pass(
                 &[KernelEvent::Link, gone, back],
                 &installed,
-                &none
+                &none,
+                |_| false
             ));
         }
     }
@@ -603,10 +628,15 @@ mod tests {
         let failed = BTreeSet::from([(stored.table, stored.prefix)]);
         let installed = exported(std::slice::from_ref(&stored));
         for removed in [true, false] {
-            assert!(!is_relevant(&change(&stored, removed), &installed, &failed));
+            assert!(!is_relevant(
+                &change(&stored, removed),
+                &installed,
+                &failed,
+                &|_| false
+            ));
         }
         let connected = foreign("2001:db8:1::/48", 254, true, false);
-        assert!(!is_relevant(&connected, &installed, &failed));
+        assert!(!is_relevant(&connected, &installed, &failed, &|_| false));
     }
 
     #[test]
@@ -619,24 +649,37 @@ mod tests {
             ] {
                 let ours = route(prefix, gateway).with_table(table);
                 let installed = exported(std::slice::from_ref(&ours));
-                assert!(is_relevant(&change(&ours, true), &installed, &none));
+                assert!(is_relevant(
+                    &change(&ours, true),
+                    &installed,
+                    &none,
+                    &|_| false
+                ));
                 let replacement = route(prefix, other).with_table(table);
-                assert!(is_relevant(&change(&replacement, false), &installed, &none));
+                assert!(is_relevant(
+                    &change(&replacement, false),
+                    &installed,
+                    &none,
+                    &|_| false
+                ));
                 assert!(is_relevant(
                     &foreign(prefix, table, false, false),
                     &installed,
-                    &none
+                    &none,
+                    &|_| false
                 ));
                 // The same prefix elsewhere, or someone else's route going away.
                 assert!(!is_relevant(
                     &foreign(prefix, 77, false, false),
                     &installed,
-                    &none
+                    &none,
+                    &|_| false
                 ));
                 assert!(!is_relevant(
                     &foreign(prefix, table, false, true),
                     &installed,
-                    &none
+                    &none,
+                    &|_| false
                 ));
             }
         }
@@ -651,7 +694,8 @@ mod tests {
         assert!(is_relevant(
             &change(&path, true),
             &exported(&[ours]),
-            &BTreeSet::new()
+            &BTreeSet::new(),
+            &|_| false
         ));
     }
 
@@ -667,13 +711,15 @@ mod tests {
         assert!(is_relevant(
             &KernelEvent::Route(gone.clone()),
             &installed,
-            &BTreeSet::new()
+            &BTreeSet::new(),
+            &|_| false
         ));
         gone.protocol = Some(Protocol::Rip);
         assert!(!is_relevant(
             &KernelEvent::Route(gone),
             &installed,
-            &BTreeSet::new()
+            &BTreeSet::new(),
+            &|_| false
         ));
     }
 
@@ -681,14 +727,21 @@ mod tests {
     fn a_new_interface_route_counts_only_while_something_is_refused() {
         let refused = BTreeSet::from([(254, "0.0.0.0/0".parse().unwrap())]);
         let connected = foreign("192.0.2.0/24", 254, true, false);
-        assert!(is_relevant(&connected, &exported(&[]), &refused));
-        assert!(!is_relevant(&connected, &exported(&[]), &BTreeSet::new()));
+        assert!(is_relevant(&connected, &exported(&[]), &refused, &|_| {
+            false
+        }));
+        assert!(!is_relevant(
+            &connected,
+            &exported(&[]),
+            &BTreeSet::new(),
+            &|_| false
+        ));
         // Neither a gateway route nor a removal can enable anything.
         for event in [
             foreign("192.0.2.0/24", 254, false, false),
             foreign("192.0.2.0/24", 254, true, true),
         ] {
-            assert!(!is_relevant(&event, &exported(&[]), &refused));
+            assert!(!is_relevant(&event, &exported(&[]), &refused, &|_| false));
         }
     }
 
