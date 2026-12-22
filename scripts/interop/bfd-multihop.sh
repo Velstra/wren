@@ -14,9 +14,12 @@
 #
 #   1. up:      all of them Established and BFD Up on both ends, of the kind above.
 #   2. down:    the peer's BFD packets are dropped at its egress, and new TCP connections,
-#               so that BGP does not come back meanwhile. BFD and BGP go down within seconds, and the peer's route leaves Wren's RIB.
+#               so that BGP does not come back meanwhile. BFD and BGP go down within
+#               seconds, and the peer's route leaves Wren's RIB.
 #   3. recover: the drop is removed and everything comes back.
-#   4. flap:    each of the router's links goes down and up. Every session that comes back
+#   4. remove:  a reload takes BFD away from all neighbours in Wren. The peer is told, so it
+#               keeps the BGP sessions. The next reload gives them BFD again.
+#   5. flap:    each of the router's links goes down and up. Every session that comes back
 #               must stay Up. FLAPS says how often per side (default 3).
 #
 # Usage: bash scripts/interop/bfd-multihop.sh frr|bird
@@ -241,7 +244,31 @@ check_within 40 rec-bgp "recovery: BGP re-established" bgp_up_wren
 check_within 10 rec-rib "recovery: 10.22.2.1/32 back in Wren's RIB" route_in_rib
 save recovered
 
-# --- 4. link flaps -----------------------------------------------------------------
+# --- 4. BFD removed ---------------------------------------------------------------
+starts() { grep -c 'BGP session established' "$CASE_DIR/wren.log" || true; }
+bfd_gone_peer() {
+  if [[ "$PEER" == frr ]]; then
+    ! vtysh -c 'show bfd peers' | grep -q 'Status: up'
+  else
+    ! birdc show bfd sessions | grep -qE ' Up '
+  fi
+}
+cp "$CASE_DIR/wren.toml" "$CASE_DIR/with-bfd.toml"
+before=$(starts)
+sed -i 's/^bfd = true$/bfd = false/' "$CASE_DIR/wren.toml"
+kill -HUP "$WREN_PID"
+sleep 5
+check removed-bfd "remove: Wren has no BFD session left" test "$(up_all)" -eq 0
+check removed-peer "remove: the peer's BFD sessions are not Up" bfd_gone_peer
+check removed-bgp "remove: BGP stayed Established" bgp_up_wren
+check removed-kept "remove: no BGP session started over" test "$(starts)" -eq "$before"
+save removed
+cp "$CASE_DIR/with-bfd.toml" "$CASE_DIR/wren.toml"
+kill -HUP "$WREN_PID"
+check_within 40 again-bfd "remove: six BFD sessions Up again" bfd_up_wren
+check again-kept "remove: still no BGP session started over" test "$(starts)" -eq "$before"
+
+# --- 5. link flaps -----------------------------------------------------------------
 for side in rw rp; do
   held=0
   for i in $(seq "$FLAPS"); do
