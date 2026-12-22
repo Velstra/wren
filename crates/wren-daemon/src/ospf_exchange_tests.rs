@@ -52,6 +52,8 @@ pub(super) struct Link {
     /// The packets underway, each with the side it goes to.
     pub(super) wire: VecDeque<(usize, Vec<u8>)>,
     pub(super) now: u64,
+    /// How many packets were delivered or lost, to notice an exchange without an end.
+    packets: usize,
 }
 
 impl Link {
@@ -63,6 +65,7 @@ impl Link {
             ],
             wire: VecDeque::new(),
             now: 100,
+            packets: 0,
         };
         sent();
         for (side, peer) in [(0, HIGH), (1, LOW)] {
@@ -80,6 +83,8 @@ impl Link {
     /// Deliver the next packet `copies` times (0: it is lost).
     pub(super) async fn step(&mut self, copies: usize) {
         let (to, packet) = self.wire.pop_front().expect("a packet underway");
+        self.packets += 1;
+        assert!(self.packets < 20_000, "no end: {}", self.describe());
         for _ in 0..copies {
             self.sides[to]
                 .handle_packet(&raw(&packet), self.now, false)
@@ -1009,5 +1014,77 @@ async fn a_withdrawn_lsa_is_removed_once_it_is_acknowledged() {
         assert_eq!(held(side), 2);
         side.age_lsdbs(1).await;
         assert_eq!(held(side), 1);
+    }
+}
+
+impl Link {
+    /// Let four retransmission intervals pass, with what is done every second.
+    async fn wait(&mut self) {
+        for _ in 0..4 {
+            self.tick().await;
+            for side in 0..2 {
+                self.sides[side].age_lsdbs(RXMT_INTERVAL_SECS as u16).await;
+                self.collect(side);
+            }
+            self.run_spf().await;
+        }
+    }
+
+    /// The sequence numbers of the LSAs of `sides[0]` that both sides have.
+    fn numbers(&self) -> Vec<i32> {
+        assert!(self.converged(), "{}", self.describe());
+        lsdbs(&self.sides[0])
+            .into_iter()
+            .flat_map(|db| db.iter().map(|l| l.header))
+            .filter(|h| h.advertising_router == LOW)
+            .inspect(|h| assert!(h.ls_age < MAX_AGE, "{h:?}"))
+            .map(|h| h.ls_seq)
+            .collect()
+    }
+}
+
+impl Link {
+    /// Have `sides[0]` originate all its LSAs with the sequence number `seq`.
+    async fn advance_numbers(&mut self, seq: i32) {
+        for next_seq in self.sides[0].lsa_seqs.values_mut() {
+            *next_seq = (seq - 1).into();
+        }
+        self.renew().await;
+        let numbers = self.numbers();
+        assert!(numbers.iter().all(|n| *n == seq), "{numbers:?}");
+    }
+
+    async fn renew(&mut self) {
+        self.now += 2; // past MinLSArrival
+        self.sides[0].refresh_own_lsas().await;
+        self.collect(0);
+        self.wait().await;
+    }
+}
+
+/// After MaxSequenceNumber an LSA is withdrawn first and then starts again (RFC 2328
+/// §12.1.6), at every router.
+#[tokio::test]
+async fn sequence_numbers_start_again_after_the_last_one() {
+    let mut link = Link::border_routers().await;
+    link.advance_numbers(MAX_SEQUENCE_NUMBER).await;
+    let count = link.numbers().len();
+    link.renew().await;
+    assert_eq!(link.numbers(), vec![INITIAL_SEQUENCE_NUMBER; count]);
+}
+
+/// The same if a neighbour returns such an LSA after a restart. It must not come back for
+/// ever.
+#[tokio::test]
+async fn a_returned_copy_with_the_last_sequence_number_is_withdrawn() {
+    for seq in [MAX_SEQUENCE_NUMBER, MAX_SEQUENCE_NUMBER - 1] {
+        let mut link = Link::border_routers().await;
+        link.advance_numbers(seq).await;
+        link.restart(0).await;
+        link.wait().await;
+        let numbers = link.numbers();
+        assert!(!numbers.is_empty());
+        let first = |n: &i32| (INITIAL_SEQUENCE_NUMBER..INITIAL_SEQUENCE_NUMBER + 5).contains(n);
+        assert!(numbers.iter().all(first), "{seq}: {numbers:?}");
     }
 }

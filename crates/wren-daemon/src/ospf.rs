@@ -57,7 +57,7 @@ use wren_ospf::packet::{
 use wren_ospf::spf::{self, ForwardingPaths, SpfRoute};
 use wren_ospf::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_REFRESH_TIME, MAX_AGE,
-    OPT_E, OPT_NP,
+    MAX_SEQUENCE_NUMBER, OPT_E, OPT_NP,
 };
 
 use crate::auth_seq::{clock_secs, SeqStore};
@@ -460,7 +460,8 @@ struct Ospf {
     network_ids: HashMap<(Ipv4Addr, LsType), NetworkIds>,
     /// The next sequence number to use for each LSA we originate, keyed by
     /// `(area, LSA identity)` — the same LSA key recurs across areas.
-    lsa_seqs: HashMap<(Ipv4Addr, LsaKey), i32>,
+    /// Beyond `MAX_SEQUENCE_NUMBER` it has to be withdrawn before it starts again.
+    lsa_seqs: HashMap<(Ipv4Addr, LsaKey), i64>,
     /// When we last installed each LSA instance, in monotonic seconds since start
     /// and keyed by `(scope, LSA identity)` (`scope` is the area, or `AS_SCOPE` for
     /// type-5). Drives the MinLSArrival rate limit (RFC 2328 §13 step 5a): a newer
@@ -1793,7 +1794,15 @@ impl Ospf {
                         // reclaim ownership. (Without this a spoofed high-sequence
                         // purge of our LSA-ID would erase us until our own sequence
                         // caught up, which it never would.)
-                        self.supersede(scope, &lsa);
+                        if let Some(last) = self.supersede(scope, &lsa) {
+                            if is_ext {
+                                self.flood_external_except(&last, Ipv4Addr::UNSPECIFIED)
+                                    .await;
+                            } else {
+                                self.flood_lsa(area, &last).await;
+                            }
+                            continue;
+                        }
                         let originated = self.originates_network(scope, &key);
                         if let Some(retired) = retired_self_external(self_id, originated, &lsa) {
                             // After an unplanned/graceful restart a neighbour
@@ -2272,17 +2281,13 @@ impl Ospf {
     /// border routers would answer each other's for ever. Only the refresh renews such an
     /// LSA, see [`Self::refresh_own_lsas`].
     fn install_originated(&mut self, scope: Ipv4Addr, mut lsa: Lsa) -> Option<Lsa> {
-        let db = if scope == AS_SCOPE {
-            &mut self.external_lsdb
-        } else {
-            &mut self.areas.get_mut(&scope)?.lsdb
-        };
-        let next_seq = self
-            .lsa_seqs
-            .entry((scope, lsa.key()))
-            .or_insert(INITIAL_SEQUENCE_NUMBER);
-        let is_current = db.get(&lsa.key()).is_some_and(|held| {
-            held.header.ls_seq.wrapping_add(1) == *next_seq
+        let key = lsa.key();
+        let next_seq = self.lsa_seqs.get(&(scope, key)).copied();
+        let mut next_seq = next_seq.unwrap_or(INITIAL_SEQUENCE_NUMBER.into());
+        let db = self.lsdb_mut(scope)?;
+        let held = db.get(&key);
+        let is_current = held.is_some_and(|held| {
+            i64::from(held.header.ls_seq) + 1 == next_seq
                 && held.header.ls_age.max(lsa.header.ls_age) < MAX_AGE
                 && held.header.options == lsa.header.options
                 && held.body == lsa.body
@@ -2290,9 +2295,18 @@ impl Ospf {
         if is_current {
             return None;
         }
-        lsa.header.ls_seq = *next_seq;
-        *next_seq = next_seq.wrapping_add(1);
-        Some(db.originate(lsa))
+        if next_seq > MAX_SEQUENCE_NUMBER.into() {
+            if let Some(held) = held.cloned() {
+                // Withdraw the last instance first (RFC 2328 §12.1.6). `age_lsdbs` has the
+                // LSA originated again when that has left the database.
+                return (held.header.ls_age < MAX_AGE).then(|| withdraw(db, held));
+            }
+            next_seq = INITIAL_SEQUENCE_NUMBER.into();
+        }
+        lsa.header.ls_seq = next_seq as i32;
+        let lsa = db.originate(lsa);
+        self.lsa_seqs.insert((scope, key), next_seq + 1);
+        Some(lsa)
     }
 
     /// Originate the LSAs of `want` that are new or changed, and age out those of
@@ -2346,9 +2360,43 @@ impl Ospf {
             changed = true;
         }
         self.remove_withdrawn();
+        if self.forget_last_numbers() {
+            self.originate_externals().await;
+            self.reoriginate_and_flood().await;
+            changed = true;
+        }
         if changed {
             self.originate_summaries().await;
             self.run_spf_and_announce().await;
+        }
+    }
+
+    /// Let the LSAs start with the first sequence number again whose last instance has left
+    /// the database. Returns whether there are any.
+    fn forget_last_numbers(&mut self) -> bool {
+        let last = i64::from(MAX_SEQUENCE_NUMBER);
+        let mut gone: Vec<(Ipv4Addr, LsaKey)> = self
+            .lsa_seqs
+            .iter()
+            .filter(|(_, next_seq)| **next_seq > last)
+            .map(|(key, _)| *key)
+            .collect();
+        gone.retain(|(scope, key)| {
+            let db = self.lsdb_mut(*scope);
+            db.is_none_or(|db| db.get(key).is_none())
+        });
+        for key in &gone {
+            self.lsa_seqs.remove(key);
+        }
+        !gone.is_empty()
+    }
+
+    /// The database of `scope`, an area or [`AS_SCOPE`], to change it.
+    fn lsdb_mut(&mut self, scope: Ipv4Addr) -> Option<&mut Lsdb> {
+        if scope == AS_SCOPE {
+            Some(&mut self.external_lsdb)
+        } else {
+            Some(&mut self.areas.get_mut(&scope)?.lsdb)
         }
     }
 
@@ -2425,7 +2473,7 @@ impl Ospf {
     /// one any more, so that also those without a change are renewed.
     async fn refresh_own_lsas(&mut self) {
         for next_seq in self.lsa_seqs.values_mut() {
-            *next_seq = next_seq.wrapping_add(1);
+            *next_seq += 1;
         }
         self.originate_externals().await;
         self.reoriginate_and_flood().await;
@@ -2610,11 +2658,17 @@ impl Ospf {
     /// copy of it (RFC 2328 §13.4). This leaves a number out: the instance we hold can have
     /// the number of the foreign one, which is newer by its checksum or because it is at
     /// MaxAge, and must not count as our last one.
-    // TODO: the number wraps around after MaxSequenceNumber. The LSA has to be flushed
-    // first then (RFC 2328 §12.1.6).
-    fn supersede(&mut self, scope: Ipv4Addr, foreign: &Lsa) {
-        let next_seq = foreign.header.ls_seq.wrapping_add(2);
+    ///
+    /// If there is no such number any more, the foreign copy is withdrawn instead, and
+    /// returned to be flooded: see [`Self::install_originated`].
+    fn supersede(&mut self, scope: Ipv4Addr, foreign: &Lsa) -> Option<Lsa> {
+        let next_seq = i64::from(foreign.header.ls_seq) + 2;
         self.lsa_seqs.insert((scope, foreign.key()), next_seq);
+        if next_seq <= MAX_SEQUENCE_NUMBER.into() {
+            return None;
+        }
+        let db = self.lsdb_mut(scope)?;
+        Some(withdraw(db, foreign.clone()))
     }
 
     /// Have all our LSAs that a neighbour in `area` can hold originated again.
@@ -2627,7 +2681,7 @@ impl Ospf {
     fn supersede_old_copies(&mut self, area: Ipv4Addr) {
         for ((scope, _), next_seq) in &mut self.lsa_seqs {
             if [area, AS_SCOPE].contains(scope) {
-                *next_seq = next_seq.wrapping_add(1);
+                *next_seq += 1;
             }
         }
     }
@@ -3748,6 +3802,13 @@ fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, Lsa>, acked: &[LsaHead
             }
         }
     }
+}
+
+/// Install `lsa`, an instance of an LSA of ours, at MaxAge and return it to be flooded.
+fn withdraw(db: &mut Lsdb, mut lsa: Lsa) -> Lsa {
+    lsa.header.ls_age = MAX_AGE;
+    db.install(lsa.clone());
+    lsa
 }
 
 fn shutdown_lsas<'a>(router_id: Ipv4Addr, lsas: impl Iterator<Item = &'a Lsa>) -> Vec<Lsa> {

@@ -676,6 +676,10 @@ follows [Semantic Versioning](https://semver.org/).
   they have not originated again 10 seconds after a neighbour returned it. The 10 seconds
   start when every link has a Full neighbour or the dead interval is over. With
   `graceful-restart` they start after the grace period.
+- **OSPFv2 and OSPFv3 start again after the last sequence number.** If a neighbour returned
+  an LSA of ours with MaxSequenceNumber, for example a forged one, the two routers sent
+  their copies to each other without end. Wren now withdraws the LSA and originates it
+  again with the first number once the neighbours have acknowledged that.
 - **OSPFv2 and OSPFv3 remove withdrawn LSAs from the database** once all neighbours have
   acknowledged them. They stayed in memory and in `wren show ospf database` until Wren
   was restarted.
