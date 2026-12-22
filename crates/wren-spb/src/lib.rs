@@ -24,6 +24,9 @@
 //!    ([`state`]).
 //! 4. [`ForwardingDiff::between`] turns two states into ordered add / replace /
 //!    remove updates for the data plane ([`diff`]).
+//! 5. [`allocation`] holds the SPSourceID and SPVID allocation rules of IEEE
+//!    802.1Q-2022 §27.10: the least Bridge ID owns a clashing value, and the
+//!    candidate a bridge picks for an auto-allocated one.
 //!
 //! [`mcid`] computes the MST Configuration Identifier that names a bridge's SPT
 //! Region (IEEE 802.1Q-2022 §13.8): the VID-to-MSTID table of the configured
@@ -36,6 +39,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod allocation;
 pub mod compute;
 pub mod diff;
 pub mod ect;
