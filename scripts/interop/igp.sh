@@ -389,6 +389,54 @@ igp_restart_wren() {  # <seconds>
   igp_converged wren-restart "$1"
 }
 
+# Each side crashes and is back within a second, long before the other one misses
+# it, and announces another external prefix than before. The old one has to go:
+# nobody but the restarted router can say that it is gone.
+igp_quick_restart() { igp_quick_peer "$1"; igp_quick_wren "$1"; }  # <seconds>
+igp_quick_peer() {  # <seconds>
+  local f p
+  local -A old
+  for f in $FAMS; do
+    old[$f]="${PEER_EXT[$f]}"
+    if [[ $f == 4 ]]; then PEER_EXT[4]=10.22.6.0/24 PEER_EXT_ADDR[4]=10.22.6.1
+    else PEER_EXT[6]=2001:db8:22:6::/64 PEER_EXT_ADDR[6]=2001:db8:22:6::1; fi
+    in_peer ip -"$f" addr add "${PEER_EXT_ADDR[$f]}" dev lo
+  done
+  igp_peer_kill
+  # staticd keeps running, so take its old route away before the protocol is back.
+  if [[ "$PEER" == frr ]]; then
+    for f in $FAMS; do p="$(frr_static "$f")"; frr_conf "no ${p/"${PEER_EXT[$f]}"/"${old[$f]}"}"; done >>"$CASE_DIR/peer-ext.log"
+  fi
+  peer_conf
+  igp_peer_again
+  for f in $FAMS; do
+    check_within "$1" "peer-new$f" "peer restarted with another external: ${PEER_EXT[$f]} in Wren's FIB" in_wren_fib "$f" "${PEER_EXT[$f]}"
+    require_within "$1" "peer-old$f" "peer restarted with another external: ${old[$f]} left Wren's RIB and FIB" gone_from_wren "$f" "${old[$f]}"
+  done
+  igp_converged peer-quick "$1"
+}
+igp_quick_wren() {  # <seconds>
+  local f
+  local -A old
+  for f in $FAMS; do
+    old[$f]="${WREN_EXT[$f]}"
+    if [[ $f == 4 ]]; then WREN_EXT[4]=10.11.6.0/24 WREN_EXT_ADDR[4]=10.11.6.1
+    else WREN_EXT[6]=2001:db8:11:6::/64 WREN_EXT_ADDR[6]=2001:db8:11:6::1; fi
+    ip -"$f" addr add "${WREN_EXT_ADDR[$f]}" dev lo
+  done
+  # shellcheck disable=SC2046
+  wren_conf $(wren_ext_prefixes)
+  kill -KILL "$WREN_PID"
+  wren_stop
+  wren_start
+  wait_until 10 "wren answers" wren_cli show routes
+  for f in $FAMS; do
+    check_within "$1" "wren-new$f" "Wren restarted with another external: ${WREN_EXT[$f]} in the peer's RIB and FIB" in_peer_all "$f" "${WREN_EXT[$f]}"
+    check_within "$1" "wren-old$f" "Wren restarted with another external: ${old[$f]} left the peer's RIB and FIB" gone_from_peer "$f" "${old[$f]}"
+  done
+  igp_converged wren-quick "$1"
+}
+
 # The whole life of an adjacency.
 igp_lifecycle() {  # <seconds to converge>
   igp_converged up "$1"

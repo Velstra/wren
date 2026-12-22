@@ -8,6 +8,7 @@ WREN_PRIO=1 PEER_PRIO=1    # DR election
 OSPF_AUTH=none             # text | md5 (OSPFv2), hmac-sha256 (OSPFv3)
 WREN_KEY=interop1 PEER_KEY=interop1
 OSPF_BFD=0
+OSPF_LINK2=0               # 1: a second link, see parallel-lib.sh
 OSPF_AREA=0.0.0.0          # the area of the link
 OSPF_AREA_KIND=""          # stub | nssa: what the link's area is
 WREN_STUB_AREA=""          # area of dum0, if it is not the link's
@@ -38,6 +39,9 @@ area = \"$OSPF_AREA\"
 [[$IGP.interface]]
 name = \"${WREN_STUB_IF:-dum0}\"
 area = \"${WREN_STUB_AREA:-$OSPF_AREA}\""
+  if (( OSPF_LINK2 )); then ifs+=$'\n'"[[$IGP.interface]]
+name = \"wren1\"
+area = \"$OSPF_AREA\""; fi
   cat >"$CASE_DIR/wren.toml" <<CONF
 router-id = "$WREN_RID"
 $(wren_statics "$@")
@@ -66,6 +70,8 @@ peer_conf() {
   esac
 }
 
+ospf_peer_links() { echo "$PEER_IF"; if (( OSPF_LINK2 )); then echo peer1; fi; }
+
 frr_head() {
   printf 'frr defaults traditional\nhostname peer\n'
   frr_statics
@@ -75,14 +81,14 @@ frr_head() {
 }
 
 frr_ospf_conf() {
-  local auth=""
+  local auth="" i
   case "$OSPF_AUTH" in
     text) auth=" ip ospf authentication"$'\n'" ip ospf authentication-key $PEER_KEY" ;;
     md5) auth=" ip ospf authentication message-digest"$'\n'" ip ospf message-digest-key 1 md5 $PEER_KEY" ;;
   esac
   frr_head
-  cat <<CONF
-interface $PEER_IF
+  for i in $(ospf_peer_links); do cat <<CONF; done
+interface $i
  ip ospf area $OSPF_AREA
  ip ospf network $OSPF_TYPE
  ip ospf hello-interval $OSPF_HELLO
@@ -91,6 +97,8 @@ interface $PEER_IF
 $auth
 $( (( OSPF_BFD )) && printf ' ip ospf bfd\n ip ospf bfd profile fast\n')
 exit
+CONF
+  cat <<CONF
 interface ${PEER_STUB_IF:-dum0}
  ip ospf area ${PEER_STUB_AREA:-$OSPF_AREA}
  ip ospf passive
@@ -104,15 +112,18 @@ CONF
 }
 
 frr_ospf3_conf() {
+  local i
   frr_head
-  cat <<CONF
-interface $PEER_IF
+  for i in $(ospf_peer_links); do cat <<CONF; done
+interface $i
  ipv6 ospf6 area $OSPF_AREA
  ipv6 ospf6 network $OSPF_TYPE
  ipv6 ospf6 priority $PEER_PRIO
 $( [[ "$OSPF_AUTH" != none ]] && echo " ipv6 ospf6 authentication key-id 1 hash-algo hmac-sha-256 key $PEER_KEY")
 $( (( OSPF_BFD )) && printf ' ipv6 ospf6 bfd profile fast\n')
 exit
+CONF
+  cat <<CONF
 interface ${PEER_STUB_IF:-dum0}
  ipv6 ospf6 area ${PEER_STUB_AREA:-$OSPF_AREA}
  ipv6 ospf6 passive
@@ -143,7 +154,7 @@ protocol ospf $v dut {
   $chan { import all; export $( ((PEER_ASBR)) && echo "where source = RTS_STATIC" || echo none); };
   area $OSPF_AREA {
     $( [[ -n "$OSPF_AREA_KIND" ]] && echo "$OSPF_AREA_KIND; summary yes;")
-    interface "$PEER_IF" {
+    interface $(ospf_peer_links | sed 's/.*/"&"/' | paste -sd,) {
       type $type; $timers priority $PEER_PRIO; $auth
       $( (( OSPF_BFD )) && echo "bfd on;")
     };
@@ -207,6 +218,50 @@ ospf_dr_round() {  # wren-dr|peer-dr <seconds>
     require_within "$2" "$1-flap-$side" "link down for 3 s at $side: routes and forwarding return" igp_routes_back
   done
   check_within 20 "$1-again" "after the flaps both sides are adjacent and name a DR" adjacent
+}
+
+# Who is DR on a LAN of three, as Wren and <member> see it.
+ospf_lan_dr() {  # <router-id> <member that is asked too: peer|third>
+  if [[ "$IGP" == ospf ]]; then out_has "^$WREN_IF .* dr ${1//./\\.}( |\$)" wren_cli show ospf interfaces || return 1
+  else out_has "^$WREN_IF .* dr ${1//./\\.}( |\$)" wren_cli show ospf3 interfaces || return 1; fi
+  if [[ "$PEER" == bird ]]; then out_has "Designated router \(ID\): ${1//./\\.}\$" "as_$2" birdc show ospf interface dut "\"$PEER_IF\""
+  elif [[ "$IGP" == ospf ]]; then out_has "Designated Router \(ID\) ${1//./\\.}[ ,]" "as_$2" vtysh -c "show ip ospf interface $PEER_IF"
+  else out_has "DR: ${1//./\\.} " "as_$2" vtysh -c "show ipv6 ospf6 interface $PEER_IF"; fi
+}
+# The peer has the highest priority, then the third router, then Wren.
+ospf_lan_up() {  # <seconds to converge>
+  require_within "$1" up "three routers: Wren has the routes of both and forwards" lan_complete
+  check_within 5 up-dr "the peer is DR" ospf_lan_dr "$PEER_RID" third
+  igp_snapshot up
+}
+ospf_lan_crash() {  # <seconds to converge> <seconds to notice a dead router>
+  igp_peer_kill
+  check_within "$2" dr-dead "the DR crashed: its network left Wren's RIB and FIB" lan_without peer
+  check_within "$2" dr-dead-new "the DR crashed: the backup, the third router, is DR" ospf_lan_dr "$THIRD_RID" third
+  check_within 20 dr-dead-third "the DR crashed: Wren and the third router have their routes" lan_with third
+  igp_snapshot dr-dead
+  igp_peer_again
+  require_within "$1" dr-back "the old DR is back: all routes are there" lan_complete
+  check_within 5 dr-back-same "the old DR is back: the third router stays DR" ospf_lan_dr "$THIRD_RID" peer
+}
+# Cut a router off without killing it: each side has a DR of its own then, and when
+# the LAN is whole again one of the two has to give way.
+ospf_lan_split() {  # <peer|third> <the other one> <seconds to converge> <seconds to notice>
+  lan_cut "${1/peer/$PEER_IF}"
+  check_within "$4" cut "the DR is cut off: its network left Wren's RIB and FIB" lan_without "$1"
+  check_within "$4" cut-rest "the DR is cut off: Wren and the other router have their routes" lan_with "$2"
+  igp_snapshot cut
+  lan_heal "${1/peer/$PEER_IF}"
+  require_within "$3" heal "the LAN is whole again: all routes are there" lan_complete
+  check_within 20 heal-dr "the LAN is whole again: everybody names the same DR" ospf_lan_one_dr
+  igp_snapshot heal
+}
+ospf_lan_one_dr() {
+  local r
+  for r in "$WREN_RID" "$PEER_RID" "$THIRD_RID"; do
+    if ospf_lan_dr "$r" peer && ospf_lan_dr "$r" third; then return 0; fi
+  done
+  return 1
 }
 
 # Authentication: a round with the given scheme and key on Wren's side.
@@ -288,4 +343,14 @@ in_peer_lsdb_127() {
   else
     out_has '127\.0\.0\.0/8' birdc show ospf state all dut
   fi
+}
+
+# Known: of two parallel links to the same neighbour Wren uses only one.
+OSPF_ONE_LINK="Wren is fully adjacent on both links and installs only one next hop: for a point-to-point neighbour the route calculation takes the first link for each of them"
+ospf_one_link() {
+  local f
+  [[ "$(wren_cli show "$IGP" neighbors | grep -c 'state Full')" == 2 ]] || return 1
+  for f in $FAMS; do
+    [[ "$(ip -"$f" route show "${PEER_NET[$f]}" | grep -o 'dev wren[01]' | wc -l)" == 1 ]] || return 1
+  done
 }

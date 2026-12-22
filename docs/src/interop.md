@@ -44,7 +44,12 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-forward-addr`, `ospf3-forward-addr` | An AS-external LSA whose forwarding address is not zero. | XFAIL | XFAIL |
 | `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | PASS | PASS |
 | `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | XFAIL | XFAIL |
+| `ospf-lan` | OSPFv2 with three routers on one LAN. The designated router crashes, its backup takes over and keeps the role when the old one returns. Then the new one is cut off without losing its link, so for a while there are two. | PASS | PASS |
+| `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops, and either link goes down once. | XFAIL | XFAIL |
+| `ospf-quick-restart`, `ospf3-quick-restart` | The peer, then Wren, crashes, is back within a second and announces another external prefix than before. The old one has to go. | PASS | PASS |
+| `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | XFAIL | XFAIL |
 | `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
+| `ospf3-lan`, `ospf3-lan-split` | OSPFv3 with three routers on one LAN: the crash and return of the designated router, and the LAN with two of them. | PASS | PASS |
 | `ospf3-mtu9000` | OSPFv3 at MTU 9000. | PASS | PASS |
 | `ospf3-auth` | OSPFv3 with the authentication trailer (RFC 7166, HMAC-SHA-256), right and wrong key. | XFAIL | XFAIL |
 | `rip`, `ripng` | RIPv2 and RIPng: life cycle, with external routes. | PASS | PASS |
@@ -52,8 +57,13 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `babel-dual` | Babel with IPv4 and IPv6 routes on one link. | XFAIL | XFAIL |
 | `babel-withdraw` | A prefix is withdrawn at either end and announced again. BIRD sends a retraction; FRR stops announcing, so the route has to expire. | XFAIL | XFAIL |
 | `babel-flap` | The link goes down for 3 s at either end, and for 20 s. | XFAIL | XFAIL |
+| `babel-quick-restart` | As `ospf-quick-restart`. With FRR only Wren restarts; see [Known limitations](#limitations). | PASS | XFAIL |
 | `isis` | IS-IS level 2 on a point-to-point link, IPv4 and IPv6: life cycle. BIRD has no IS-IS. | XFAIL | N/A |
 | `isis-v6` | The same with IPv6 only. | XFAIL | N/A |
+| `isis-lan` | IS-IS level 2 with three routers on one LAN. The designated router crashes, Wren takes over and gives the role back. Then the third router is cut off and returns. | XFAIL | N/A |
+| `isis-parallel` | Two parallel LANs of the same cost, IPv4 and IPv6, as `ospf-parallel`. | XFAIL | N/A |
+| `isis-attached` | The attached bit (ISO/IEC 10589 section 7.2.9): the default route of a level-1 router towards Wren as level-1-2 router, gone while the other area is cut off, and the same with the roles swapped. | XFAIL | N/A |
+| `isis-auth` | A password and HMAC-MD5 (RFC 5304). A wrong key and no key keep the adjacency and the routes away. | XFAIL | N/A |
 | `reinstall` | After the link was down for 3 s, the routes are back in the kernel within 3 s. | PASS | PASS |
 
 `N/A` means the case does not apply to that peer by design. The EVPN case is defined against FRR only. Neither peer has Shortest Path Bridging, so there is no case for it.
@@ -102,7 +112,7 @@ A job of your own needs:
 - unprivileged user namespaces allowed (on Ubuntu, `sysctl kernel.apparmor_restrict_unprivileged_userns=0`);
 - the modules above and `dummy` loaded, and Nix installed.
 
-It runs `WREN_INTEROP_OUT=interop-evidence bash scripts/interop-matrix.sh --jobs 16` and keeps `interop-evidence/`.
+It runs `WREN_INTEROP_OUT=interop-evidence bash scripts/interop-matrix.sh --jobs 32` and keeps `interop-evidence/`.
 
 ## Pinned versions {#versions}
 
@@ -143,11 +153,11 @@ These limits come from what the matrix does, not from what Wren can do. Do not r
 - **Locally originated routes are withdrawn through redistributed statics.** A live reload applies static-route changes, so `withdraw` removes Wren's prefixes that way. A changed `[bgp] network` list is not applied by a reload.
 - **On an unnumbered link, set `next-hop6` to the link-local address.** BIRD rejects a global `next-hop6` that is not on the shared link (RFC 2545), so the `unnumbered` case uses the link-local.
 - **Single-hop BFD in asynchronous mode only.** The measured detection times come from a veth between namespaces, not from hardware.
-- **Two routers on one link.** The OSPF broadcast cases elect a designated router between two routers. A third router, a backup taking over, and flooding through a transit router are not covered.
-- **Authentication is limited to what Wren has:** passwords and MD5 for OSPFv2, HMAC-SHA-256 for OSPFv3. Wren has no authentication for RIPv2, RIPng and Babel, so there is nothing to test there. IS-IS authentication is not covered.
-- **IS-IS runs over one point-to-point link at level 2.** LANs, parallel links, level 1 and the attached bit are not covered.
+- **At most three routers, all on one link.** Flooding and routes through a transit router, and virtual links, are not covered.
+- **Authentication is limited to what Wren has:** passwords and MD5 for OSPFv2, HMAC-SHA-256 for OSPFv3. Wren has no authentication for RIPv2, RIPng and Babel, so there is nothing to test there. FRR has no RFC 5310, so HMAC-SHA-256 for IS-IS is not covered.
+- **IS-IS has no life cycle at level 1.** Only `isis-attached` uses that level.
 - **OSPFv3 has no stub or NSSA case,** because Wren does not support these areas in OSPFv3.
-- **Not every interior protocol gets every event.** `babel` does not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes. A case stops at its open defect, so the later phases of `isis` and `isis-v6` have not run yet.
+- **Not every interior protocol gets every event.** `babel` and `babel-quick-restart` do not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes. A case stops at its open defect, so on this version the later phases of the IS-IS and parallel-link cases do not run.
 - **Not in the matrix:** ADD-PATH, route reflection, communities, RPKI, FlowSpec, BGP-LS, Shortest Path Bridging, VRRP and multicast. Most of these have smoke tests against Wren itself; see [Coverage and release status](roadmap.md). There is no vendor appliance and no scale or throughput measurement.
 
 ## Open defects {#open}
@@ -159,12 +169,16 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 | The OSPFv3 authentication key lacks the Cryptographic Protocol ID (RFC 7166 section 4.5). | `ospf3-auth` |
 | The OSPFv2 sequence number for MD5 is the time in seconds, so two packets can carry the same one. RFC 2328 allows that; FRR drops the second. | `ospf-auth-md5` |
 | Wren ignores an external route with a forwarding address. Its own type-7 LSAs have none, so FRR does not translate them. | `ospf-forward-addr`, `ospf3-forward-addr`, `ospf-nssa` |
-| IS-IS: the next hop comes from the neighbour's LSP, where FRR puts its loopback address and no IPv6 address at all, and not from its Hellos. | `isis`, `isis-v6` |
+| IS-IS: the next hop comes from the neighbour's LSP, where FRR puts its loopback address and no IPv6 address at all, and not from its Hellos. | `isis`, `isis-v6`, `isis-lan`, `isis-parallel`, `isis-attached`, `isis-auth` |
+| IS-IS: on a LAN, Wren can keep an all-zero LAN ID, and then has no path. | `isis-lan`, `isis-parallel` |
+| IS-IS: the attached bit does not follow whether level 2 reaches another area. | `isis-attached` |
 | Wren announces `lo` as 127.0.0.0/8 in OSPFv2, and leaves it out of OSPFv3. | `ospf-loopback`, `ospf3-loopback` |
-| IS-IS: Hellos list global IPv6 addresses. RFC 5308 section 3 allows only link-local ones there, and FRR installs no route through Wren. It shows once the next hop is right. | `isis`, `isis-v6` |
+| IS-IS: Hellos list global IPv6 addresses. RFC 5308 section 3 allows only link-local ones there, and FRR installs no route through Wren. It shows once the next hop is right. | `isis`, `isis-v6`, `isis-parallel` |
 | Babel: IPv4 updates carry no Next Hop TLV, and a received one is applied to IPv6 routes too. | `babel-dual` |
 | Babel: a route that was lost once is not accepted again with the same sequence number, and Wren does not request a new one. | `babel`, `babel-flap` |
-| Babel: a retraction without a Router-ID is ignored, and routes never expire. | `babel-withdraw` |
+| Babel: a retraction without a Router-ID is ignored, and routes never expire. | `babel-withdraw`, `babel-quick-restart` |
+| OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
+| OSPFv2: two networks with the same address and different masks get the same Link State ID, so only one is announced. | `ospf-same-address` |
 
 ## Defects the matrix found {#found}
 
