@@ -68,6 +68,11 @@ use crate::sockopt::{setsockopt_int, setsockopt_struct};
 
 /// How often (seconds) the housekeeping timer advances dead/wait timers.
 const HOUSEKEEPING_SECS: u64 = 1;
+
+/// How much older (seconds) than ours a neighbour's copy of an LSA of ours can be if it is
+/// the same one: what flooding adds and rounding.
+const COPY_AGE_SLACK: u16 = 5;
+
 /// The retransmission interval RxmtInterval (RFC 2328 §C.5): an LSA on a
 /// neighbour's link-state retransmission list, or an unanswered Link State
 /// Request, is resent every this-many seconds until it is acknowledged. 5 s is
@@ -228,6 +233,8 @@ struct OspfNeighbor {
     /// The LSAs we still need from this neighbour (§10.9 request list), with the
     /// header of the instance it has.
     request_list: BTreeMap<LsaKey, LsaHeader>,
+    /// Whether it has described an LSA of ours from before a restart.
+    has_old_copies: bool,
     /// The LSAs our last Link State Request asked for.
     requested: Vec<LsaKey>,
     /// The link-state retransmission list (RFC 2328 §13.5 / §10): every LSA we
@@ -257,6 +264,7 @@ impl OspfNeighbor {
             last_received_dd: None,
             mtu_check: MtuCheck::default(),
             request_list: BTreeMap::new(),
+            has_old_copies: false,
             requested: Vec::new(),
             retransmit_list: HashMap::new(),
             crypto_seq: None,
@@ -1353,6 +1361,7 @@ impl Ospf {
         n.summary_list.clear();
         n.last_dd = None;
         n.last_received_dd = None;
+        n.has_old_copies = false;
         n.request_list.clear();
         n.requested.clear();
         n.retransmit_list.clear();
@@ -1535,12 +1544,17 @@ impl Ospf {
     /// Note which of the neighbour's advertised LSAs we need (§10.6 / §10.9).
     fn process_dd_headers(&mut self, idx: usize, nbr_id: Ipv4Addr, headers: &[LsaHeader]) {
         let area = self.ifaces[idx].area;
+        let has_old_copies = headers.iter().any(|h| {
+            h.advertising_router == self.cfg.router_id
+                && (self.need_lsa(area, h) || self.is_old_copy(area, h))
+        });
         let needed: Vec<LsaHeader> = headers
             .iter()
             .filter(|h| self.need_lsa(area, h))
             .copied()
             .collect();
         let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+        n.has_old_copies |= has_old_copies;
         n.request_list
             .extend(needed.into_iter().map(|h| (h.key(), h)));
     }
@@ -1790,7 +1804,7 @@ impl Ospf {
                             .lsa_seqs
                             .entry((scope, key))
                             .or_insert(INITIAL_SEQUENCE_NUMBER);
-                        *slot = lsa.header.ls_seq.wrapping_add(1);
+                        *slot = seq_after(&lsa);
                         if let Some(retired) = retired_self_external(
                             self_id,
                             self.originated_externals.contains(&key)
@@ -2535,9 +2549,29 @@ impl Ospf {
         }
     }
 
+    /// Have all our LSAs that a neighbour in `area` can hold originated again.
+    ///
+    /// An old copy of ours can have the same number and checksum as the LSA we originate
+    /// now, although the content differs: the checksum is a sum modulo 255 and the same for
+    /// 10.0.0.0/8 and 10.0.0.0/16. All routers take the two for one instance then (RFC
+    /// 2328 §13.1). We cannot tell which LSAs this concerns, since some neighbours do not
+    /// describe what we have described with the same number and checksum (RFC 5243).
+    fn supersede_old_copies(&mut self, area: Ipv4Addr) {
+        for ((scope, _), next_seq) in &mut self.lsa_seqs {
+            if [area, AS_SCOPE].contains(scope) {
+                *next_seq = next_seq.wrapping_add(1);
+            }
+        }
+    }
+
     /// On reaching Full: re-originate our LSAs, flood them and re-run SPF.
     async fn on_adjacency_full(&mut self, idx: usize, nbr_id: Ipv4Addr) {
         info!(interface = %self.ifaces[idx].name, neighbor = %nbr_id, "OSPF adjacency Full");
+        let n = self.ifaces[idx].neighbors.get_mut(&nbr_id);
+        if n.is_some_and(|n| mem::take(&mut n.has_old_copies)) {
+            self.supersede_old_copies(self.ifaces[idx].area);
+        }
+        self.originate_externals().await;
         self.reoriginate_and_flood().await;
         self.send_own_lsas(idx, nbr_id).await;
         self.run_spf_and_announce().await;
@@ -3294,6 +3328,17 @@ impl Ospf {
         }
     }
 
+    /// Whether the neighbour's `h`, an LSA of ours, is much older than the one we hold with
+    /// the same number and checksum, and so from before a restart.
+    fn is_old_copy(&self, area: Ipv4Addr, h: &LsaHeader) -> bool {
+        let Some(held) = self.lsdb_for(area, h.ls_type).header(&h.key()) else {
+            return false;
+        };
+        (h.ls_seq, h.ls_checksum) == (held.ls_seq, held.ls_checksum)
+            && h.ls_age < MAX_AGE
+            && h.ls_age > held.ls_age.saturating_add(COPY_AGE_SLACK)
+    }
+
     fn any_neighbor_exchanging(&self) -> bool {
         self.ifaces.iter().any(|i| {
             i.neighbors.values().any(|n| {
@@ -3628,6 +3673,13 @@ fn shutdown_lsas<'a>(router_id: Ipv4Addr, lsas: impl Iterator<Item = &'a Lsa>) -
             withdrawn
         })
         .collect()
+}
+
+/// The number of the instance that supersedes `foreign`, a copy of an LSA of ours (RFC 2328
+/// §13.4). It leaves one out: the copy we hold ourselves can have the same number as the
+/// foreign one, with other content, and must not count as the last instance.
+fn seq_after(foreign: &Lsa) -> i32 {
+    foreign.header.ls_seq.wrapping_add(2)
 }
 
 fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Option<Lsa> {

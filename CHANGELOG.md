@@ -656,6 +656,12 @@ follows [Semantic Versioning](https://semver.org/).
   before the restart replaced the current one, and the refreshes were older than it.
 - **Summaries of a route end with the route** when its LSA reaches the maximum age,
   not only at the next change in the area.
+- **A restart no longer leaves the old content of an LSA with the neighbours.** The first
+  LSAs after a restart have the sequence number the ones before it started with. A
+  neighbour kept its old copy for up to 30 minutes if the new LSA had another content,
+  such as a new metric, and the lower checksum. The same happened when the checksums were
+  equal, which they are for 10.0.0.0/8 and 10.0.0.0/16. OSPFv2 and OSPFv3 now replace
+  such a copy as soon as the adjacency is complete.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
 

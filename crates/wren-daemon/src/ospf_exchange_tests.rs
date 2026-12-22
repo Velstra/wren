@@ -132,6 +132,23 @@ impl Link {
         false
     }
 
+    /// `side` starts anew after a minute, with an interface on the link only, and the other
+    /// one notices.
+    async fn restart(&mut self, side: usize) {
+        self.now += 60;
+        self.sides[1 - side].age_lsdbs(60).await;
+        let (router_id, peer) = [(LOW, HIGH), (HIGH, LOW)][side];
+        self.sides[side] = speaker(router_id, peer, 1500, 0).await;
+        let fresh = speaker(peer, router_id, 1500, 0).await.ifaces.remove(0);
+        self.sides[1 - side].ifaces[0].neighbors = fresh.neighbors;
+        self.wire.clear();
+        sent();
+        for (side, peer) in [(0, HIGH), (1, LOW)] {
+            self.sides[side].start_dd_exchange(0, peer).await;
+            self.collect(side);
+        }
+    }
+
     /// How often either side started the exchange over.
     fn restarts(&self) -> u32 {
         self.sides.iter().map(|s| s.next_dd_seq - 1).sum()
@@ -725,9 +742,93 @@ async fn a_newer_copy_of_our_own_lsa_is_superseded() {
         let update = LinkStateUpdate { lsas: vec![lsa] };
         link.sides[0].handle_lsu(0, HIGH, update, 200).await;
         let after = own_lsas(&link.sides[0]);
-        assert_eq!(after[&key].0, newer + 1, "{key:?}");
+        assert!(after[&key].0 > newer, "{key:?}");
         assert!(changes(&before, &after).iter().all(|k| k.0 <= db));
         assert_eq!(changes(&before, &after).last(), Some(&key));
+    }
+}
+
+/// The first instance after a restart has the number of the first one before it. If the
+/// content is another one, the checksum decides which is newer (RFC 2328 §13.1), and ours
+/// has to win in the end.
+#[tokio::test]
+async fn a_copy_with_our_number_and_other_content_is_superseded() {
+    for metric in 1..10 {
+        let mut link = Link::new(1500, [0, 0]).await;
+        let route = Redistribution::Announce(external_route());
+        link.sides[0].cfg.redistribute_metric = 20 - metric;
+        link.sides[0].apply_redistribution(route.clone()).await;
+        link.collect(0);
+        assert!(link.run(5, |_| 1).await, "{metric}: {}", link.describe());
+        link.restart(0).await;
+        link.sides[0].cfg.redistribute_metric = metric;
+        link.sides[0].apply_redistribution(route).await;
+        link.collect(0);
+        assert!(link.run(5, |_| 1).await, "{metric}: {}", link.describe());
+    }
+}
+
+/// The checksum is a sum modulo 255, so it is the same for 0 and 255. With the same number
+/// as well, all routers take the old copy and ours for one instance: only the age of the
+/// neighbour's tells that it is from before the restart.
+#[tokio::test]
+async fn a_copy_that_only_looks_like_ours_is_superseded() {
+    let mut link = Link::new(1500, [0, 0]).await;
+    let route = Redistribution::Announce(external_route());
+    for (round, metric) in [255, 0].into_iter().enumerate() {
+        if round == 1 {
+            link.restart(0).await;
+        }
+        link.sides[0].cfg.redistribute_metric = metric;
+        link.sides[0].apply_redistribution(route.clone()).await;
+        link.collect(0);
+        assert!(link.run(5, |_| 1).await, "{metric}: {}", link.describe());
+        let mut lsas = lsdbs(&link.sides[1]).into_iter().flat_map(|db| db.iter());
+        let theirs = lsas.find_map(|l| match &l.body {
+            LsaBody::AsExternal(body) => Some(body.metric),
+            _ => None,
+        });
+        assert_eq!(theirs, Some(metric));
+    }
+}
+
+/// Some neighbours do not list what we have described ourselves with the same number and
+/// checksum (RFC 5243), so nothing tells of such a copy. But they list our old Router-LSA,
+/// and then all our LSAs are originated again. Not so for a neighbour without old copies.
+#[tokio::test]
+async fn a_neighbour_with_an_old_copy_gets_new_instances_of_all_our_lsas() {
+    for old_copy in [true, false] {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let announce = Redistribution::Announce(external_route());
+        speaker.apply_redistribution(announce).await;
+        speaker.reoriginate_and_flood().await;
+        let all = |speaker: &Ospf| -> Vec<(LsaKey, i32)> {
+            let dbs = lsdbs(speaker).into_iter();
+            dbs.flat_map(|db| db.iter().map(|l| (l.key(), l.header.ls_seq)))
+                .collect()
+        };
+        let before = all(&speaker);
+        let ours = |(key, _): &&(LsaKey, i32)| key.0 == LsType::Router;
+        let (router, seq) = *before.iter().find(ours).unwrap();
+        let mut dbs = lsdbs(&speaker).into_iter();
+        let mut header = *dbs.find_map(|db| db.header(&router)).unwrap();
+        header.ls_seq = if old_copy { seq + 7 } else { seq };
+        drop(dbs);
+        speaker.process_dd_headers(0, HIGH, &[header]);
+        let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        n.request_list.clear();
+        n.fsm.state = NeighborState::Loading;
+        settle(&mut speaker).await;
+        assert_eq!(state(&speaker), NeighborState::Full);
+        // The Router-LSA changes in any case: it gets the link to the neighbour.
+        for ((key, before), (_, after)) in before.iter().zip(all(&speaker)) {
+            assert_eq!(
+                after > *before,
+                old_copy || key.0 == LsType::Router,
+                "{key:?}"
+            );
+        }
+        sent();
     }
 }
 
