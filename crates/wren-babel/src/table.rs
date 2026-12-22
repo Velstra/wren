@@ -12,6 +12,7 @@
 //!
 //! No sockets and no clock: time is passed in as a count of milliseconds.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -35,6 +36,10 @@ pub const SOURCE_GC_MS: u64 = 180_000;
 /// lost route went before our own retraction of it, its limit would not bound those.
 pub const RETRACTED_MS: u64 = 56_000;
 
+/// How many sources there may be for each route the [`Limits`] allow. A prefix whose
+/// originator changes leaves a source behind each time.
+const SOURCES_PER_ROUTE: usize = 2;
+
 /// Whether sequence number `a` is strictly more recent than `b`, compared modulo
 /// 2¹⁶ (§3.2.1): `a` is newer when `(a - b) mod 65536` lies in `1..=32767`.
 pub fn seqno_newer(a: u16, b: u16) -> bool {
@@ -53,12 +58,16 @@ struct Source {
     seqno: u16,
     metric: u16,
     expires: u64,
+    /// The neighbour whose route we advertised first, unless it was our own.
+    cause: Option<NeighbourId>,
 }
 
 /// The source table: the feasibility distance per `(prefix, router-id)` (§3.2.5).
 #[derive(Default)]
 pub struct SourceTable {
     sources: BTreeMap<(Prefix, RouterId), Source>,
+    /// How many sources each neighbour is the cause of.
+    caused: BTreeMap<NeighbourId, usize>,
 }
 
 impl SourceTable {
@@ -79,13 +88,15 @@ impl SourceTable {
     }
 
     /// Record that we are about to advertise `(seqno, metric)` for the source
-    /// (§3.7.3). A retraction changes nothing.
+    /// (§3.7.3). A retraction changes nothing. `cause` is the neighbour the route comes
+    /// from, `None` if it is ours.
     pub fn on_advertise(
         &mut self,
         prefix: Prefix,
         router_id: RouterId,
         seqno: u16,
         metric: u16,
+        cause: Option<NeighbourId>,
         now: u64,
     ) {
         if metric == METRIC_INFINITY {
@@ -97,16 +108,28 @@ impl SourceTable {
             seqno,
             metric,
             expires,
+            cause,
         };
-        self.sources
-            .entry((prefix, router_id))
-            .and_modify(|s| {
+        match self.sources.entry((prefix, router_id)) {
+            Entry::Occupied(mut known) => {
+                let s = known.get_mut();
                 if better {
-                    *s = new;
+                    (s.seqno, s.metric) = (seqno, metric);
                 }
                 s.expires = expires;
-            })
-            .or_insert(new);
+            }
+            Entry::Vacant(place) => {
+                place.insert(new);
+                if let Some(neighbour) = cause {
+                    *self.caused.entry(neighbour).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn source_count(&self) -> usize {
+        self.sources.len()
     }
 
     /// The sequence number of the feasibility distance for a source, if there is one.
@@ -116,7 +139,15 @@ impl SourceTable {
 
     /// Forget the sources whose garbage-collection timer has run out.
     pub fn expire(&mut self, now: u64) {
-        self.sources.retain(|_, s| now < s.expires);
+        let caused = &mut self.caused;
+        self.sources.retain(|_, s| {
+            let keep = now < s.expires;
+            if let Some(n) = s.cause.filter(|_| !keep) {
+                *caused.entry(n).or_default() -= 1;
+            }
+            keep
+        });
+        caused.retain(|_, count| *count > 0);
     }
 }
 
@@ -155,7 +186,8 @@ pub enum Learned {
     /// unless it is an update of the selected route: then the route stays as it was,
     /// and expires unless a feasible update follows (§3.5.3).
     Unfeasible,
-    /// It is new and there is no room for it, so it is ignored.
+    /// The route or its originator is new and there is no room for it, so it is
+    /// ignored.
     NoRoom(Limit),
 }
 
@@ -243,6 +275,28 @@ impl RouteTable {
         }
     }
 
+    /// The limit that keeps a new source out, if one does. We could not advertise the
+    /// route without remembering its feasibility distance, so it is not learned either.
+    fn source_limit_reached(
+        &self,
+        prefix: Prefix,
+        router_id: RouterId,
+        neighbour: NeighbourId,
+    ) -> Option<Limit> {
+        let sources = &self.sources;
+        if sources.sources.contains_key(&(prefix, router_id)) {
+            return None;
+        }
+        let caused = sources.caused.get(&neighbour).copied().unwrap_or(0);
+        if caused >= SOURCES_PER_ROUTE.saturating_mul(self.limits.routes_per_neighbour) {
+            Some(Limit::RoutesPerNeighbour)
+        } else if sources.sources.len() >= SOURCES_PER_ROUTE.saturating_mul(self.limits.routes) {
+            Some(Limit::Routes)
+        } else {
+            None
+        }
+    }
+
     /// Process an Update with a finite metric (§3.5.3).
     pub fn learn(
         &mut self,
@@ -251,6 +305,9 @@ impl RouteTable {
         offer: Offer,
         now: u64,
     ) -> Learned {
+        if let Some(limit) = self.source_limit_reached(prefix, offer.router_id, neighbour) {
+            return Learned::NoRoom(limit);
+        }
         let feasible = self
             .sources
             .is_feasible(prefix, offer.router_id, offer.seqno, offer.metric);
@@ -518,7 +575,7 @@ mod tests {
         let mut t = RouteTable::new(Limits::default());
         assert_eq!(learn(&mut t, nb(1), 1, 0), Learned::Feasible);
         assert_eq!(selected(&t), Some((nb(1), 96)));
-        t.sources.on_advertise(dst(), RID, 1, 96, 0);
+        t.sources.on_advertise(dst(), RID, 1, 96, None, 0);
 
         assert_eq!(t.drop_neighbour(nb(1)), vec![dst()]);
         assert_eq!(t.best(dst(), |_| 96), None);
@@ -532,16 +589,16 @@ mod tests {
     fn feasibility_compares_with_the_best_distance_advertised() {
         let mut s = SourceTable::default();
         assert!(s.is_feasible(dst(), RID, 5, 9999), "unknown source");
-        s.on_advertise(dst(), RID, 5, 200, 0);
-        s.on_advertise(dst(), RID, 5, 300, 0); // worse: no change
-        s.on_advertise(dst(), RID, 4, 10, 0); // older: no change
-        s.on_advertise(dst(), RID, 9, METRIC_INFINITY, 0); // a retraction: no change
+        s.on_advertise(dst(), RID, 5, 200, None, 0);
+        s.on_advertise(dst(), RID, 5, 300, None, 0); // worse: no change
+        s.on_advertise(dst(), RID, 4, 10, None, 0); // older: no change
+        s.on_advertise(dst(), RID, 9, METRIC_INFINITY, None, 0); // a retraction: no change
         assert!(s.is_feasible(dst(), RID, 5, 199));
         assert!(!s.is_feasible(dst(), RID, 5, 200), "equal is not better");
         assert!(!s.is_feasible(dst(), RID, 4, 0));
         assert!(s.is_feasible(dst(), RID, 6, 9999));
         assert!(s.is_feasible(dst(), RID, 4, METRIC_INFINITY));
-        s.on_advertise(dst(), RID, 6, 400, 0); // a newer seqno raises the metric
+        s.on_advertise(dst(), RID, 6, 400, None, 0); // a newer seqno raises the metric
         assert!(s.is_feasible(dst(), RID, 6, 399));
         assert!(s.is_feasible(dst(), [2; 8], 1, 9999), "another source");
     }
@@ -549,8 +606,8 @@ mod tests {
     #[test]
     fn a_source_is_forgotten_three_minutes_after_the_last_advertisement() {
         let mut s = SourceTable::default();
-        s.on_advertise(dst(), RID, 5, 200, 0);
-        s.on_advertise(dst(), RID, 5, 300, 100_000); // no change, but still in use
+        s.on_advertise(dst(), RID, 5, 200, None, 0);
+        s.on_advertise(dst(), RID, 5, 300, None, 100_000); // no change, but still in use
         s.expire(279_999);
         assert_eq!(s.seqno(dst(), RID), Some(5));
         s.expire(280_000);
@@ -561,7 +618,7 @@ mod tests {
     #[test]
     fn an_unfeasible_route_is_kept_but_not_selected() {
         let mut t = RouteTable::new(Limits::default());
-        t.sources.on_advertise(dst(), RID, 1, 100, 0);
+        t.sources.on_advertise(dst(), RID, 1, 100, None, 0);
         assert_eq!(learn(&mut t, nb(1), 1, 150), Learned::Unfeasible);
         assert_eq!(selected(&t), None);
         assert_eq!(t.unfeasible(dst(), |_| 96), vec![RID]);
@@ -574,11 +631,11 @@ mod tests {
     fn an_unfeasible_update_of_the_selected_route_is_ignored() {
         let mut t = RouteTable::new(Limits::default());
         learn(&mut t, nb(1), 1, 50);
-        t.sources.on_advertise(dst(), RID, 1, 146, 0);
+        t.sources.on_advertise(dst(), RID, 1, 146, None, 0);
         assert_eq!(learn(&mut t, nb(1), 1, 500), Learned::Unfeasible);
         assert_eq!(selected(&t), Some((nb(1), 146)));
         // From another originator it replaces the route, which then is not selected.
-        t.sources.on_advertise(dst(), [2; 8], 1, 10, 0);
+        t.sources.on_advertise(dst(), [2; 8], 1, 10, None, 0);
         let other = Offer {
             router_id: [2; 8],
             ..offer(nb(1), 1, 50)
@@ -639,7 +696,7 @@ mod tests {
     #[test]
     fn a_request_goes_to_a_feasible_route_first_and_never_back() {
         let mut t = RouteTable::new(Limits::default());
-        t.sources.on_advertise(dst(), RID, 1, 100, 0);
+        t.sources.on_advertise(dst(), RID, 1, 100, None, 0);
         learn(&mut t, nb(1), 1, 200); // unfeasible
         learn(&mut t, nb(2), 1, 90);
         assert_eq!(t.forward_to(dst(), nb(3), |_| 96), Some(nb(2)));

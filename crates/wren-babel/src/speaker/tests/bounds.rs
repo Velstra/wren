@@ -65,7 +65,11 @@ fn retracted_routes_count_towards_the_limit_of_their_neighbour() {
             b.recv(vec![RETRACT_ALL]);
             // Announcing a retracted route again is not a way around it.
             b.recv_all(PEER, updates(new, rid(9), interval, 0));
-            assert!(b.s.table.entry_count() <= 1000, "{}", b.s.table.entry_count());
+            assert!(
+                b.s.table.entry_count() <= 1000,
+                "{}",
+                b.s.table.entry_count()
+            );
         }
         b.recv_all(3, updates(50_000..51_000, rid(8), 1600, 0));
         assert_eq!(b.s.table.prefixes_of(neighbour(3)).len(), 1000);
@@ -96,4 +100,30 @@ fn short_lived_routes_do_not_pile_up_as_retractions() {
         most = most.max(b.s.retracted.len() + b.s.holds.len());
     }
     assert!((200..=800).contains(&most), "{most}");
+}
+
+/// Every originator of a prefix leaves a feasibility distance behind for three minutes.
+/// A neighbour that keeps changing the originators of its routes is stopped before
+/// these fill the memory, and the others are not.
+#[test]
+fn changing_originators_do_not_pile_up_as_sources() {
+    let mut b = Bench::with_limits(Limits {
+        routes_per_neighbour: 200,
+        ..Limits::default()
+    });
+    b.link_up(IFACE, 3);
+    let id = |round: u16| [9, 0, 0, 0, 0, 0, (round >> 8) as u8, round as u8];
+    let mut most = 0;
+    for round in 0..300 {
+        b.recv_all(PEER, updates(0..200, id(round), 1600, 0));
+        b.run(200);
+        most = most.max(b.s.table.sources.source_count());
+    }
+    assert!((400..=600).contains(&most), "{most}");
+    b.recv_all(3, updates(1000..1200, rid(8), 1600, 0));
+    assert_eq!(b.s.table.prefixes_of(neighbour(3)).len(), 200);
+
+    b.run(182_000);
+    b.recv_all(PEER, updates(0..200, id(999), 1600, 0));
+    assert_eq!(b.s.table.selected(nth(0)).unwrap().router_id, id(999));
 }

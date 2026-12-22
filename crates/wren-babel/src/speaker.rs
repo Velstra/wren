@@ -1130,9 +1130,10 @@ impl Speaker {
 
         let mut writer = PacketWriter::default();
         for (prefix, a) in updates {
+            let learned = self.table.selected(prefix).map(|s| s.neighbour);
             self.table
                 .sources
-                .on_advertise(prefix, a.router_id, a.seqno, a.metric, now);
+                .on_advertise(prefix, a.router_id, a.seqno, a.metric, learned, now);
             let context = Context {
                 router_id: a.router_id,
                 next_hop: ipv4.filter(|_| prefix.is_ipv4()),
