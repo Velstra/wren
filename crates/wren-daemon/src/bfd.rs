@@ -74,6 +74,11 @@ const DOWN_RETRY: Duration = Duration::from_millis(10);
 /// a peer that makes us answer more often does not.
 const REOPEN_AFTER: Duration = Duration::from_millis(700);
 
+/// How long to wait at most before the socket of a multihop session is opened again, after a
+/// second, then two. Its routes and addresses can be missing for as long as a routing protocol
+/// takes to come up.
+const MAX_REOPEN_PAUSE: Duration = Duration::from_secs(4);
+
 /// How many packets tell a peer that a session was removed. One is enough, and a peer that
 /// gets none of them runs into its detection time, as if nothing had been sent.
 const GOODBYES: u8 = 3;
@@ -229,8 +234,8 @@ struct PeerSession {
     tx_port: u16,
     /// When it was opened, or that was tried, last.
     tx_opened: Option<Instant>,
-    /// Whether the last attempt to open it failed.
-    tx_failed: bool,
+    /// How many attempts to open it have failed since the last one that did not.
+    tx_failures: u32,
     /// When to transmit the next Control packet.
     next_tx: Instant,
     /// When the last Control packet was transmitted; a changed transmit interval counts
@@ -395,6 +400,10 @@ struct SessionInfo {
     /// The routing table of its VRF, `None` for a link-local peer, whose interface says it.
     table: Option<u32>,
     hops: Hops,
+    /// Whether its packets are authenticated.
+    auth: bool,
+    /// The lowest TTL / Hop Limit a packet may arrive with.
+    min_ttl: u8,
     /// The local address, once there is one.
     local: Option<IpAddr>,
 }
@@ -409,7 +418,7 @@ pub async fn run(
 ) -> Result<()> {
     // Sessions are created on registration.
     let mut sessions: HashMap<SessionKey, PeerSession> = HashMap::new();
-    let mut learned: HashMap<Target, IpAddr> = HashMap::new();
+    let mut peers = Peers::default();
     let mut leaving: HashMap<SessionKey, Leaving> = HashMap::new();
     let mut discards = Discards::default();
     let mut net = Net::new();
@@ -484,7 +493,7 @@ pub async fn run(
             }
             () = &mut timer => {}
             Some(cmd) = register.recv() => {
-                let ended = handle_command(&mut sessions, &mut learned, &cfg, &mut net, cmd);
+                let ended = handle_command(&mut sessions, &mut peers, &cfg, &mut net, cmd);
                 leaving.extend(ended.and_then(|(key, s)| Some((key, leave(s)?))));
             }
             Some(req) = queries.recv() => {
@@ -504,7 +513,7 @@ pub async fn run(
         if sessions.len() < before {
             net.close_unused(sessions.keys().copied());
         }
-        place_again(&mut sessions, &cfg, &mut net);
+        place_again(&mut sessions, &mut peers, &cfg, &mut net);
         service(&mut sessions, &mut |key, from| {
             let tx = net.open(key, from)?;
             if key.hops == Hops::Multi {
@@ -700,6 +709,15 @@ fn random_u32() -> u32 {
     }
 }
 
+/// What is known about the peers apart from their sessions, which come and go.
+#[derive(Default)]
+struct Peers {
+    /// The local address of the BGP session, see [`BfdCommand::LocalAddress`].
+    local: HashMap<Target, IpAddr>,
+    /// Those the log has a warning about already.
+    warned: HashSet<Target>,
+}
+
 /// What the placement of sessions has to know about the network.
 trait Network {
     /// The table that stands for a configured one, see [`Net::table`].
@@ -722,7 +740,7 @@ impl Network for Net {
 /// remove it on Deregister. Returns the session that this ended, if any.
 fn handle_command(
     sessions: &mut HashMap<SessionKey, PeerSession>,
-    learned: &mut HashMap<Target, IpAddr>,
+    peers: &mut Peers,
     cfg: &BfdConfig,
     net: &mut impl Network,
     cmd: BfdCommand,
@@ -749,9 +767,9 @@ fn handle_command(
             };
             let moved = known.filter(|old| *old != key);
             let old = moved.and_then(|old| unsubscribe(sessions, old, consumer)?.ended);
-            let replaced = subscribe(sessions, cfg, key, consumer, new);
+            let replaced = subscribe(sessions, peers, cfg, key, consumer, new);
             if let Some(s) = sessions.get_mut(&key) {
-                s.learned = learned.get(&to).copied();
+                s.learned = peers.local.get(&to).copied();
             }
             old.or(replaced)
         }
@@ -768,7 +786,7 @@ fn handle_command(
         }
         BfdCommand::LocalAddress { peer, table, local } => {
             let to = Target::new(peer, 0, net.table(table));
-            learned.insert(to, local);
+            peers.local.insert(to, local);
             for (_, s) in sessions.iter_mut().filter(|(key, _)| key.to == to) {
                 s.learned = Some(local);
             }
@@ -804,6 +822,7 @@ fn find_subscription(
 /// session this one takes the place of: both ends have to start over with another key.
 fn subscribe(
     sessions: &mut HashMap<SessionKey, PeerSession>,
+    peers: &mut Peers,
     cfg: &BfdConfig,
     key: SessionKey,
     consumer: BfdConsumer,
@@ -823,8 +842,8 @@ fn subscribe(
         subscribers = mem::take(&mut s.subscribers);
         pending_down = mem::take(&mut s.pending_down);
     }
-    if key.hops == Hops::Multi && new.path.external && new.auth.is_none() {
-        warn!(%peer, "multihop BFD to an eBGP peer without authentication: anybody who can guess its packets can take the session down; see bfd-auth-type");
+    if key.hops == Hops::Multi && is_exposed(&new) && peers.warned.insert(key.to) {
+        warn!(%peer, min_ttl = new.path.min_ttl, "multihop BFD without authentication: anybody who can guess its packets can take the session down; see bfd-auth-type and bfd-min-ttl");
     }
     info!(%peer, table = key.to.table, hops = ?key.hops, ?consumer, auth = new.auth.is_some(), "BFD session started");
     let timing = match key.hops {
@@ -841,7 +860,7 @@ fn subscribe(
         tx: None,
         tx_port: 0,
         tx_opened: None,
-        tx_failed: false,
+        tx_failures: 0,
         next_tx: Instant::now(), // begin the handshake immediately
         last_tx: None,
         detect_deadline: None,
@@ -855,6 +874,12 @@ fn subscribe(
         s.subscribers.insert(consumer, new);
     }
     replaced.map(|s| (key, s))
+}
+
+/// Whether an unauthenticated multihop session deserves a warning: always to another AS (RFC
+/// 5883 §6), and within ours if not even the distance of the sender is limited.
+fn is_exposed(new: &Subscriber) -> bool {
+    new.auth.is_none() && (new.path.external || new.path.min_ttl <= 1)
 }
 
 /// A subscription that was ended.
@@ -895,6 +920,7 @@ fn unsubscribe(
 /// at when they are about to send.
 fn place_again(
     sessions: &mut HashMap<SessionKey, PeerSession>,
+    peers: &mut Peers,
     cfg: &BfdConfig,
     net: &mut impl Network,
 ) {
@@ -920,7 +946,7 @@ fn place_again(
         else {
             continue;
         };
-        subscribe(sessions, cfg, key, consumer, subscriber);
+        subscribe(sessions, peers, cfg, key, consumer, subscriber);
         if let Some(s) = sessions.get_mut(&key) {
             s.learned = learned;
             if owed {
@@ -1307,10 +1333,20 @@ fn service(
         }
         if now >= s.next_tx {
             transmit(*key, s, open);
-            let iv = s.sess.transmit_interval_us();
+            let interval = Duration::from_micros(s.sess.transmit_interval_us());
             s.last_tx = Some(now);
-            s.next_tx = now + Duration::from_micros(iv);
+            s.next_tx = now + interval.max(reopen_pause(key.hops, s.tx_failures));
         }
+    }
+}
+
+/// How long to wait before a socket that could not be opened `failures` times in a row is
+/// tried again. A neighbour on the link gets no more than the usual interval, which is about a
+/// second: what is missing there comes with the link.
+fn reopen_pause(hops: Hops, failures: u32) -> Duration {
+    match (hops, failures) {
+        (Hops::Single, _) | (_, 0) => Duration::ZERO,
+        (Hops::Multi, n) => MAX_REOPEN_PAUSE.min(Duration::from_secs(1 << (n - 1).min(8))),
     }
 }
 
@@ -1352,12 +1388,13 @@ fn transmit(
                 if !up || s.echo.is_none() {
                     s.echo = opened.echo;
                 }
-                if mem::take(&mut s.tx_failed) {
+                if mem::take(&mut s.tx_failures) > 0 {
                     info!(%peer, "BFD can send to the peer now");
                 }
             }
             Err(e) => {
-                if !mem::replace(&mut s.tx_failed, true) {
+                s.tx_failures += 1;
+                if s.tx_failures == 1 {
                     warn!(%peer, error = %format!("{e:#}"), "BFD cannot send to the peer yet; trying again");
                 }
                 return;
@@ -1438,6 +1475,11 @@ fn snapshot(sessions: &HashMap<SessionKey, PeerSession>) -> Vec<SessionInfo> {
             echo: s.echo.is_some(),
             table: (key.to.scope == 0).then_some(key.to.table),
             hops: key.hops,
+            auth: s.auth.is_some(),
+            min_ttl: match key.hops {
+                Hops::Single => SENT_TTL,
+                Hops::Multi => s.min_ttl(),
+            },
             local: s.local,
         })
         .collect();
@@ -1453,7 +1495,7 @@ fn render_bfd_sessions(rows: &[SessionInfo]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<28} {:<10} {:>11} {:>12} {:>8} {:>8} {:<22} {:<5} {:<5} {:<6} local",
+        "{:<28} {:<10} {:>11} {:>12} {:>8} {:>8} {:<22} {:<5} {:<5} {:<6} {:<4} {:>7} local",
         "peer",
         "state",
         "local-discr",
@@ -1463,12 +1505,14 @@ fn render_bfd_sessions(rows: &[SessionInfo]) -> String {
         "diag",
         "echo",
         "table",
-        "hops"
+        "hops",
+        "auth",
+        "min-ttl"
     );
     for r in rows {
         let _ = writeln!(
             out,
-            "{:<28} {:<10} {:>11} {:>12} {:>6}ms {:>6}ms {:<22} {:<5} {:<5} {:<6} {}",
+            "{:<28} {:<10} {:>11} {:>12} {:>6}ms {:>6}ms {:<22} {:<5} {:<5} {:<6} {:<4} {:>7} {}",
             r.peer.to_string(),
             r.state.label(),
             r.local_discr,
@@ -1479,6 +1523,8 @@ fn render_bfd_sessions(rows: &[SessionInfo]) -> String {
             if r.echo { "yes" } else { "no" },
             table_label(r.table),
             hops_label(r.hops),
+            if r.auth { "yes" } else { "no" },
+            r.min_ttl,
             r.local.map_or("-".to_string(), |l| l.to_string()),
         );
     }
@@ -1594,6 +1640,8 @@ mod tests {
             echo: true,
             table: Some(100),
             hops: Hops::Multi,
+            auth: false,
+            min_ttl: 1,
             local: Some("10.0.9.1".parse().unwrap()),
         }];
         let out = render_bfd_sessions(&rows);
@@ -1601,7 +1649,10 @@ mod tests {
         assert!(out.contains("Up"));
         assert!(out.contains("900ms"));
         assert!(out.contains("echo-failed"));
-        assert!(out.contains(" yes   100   multi  10.0.9.1\n"), "{out}");
+        assert!(
+            out.contains(" yes   100   multi  no         1 10.0.9.1\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1617,6 +1668,8 @@ mod tests {
             echo: false,
             table: None,
             hops: Hops::Single,
+            auth: false,
+            min_ttl: 1,
             local: None,
         }];
         let out = render_bfd_sessions(&rows);
@@ -1691,13 +1744,13 @@ mod tests {
         let far = receiver();
         for _ in 0..3 {
             service(&mut sessions, &mut |_, _| bail!("no route"));
-            assert!(sessions[&at(peer)].tx_failed);
+            assert!(sessions[&at(peer)].tx_failures > 0);
             let wake = next_wakeup(&sessions).unwrap();
             assert!(wake > Instant::now(), "no busy loop");
             tokio::time::advance(wake - Instant::now()).await;
         }
         service(&mut sessions, &mut |_, _| connected(&far));
-        assert!(!sessions[&at(peer)].tx_failed);
+        assert_eq!(sessions[&at(peer)].tx_failures, 0);
         assert!(far.recv(&mut [0; 64]).is_ok(), "sent at once");
     }
 
@@ -1812,7 +1865,7 @@ mod tests {
             tx: None,
             tx_port: 0,
             tx_opened: None,
-            tx_failed: false,
+            tx_failures: 0,
             next_tx: Instant::now() + Duration::from_secs(3600),
             last_tx: None,
             detect_deadline: None,
@@ -1882,7 +1935,7 @@ mod tests {
                 };
                 handle_command(
                     sessions,
-                    &mut HashMap::new(),
+                    &mut Peers::default(),
                     cfg,
                     &mut Net1(None),
                     register,
@@ -2619,8 +2672,8 @@ mod tests {
                     auth: None,
                     path: PathOptions::SINGLE_HOP,
                 };
-                let learned = &mut HashMap::new();
-                handle_command(&mut sessions, learned, &cfg, &mut Net1(None), register);
+                let peers = &mut Peers::default();
+                handle_command(&mut sessions, peers, &cfg, &mut Net1(None), register);
                 let to = Target::new(peer, scope_id, table);
                 bring_up(&mut sessions, SessionKey::single_hop(to));
             }
@@ -2738,10 +2791,9 @@ mod tests {
             while far.recv(&mut [0; 64]).is_ok() {}
             tokio::time::advance(Duration::from_millis(silent_ms)).await;
 
-            let learned = &mut HashMap::new();
+            let peers = &mut Peers::default();
             let start = Instant::now();
-            let removed =
-                handle_command(&mut sessions, learned, &cfg, &mut Net1(None), deregister());
+            let removed = handle_command(&mut sessions, peers, &cfg, &mut Net1(None), deregister());
             assert!(sessions.is_empty());
             let mut leaving: HashMap<_, _> = removed
                 .and_then(|(key, s)| Some((key, leave(s)?)))
@@ -2814,7 +2866,7 @@ mod tests {
     /// The engine without its sockets.
     struct Engine {
         sessions: HashMap<SessionKey, PeerSession>,
-        learned: HashMap<Target, IpAddr>,
+        peers: Peers,
         net: Net1,
         notify: mpsc::Sender<Target>,
         down: mpsc::Receiver<Target>,
@@ -2825,7 +2877,7 @@ mod tests {
             let (notify, down) = mpsc::channel(8);
             Engine {
                 sessions: HashMap::new(),
-                learned: HashMap::new(),
+                peers: Peers::default(),
                 net: Net1(Some(connected)),
                 notify,
                 down,
@@ -2834,8 +2886,8 @@ mod tests {
 
         /// Returns the session the command ended.
         fn command(&mut self, command: BfdCommand) -> Option<(SessionKey, PeerSession)> {
-            let (sessions, learned) = (&mut self.sessions, &mut self.learned);
-            handle_command(sessions, learned, &config(), &mut self.net, command)
+            let (sessions, peers) = (&mut self.sessions, &mut self.peers);
+            handle_command(sessions, peers, &config(), &mut self.net, command)
         }
 
         fn register(
@@ -2865,7 +2917,12 @@ mod tests {
         /// One pass of the runner, with sockets that send from `local`. Returns the
         /// addresses the sessions asked to send from.
         fn pass(&mut self, local: &str) -> Vec<Option<IpAddr>> {
-            place_again(&mut self.sessions, &config(), &mut self.net);
+            place_again(
+                &mut self.sessions,
+                &mut self.peers,
+                &config(),
+                &mut self.net,
+            );
             let far = receiver();
             let mut asked = Vec::new();
             service(&mut self.sessions, &mut |_, from| {
@@ -3120,6 +3177,56 @@ mod tests {
         assert!(new.subscribers.contains_key(&BfdConsumer::Bgp));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_multihop_socket_is_tried_less_and_less_often() {
+        for (connected, pauses) in [(false, [1, 2, 4, 4]), (true, [0, 0, 0, 0])] {
+            let mut e = Engine::new(connected);
+            e.register(FAR4, auto(None), None);
+            for pause in pauses {
+                service(&mut e.sessions, &mut |_, _| bail!("no route"));
+                let wait = e.only().1.next_tx - Instant::now();
+                match pause {
+                    0 => assert!(wait <= Duration::from_secs(1), "{wait:?}"),
+                    secs => assert_eq!(wait, Duration::from_secs(secs)),
+                }
+                tokio::time::advance(wait).await;
+            }
+            // From then on it sends at the usual pace.
+            e.pass("127.0.0.1");
+            let s = e.only().1;
+            assert_eq!(s.tx_failures, 0);
+            assert!(s.next_tx - Instant::now() <= Duration::from_secs(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exposed_multihop_peer_is_warned_about_once() {
+        let key = Some(AuthConfig {
+            auth_type: wren_bfd::AuthType::KeyedSha1,
+            key_id: 1,
+            secret: b"secret".to_vec(),
+        });
+        for (connected, external, min_ttl, auth, expected) in [
+            (false, false, 1, None, 1),
+            (false, false, 254, None, 0),
+            (false, true, 254, None, 1),
+            (false, true, 1, key, 0),
+            (true, false, 1, None, 0),
+        ] {
+            let mut e = Engine::new(connected);
+            let path = PathOptions {
+                min_ttl,
+                external,
+                ..auto(None)
+            };
+            for _ in 0..2 {
+                e.register(FAR4, path, auth.clone());
+                assert_eq!(e.peers.warned.len(), expected);
+                e.sessions.clear();
+            }
+        }
+    }
+
     /// RFC 5880 §6.3, §9: unique, not zero, and nothing to count up from.
     #[tokio::test]
     async fn discriminators_cannot_be_guessed() {
@@ -3149,6 +3256,8 @@ mod tests {
             echo: false,
             table: Some(RT_TABLE_MAIN),
             hops,
+            auth: false,
+            min_ttl: 1,
             local: Some("192.0.2.1".parse().unwrap()),
         };
         let discards = Discards {

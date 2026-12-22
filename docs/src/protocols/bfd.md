@@ -55,7 +55,7 @@ The fixture waits for BFD `Up` and BGP `Established`, then checks that loss of B
 
 A neighbor that takes BFD **administratively** down (`shutdown` on its BFD session) says nothing about the path. Wren shows the session `Down` with the reason `neighbor-down`, keeps the routing adjacency, and leaves failure detection to the protocol's own timers until BFD is back (RFC 5882 §4.2).
 
-Wren tells its peer the same when it removes a session that is up while the protocol keeps running, for example because no RIP route uses the gateway any more. It sends three packets with the state `AdminDown`. When Wren itself stops, it sends nothing, and the peer detects a failure.
+Wren tells its peer the same when it removes a session that is up while the protocol keeps running, for example because no RIP route uses the gateway any more or a reload turned `bfd` off for a BGP neighbor. It sends three packets with the state `AdminDown`. When Wren itself stops, it sends nothing, and the peer detects a failure.
 
 That silence is on purpose. With `AdminDown` at a stop, a peer with OSPFv2 graceful restart would keep the routes until its dead interval ends: if Wren did not come back, traffic was lost for about 37 seconds in our tests with FRR, and for less than one second without it. BGP and RIP tell the neighbor themselves within milliseconds, so they gain nothing.
 
@@ -100,7 +100,7 @@ Multihop packets go to UDP port 4784 instead of 3784, so firewalls on the way mu
 
 ### Which kind a neighbor gets {#multihop-kind}
 
-Both ends must run the same kind of session, or neither comes up. Wren decides like this:
+Both ends must run the same kind of session, or neither comes up. BGP does not wait for BFD, so it keeps running on its hold timer alone. The sign of it is a session that stays `Down` in `show bfd` while the BGP neighbor is Established. Wren decides like this:
 
 | Neighbor | Session |
 | --- | --- |
@@ -117,9 +117,9 @@ Both ends must run the same kind of session, or neither comes up. Wren decides l
 - **FRR** decides as Wren does for iBGP. For eBGP it runs multihop BFD whenever `ebgp-multihop` or `ttl-security hops` allows more than one hop, even on a connected network. Set `bfd-multihop = true` for such a neighbor.
 - **Wren before this version** had single-hop BFD only. Between loopback addresses at the two ends of one link that worked. Upgrade both ends, or set `bfd-multihop = false` until the other one follows.
 
-While a session is Up it keeps its kind, whatever happens to routes and addresses. Once it is not, Wren looks again with every packet it sends.
+While a session is Up it keeps its kind, whatever happens to routes and addresses. Once it is not, Wren looks again with every packet it sends. Without a route or a local address for a multihop session it tries again after one, two, and then every four seconds.
 
-`show bfd` has the kind in the column `hops`, and the local address in `local`.
+`show bfd` has the kind in the column `hops`, and the local address in `local`. The columns `auth` and `min-ttl` tell what protects the session: `no` and `1` on a multihop session means nothing does.
 
 ### What a multihop session accepts {#multihop-checks}
 
@@ -137,7 +137,7 @@ The limit works only with a neighbor that sends with 255, as Wren and FRR do. BI
 discarded multihop packets: 20 below the minimum TTL, 0 to another local address
 ```
 
-Neither the addresses nor the TTL prove who sent a packet. RFC 5883 therefore recommends authentication for multihop sessions (§6) and strongly encourages it as the distance grows (§8); see [below](#authentication-rfc-5880-67). Wren warns once about each multihop session to an eBGP neighbor that has none.
+Neither the addresses nor the TTL prove who sent a packet. RFC 5883 therefore recommends authentication for multihop sessions (§6) and strongly encourages it as the distance grows (§8); see [below](#authentication-rfc-5880-67). Wren logs a warning, once per neighbor, for a multihop session without authentication to an eBGP neighbor, and for one to an iBGP neighbor that has no `bfd-min-ttl` either.
 
 Echo is not used on multihop sessions (RFC 5883 §3).
 
@@ -145,11 +145,11 @@ Echo is not used on multihop sessions (RFC 5883 §3).
 
 A multihop session watches whether the neighbor can be reached, not one link. If the network finds another way before the detection time is over, the session stays Up and BGP does not notice. The default of 3 × 1000 ms leaves an IGP time for that. With shorter intervals, a session can go Down for a failure the IGP repairs a moment later.
 
-The [multihop test](https://github.com/Velstra/wren/blob/main/scripts/bfd-multihop-smoke.sh) has two routers in between. It fails one, sends forged packets, reloads the limit, and then cuts both ways.
+The [multihop test](https://github.com/Velstra/wren/blob/main/scripts/bfd-multihop-smoke.sh) has two routers in between. It fails one, sends forged packets, reloads the limit, turns BFD off for a neighbor, and then cuts both ways. With the argument `vrf` one end runs in a VRF.
 
 ## Reload {#reload}
 
-A reload (`SIGHUP`) applies `bfd`, `bfd-multihop`, `bfd-min-ttl` and the `bfd-auth-…` keys of BGP neighbors. A new `bfd-min-ttl` takes effect without interrupting the session. A changed key starts the session over, and so does a change of its kind. The sessions of all other neighbors are left alone.
+A reload (`SIGHUP`) applies `bfd`, `bfd-multihop`, `bfd-min-ttl` and the `bfd-auth-…` keys of BGP neighbors. A new `bfd-min-ttl` takes effect without interrupting the session. A changed key starts the session over, and so does a change of its kind. The neighbor is told with the old key that the old session ends, so BGP stays up; without BFD, until the neighbor has the new key too. The sessions of all other neighbors are left alone.
 
 Timing and the global key, in `[bfd]` and `[bfd.multihop]`, are read when BFD starts.
 

@@ -199,10 +199,13 @@ follows [Semantic Versioning](https://semver.org/).
   overrides that, for peers that decide differently. `bfd-min-ttl` limits the
   distance packets may come from; it defaults to what `ttl-security` allows.
   `[bfd.multihop]` has `min-tx`, `min-rx` (1000 ms) and `detect-mult` (3) of its own.
+  A multihop session that neither authentication nor a TTL limit protects, or any
+  unauthenticated one to another AS, is worth a warning in the log.
   Checked against FRR and BIRD (`scripts/interop/bfd-multihop.sh`).
 - **BFD in `show metrics`:** `wren_bfd_session_up` for every session and
   `wren_bfd_discarded_packets_total` by reason. `show bfd` has new last columns with
-  the kind of session and its local address.
+  the kind of session, whether it is authenticated, the lowest TTL it accepts and its
+  local address.
 
 ### Changed
 
@@ -311,9 +314,10 @@ follows [Semantic Versioning](https://semver.org/).
   computation entirely. A bridge with only SPBV VLANs may advertise
   SPSourceID 0 with the V bit clear (§28.12.5 g) and stays a normal bridge.
 - **iBGP between loopback addresses uses multihop BFD.** Such a session worked
-  before if the two routers shared a link, as a single-hop one on port 3784. Upgrade
-  both ends together, or set `bfd-multihop = false` until the other one follows.
-  FRR and BIRD expect port 4784 here.
+  before if the two routers shared a link, as a single-hop one on port 3784. With only
+  one end upgraded BFD stays Down and BGP keeps running on its hold timer alone, so a
+  failure is noticed later. Upgrade both ends together, or set `bfd-multihop = false`
+  until the other one follows. FRR and BIRD expect port 4784 here.
 - **A reload applies the BFD settings of BGP neighbours.** They were read at start
   only, so a neighbour added by a reload had no BFD. Sessions of neighbours whose
   settings did not change are not touched.
