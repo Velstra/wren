@@ -83,11 +83,18 @@ async fn session(cfg: &RtrConfig, roas_tx: &mpsc::Sender<Vec<Roa>>) -> std::io::
 
     loop {
         // Read the next PDU, or — after `refresh` seconds of quiet — ask for the delta.
-        let pdu = tokio::select! {
-            r = read_pdu(&mut rd) => r?,
-            () = sleep(Duration::from_secs(refresh)) => {
-                wr.write_all(&Pdu::SerialQuery { session_id, serial }.encode()).await?;
-                continue;
+        // The read is kept across that timer: abandoning it would lose whatever part of
+        // a PDU it has already taken from the socket.
+        let pdu = {
+            let read = read_pdu(&mut rd);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    r = &mut read => break r?,
+                    () = sleep(Duration::from_secs(refresh)) => {
+                        wr.write_all(&Pdu::SerialQuery { session_id, serial }.encode()).await?;
+                    }
+                }
             }
         };
         match pdu {
@@ -159,4 +166,56 @@ async fn read_pdu(rd: &mut OwnedReadHalf) -> std::io::Result<Pdu> {
     }
     Pdu::decode(&buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_refresh_in_the_middle_of_a_pdu_costs_no_bytes() {
+        // The cache is slow: the refresh timer runs out while half of a Prefix PDU has
+        // arrived. The Serial Query goes out, and the PDU is still read in full.
+        let cache = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let cfg = RtrConfig {
+            server: cache.local_addr().unwrap(),
+            refresh: Some(1),
+        };
+        let (roas_tx, mut roas_rx) = mpsc::channel(4);
+        let client = tokio::spawn(async move { session(&cfg, &roas_tx).await });
+        let (mut sock, _) = cache.accept().await.unwrap();
+        let mut query = vec![0u8; Pdu::ResetQuery.encode().len()];
+        sock.read_exact(&mut query).await.unwrap();
+
+        // RFC 8210 §5.6: an announcement of 192.0.2.0/24, maximum length 24, AS 64500.
+        let mut prefix = vec![1, 4, 0, 0, 0, 0, 0, 20, 1, 24, 24, 0, 192, 0, 2, 0];
+        prefix.extend(64500u32.to_be_bytes());
+        let (head, tail) = prefix.split_at(11);
+        sock.write_all(head).await.unwrap();
+        let mut query = vec![
+            0u8;
+            Pdu::SerialQuery {
+                session_id: 0,
+                serial: 0
+            }
+            .encode()
+            .len()
+        ];
+        sock.read_exact(&mut query).await.unwrap();
+        sock.write_all(tail).await.unwrap();
+        // §5.8: End of Data, session 0, serial 1, with the three version 1 timers.
+        let mut end = vec![1, 7, 0, 0, 0, 0, 0, 24];
+        for v in [1u32, 3600, 600, 7200] {
+            end.extend(v.to_be_bytes());
+        }
+        sock.write_all(&end).await.unwrap();
+
+        let roas = timeout(Duration::from_secs(5), roas_rx.recv())
+            .await
+            .expect("the ROA set arrives");
+        assert_eq!(roas.expect("the session is still up").len(), 1);
+        client.abort();
+    }
 }

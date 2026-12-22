@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
@@ -65,8 +65,8 @@ use wren_bgp::sr_policy_rib::{SrPolicyEntry, SrPolicyRib, SrPolicyRibEvent};
 use wren_bgp::srv6::{behavior, build_service_sid, Srv6ServiceSid, Srv6ServiceTlv, Srv6Sid};
 use wren_bgp::vpn::{decode_vpn_next_hop, encode_vpn_next_hop, VpnKey, VpnNlri, SAFI_MPLS_VPN};
 use wren_bgp::{
-    AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, HEADER_LEN, MARKER, MAX_MESSAGE_LEN, PORT, SAFI_EVPN,
-    SAFI_FLOWSPEC, SAFI_UNICAST, VERSION,
+    AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, MAX_MESSAGE_LEN, PORT, SAFI_EVPN, SAFI_FLOWSPEC,
+    SAFI_UNICAST, VERSION,
 };
 
 use wren_core::{Prefix, Protocol, Route};
@@ -80,6 +80,12 @@ use crate::router::{Redistribution, RouteUpdate};
 mod evpn_mh;
 pub(crate) use evpn_mh::resolve_segments;
 pub use evpn_mh::EvpnSegmentCfg;
+// What a session has announced to its peer.
+mod announced;
+use announced::{Announced, RouteSource};
+// Splitting a session's byte stream into messages.
+mod reader;
+use reader::MessageReader;
 
 /// How long to wait for an outgoing TCP connection before retrying.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -622,6 +628,7 @@ pub struct OriginRoute {
 /// A command from the central task to a per-peer session task: advertise or
 /// withdraw originated routes, or propagate learned Loc-RIB routes onward. The
 /// session acts on it only once Established.
+#[derive(Clone)]
 enum SessionCmd {
     /// Advertise these originated routes (a snapshot on session-up, or an
     /// incremental redistribution change afterwards).
@@ -655,8 +662,9 @@ enum SessionCmd {
     /// state, and its connector is cancelled so it will not re-dial.
     CeaseDeconfigured,
     /// The peer exceeded its `max-prefix` limit: close the connection with a Cease
-    /// "Maximum Number of Prefixes Reached" (RFC 4486 §4), without reporting Down —
-    /// the central task has already withdrawn the peer's routes and damped it.
+    /// "Maximum Number of Prefixes Reached" (RFC 4486 §4) and report Down, on which
+    /// the central task drops what the peer taught us in every address family. It has
+    /// already damped the peer.
     CeaseOverLimit,
     /// BFD (RFC 5880) signalled the forwarding path to this peer is down (RFC 5882
     /// §3.2): close the connection with a Cease and **do** report Down, so the
@@ -677,8 +685,9 @@ enum SessionCmd {
     /// Re-advertise these learned EVPN best routes (Adj-RIB-Out), next hop UNCHANGED
     /// on reflection (RFC 7432 §7.7). The session applies the propagation gate.
     PropagateEvpn(Vec<EvpnPropRoute>),
-    /// Withdraw these EVPN routes (MP_UNREACH_NLRI, AFI 25 / SAFI 70).
-    WithdrawEvpn(Vec<EvpnNlri>),
+    /// Withdraw these EVPN routes (MP_UNREACH_NLRI, AFI 25 / SAFI 70), if the peer
+    /// holds the one of this source.
+    WithdrawEvpn(RouteSource, Vec<EvpnNlri>),
     /// Advertise these locally-originated FlowSpec rules (RFC 8955 §4) to a
     /// FlowSpec-activated peer, each with its traffic-filtering action ext-community.
     AdvertiseFlowSpec(Vec<FlowSpecRuleCfg>),
@@ -865,15 +874,13 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
     out
 }
 
-/// One learned EVPN best route the central task asks a session to re-advertise. The
-/// `next_hop` octets are carried alongside the [`Path`] because the decision `Path`
-/// does not store the raw EVPN next hop, and reflection must preserve it unchanged
+/// One learned EVPN best route the central task asks a session to re-advertise. Its
+/// next hop, the advertising VTEP, is the path's, and reflection preserves it
 /// (RFC 7432 §7.7).
 #[derive(Clone)]
 struct EvpnPropRoute {
     nlri: EvpnNlri,
     path: Path,
-    next_hop: Vec<u8>,
 }
 
 /// One learned Loc-RIB route the central task asks a session to propagate. The
@@ -2265,16 +2272,15 @@ pub async fn run(
     drop(tx);
 
     // EVPN (RFC 7432): the local origination set (one IMET per instance plus each
-    // static MAC), the EVPN Loc-RIB, the per-EVI MAC-VRFs, and a side map of each best
-    // route's raw next-hop octets — the decision `Path` does not carry them, and
-    // reflection must preserve the next hop unchanged (§7.7).
+    // static MAC), the EVPN Loc-RIB, the per-EVI MAC-VRFs, and which peer taught each
+    // best route — the one peer that needs no re-advertisement of it.
     let mut evpn_rib = EvpnRib::new();
     let mut evis: Vec<(EvpnInstanceCfg, EviTable)> = Vec::new();
     // The L3 counterpart: one import view per tenant IP-VRF, fed the same table
     // events and folding the type-5 routes the MAC-VRFs ignore (RFC 9136).
     let mut ip_vrfs: Vec<(IpVrfCfg, IpVrfTable)> = Vec::new();
     let mut evpn_originated: Vec<EvpnOriginRoute> = Vec::new();
-    let mut evpn_nh: BTreeMap<EvpnNlri, Vec<u8>> = BTreeMap::new();
+    let mut evpn_from: BTreeMap<EvpnNlri, IpAddr> = BTreeMap::new();
     // Open EVPN monitor subscriptions (`wren monitor evpn`); each receives the
     // MAC-VRF snapshot then live changes. Closed ones are pruned on the next
     // fan-out. This is the feed the fabric controller consumes (EVPN↔fabric bridge).
@@ -2331,9 +2337,17 @@ pub async fn run(
         // cleanup. Leave `current_conn` intact so that Down is not mistaken for a
         // superseded one. Done before anything else is handled, so a teardown never
         // lands on a newer session for the same peer.
-        for addr in teardown.take() {
-            if sessions.remove(&addr).is_some() {
-                warn!(peer = %addr, "BGP peer command queue full; tearing the session down to resync");
+        for (addr, missed) in teardown.take() {
+            if sessions.remove(&addr).is_none() {
+                continue;
+            }
+            match missed {
+                Missed::QueueFull => {
+                    warn!(peer = %addr, "BGP peer command queue full; tearing the session down to resync");
+                }
+                Missed::SessionEnded => {
+                    debug!(peer = %addr, "BGP session already ended; its Down is on the way");
+                }
             }
         }
         // The nearest Restart Timer deadline across all restarting peers (RFC 4724);
@@ -2374,7 +2388,17 @@ pub async fn run(
                 for p in expired {
                     if let Some(s) = stale.remove(&p) {
                         warn!(peer = %p, count = s.len(), "BGP graceful restart timer expired; flushing stale routes");
-                        flush_stale(p, s.prefixes, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                        flush_stale(p, s.prefixes.iter().copied(), &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                        propagate_addpath_all(
+                            s.prefixes,
+                            &rib,
+                            &local,
+                            &mut addpath,
+                            &addpath_send,
+                            &sessions,
+                            &teardown,
+                        )
+                        .await;
                         flush_stale_vpn(p, s.vpn, &mut vpn, &updates).await;
                     }
                 }
@@ -2401,7 +2425,7 @@ pub async fn run(
                             if fanout(cmd_tx, addr, SessionCmd::SendRefresh, &teardown) {
                                 format!("route refresh sent to {addr}\n")
                             } else {
-                                format!("session to {addr} is stuck; resetting it\n")
+                                format!("session to {addr} takes no commands; resetting it\n")
                             }
                         }
                         None => format!("no established session to {addr}\n"),
@@ -2427,7 +2451,6 @@ pub async fn run(
                                     inst,
                                     RuntimeMac { mac, ip, interface, withdraw },
                                     &mut evpn_originated,
-                                    &mut evpn_nh,
                                     &local,
                                     &sessions,
                                     &teardown,
@@ -2475,7 +2498,7 @@ pub async fn run(
             }
             // An RTR cache (RFC 8210) pushed a fresh ROA set: rebuild the table as the
             // static ROAs plus the live feed. When rejecting Invalid routes, revalidate
-            // the current best paths and withdraw any that have just become Invalid (the
+            // the paths we hold and withdraw any that have just become Invalid (the
             // safety direction; a previously-rejected route was never stored, so it
             // returns only when the peer re-advertises it).
             Some(feed) = rtr_rx.recv() => {
@@ -2483,20 +2506,23 @@ pub async fn run(
                 all.extend(feed);
                 roa = RoaTable::new(all);
                 if rpki_reject && !roa.is_empty() {
-                    let now_invalid: Vec<(IpAddr, Prefix)> = rib
-                        .iter_best()
-                        .filter(|(pfx, path)| {
-                            let origin = origin_as(&path.as_path).unwrap_or(path.peer_as);
-                            roa.validate(pfx, origin) == Validity::Invalid
-                        })
-                        .map(|(pfx, path)| (path.peer_addr, *pfx))
-                        .collect();
-                    for (peer, pfx) in now_invalid {
+                    let now_invalid = rpki_invalid_paths(&rib, &roa);
+                    for &(pfx, peer, path_id) in &now_invalid {
                         debug!(%pfx, "RPKI: route became invalid after RTR update; withdrawing");
-                        if let Some(ev) = rib.withdraw(peer, pfx) {
+                        if let Some(ev) = rib.withdraw_with_id(peer, path_id, pfx) {
                             apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                         }
                     }
+                    propagate_addpath_all(
+                        now_invalid.into_iter().map(|(pfx, ..)| pfx),
+                        &rib,
+                        &local,
+                        &mut addpath,
+                        &addpath_send,
+                        &sessions,
+                        &teardown,
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -2564,18 +2590,27 @@ pub async fn run(
                     addpath.drop_peer(addr);
                     // Withdraw everything this peer taught us across every RIB (no
                     // graceful-restart retention for a de-configured peer).
+                    let taught = rib.prefixes_from(addr);
                     for ev in rib.withdraw_peer(addr) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
+                    propagate_addpath_all(
+                        taught,
+                        &rib,
+                        &local,
+                        &mut addpath,
+                        &addpath_send,
+                        &sessions,
+                        &teardown,
+                    )
+                    .await;
                     for ev in evpn_rib.withdraw_peer(addr) {
                         handle_evpn_event(
                             ev,
-                            Vec::new(),
-                            addr,
                             &mut evis,
                             &mut ip_vrfs,
                             &mut mh,
-                            &mut evpn_nh,
+                            &mut evpn_from,
                             &mut evpn_subscribers,
                             &local,
                             &sessions,
@@ -2799,8 +2834,26 @@ pub async fn run(
                     };
                     if !gone.is_empty() || !gone_vpn.is_empty() {
                         info!(peer = %p, count = gone.len() + gone_vpn.len(), "BGP graceful restart: forwarding state not preserved; flushing stale routes");
-                        flush_stale(p, gone, &mut rib, vrf_table, &updates, &sessions, &teardown)
-                            .await;
+                        flush_stale(
+                            p,
+                            gone.iter().copied(),
+                            &mut rib,
+                            vrf_table,
+                            &updates,
+                            &sessions,
+                            &teardown,
+                        )
+                        .await;
+                        propagate_addpath_all(
+                            gone,
+                            &rib,
+                            &local,
+                            &mut addpath,
+                            &addpath_send,
+                            &sessions,
+                            &teardown,
+                        )
+                        .await;
                         flush_stale_vpn(p, gone_vpn, &mut vpn, &updates).await;
                     }
                 }
@@ -2859,12 +2912,9 @@ pub async fn run(
                     }
                     let prop_evpn: Vec<EvpnPropRoute> = evpn_rib
                         .iter_best()
-                        .filter_map(|(nlri, path)| {
-                            evpn_nh.get(nlri).map(|nh| EvpnPropRoute {
-                                nlri: nlri.clone(),
-                                path: path.clone(),
-                                next_hop: nh.clone(),
-                            })
+                        .map(|(nlri, path)| EvpnPropRoute {
+                            nlri: nlri.clone(),
+                            path: path.clone(),
                         })
                         .collect();
                     if !prop_evpn.is_empty() {
@@ -3005,12 +3055,10 @@ pub async fn run(
                 for ev in evpn_rib.withdraw_peer(p) {
                     handle_evpn_event(
                         ev,
-                        Vec::new(),
-                        p,
                         &mut evis,
                         &mut ip_vrfs,
                         &mut mh,
-                        &mut evpn_nh,
+                        &mut evpn_from,
                         &mut evpn_subscribers,
                         &local,
                         &sessions,
@@ -3039,18 +3087,16 @@ pub async fn run(
                         let _ = updates.send(u).await;
                     }
                 }
-                for pfx in addpath_affected {
-                    propagate_addpath(
-                        pfx,
-                        &rib,
-                        &local,
-                        &mut addpath,
-                        &addpath_send,
-                        &sessions,
-                        &teardown,
-                    )
-                    .await;
-                }
+                propagate_addpath_all(
+                    addpath_affected,
+                    &rib,
+                    &local,
+                    &mut addpath,
+                    &addpath_send,
+                    &sessions,
+                    &teardown,
+                )
+                .await;
             }
             PeerMsg::RefreshRequest { peer: p, conn_id } => {
                 // Honour a peer's ROUTE-REFRESH (RFC 2918) by re-advertising our
@@ -3100,7 +3146,26 @@ pub async fn run(
                     if !gone.is_empty() || !gone_vpn.is_empty() {
                         info!(peer = %p, afi, safi, count = gone.len() + gone_vpn.len(), "BGP graceful restart: End-of-RIB; flushing un-refreshed routes");
                     }
-                    flush_stale(p, gone, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                    flush_stale(
+                        p,
+                        gone.iter().copied(),
+                        &mut rib,
+                        vrf_table,
+                        &updates,
+                        &sessions,
+                        &teardown,
+                    )
+                    .await;
+                    propagate_addpath_all(
+                        gone,
+                        &rib,
+                        &local,
+                        &mut addpath,
+                        &addpath_send,
+                        &sessions,
+                        &teardown,
+                    )
+                    .await;
                     flush_stale_vpn(p, gone_vpn, &mut vpn, &updates).await;
                     // Nothing of any family left to wait for.
                     if s.is_empty() {
@@ -3140,29 +3205,33 @@ pub async fn run(
                     from_confed,
                     from_client,
                 };
+                // Reachability we must not use takes the peer's earlier version of the
+                // same routes with it: an UPDATE replaces what the peer announced for a
+                // prefix (RFC 4271 §3.1), so the old route is no longer on offer.
+                let remote_role = local
+                    .peers
+                    .get(&peer)
+                    .and_then(|pp| pp.role)
+                    .map(BgpRole::complement);
+                let (update, otc_add) = usable_update(update, &local, remote_role, facts.as_);
                 // Graceful restart (RFC 4724 §4.2): a prefix the restarting peer
                 // re-advertises is no longer stale, so drop it from the retained set
                 // (the rib.update below refreshes its path in place).
                 if let Some(s) = stale.get_mut(&peer) {
-                    for prefix in &update.nlri {
+                    for prefix in reachable_unicast(&update) {
                         s.prefixes.remove(prefix);
-                    }
-                    if let Some((_, nlri, _)) = mp_reach_v6(&update) {
-                        for prefix in nlri {
-                            s.prefixes.remove(prefix);
-                        }
                     }
                 }
                 // Withdrawals: base-NLRI IPv4 (the Withdrawn Routes field, carrying a
-                // per-route ADD-PATH Path Identifier when negotiated) and IPv6
-                // (MP_UNREACH_NLRI, RFC 4760 §4, never ADD-PATH here → path-id 0).
+                // per-route ADD-PATH Path Identifier when negotiated) and MP_UNREACH_NLRI
+                // (RFC 4760 §4, never ADD-PATH here → path-id 0).
                 for (i, w) in update.withdrawn.iter().enumerate() {
                     let path_id = update.withdrawn_path_ids.get(i).copied().unwrap_or(0);
                     if let Some(ev) = rib.withdraw_with_id(peer, path_id, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
-                for w in mp_unreach_v6(&update) {
+                for w in mp_unreach_unicast(&update) {
                     if let Some(ev) = rib.withdraw(peer, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
@@ -3179,28 +3248,6 @@ pub async fn run(
                         }
                     }
                 }
-                // AS_PATH loop avoidance (RFC 4271 §9.1.2): drop reachability whose
-                // AS_PATH already names us. Withdrawals above are still honoured —
-                // a peer taking back a route we should never have had is a message
-                // worth acting on.
-                if is_as_path_loop(&update, local.local_as) {
-                    debug!(peer = %peer, "BGP UPDATE carries our own AS in AS_PATH; reachability ignored");
-                    continue;
-                }
-                // Confederation loop avoidance (RFC 5065 §5.4): drop reachability
-                // whose AS_CONFED_SEQUENCE / AS_CONFED_SET already names our
-                // Member-AS — withdrawals above are still honoured.
-                if is_confed_loop(&update, local.local_as) {
-                    debug!(peer = %peer, "BGP UPDATE failed confederation loop check; reachability ignored");
-                    continue;
-                }
-                // Route-reflection loop avoidance (RFC 4456 §8): drop reachability
-                // whose ORIGINATOR_ID is ours, or whose CLUSTER_LIST already names
-                // our cluster — withdrawals above are still honoured.
-                if is_reflection_loop(&update, local.router_id, local.cluster_id) {
-                    debug!(peer = %peer, "BGP UPDATE failed reflection loop check; reachability ignored");
-                    continue;
-                }
                 // Max-prefix enforcement (RFC 4486 §4), checked BEFORE installing this
                 // update's reachability: if accepting it would push the peer over its
                 // limit, withdraw whatever it already had, tear the session down with a
@@ -3210,18 +3257,25 @@ pub async fn run(
                 if let Some(limit) = local.peers.get(&peer).and_then(|pp| pp.max_prefix) {
                     let mut prospective: HashSet<Prefix> =
                         rib.prefixes_from(peer).into_iter().collect();
-                    prospective.extend(update.nlri.iter().copied());
-                    if let Some((_, nlri, _)) = mp_reach_v6(&update) {
-                        prospective.extend(nlri.iter().copied());
-                    }
+                    prospective.extend(reachable_unicast(&update).copied());
                     if prospective.len() as u32 > limit {
                         warn!(peer = %peer, count = prospective.len(), limit, "BGP peer exceeded max-prefix; tearing down");
+                        let taught = rib.prefixes_from(peer);
                         for ev in rib.withdraw_peer(peer) {
                             apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                         }
-                        for u in vpn.peer_down(peer) {
-                            let _ = updates.send(u).await;
-                        }
+                        propagate_addpath_all(
+                            taught,
+                            &rib,
+                            &local,
+                            &mut addpath,
+                            &addpath_send,
+                            &sessions,
+                            &teardown,
+                        )
+                        .await;
+                        // Nothing is retained for it as a graceful-restart helper.
+                        gr_helper.remove(&peer);
                         // Never awaited: a full queue is closed by dropping the Sender,
                         // which resets the session just the same.
                         if let Some(cmd_tx) = sessions.remove(&peer) {
@@ -3231,8 +3285,8 @@ pub async fn run(
                             n.established = false;
                             n.negotiated_hold = None;
                         }
-                        est_inbound.remove(&peer);
-                        current_conn.remove(&peer);
+                        // Its routes in the other address families, and the rest of its
+                        // state, go when the session reports Down.
                         damped.insert(peer);
                         continue;
                     }
@@ -3249,8 +3303,7 @@ pub async fn run(
                 let import_deny =
                     rfc8212_deny(peer_require_policy, facts.from_ebgp, import.is_some());
                 if import_deny {
-                    let dropped = update.nlri.len()
-                        + mp_reach_v6(&update).map_or(0, |(_, nlri, _)| nlri.len());
+                    let dropped = reachable_unicast(&update).count();
                     if dropped > 0 {
                         if let Some(n) = neighbors.get_mut(&peer) {
                             n.policy_denied_in += dropped as u64;
@@ -3262,24 +3315,8 @@ pub async fn run(
                         );
                     }
                 }
-                // RFC 9234 Only-To-Customer ingress: reject a leaked route, and compute
-                // the OTC value to stamp on an accepted one. The peer's (remote) role is
-                // the complement of our configured role toward it.
-                let remote_role = local
-                    .peers
-                    .get(&peer)
-                    .and_then(|pp| pp.role)
-                    .map(BgpRole::complement);
-                let (otc_reject, otc_add) =
-                    otc_ingress(remote_role, otc_from_update(&update), facts.as_);
-                if otc_reject {
-                    debug!(peer = %peer, "RFC 9234 OTC route leak; reachability rejected");
-                }
-                // Whether to drop this UPDATE's unicast reachability entirely (either the
-                // RFC 8212 default-deny or an RFC 9234 OTC leak).
-                let reject_reach = import_deny || otc_reject;
                 // IPv4 reachability: base NLRI with the IPv4 NEXT_HOP attribute.
-                if !reject_reach && !update.nlri.is_empty() {
+                if !import_deny && !update.nlri.is_empty() {
                     match base_next_hop(&update) {
                         Some(nh) => {
                             let mut path = build_path(&update, IpAddr::V4(nh), None, facts);
@@ -3309,7 +3346,7 @@ pub async fn run(
                 // IPv6 reachability: MP_REACH_NLRI carries its own next hop (RFC 4760).
                 // A link-local next hop (RFC 2545) is pinned to the ingress interface.
                 if let Some((nh6, nlri, is_link_local)) =
-                    mp_reach_v6(&update).filter(|_| !reject_reach)
+                    mp_reach_v6(&update).filter(|_| !import_deny)
                 {
                     let iface = if is_link_local {
                         ingress_iface.clone()
@@ -3341,7 +3378,7 @@ pub async fn run(
                 // gateway (the kernel uses RTA_VIA). A link-local next hop is pinned to
                 // the ingress interface, like the IPv6-unicast case.
                 if let Some((nh6, nlri, is_link_local)) =
-                    mp_reach_v4_over_v6(&update).filter(|_| !reject_reach)
+                    mp_reach_v4_over_v6(&update).filter(|_| !import_deny)
                 {
                     let iface = if is_link_local {
                         ingress_iface.clone()
@@ -3369,16 +3406,14 @@ pub async fn run(
                     }
                 }
                 // EVPN withdrawals (MP_UNREACH_NLRI, AFI 25 / SAFI 70, RFC 7432).
-                for nlri in mp_unreach_evpn(&update).to_vec() {
+                for nlri in mp_unreach_evpn(&update).cloned() {
                     if let Some(ev) = evpn_rib.withdraw(peer, nlri) {
                         handle_evpn_event(
                             ev,
-                            Vec::new(),
-                            peer,
                             &mut evis,
                             &mut ip_vrfs,
                             &mut mh,
-                            &mut evpn_nh,
+                            &mut evpn_from,
                             &mut evpn_subscribers,
                             &local,
                             &sessions,
@@ -3400,12 +3435,10 @@ pub async fn run(
                                 if let Some(ev) = evpn_rib.update(peer, nlri, path.clone()) {
                                     handle_evpn_event(
                                         ev,
-                                        nh_octets.clone(),
-                                        peer,
                                         &mut evis,
                                         &mut ip_vrfs,
                                         &mut mh,
-                                        &mut evpn_nh,
+                                        &mut evpn_from,
                                         &mut evpn_subscribers,
                                         &local,
                                         &sessions,
@@ -3416,6 +3449,24 @@ pub async fn run(
                             }
                         }
                         None => {
+                            // What was announced under these keys before is replaced
+                            // all the same.
+                            for nlri in nlris.iter().cloned() {
+                                if let Some(ev) = evpn_rib.withdraw(peer, nlri) {
+                                    handle_evpn_event(
+                                        ev,
+                                        &mut evis,
+                                        &mut ip_vrfs,
+                                        &mut mh,
+                                        &mut evpn_from,
+                                        &mut evpn_subscribers,
+                                        &local,
+                                        &sessions,
+                                        &teardown,
+                                    )
+                                    .await;
+                                }
+                            }
                             warn!(peer = %peer, len = nh_octets.len(), "EVPN MP_REACH next hop is neither 4 nor 16 octets; ignored")
                         }
                     }
@@ -3493,7 +3544,7 @@ pub async fn run(
                 // / OTC gate as unicast applies; per-neighbour import filters do not
                 // (VRF membership is decided by Route Targets).
                 if let Some((nh_octets, nlris)) =
-                    mp_reach_vpn(&update).filter(|_| vpn_peer && !reject_reach)
+                    mp_reach_vpn(&update).filter(|_| vpn_peer && !import_deny)
                 {
                     match decode_vpn_next_hop(nh_octets) {
                         Some(nh @ IpAddr::V4(_)) => {
@@ -3511,6 +3562,11 @@ pub async fn run(
                             }
                         }
                         _ => {
+                            for n in nlris {
+                                for u in vpn.withdrawn(peer, n.key()) {
+                                    let _ = updates.send(u).await;
+                                }
+                            }
                             warn!(peer = %peer, len = nh_octets.len(), "VPNv4 route with an IPv6 next hop is not supported; ignored")
                         }
                     }
@@ -3520,10 +3576,9 @@ pub async fn run(
                 // non-best path appearing or leaving does not move the Loc-RIB best,
                 // so the single-best propagation above would not carry it.
                 if !addpath_send.is_empty() {
-                    let mut touched: Vec<Prefix> = update
-                        .nlri
-                        .iter()
-                        .chain(update.withdrawn.iter())
+                    let mut touched: Vec<Prefix> = reachable_unicast(&update)
+                        .chain(&update.withdrawn)
+                        .chain(mp_unreach_unicast(&update))
                         .copied()
                         .filter(|p| p.is_ipv4())
                         .collect();
@@ -3558,20 +3613,32 @@ pub async fn run(
 /// borrow it across `.await` points, and it is never held across one.
 #[derive(Default)]
 struct PendingTeardown {
-    peers: Mutex<BTreeSet<IpAddr>>,
+    peers: Mutex<BTreeMap<IpAddr, Missed>>,
+}
+
+/// Why a session missed a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Missed {
+    /// It is [`CMD_QUEUE`] commands behind.
+    QueueFull,
+    /// It ended on its own (the peer closed, a read or write failed) and the central
+    /// task has not handled its Down yet.
+    SessionEnded,
 }
 
 impl PendingTeardown {
-    /// Record that `addr` missed a command and must be torn down to resync.
-    fn request(&self, addr: IpAddr) {
+    /// Record that `addr` missed a command and must be torn down to resync. The first
+    /// reason stands.
+    fn request(&self, addr: IpAddr, missed: Missed) {
         self.peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(addr);
+            .entry(addr)
+            .or_insert(missed);
     }
 
     /// Take every recorded peer, each once, leaving the set empty.
-    fn take(&self) -> Vec<IpAddr> {
+    fn take(&self) -> Vec<(IpAddr, Missed)> {
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *peers).into_iter().collect()
     }
@@ -3584,19 +3651,21 @@ impl PendingTeardown {
 /// for the select loop to evict rather than stalling everything else behind it. The
 /// eviction resets the session (Cease and Down), which also covers what a refused
 /// control command (refresh, BFD Down) asked for. A closed channel (the session
-/// already went away) lands here too and is equally harmless. Returns whether the
-/// command was queued.
+/// already went away) lands here too, as [`Missed::SessionEnded`]: there is nothing
+/// left to reset. Returns whether the command was queued.
 fn fanout(
     tx: &mpsc::Sender<SessionCmd>,
     addr: IpAddr,
     cmd: SessionCmd,
     teardown: &PendingTeardown,
 ) -> bool {
-    if tx.try_send(cmd).is_err() {
-        teardown.request(addr);
-        return false;
-    }
-    true
+    let missed = match tx.try_send(cmd) {
+        Ok(()) => return true,
+        Err(mpsc::error::TrySendError::Full(_)) => Missed::QueueFull,
+        Err(mpsc::error::TrySendError::Closed(_)) => Missed::SessionEnded,
+    };
+    teardown.request(addr, missed);
+    false
 }
 
 /// Fold a redistribution change from the central router into the origination set,
@@ -3799,8 +3868,8 @@ async fn import_and_install(
 
 /// Re-advertise a Loc-RIB change to every established session (the Adj-RIB-Out
 /// fan-out), IPv4 or IPv6. This broadcasts unconditionally; each session applies
-/// the eBGP/iBGP propagation rules (and the IPv6 multiprotocol gating) itself, and
-/// the session that taught us the route drops it (split horizon).
+/// the eBGP/iBGP propagation rules (and the IPv6 multiprotocol gating) itself, the
+/// split horizon included, and withdraws an earlier version it may no longer send.
 async fn propagate(
     ev: &RibEvent,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
@@ -3964,6 +4033,26 @@ async fn propagate_addpath(
     }
 }
 
+/// [`propagate_addpath`] for every one of `prefixes`: some path for each has come, gone
+/// or changed. Needed wherever paths leave the RIB, next to the best-path propagation,
+/// which ADD-PATH sessions ignore.
+async fn propagate_addpath_all(
+    prefixes: impl IntoIterator<Item = Prefix>,
+    rib: &BgpRib,
+    local: &Local,
+    state: &mut AddPathState,
+    addpath_send: &HashSet<IpAddr>,
+    sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
+    teardown: &PendingTeardown,
+) {
+    if addpath_send.is_empty() {
+        return;
+    }
+    for prefix in prefixes {
+        propagate_addpath(prefix, rib, local, state, addpath_send, sessions, teardown).await;
+    }
+}
+
 /// Turn a Loc-RIB change into a router update, stamped with the BGP instance's VRF
 /// table so its routes install into that VRF (the main table for the default VRF).
 async fn emit(ev: RibEvent, vrf_table: u32, updates: &mpsc::Sender<RouteUpdate>) {
@@ -4097,9 +4186,22 @@ impl StalePeer {
     }
 }
 
+/// The paths in the RIB that `roa` now validates as Invalid (RFC 6811), as `(prefix,
+/// peer, received Path Identifier)`. Every path, not only the selected ones: a second
+/// one would be selected next, and ADD-PATH peers have been told about it already.
+fn rpki_invalid_paths(rib: &BgpRib, roa: &RoaTable) -> Vec<(Prefix, IpAddr, u32)> {
+    rib.iter_paths()
+        .filter(|(prefix, _, _, path)| {
+            let origin = origin_as(&path.as_path).unwrap_or(path.peer_as);
+            roa.validate(prefix, origin) == Validity::Invalid
+        })
+        .map(|(prefix, peer, path_id, _)| (*prefix, peer, path_id))
+        .collect()
+}
+
 /// Flush a peer's still-stale routes from the RIB (a graceful restart did not
 /// complete in time, or the peer's End-of-RIB showed they are gone): withdraw each,
-/// propagating and updating the kernel FIB.
+/// under every Path Identifier, propagating and updating the kernel FIB.
 async fn flush_stale(
     peer: IpAddr,
     prefixes: impl IntoIterator<Item = Prefix>,
@@ -4110,7 +4212,7 @@ async fn flush_stale(
     teardown: &PendingTeardown,
 ) {
     for prefix in prefixes {
-        if let Some(ev) = rib.withdraw(peer, prefix) {
+        if let Some(ev) = rib.withdraw_all_ids(peer, prefix) {
             apply_event(ev, vrf_table, updates, sessions, teardown).await;
         }
     }
@@ -4357,6 +4459,115 @@ fn is_reflection_loop(update: &Update, router_id: Ipv4Addr, cluster_id: Ipv4Addr
     false
 }
 
+/// What of a received UPDATE may be used, and the OTC value to stamp on its routes
+/// (RFC 9234 §5). Reachability that must not be used comes back as withdrawals of the
+/// same routes, so the peer's earlier version of them goes too; the UPDATE's own
+/// withdrawals stand in any case.
+///
+/// - An AS_PATH that names us (RFC 4271 §9.1.2), or our Member-AS (RFC 5065 §5.4), and
+///   an ORIGINATOR_ID or CLUSTER_LIST that names us (RFC 4456 §8) is a loop. It rules
+///   out every address family.
+/// - A route leak by the Only-To-Customer rules rules out unicast and VPN routes.
+fn usable_update(
+    update: Update,
+    local: &Local,
+    remote_role: Option<BgpRole>,
+    peer_as: u32,
+) -> (Update, Option<u32>) {
+    let is_loop = is_as_path_loop(&update, local.local_as)
+        || is_confed_loop(&update, local.local_as)
+        || is_reflection_loop(&update, local.router_id, local.cluster_id);
+    if is_loop {
+        debug!(
+            peer_as,
+            "BGP UPDATE failed a loop check; reachability not used"
+        );
+        return (reachability_to_withdrawals(update, |_| true), None);
+    }
+    let (leak, otc_add) = otc_ingress(remote_role, otc_from_update(&update), peer_as);
+    if leak {
+        debug!(peer_as, "RFC 9234 OTC route leak; reachability not used");
+        let unicast_or_vpn = |a: &PathAttribute| {
+            matches!(
+                a,
+                PathAttribute::MpReachNlri { .. } | PathAttribute::MpReachVpn { .. }
+            )
+        };
+        return (reachability_to_withdrawals(update, unicast_or_vpn), None);
+    }
+    (update, otc_add)
+}
+
+/// Turn the IPv4 NLRI of `update`, and the routes of every MP_REACH_NLRI `affected`
+/// selects, into withdrawals.
+fn reachability_to_withdrawals(
+    update: Update,
+    affected: impl Fn(&PathAttribute) -> bool,
+) -> Update {
+    let Update {
+        mut withdrawn,
+        attributes,
+        nlri,
+        nlri_path_ids,
+        mut withdrawn_path_ids,
+    } = update;
+    withdrawn_path_ids.resize(withdrawn.len(), 0);
+    withdrawn_path_ids.extend(nlri_path_ids);
+    withdrawn.extend(nlri);
+    withdrawn_path_ids.resize(withdrawn.len(), 0);
+    let attributes = attributes
+        .into_iter()
+        .map(|a| {
+            if affected(&a) {
+                mp_reach_to_unreach(a)
+            } else {
+                a
+            }
+        })
+        .collect();
+    Update {
+        withdrawn,
+        attributes,
+        withdrawn_path_ids,
+        ..Default::default()
+    }
+}
+
+/// The MP_UNREACH_NLRI for the routes of an MP_REACH_NLRI; any other attribute as is.
+fn mp_reach_to_unreach(attribute: PathAttribute) -> PathAttribute {
+    use PathAttribute as A;
+    match attribute {
+        A::MpReachNlri {
+            afi, safi, nlri, ..
+        } => A::MpUnreachNlri {
+            afi,
+            safi,
+            withdrawn: nlri,
+        },
+        A::MpReachEvpn { nlri, .. } => A::MpUnreachEvpn { withdrawn: nlri },
+        A::MpReachFlowSpec { afi, nlri, .. } => A::MpUnreachFlowSpec {
+            afi,
+            withdrawn: nlri,
+        },
+        A::MpReachSrPolicy { afi, nlri, .. } => A::MpUnreachSrPolicy {
+            afi,
+            withdrawn: nlri,
+        },
+        A::MpReachLinkState { nlri, .. } => A::MpUnreachLinkState { withdrawn: nlri },
+        A::MpReachVpn { nlri, .. } => A::MpUnreachVpn { withdrawn: nlri },
+        other => other,
+    }
+}
+
+/// Every unicast prefix an UPDATE announces: IPv4 NLRI, IPv6, and IPv4 with an IPv6
+/// next hop (RFC 8950).
+fn reachable_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
+    let mp = mp_reach_v6(update)
+        .into_iter()
+        .chain(mp_reach_v4_over_v6(update));
+    update.nlri.iter().chain(mp.flat_map(|(_, nlri, _)| nlri))
+}
+
 /// Whether a received UPDATE's reachability must be ignored for confederation loop
 /// avoidance (RFC 5065 §5.4): one of its AS_CONFED_SEQUENCE / AS_CONFED_SET segments
 /// already contains our Member-AS, so the route has looped back into our sub-AS.
@@ -4442,18 +4653,21 @@ fn mp_reach_v4_over_v6(update: &Update) -> Option<(Ipv6Addr, &[Prefix], bool)> {
     })
 }
 
-/// The MP_UNREACH_NLRI (IPv6 unicast) withdrawals of an UPDATE (RFC 4760 §4).
-fn mp_unreach_v6(update: &Update) -> &[Prefix] {
+/// The MP_UNREACH_NLRI unicast withdrawals of an UPDATE (RFC 4760 §4): IPv6, and IPv4
+/// from a peer that announces it with an IPv6 next hop (RFC 8950).
+fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
-            PathAttribute::MpUnreachNlri { afi, withdrawn, .. } if *afi == AFI_IPV6 => {
-                Some(withdrawn.as_slice())
-            }
+        .filter_map(|a| match a {
+            PathAttribute::MpUnreachNlri {
+                afi,
+                safi,
+                withdrawn,
+            } if *afi == AFI_IPV6 || (*afi == AFI_IPV4 && *safi == SAFI_UNICAST) => Some(withdrawn),
             _ => None,
         })
-        .unwrap_or(&[])
+        .flatten()
 }
 
 /// The MP_REACH_NLRI carrying EVPN routes (AFI 25 / SAFI 70, RFC 7432 §7): the raw
@@ -4466,15 +4680,15 @@ fn mp_reach_evpn(update: &Update) -> Option<(Vec<u8>, &[EvpnNlri])> {
 }
 
 /// The MP_UNREACH_NLRI EVPN withdrawals of an UPDATE (AFI 25 / SAFI 70, RFC 7432).
-fn mp_unreach_evpn(update: &Update) -> &[EvpnNlri] {
+fn mp_unreach_evpn(update: &Update) -> impl Iterator<Item = &EvpnNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
-            PathAttribute::MpUnreachEvpn { withdrawn } => Some(withdrawn.as_slice()),
+        .filter_map(|a| match a {
+            PathAttribute::MpUnreachEvpn { withdrawn } => Some(withdrawn),
             _ => None,
         })
-        .unwrap_or(&[])
+        .flatten()
 }
 
 /// The MP_REACH_NLRI carrying FlowSpec rules (SAFI 133, RFC 8955 §4): the AFI and
@@ -4493,7 +4707,7 @@ fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
+        .filter_map(|a| match a {
             PathAttribute::MpUnreachFlowSpec { afi, withdrawn } => Some(
                 withdrawn
                     .iter()
@@ -4501,11 +4715,12 @@ fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
                         afi: *afi,
                         spec: spec.clone(),
                     })
-                    .collect(),
+                    .collect::<Vec<_>>(),
             ),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .collect()
 }
 
 /// The MP_REACH_NLRI carrying SR Policy candidate paths (SAFI 73, RFC 9256): the
@@ -4523,11 +4738,12 @@ fn mp_unreach_srpolicy(update: &Update) -> Vec<SrPolicyNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
+        .filter_map(|a| match a {
             PathAttribute::MpUnreachSrPolicy { withdrawn, .. } => Some(withdrawn.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .collect()
 }
 
 /// The SR Policy contents carried in an UPDATE's Tunnel Encapsulation attribute
@@ -4634,11 +4850,12 @@ fn mp_unreach_linkstate(update: &Update) -> Vec<LinkStateNlri> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
+        .filter_map(|a| match a {
             PathAttribute::MpUnreachLinkState { withdrawn } => Some(withdrawn.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .collect()
 }
 
 /// The BGP-LS Attribute (type 29, RFC 7752 §3.3) carried in an UPDATE — a Link-State
@@ -4800,7 +5017,6 @@ fn runtime_evpn_mac(
     inst: &EvpnInstanceCfg,
     req: RuntimeMac,
     evpn_originated: &mut Vec<EvpnOriginRoute>,
-    evpn_nh: &mut BTreeMap<EvpnNlri, Vec<u8>>,
     local: &Local,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
     teardown: &PendingTeardown,
@@ -4834,9 +5050,6 @@ fn runtime_evpn_mac(
         stale.push(nlri.clone());
     }
     evpn_originated.retain(|r| !stale.contains(&r.nlri));
-    for n in &stale {
-        evpn_nh.remove(n);
-    }
     let evpn_peers = || {
         sessions
             .iter()
@@ -4847,7 +5060,7 @@ fn runtime_evpn_mac(
             fanout(
                 cmd_tx,
                 *addr,
-                SessionCmd::WithdrawEvpn(stale.clone()),
+                SessionCmd::WithdrawEvpn(RouteSource::Originated, stale.clone()),
                 teardown,
             );
         }
@@ -4872,7 +5085,6 @@ fn runtime_evpn_mac(
         Some(existing) => *existing = route.clone(),
         None => evpn_originated.push(route.clone()),
     }
-    evpn_nh.insert(nlri, nh);
     for (addr, cmd_tx) in evpn_peers() {
         fanout(
             cmd_tx,
@@ -4888,19 +5100,17 @@ fn runtime_evpn_mac(
     }
 }
 
-/// Apply one EVPN Loc-RIB change to every EVI's MAC-VRF view, track the best route's
-/// raw next-hop octets (for next-hop-unchanged reflection, RFC 7432 §7.7), and
-/// re-advertise the change to every OTHER EVPN-activated session (the session-side
-/// propagation gate does the iBGP/echo filtering).
+/// Apply one EVPN Loc-RIB change to every EVI's MAC-VRF view and re-advertise it to
+/// every EVPN-activated session it concerns (the session-side propagation gate does
+/// the iBGP/echo filtering and withdraws what no longer passes it). `evpn_from` keeps
+/// which peer taught each current best route.
 #[allow(clippy::too_many_arguments)] // one fold-and-fan-out step over all EVPN cross-cutting state
 async fn handle_evpn_event(
     ev: EvpnRibEvent,
-    nh: Vec<u8>,
-    from_peer: IpAddr,
     evis: &mut [(EvpnInstanceCfg, EviTable)],
     ip_vrfs: &mut [(IpVrfCfg, IpVrfTable)],
     mh: &mut MhTable,
-    evpn_nh: &mut BTreeMap<EvpnNlri, Vec<u8>>,
+    evpn_from: &mut BTreeMap<EvpnNlri, IpAddr>,
     evpn_subscribers: &mut Vec<Subscriber<EvpnEvent>>,
     local: &Local,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
@@ -4935,42 +5145,34 @@ async fn handle_evpn_event(
             fanout_monitor(evpn_subscribers, ip_vrf_event_for(vrf.l3_vni, &change));
         }
     }
-    // Track the next hop and re-propagate to the other EVPN peers.
-    match ev {
+    // Re-propagate to the EVPN peers, the ones that caused the change included: the
+    // best route may have moved from one peer to another, and then the first is owed
+    // the new route and the second a withdrawal of the old one.
+    let (old, new, cmd) = match ev {
         EvpnRibEvent::Best { nlri, path } => {
-            evpn_nh.insert(nlri.clone(), nh.clone());
-            let route = EvpnPropRoute {
-                nlri,
-                path,
-                next_hop: nh,
-            };
-            for (addr, tx) in sessions {
-                if *addr == from_peer || local.peers.get(addr).map(|pp| pp.evpn) != Some(true) {
-                    continue;
-                }
-                fanout(
-                    tx,
-                    *addr,
-                    SessionCmd::PropagateEvpn(vec![route.clone()]),
-                    teardown,
-                );
-            }
+            let new = path.peer_addr;
+            let old = evpn_from.insert(nlri.clone(), new);
+            let route = EvpnPropRoute { nlri, path };
+            (old, Some(new), SessionCmd::PropagateEvpn(vec![route]))
         }
         EvpnRibEvent::Withdrawn(nlri) => {
-            evpn_nh.remove(&nlri);
-            for (addr, tx) in sessions {
-                if *addr == from_peer || local.peers.get(addr).map(|pp| pp.evpn) != Some(true) {
-                    continue;
-                }
-                fanout(
-                    tx,
-                    *addr,
-                    SessionCmd::WithdrawEvpn(vec![nlri.clone()]),
-                    teardown,
-                );
-            }
+            let old = evpn_from.remove(&nlri);
+            let cmd = SessionCmd::WithdrawEvpn(RouteSource::Learned, vec![nlri]);
+            (old, None, cmd)
+        }
+    };
+    for (addr, tx) in sessions {
+        if local.peers.get(addr).is_some_and(|pp| pp.evpn) && best_move_concerns(*addr, old, new) {
+            fanout(tx, *addr, cmd.clone(), teardown);
         }
     }
+}
+
+/// Whether the session to `peer` needs to hear that the best route for a destination,
+/// taught by the peer `old`, is now the one taught by `new`. The only peer it does not
+/// concern is the one that taught both: it held neither from us.
+fn best_move_concerns(peer: IpAddr, old: Option<IpAddr>, new: Option<IpAddr>) -> bool {
+    old.into_iter().chain(new).any(|teacher| teacher != peer)
 }
 
 /// Whether a learned `path` should be re-advertised to a peer (the Adj-RIB-Out
@@ -5937,7 +6139,8 @@ async fn drive_session(
     let local_hold = peer.hold_time.unwrap_or(local.hold_time);
     // Bound stuck transmissions by it until the OPEN exchange settles the real one.
     apply_user_timeout(&stream, local_hold);
-    let (mut rd, wr) = stream.into_split();
+    let (rd, wr) = stream.into_split();
+    let mut rd = MessageReader::new(rd);
 
     // The central task pushes origination commands (advertise/withdraw) down this
     // channel once we report Established; we hand it the sender then — the only one,
@@ -5996,6 +6199,9 @@ async fn drive_session(
         peer_route_refresh: false,
         peer_gr: None,
         established: false,
+        out_unicast: Announced::default(),
+        out_evpn: Announced::default(),
+        out_vpn: Announced::default(),
         hold_deadline: Instant::now() + FAR,
         ka_deadline: Instant::now() + FAR,
     };
@@ -6019,7 +6225,7 @@ async fn drive_session(
         let four = sess.four_octet;
         let ap_recv = AddPath::ipv4(sess.add_path_recv);
         let step = tokio::select! {
-            r = read_message(&mut rd, four, ap_recv) => match r {
+            r = rd.next(four, ap_recv) => match r {
                 Ok(msg) => match &msg {
                     Message::Open(o) => {
                         let peer_as = o.effective_as();
@@ -6187,7 +6393,7 @@ async fn drive_session(
             }
             Step::Cmd(SessionCmd::Withdraw(prefixes)) => {
                 if sess.established {
-                    sess.withdraw(&prefixes).await?;
+                    sess.retract(RouteSource::Originated, &prefixes).await?;
                 }
             }
             Step::Cmd(SessionCmd::Propagate(routes)) => {
@@ -6199,7 +6405,7 @@ async fn drive_session(
             }
             Step::Cmd(SessionCmd::WithdrawPropagated(prefixes)) => {
                 if sess.established && !sess.add_path_send {
-                    sess.withdraw(&prefixes).await?;
+                    sess.retract(RouteSource::Learned, &prefixes).await?;
                 }
             }
             Step::Cmd(SessionCmd::AdvertiseAddPath(routes)) => {
@@ -6223,9 +6429,9 @@ async fn drive_session(
                     sess.propagate_evpn(&routes).await?;
                 }
             }
-            Step::Cmd(SessionCmd::WithdrawEvpn(nlris)) => {
+            Step::Cmd(SessionCmd::WithdrawEvpn(source, nlris)) => {
                 if sess.established && sess.mp_evpn {
-                    sess.withdraw_evpn(&nlris).await?;
+                    sess.retract_evpn(source, &nlris).await?;
                 }
             }
             // FlowSpec (RFC 8955): only act once Established and the family negotiated.
@@ -6254,7 +6460,7 @@ async fn drive_session(
             }
             Step::Cmd(SessionCmd::WithdrawVpn(nlris)) => {
                 if sess.established && sess.mp_vpnv4 {
-                    sess.withdraw_vpn(&nlris).await?;
+                    sess.retract_vpn(&nlris).await?;
                 }
             }
             Step::Handled => {}
@@ -6410,8 +6616,8 @@ async fn drive_session(
             }
             Step::Cmd(SessionCmd::CeaseOverLimit) => {
                 // The peer blew its max-prefix limit: send a Cease "Maximum Number of
-                // Prefixes Reached" and close. Like Shutdown we do NOT report Down —
-                // the central task already withdrew this peer's routes and damped it.
+                // Prefixes Reached" and close. Report Down, so the central task drops
+                // everything the peer taught us; it stays damped.
                 let _ = sess
                     .send(&Message::Notification(Notification {
                         code: CODE_CEASE,
@@ -6419,6 +6625,7 @@ async fn drive_session(
                         data: vec![],
                     }))
                     .await;
+                sess.report_down().await;
                 return Ok(());
             }
             Step::Evicted => {
@@ -6610,6 +6817,13 @@ struct Session<'a> {
     /// on Established so it retains this peer's routes through a restart.
     peer_gr: Option<PeerGr>,
     established: bool,
+    /// The unicast routes this peer holds from us. The learned ones of an ADD-PATH
+    /// session are tracked by the central task instead ([`AddPathState::out`]).
+    out_unicast: Announced<Prefix>,
+    /// The EVPN routes this peer holds from us.
+    out_evpn: Announced<EvpnNlri>,
+    /// The VPN-IPv4 routes this peer holds from us (always originated by a VRF).
+    out_vpn: Announced<VpnKey>,
     hold_deadline: Instant,
     ka_deadline: Instant,
 }
@@ -6852,8 +7066,9 @@ impl Session<'_> {
     /// Advertise originated routes to this peer, building the per-peer attributes
     /// (AS_PATH, next-hop-self, COMMUNITIES, LARGE_COMMUNITY). Routes are grouped by
     /// their full tag set so each UPDATE carries a single COMMUNITIES /
-    /// LARGE_COMMUNITY attribute, and a route whose well-known communities forbid
-    /// this peer (RFC 1997) is skipped.
+    /// LARGE_COMMUNITY attribute. A route the export filter rejects or whose
+    /// well-known communities forbid this peer (RFC 1997) is not announced, and
+    /// withdrawn if the peer holds an earlier version of it.
     async fn advertise(&mut self, routes: &[OriginRoute]) -> Result<()> {
         // RFC 8212 default-deny: a true-eBGP peer with no export policy is told nothing,
         // and that includes the routes this speaker originates itself. `default-originate`
@@ -6866,11 +7081,18 @@ impl Session<'_> {
         }
         // Per-neighbour outbound export policy: drop or re-tag originated routes before
         // they are grouped into UPDATEs.
-        let routes: Vec<OriginRoute> = routes
-            .iter()
-            .filter_map(|r| filter_origin(self.export.as_ref(), r))
-            .collect();
-        let routes = &routes[..];
+        let mut allowed: Vec<OriginRoute> = Vec::with_capacity(routes.len());
+        let mut refused: Vec<Prefix> = Vec::new();
+        for r in routes {
+            match filter_origin(self.export.as_ref(), r)
+                .filter(|r| should_advertise(&r.communities, self.peer_type))
+            {
+                Some(r) => allowed.push(r),
+                None => refused.push(r.prefix),
+            }
+        }
+        self.retract(RouteSource::Originated, &refused).await?;
+        let routes = &allowed[..];
         type TagKey = (Vec<u32>, Vec<(u32, u32, u32)>, Vec<[u8; 8]>);
         let mut groups: BTreeMap<TagKey, Vec<Prefix>> = BTreeMap::new();
         for r in routes {
@@ -6879,16 +7101,14 @@ impl Session<'_> {
             if r.atomic_aggregate {
                 continue;
             }
-            if should_advertise(&r.communities, self.peer_type) {
-                groups
-                    .entry((
-                        r.communities.clone(),
-                        r.large_communities.clone(),
-                        r.ext_communities.clone(),
-                    ))
-                    .or_default()
-                    .push(r.prefix);
-            }
+            groups
+                .entry((
+                    r.communities.clone(),
+                    r.large_communities.clone(),
+                    r.ext_communities.clone(),
+                ))
+                .or_default()
+                .push(r.prefix);
         }
         for ((communities, large_communities, ext_communities), nlri) in groups {
             // The attributes shared by every NLRI in this tag group (everything but
@@ -6913,9 +7133,6 @@ impl Session<'_> {
         // AGGREGATOR (and AS4_AGGREGATOR toward a legacy 2-octet peer, RFC 6793 §3)
         // and is sent in its own UPDATE.
         for r in routes.iter().filter(|r| r.atomic_aggregate) {
-            if !should_advertise(&r.communities, self.peer_type) {
-                continue;
-            }
             let mut base = self.base_path_attrs();
             base.push(PathAttribute::AtomicAggregate);
             let agg_as = self.eff_external_as();
@@ -6952,7 +7169,33 @@ impl Session<'_> {
             };
             self.send_originated_update(base, v4, v6).await?;
         }
+        for r in routes {
+            if self.can_originate(&r.prefix) {
+                self.out_unicast.insert(r.prefix, RouteSource::Originated);
+            }
+        }
         Ok(())
+    }
+
+    /// Whether [`Self::send_originated_update`] can announce `prefix` to this peer: its
+    /// family is negotiated and, for IPv6, there is a next hop to announce.
+    fn can_originate(&self, prefix: &Prefix) -> bool {
+        if prefix.is_ipv4() {
+            self.mp_ipv4
+        } else {
+            self.mp_ipv6 && self.local.next_hop6.is_some()
+        }
+    }
+
+    /// Withdraw the routes of `source` for `prefixes` from this peer, as far as it
+    /// holds them.
+    async fn retract(&mut self, source: RouteSource, prefixes: &[Prefix]) -> Result<()> {
+        let held: Vec<Prefix> = prefixes
+            .iter()
+            .filter(|p| self.out_unicast.remove(p, source))
+            .copied()
+            .collect();
+        self.withdraw(&held).await
     }
 
     /// The path attributes shared by every originated UPDATE to this peer (everything
@@ -7165,149 +7408,172 @@ impl Session<'_> {
         out
     }
 
-    /// Withdraw originated prefixes from this peer: IPv4 in the base Withdrawn Routes
-    /// field, IPv6 in MP_UNREACH_NLRI (RFC 4760 §4).
+    /// Send the withdrawal of `prefixes`: IPv4 in the base Withdrawn Routes field, IPv6
+    /// in MP_UNREACH_NLRI (RFC 4760 §4), in as many UPDATEs as the message size needs.
     async fn withdraw(&mut self, prefixes: &[Prefix]) -> Result<()> {
-        if prefixes.is_empty() {
-            return Ok(());
-        }
         let (v4, v6): (Vec<Prefix>, Vec<Prefix>) =
             prefixes.iter().copied().partition(|p| p.is_ipv4());
-        if !v4.is_empty() && self.mp_ipv4 {
-            self.send(&Message::Update(Update {
-                withdrawn: v4,
-                attributes: vec![],
-                nlri: vec![],
-                ..Default::default()
-            }))
-            .await?;
+        let mut messages = Vec::new();
+        if self.mp_ipv4 {
+            messages.extend(Self::split_updates(
+                &v4,
+                self.add_path_send,
+                self.four_octet,
+                |withdrawn| Update {
+                    withdrawn,
+                    ..Default::default()
+                },
+            ));
         }
-        if !v6.is_empty() && self.mp_ipv6 {
-            self.send(&Message::Update(Update {
-                withdrawn: vec![],
-                attributes: vec![PathAttribute::MpUnreachNlri {
-                    afi: AFI_IPV6,
-                    safi: SAFI_UNICAST,
-                    withdrawn: v6,
-                }],
-                nlri: vec![],
-                ..Default::default()
-            }))
-            .await?;
+        if self.mp_ipv6 {
+            messages.extend(Self::split_updates(
+                &v6,
+                false,
+                self.four_octet,
+                |withdrawn| Update {
+                    attributes: vec![PathAttribute::MpUnreachNlri {
+                        afi: AFI_IPV6,
+                        safi: SAFI_UNICAST,
+                        withdrawn,
+                    }],
+                    ..Default::default()
+                },
+            ));
+        }
+        for msg in messages {
+            self.send(&msg).await?;
         }
         Ok(())
     }
 
-    /// Re-advertise learned Loc-RIB routes to this peer (the Adj-RIB-Out), applying
-    /// the propagation rules: never echo a route back to the peer it came from,
-    /// never pass an iBGP-learned route to another iBGP peer (split horizon, absent
-    /// route reflection), and honour the NO_EXPORT / NO_ADVERTISE communities.
-    /// IPv4 unicast only for now.
+    /// Re-advertise learned Loc-RIB routes to this peer (the Adj-RIB-Out). A route the
+    /// peer must not get ([`Self::propagated_update`]) is withdrawn if it holds an
+    /// earlier version of it: RFC 4271 §9.1.3 has the Adj-RIB-Out follow the Loc-RIB,
+    /// so what stops being exportable leaves it.
     async fn propagate_routes(&mut self, routes: &[PropRoute]) -> Result<()> {
         // RFC 8212 strict default-deny: a true-eBGP peer with no export policy
         // re-advertises no transit routes at all.
         if self.export_deny_all() {
             return Ok(());
         }
+        let mut refused: Vec<Prefix> = Vec::new();
         for r in routes {
-            if !should_propagate(&r.path, self.peer_type, self.peer.rr_client, self.peer.addr) {
-                continue;
-            }
-            // RFC 9234 §5 egress rule 2: a route already carrying OTC must not be
-            // advertised to a Provider, Peer or RS — the route-leak stop.
-            if self.otc_egress_block() && r.path.otc.is_some() {
-                continue;
-            }
-            // Per-neighbour outbound export policy: drop or re-tag the transit route.
-            let path = match filter_path(self.export.as_ref(), r.prefix, &r.path) {
-                Some(p) => p,
-                None => continue,
-            };
-            let mut attributes = self.propagated_base_attrs(&path);
-            // RFC 9234 §5: keep any OTC the route already carries; toward a Customer,
-            // Peer or RS-Client add OTC = our AS when it has none (egress rule 1).
-            if let Some(otc) = path
-                .otc
-                .or_else(|| self.otc_egress_add().then_some(self.eff_external_as()))
-            {
-                attributes.push(PathAttribute::OnlyToCustomer(otc));
-            }
-            if r.prefix.is_ipv4() {
-                // IPv4, if the peer negotiated it: base NLRI with the IPv4 NEXT_HOP —
-                // preserved for iBGP, set to ourselves for eBGP.
-                if !self.mp_ipv4 {
-                    continue;
+            match self.propagated_update(r) {
+                Some(update) => {
+                    self.send(&Message::Update(update)).await?;
+                    self.out_unicast.insert(r.prefix, RouteSource::Learned);
                 }
-                let nh = if self.from_ebgp {
-                    self.local_ip
-                } else if let IpAddr::V4(v4) = path.next_hop {
-                    v4
-                } else {
-                    continue; // a v4 prefix with a non-v4 next hop: malformed, skip
-                };
-                attributes.push(PathAttribute::NextHop(nh));
-                self.send(&Message::Update(Update {
-                    withdrawn: vec![],
-                    attributes,
-                    nlri: vec![r.prefix],
-                    ..Default::default()
-                }))
-                .await?;
-            } else {
-                // IPv6: MP_REACH_NLRI, only if the peer negotiated it. The next hop
-                // is preserved for iBGP, or our next-hop-self6 for eBGP.
-                if !self.mp_ipv6 {
-                    continue;
-                }
-                let nh6 = if self.from_ebgp {
-                    match self.local.next_hop6 {
-                        Some(n) => n,
-                        None => {
-                            warn!(peer = %self.peer.addr, "IPv6 route to propagate but no `[bgp] next-hop6` configured");
-                            continue;
-                        }
-                    }
-                } else if let IpAddr::V6(v6) = path.next_hop {
-                    v6
-                } else {
-                    continue;
-                };
-                attributes.push(PathAttribute::MpReachNlri {
-                    afi: AFI_IPV6,
-                    safi: SAFI_UNICAST,
-                    // Toward eBGP we set next-hop-self (so append our link-local on a
-                    // shared link); toward iBGP the global next hop is preserved.
-                    next_hop: self.v6_next_hop_field(nh6, self.from_ebgp),
-                    nlri: vec![r.prefix],
-                });
-                self.send(&Message::Update(Update {
-                    withdrawn: vec![],
-                    attributes,
-                    nlri: vec![],
-                    ..Default::default()
-                }))
-                .await?;
+                None => refused.push(r.prefix),
             }
         }
-        Ok(())
+        self.retract(RouteSource::Learned, &refused).await
+    }
+
+    /// The UPDATE that re-advertises the learned route `r` to this peer, or `None` if
+    /// it must not get it: never echo a route back to the peer it came from, never pass
+    /// an iBGP-learned route to another iBGP peer (split horizon, absent route
+    /// reflection), honour the NO_EXPORT / NO_ADVERTISE communities, the peer's role
+    /// (RFC 9234) and its export policy, and only with a next hop it can be given.
+    fn propagated_update(&self, r: &PropRoute) -> Option<Update> {
+        if !should_propagate(&r.path, self.peer_type, self.peer.rr_client, self.peer.addr) {
+            return None;
+        }
+        // Per-neighbour outbound export policy: drop or re-tag the transit route.
+        let path = filter_path(self.export.as_ref(), r.prefix, &r.path)?;
+        let mut attributes = self.propagated_attrs(&path)?;
+        if r.prefix.is_ipv4() {
+            // IPv4, if the peer negotiated it: base NLRI with the IPv4 NEXT_HOP.
+            if !self.mp_ipv4 {
+                return None;
+            }
+            attributes.push(PathAttribute::NextHop(self.propagated_next_hop4(&path)?));
+            return Some(Update {
+                attributes,
+                nlri: vec![r.prefix],
+                ..Default::default()
+            });
+        }
+        // IPv6: MP_REACH_NLRI, only if the peer negotiated it. The next hop is
+        // preserved for iBGP, or our next-hop-self6 for eBGP.
+        if !self.mp_ipv6 {
+            return None;
+        }
+        let nh6 = if self.from_ebgp {
+            let Some(nh6) = self.local.next_hop6 else {
+                warn!(peer = %self.peer.addr, "IPv6 route to propagate but no `[bgp] next-hop6` configured");
+                return None;
+            };
+            nh6
+        } else {
+            match path.next_hop {
+                IpAddr::V6(nh6) => nh6,
+                IpAddr::V4(_) => return None,
+            }
+        };
+        attributes.push(PathAttribute::MpReachNlri {
+            afi: AFI_IPV6,
+            safi: SAFI_UNICAST,
+            // Toward eBGP we set next-hop-self (so append our link-local on a shared
+            // link); toward iBGP the global next hop is preserved.
+            next_hop: self.v6_next_hop_field(nh6, self.from_ebgp),
+            nlri: vec![r.prefix],
+        });
+        Some(Update {
+            attributes,
+            ..Default::default()
+        })
+    }
+
+    /// The attributes of a learned unicast `path` toward this peer, apart from the next
+    /// hop, with the Only-To-Customer rules of RFC 9234 §5 applied; `None` if they
+    /// forbid the announcement (egress rule 2: a route that carries OTC never goes to a
+    /// Provider, Peer or RS).
+    fn propagated_attrs(&self, path: &Path) -> Option<Vec<PathAttribute>> {
+        if self.otc_egress_block() && path.otc.is_some() {
+            return None;
+        }
+        let mut attributes = self.propagated_base_attrs(path);
+        // Keep any OTC the route already carries; toward a Customer, Peer or RS-Client
+        // add OTC = our AS when it has none (egress rule 1).
+        if let Some(otc) = path
+            .otc
+            .or_else(|| self.otc_egress_add().then_some(self.eff_external_as()))
+        {
+            attributes.push(PathAttribute::OnlyToCustomer(otc));
+        }
+        Some(attributes)
+    }
+
+    /// The IPv4 NEXT_HOP a learned `path` is re-advertised with: ourselves toward eBGP,
+    /// unchanged toward iBGP — `None` there for a path with an IPv6 next hop (RFC 8950),
+    /// which the NEXT_HOP attribute cannot carry.
+    fn propagated_next_hop4(&self, path: &Path) -> Option<Ipv4Addr> {
+        if self.from_ebgp {
+            return Some(self.local_ip);
+        }
+        match path.next_hop {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        }
     }
 
     /// ADD-PATH (RFC 7911) advertise: send each learned path under its assigned Path
     /// Identifier, one single-prefix IPv4 UPDATE per path, so the peer holds several
     /// paths for one destination. The central task has already applied the
-    /// propagation rules and the export filter (so the advertised set it tracks
-    /// matches what we send); we only build the attributes and the next hop here.
+    /// propagation rules and the export filter; we only build the attributes and the
+    /// next hop here. A path that gets none is withdrawn instead, because the central
+    /// task counts it as announced and the peer may hold an earlier version under the
+    /// same Path Identifier.
     async fn advertise_add_path(&mut self, routes: &[AddPathRoute]) -> Result<()> {
         for r in routes {
             if !r.prefix.is_ipv4() {
                 continue; // ADD-PATH is negotiated for IPv4 unicast only
             }
-            let mut attributes = self.propagated_base_attrs(&r.path);
-            let nh = if self.from_ebgp {
-                self.local_ip
-            } else if let IpAddr::V4(v4) = r.path.next_hop {
-                v4
-            } else {
+            let (Some(mut attributes), Some(nh)) = (
+                self.propagated_attrs(&r.path),
+                self.propagated_next_hop4(&r.path),
+            ) else {
+                self.withdraw_add_path(r.prefix, &[r.path_id]).await?;
                 continue;
             };
             attributes.push(PathAttribute::NextHop(nh));
@@ -7389,18 +7655,25 @@ impl Session<'_> {
             }))
             .await?;
         }
+        for r in routes {
+            self.out_evpn
+                .insert(r.nlri.clone(), RouteSource::Originated);
+        }
         Ok(())
     }
 
     /// Re-advertise learned EVPN best routes to this peer (the Adj-RIB-Out). Applies
     /// the propagation gate (never echo back to the peer it came from; iBGP split
-    /// horizon unless this peer is an RR client) and preserves the next hop unchanged
+    /// horizon unless this peer is an RR client), withdrawing what no longer passes it
+    /// if the peer holds an earlier version, and preserves the next hop unchanged
     /// (RFC 7432 §7.7 — a route reflector does not rewrite the EVPN next hop). The
     /// Route Targets ride in the path's ext-communities, re-added by
     /// [`Self::propagated_base_attrs`].
     async fn propagate_evpn(&mut self, routes: &[EvpnPropRoute]) -> Result<()> {
+        let mut refused: Vec<EvpnNlri> = Vec::new();
         for r in routes {
             if !should_propagate(&r.path, self.peer_type, self.peer.rr_client, self.peer.addr) {
+                refused.push(r.nlri.clone());
                 continue;
             }
             let mut attributes = self.propagated_base_attrs(&r.path);
@@ -7416,7 +7689,7 @@ impl Session<'_> {
                 });
             }
             attributes.push(PathAttribute::MpReachEvpn {
-                next_hop: r.next_hop.clone(),
+                next_hop: vtep_next_hop_octets(r.path.next_hop),
                 nlri: vec![r.nlri.clone()],
             });
             self.send(&Message::Update(Update {
@@ -7424,25 +7697,30 @@ impl Session<'_> {
                 ..Default::default()
             }))
             .await?;
+            self.out_evpn.insert(r.nlri.clone(), RouteSource::Learned);
         }
-        Ok(())
+        self.retract_evpn(RouteSource::Learned, &refused).await
     }
 
     /// Advertise VPN-IPv4 routes exported from local VRFs (RFC 4364 §4.3.4) to this
     /// VPNv4-activated peer: grouped by their communities, each group in as many
     /// MP_REACH_NLRI UPDATEs as the message size needs, with next-hop-self in the
     /// VPN form (zero RD + our IPv4 address, §4.3.2). RFC 8212 default-deny toward a
-    /// policy-less eBGP peer applies, as for every other originated route.
+    /// policy-less eBGP peer applies, as for every other originated route. A route whose
+    /// communities have come to forbid this peer is withdrawn if it holds it.
     async fn advertise_vpn(&mut self, routes: &[VpnAdvert]) -> Result<()> {
         if self.export_deny_all() {
             return Ok(());
         }
         type TagKey = (Vec<u32>, Vec<(u32, u32, u32)>, Vec<[u8; 8]>);
         let mut groups: BTreeMap<TagKey, Vec<VpnNlri>> = BTreeMap::new();
+        let mut refused: Vec<VpnNlri> = Vec::new();
         for r in routes {
             if !should_advertise(&r.communities, self.peer_type) {
+                refused.push(r.nlri);
                 continue;
             }
+            self.out_vpn.insert(r.nlri.key(), RouteSource::Originated);
             groups
                 .entry((
                     r.communities.clone(),
@@ -7452,6 +7730,7 @@ impl Session<'_> {
                 .or_default()
                 .push(r.nlri);
         }
+        self.retract_vpn(&refused).await?;
         let next_hop = encode_vpn_next_hop(self.local_ip);
         for ((communities, large_communities, ext_communities), nlri) in groups {
             let mut base = self.base_path_attrs();
@@ -7483,9 +7762,15 @@ impl Session<'_> {
     }
 
     /// Withdraw VPN-IPv4 routes from this peer (MP_UNREACH_NLRI, AFI 1 / SAFI 128,
-    /// with the RFC 8277 §2.4 compatibility label), split to the message size.
-    async fn withdraw_vpn(&mut self, nlris: &[VpnNlri]) -> Result<()> {
-        let messages = split_vpn_updates(nlris, self.four_octet, |chunk| Update {
+    /// with the RFC 8277 §2.4 compatibility label), as far as it holds them, split to
+    /// the message size.
+    async fn retract_vpn(&mut self, nlris: &[VpnNlri]) -> Result<()> {
+        let held: Vec<VpnNlri> = nlris
+            .iter()
+            .filter(|n| self.out_vpn.remove(&n.key(), RouteSource::Originated))
+            .copied()
+            .collect();
+        let messages = split_vpn_updates(&held, self.four_octet, |chunk| Update {
             attributes: vec![PathAttribute::MpUnreachVpn { withdrawn: chunk }],
             ..Default::default()
         });
@@ -7495,15 +7780,19 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Withdraw EVPN routes from this peer (MP_UNREACH_NLRI, AFI 25 / SAFI 70).
-    async fn withdraw_evpn(&mut self, nlris: &[EvpnNlri]) -> Result<()> {
-        if nlris.is_empty() {
+    /// Withdraw the EVPN routes of `source` from this peer (MP_UNREACH_NLRI, AFI 25 /
+    /// SAFI 70), as far as it holds them.
+    async fn retract_evpn(&mut self, source: RouteSource, nlris: &[EvpnNlri]) -> Result<()> {
+        let withdrawn: Vec<EvpnNlri> = nlris
+            .iter()
+            .filter(|n| self.out_evpn.remove(n, source))
+            .cloned()
+            .collect();
+        if withdrawn.is_empty() {
             return Ok(());
         }
         self.send(&Message::Update(Update {
-            attributes: vec![PathAttribute::MpUnreachEvpn {
-                withdrawn: nlris.to_vec(),
-            }],
+            attributes: vec![PathAttribute::MpUnreachEvpn { withdrawn }],
             ..Default::default()
         }))
         .await?;
@@ -7700,38 +7989,11 @@ impl Session<'_> {
     }
 }
 
-/// Read one length-prefixed BGP message: the 19-byte header gives the total
-/// length, then the remaining body follows. `four_octet` is the session's
-/// negotiated AS_PATH width for decoding an UPDATE (RFC 6793).
-async fn read_message(
-    rd: &mut OwnedReadHalf,
-    four_octet: bool,
-    add_path: AddPath,
-) -> Result<Message> {
-    let mut hdr = [0u8; HEADER_LEN];
-    rd.read_exact(&mut hdr)
-        .await
-        .context("reading BGP header")?;
-    if hdr[..16] != MARKER {
-        anyhow::bail!("bad BGP marker");
-    }
-    let len = u16::from_be_bytes([hdr[16], hdr[17]]) as usize;
-    if !(HEADER_LEN..=MAX_MESSAGE_LEN).contains(&len) {
-        anyhow::bail!("bad BGP length {len}");
-    }
-    let mut buf = vec![0u8; len];
-    buf[..HEADER_LEN].copy_from_slice(&hdr);
-    if len > HEADER_LEN {
-        rd.read_exact(&mut buf[HEADER_LEN..])
-            .await
-            .context("reading BGP body")?;
-    }
-    Message::decode(&buf, four_octet, add_path)
-        .map_err(|e| anyhow::anyhow!("decoding BGP message: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
+    // Every way a route stops being exportable.
+    mod withdraw;
+
     use super::*;
     use wren_bgp::community::{NO_ADVERTISE, NO_EXPORT};
     use wren_bgp::decision::Path;
@@ -8955,7 +9217,7 @@ mod tests {
             &teardown,
         )
         .await;
-        assert_eq!(teardown.take(), vec![stuck]);
+        assert_eq!(teardown.take(), vec![(stuck, Missed::QueueFull)]);
     }
 
     #[tokio::test]
@@ -8977,13 +9239,28 @@ mod tests {
         }
         fanout(&late_tx, late, SessionCmd::Withdraw(vec![]), &teardown);
 
-        assert_eq!(teardown.take(), vec![slow, late]);
+        assert_eq!(
+            teardown.take(),
+            vec![(slow, Missed::QueueFull), (late, Missed::QueueFull)]
+        );
         assert!(teardown.take().is_empty(), "each peer is evicted once");
         let mut delivered = 0;
         while ok_rx.try_recv().is_ok() {
             delivered += 1;
         }
         assert_eq!(delivered, 2 * CMD_QUEUE);
+    }
+
+    #[test]
+    fn a_session_that_ended_is_not_mistaken_for_a_full_queue() {
+        // The peer closed and the session task is gone, but its Down is still queued
+        // behind other events: the operator must not read "queue full" for that.
+        let (tx, rx) = mpsc::channel::<SessionCmd>(CMD_QUEUE);
+        drop(rx);
+        let gone = ip([10, 0, 0, 7]);
+        let teardown = PendingTeardown::default();
+        assert!(!fanout(&tx, gone, SessionCmd::Withdraw(vec![]), &teardown));
+        assert_eq!(teardown.take(), vec![(gone, Missed::SessionEnded)]);
     }
 
     #[test]
@@ -9049,6 +9326,9 @@ mod tests {
         }
     }
 
+    /// The test peer's read half.
+    type PeerReader = MessageReader<tokio::net::tcp::OwnedReadHalf>;
+
     /// Write one BGP message from the test peer's side of the connection.
     async fn peer_send(wr: &mut OwnedWriteHalf, msg: &Message) {
         wr.write_all(&msg.encode(true, AddPath::ipv4(false)))
@@ -9061,7 +9341,7 @@ mod tests {
     /// so the session's 3 s hold timer never expires on its own. Returns the peer's
     /// read half, the session's event channel, its command Sender and connection id.
     async fn established_session() -> (
-        OwnedReadHalf,
+        PeerReader,
         mpsc::Receiver<PeerMsg>,
         mpsc::Sender<SessionCmd>,
         u64,
@@ -9090,7 +9370,35 @@ mod tests {
         peer: PeerInfo,
         peer_open: Open,
     ) -> (
-        OwnedReadHalf,
+        PeerReader,
+        mpsc::Receiver<PeerMsg>,
+        mpsc::Sender<SessionCmd>,
+        u64,
+        Open,
+    ) {
+        let (rd, mut wr, rx, cmd_tx, conn_id, our_open) =
+            quiet_established_session(local, peer, peer_open).await;
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                let ka = Message::Keepalive.encode(true, AddPath::ipv4(false));
+                if wr.write_all(&ka).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (rd, rx, cmd_tx, conn_id, our_open)
+    }
+
+    /// [`established_session_with`] a test peer that sends nothing on its own: also
+    /// returns its write half. The session's hold timer runs out after 3 s of silence.
+    async fn quiet_established_session(
+        local: Local,
+        peer: PeerInfo,
+        peer_open: Open,
+    ) -> (
+        PeerReader,
+        OwnedWriteHalf,
         mpsc::Receiver<PeerMsg>,
         mpsc::Sender<SessionCmd>,
         u64,
@@ -9111,11 +9419,9 @@ mod tests {
         tokio::spawn(async move {
             let _ = drive_session(ours, peer, &local, &tx, false).await;
         });
-        let (mut rd, mut wr) = theirs.into_split();
-        let Message::Open(our_open) = read_message(&mut rd, true, AddPath::ipv4(false))
-            .await
-            .unwrap()
-        else {
+        let (rd, mut wr) = theirs.into_split();
+        let mut rd = MessageReader::new(rd);
+        let Message::Open(our_open) = rd.next(true, AddPath::ipv4(false)).await.unwrap() else {
             panic!("expected our OPEN first");
         };
         peer_send(&mut wr, &Message::Open(peer_open)).await;
@@ -9127,29 +9433,49 @@ mod tests {
         else {
             panic!("expected Established");
         };
-        tokio::spawn(async move {
-            loop {
-                sleep(Duration::from_secs(1)).await;
-                let ka = Message::Keepalive.encode(true, AddPath::ipv4(false));
-                if wr.write_all(&ka).await.is_err() {
-                    return;
-                }
+        (rd, wr, rx, cmd_tx, conn_id, our_open)
+    }
+
+    #[tokio::test]
+    async fn a_command_in_the_middle_of_a_received_message_costs_no_bytes() {
+        // While a large UPDATE is still arriving, the central task keeps handing the
+        // session commands. Each one used to drop the part already read, so the rest
+        // of the message was taken for a header and the session reset itself.
+        let (_rd, mut wr, mut rx, cmd_tx, _, _) = quiet_established_session(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
+        for k in 0..20u8 {
+            let withdrawn = vec![Prefix::new(ip([10, k, 0, 0]), 16).unwrap()];
+            let update = Message::Update(Update {
+                withdrawn: withdrawn.clone(),
+                ..Default::default()
+            });
+            let wire = update.encode(true, AddPath::ipv4(false));
+            for part in wire.chunks(10) {
+                wr.write_all(part).await.unwrap();
+                sleep(Duration::from_millis(2)).await;
+                cmd_tx.try_send(SessionCmd::Withdraw(vec![])).unwrap();
+                sleep(Duration::from_millis(2)).await;
             }
-        });
-        (rd, rx, cmd_tx, conn_id, our_open)
+            match timeout(Duration::from_secs(2), rx.recv()).await.unwrap() {
+                Some(PeerMsg::Update { update, .. }) => assert_eq!(update.withdrawn, withdrawn),
+                Some(PeerMsg::Down { .. }) => panic!("the session reset itself"),
+                _ => panic!("expected the UPDATE"),
+            }
+        }
     }
 
     /// The next UPDATE the session sends (skipping KEEPALIVEs), or the first other
     /// non-KEEPALIVE message as `Err`.
-    async fn next_update(rd: &mut OwnedReadHalf) -> std::result::Result<Update, Message> {
+    async fn next_update(rd: &mut PeerReader) -> std::result::Result<Update, Message> {
         loop {
-            let msg = timeout(
-                Duration::from_secs(5),
-                read_message(rd, true, AddPath::ipv4(false)),
-            )
-            .await
-            .expect("a message arrives")
-            .unwrap();
+            let msg = timeout(Duration::from_secs(5), rd.next(true, AddPath::ipv4(false)))
+                .await
+                .expect("a message arrives")
+                .unwrap();
             match msg {
                 Message::Keepalive => continue,
                 Message::Update(u) => return Ok(u),
@@ -9383,13 +9709,10 @@ mod tests {
         // Everything up to the IPv6 End-of-RIB — the last thing queued — is IPv6.
         let mut saw_v6_route = false;
         loop {
-            let msg = timeout(
-                Duration::from_secs(5),
-                read_message(&mut rd, true, AddPath::ipv4(false)),
-            )
-            .await
-            .expect("the session sends the queued UPDATEs")
-            .unwrap();
+            let msg = timeout(Duration::from_secs(5), rd.next(true, AddPath::ipv4(false)))
+                .await
+                .expect("the session sends the queued UPDATEs")
+                .unwrap();
             let Message::Update(u) = msg else { continue };
             assert!(u.nlri.is_empty(), "IPv4 NLRI sent: {:?}", u.nlri);
             assert!(
@@ -9428,10 +9751,7 @@ mod tests {
             .expect("the session reports Down");
         assert!(matches!(down, Some(PeerMsg::Down { conn_id: c, .. }) if c == conn_id));
         loop {
-            match read_message(&mut rd, true, AddPath::ipv4(false))
-                .await
-                .unwrap()
-            {
+            match rd.next(true, AddPath::ipv4(false)).await.unwrap() {
                 Message::Notification(n) => {
                     assert_eq!((n.code, n.subcode), (CODE_CEASE, CEASE_OUT_OF_RESOURCES));
                     break;
@@ -9491,7 +9811,7 @@ mod tests {
             assert!(fanout(&ok_tx, ok, cmd, &teardown));
         }
 
-        assert_eq!(teardown.take(), vec![stuck]);
+        assert_eq!(teardown.take(), vec![(stuck, Missed::QueueFull)]);
         assert!(matches!(ok_rx.try_recv(), Ok(SessionCmd::SendRefresh)));
         assert!(matches!(ok_rx.try_recv(), Ok(SessionCmd::BfdDown)));
     }

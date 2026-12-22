@@ -268,6 +268,47 @@ follows [Semantic Versioning](https://semver.org/).
   minute. wren has no multihop BFD (RFC 5883): `bfd = true` on a BGP neighbour behind
   another router worked by accident, stays down now, and is warned about where the
   configuration shows it.
+- **BGP: a session no longer resets itself with "bad BGP marker" under load.** The
+  session waits for the next message beside its timers and its command queue. When
+  one of those was ready first, the part of a message already read was thrown away,
+  so the rest of it was taken for the next header. A peer sending many UPDATEs hit
+  this within milliseconds and could loop for good. Received bytes now stay in the
+  session's buffer.
+- **BGP: a route that stops being exportable to a peer is withdrawn from it.** wren
+  announced nothing when a route the peer already held could no longer be sent to it,
+  and the peer kept the old version for as long as the session lasted. That
+  concerned a best path that gained NO_EXPORT or NO_ADVERTISE, moved to the peer
+  itself or to an iBGP path that may not be reflected, came to be rejected by the
+  export filter or by the Only-To-Customer rules (RFC 9234), or got a next hop the
+  peer cannot be given. Each session now records what it has announced (RFC 4271
+  §3.2, §9.1.3), for IPv4 and IPv6 unicast, EVPN and VPN-IPv4. Further:
+  - When the best EVPN route moved from one peer to another, neither of the two
+    was told, and after a withdrawal the other peers got the remaining route with an
+    empty next hop.
+  - ADD-PATH peers are told when paths leave because a neighbour was removed or
+    exceeded `max-prefix`, a graceful restart ran out, or RPKI data changed. The
+    Only-To-Customer rules now apply to them too.
+  - A graceful restart that ran out, and an RPKI change, removed only the paths
+    received without an ADD-PATH Path Identifier.
+  - A peer that exceeds `max-prefix` loses its EVPN, FlowSpec, SR Policy and BGP-LS
+    routes as well.
+  - The end of a learned route no longer withdraws a route wren originates for the
+    same prefix.
+  - Withdrawals of many prefixes are split to the 4096-octet message size.
+- **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
+  UPDATE replaces what the peer announced for the same prefix. When the new version
+  failed a loop check (AS_PATH, confederation, ORIGINATOR_ID / CLUSTER_LIST) or was
+  a route leak by RFC 9234, wren ignored it and kept forwarding along the old one,
+  which the peer no longer offered. The same went for an EVPN or VPN-IPv4 route
+  whose new next hop cannot be used.
+- **BGP: IPv4 routes with an IPv6 next hop (RFC 8950) can be withdrawn in
+  MP_UNREACH_NLRI.** wren ignored such a withdrawal and kept the route. After a
+  graceful restart it also flushed these routes at End-of-RIB although the peer had
+  announced them again, and they did not count towards `max-prefix`.
+- **BGP: a session that ended on its own is no longer logged as "command queue
+  full".** The warning now means what it says.
+- **RPKI-RTR: a refresh that falls into a half-received PDU no longer breaks the
+  connection to the cache.** The same defect as above, in the RTR client.
 - **BFD: a session no longer drops 0.9 s after coming Up against a peer that
   polls.** wren answered a Poll with its next periodic packet instead of at once
   (RFC 5880 §6.8.7), and kept the 1 s interval of the peer's Down state for that
