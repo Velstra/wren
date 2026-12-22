@@ -16,6 +16,10 @@
 #               peer's route must leave Wren's FIB.
 #   3. recover: the drop is removed; BFD comes back Up, BGP re-establishes, and
 #               the route and the ping return.
+#   4. flap:    the peer's link goes down and up five times. Every session that comes
+#               back must stay Up. FRR advertises its fast timers in a Poll
+#               Sequence as it goes Up, but sends once a second until it has the
+#               Final: a late Final costs the session as soon as it is Up.
 #
 # Usage: bash scripts/interop/bfd.sh frr|bird
 set -euo pipefail
@@ -167,4 +171,24 @@ if [[ "$PEER" == frr ]]; then
 else
   birdc show bfd sessions >"$CASE_DIR/snap-recovered/birdc-show-bfd-sessions.txt"
 fi
+
+# --- 4. link flaps ---------------------------------------------------------------
+# Every way down counts: Wren's own detection time, and a Down the peer signals.
+bfd_downs() {
+  grep -cE 'BFD detection time expired|BFD session state change.*"Down"[^"]*$' "$CASE_DIR/wren.log" || true
+}
+FLAPS=5 held=0
+for i in $(seq "$FLAPS"); do
+  in_peer ip link set "$PEER_IF" down
+  sleep 2 # well past the detection time: this expiry is the real one
+  before=$(bfd_downs)
+  in_peer ip link set "$PEER_IF" up
+  if wait_until 30 "flap $i: Wren BFD Up" bfd_up_wren; then
+    sleep 4
+    [[ "$(bfd_downs)" == "$before" ]] && bfd_up_wren && held=$((held + 1))
+  fi
+done
+echo "flaps=$FLAPS held=$held" | tee -a "$CASE_DIR/timing.txt"
+check flap-bfd "flap: BFD stayed Up after each of $FLAPS link flaps ($held)" test "$held" -eq "$FLAPS"
+check_within 30 flap-bgp "flap: BGP re-established" bgp_up_wren
 interop_finish

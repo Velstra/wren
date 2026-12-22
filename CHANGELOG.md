@@ -201,6 +201,23 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **BFD: a session no longer drops 0.9 s after coming Up against a peer that
+  polls.** wren answered a Poll with its next periodic packet instead of at once
+  (RFC 5880 §6.8.7), and kept the 1 s interval of the peer's Down state for that
+  packet although the peer had already lowered its Required Min RX Interval
+  (§6.8.3). FRR sends once a second until the Final arrives while its fast timers
+  already set the Detection Time, so the session could expire right after Up, and
+  with OSPF or BGP on top the adjacency could loop: Full, BFD Up, BFD Down, again.
+  The Final now goes out as soon as the Poll is read, and a changed interval counts
+  from the last packet sent.
+- **BFD: further RFC 5880 / 5882 corrections.** wren starts a Poll Sequence of its
+  own when coming Up lowers its Desired Min TX Interval (§6.8.3). A packet whose
+  Your Discriminator names another, for example a former, session is discarded
+  (§6.8.6); it could bring the new session Up. A peer that takes BFD
+  administratively down no longer makes the routing protocols drop the neighbour
+  (RFC 5882 §4.2). A peer heard while the session was Down that then fell silent
+  left an elapsed detection timer armed, and the BFD task busy-looped until the
+  next packet.
 - **HA witness: a commit that takes longer than the lease no longer fences
   both members.** If the owner was busy applying a configuration until its lease
   had expired, the witness refused it because its policy had changed. With an

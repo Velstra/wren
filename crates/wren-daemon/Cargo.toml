@@ -82,3 +82,7 @@ path = "src/witness.rs"
 [[bin]]
 name = "wren-ha-clock-step"
 path = "src/clock_step.rs"
+
+[dev-dependencies]
+# The paused clock the BFD runner tests simulate a slow peer with.
+tokio = { workspace = true, features = ["test-util"] }
