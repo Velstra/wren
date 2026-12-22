@@ -70,6 +70,21 @@ fn request_agent(reported: Option<wren_ha::Agent>, observed_ns: u64) -> Option<w
     reported.filter(|agent| agent.eligible && wren_ha::fresh(agent.updated_ns, observed_ns))
 }
 
+/// The term of the state this member still holds while it cannot ask for
+/// authority (a data link or its Agent is not ready), 0 for none. The witness
+/// lets an empty peer wait longer while such state exists. A stale Agent's
+/// claim is not repeated. Witness mode only: the two-node election reads an ineligible
+/// peer's request itself.
+fn held_state_term(
+    mode: wren_ha::Mode,
+    reported: Option<&wren_ha::Agent>,
+    observed_ns: u64,
+) -> u64 {
+    reported
+        .filter(|a| mode == wren_ha::Mode::Witness && wren_ha::fresh(a.updated_ns, observed_ns))
+        .map_or(0, |a| a.ready_term)
+}
+
 /// What decides the first announcement of a term before a tick's exchange.
 struct AnnounceView<'a> {
     role: &'a wren_ha::Role,
@@ -949,7 +964,8 @@ pub async fn run_ha(
                 }
                 let request = Request { cluster: config.cluster.clone(), node: config.node,
                     boot, agent_boot: agent.as_ref().map_or([0;16],|a|a.agent_boot), priority: config.priority, preempt: config.preempt,
-                    ready_term: agent.as_ref().map_or(0, |a| a.ready_term),
+                    ready_term: agent.as_ref().map_or_else(
+                        || held_state_term(config.mode, agent_seen.as_ref(), observed_ns), |a| a.ready_term),
                     policy: agent.as_ref().map_or(role.authority.policy, |a| a.policy),
                     eligible: request_eligible(healthy_before, agent.as_ref(), cooldowns_clear(now, vpn_failed_until, vip_failed_until)) };
                 let asked = Instant::now();
@@ -1955,6 +1971,28 @@ pub fn parse_vrrp_query(line: &str) -> Option<VrrpQuery> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ineligible_request_still_says_whether_state_is_held() {
+        let held = |agent: Option<wren_ha::Agent>, now| {
+            held_state_term(wren_ha::Mode::Witness, agent.as_ref(), now)
+        };
+        let agent = wren_ha::Agent {
+            eligible: false, // a data interface is missing
+            updated_ns: 1_000,
+            ready_term: 5,
+            ..Default::default()
+        };
+        assert_eq!(held(Some(agent.clone()), 1_001), 5);
+        // Nothing is claimed for an Agent that stopped reporting, or none.
+        assert_eq!(held(Some(agent.clone()), 1_001 + wren_ha::FRESH_NS), 0);
+        assert_eq!(held(None, 1_001), 0);
+        // The two-node election keeps its own view of an ineligible peer.
+        assert_eq!(
+            held_state_term(wren_ha::Mode::TwoNode, Some(&agent), 1_001),
+            0
+        );
+    }
+
     #[test]
     fn a_request_carries_only_a_fresh_eligible_agent() {
         let updated_ns = 1_000_000_000;
