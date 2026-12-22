@@ -1,0 +1,66 @@
+# shellcheck shell=bash
+# Configuration files for the Babel cases, on top of igp.sh.
+# shellcheck disable=SC2034
+
+BABEL_INFEASIBLE="Wren keeps the received metric as feasibility distance and not the one it advertises, so a route that was lost once is infeasible until its sequence number changes, and Wren does not request a new one"
+
+# The neighbours hear each other, and still Wren has no route. Wren's cost for a
+# neighbour is infinite for a moment whenever an IHU is a little late, so wait.
+babel_no_route() { wait_until 20 "adjacency" adjacent && not in_wren_rib "${PEER_NET[6]}"; }
+
+wren_conf() {  # [static prefixes to redistribute...]
+  cat >"$CASE_DIR/wren.toml" <<CONF
+router-id = "$WREN_RID"
+$(wren_statics "$@")
+[babel]
+enabled = true
+interfaces = ["$WREN_IF", "dum0"]
+redistribute = ["static"]
+CONF
+}
+peer_conf() {
+  if [[ "$PEER" == frr ]]; then
+    cat >"$CASE_DIR/frr/frr.conf" <<CONF
+frr defaults traditional
+hostname peer
+$(frr_statics)
+interface $PEER_IF
+ babel wired
+exit
+router babel
+ network $PEER_IF
+ network dum0
+ redistribute ipv4 connected
+ redistribute ipv4 static
+ redistribute ipv6 connected
+ redistribute ipv6 static
+ distribute-list EXPORT out $PEER_IF
+ ipv6 distribute-list EXPORT6 out $PEER_IF
+exit
+access-list EXPORT seq 5 permit ${PEER_NET[4]} exact-match
+access-list EXPORT seq 10 permit ${PEER_EXT[4]} exact-match
+ipv6 access-list EXPORT6 seq 5 permit ${PEER_NET[6]} exact-match
+ipv6 access-list EXPORT6 seq 10 permit ${PEER_EXT[6]} exact-match
+CONF
+  else
+    {
+      bird_base
+      cat <<CONF
+protocol babel dut {
+$(for f in $FAMS; do echo "  ipv$f { import all; export where source ~ [ RTS_STATIC, RTS_DEVICE, RTS_BABEL ]; };"; done)
+  interface "$PEER_IF" { type wired; };
+}
+CONF
+    } >"$CASE_DIR/bird.conf"
+  fi
+}
+
+babel_start() {
+  igp_topology
+  # shellcheck disable=SC2046
+  wren_conf $(wren_ext_prefixes)
+  peer_conf
+  igp_peer_start
+  pcap_start
+  wren_start
+}

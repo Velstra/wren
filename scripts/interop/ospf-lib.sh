@@ -1,0 +1,303 @@
+# shellcheck shell=bash
+# Configuration files for the OSPF cases, on top of igp.sh. A case sets the knobs
+# and gets wren_conf and peer_conf for OSPFv2 (IGP=ospf) or OSPFv3 (IGP=ospf3).
+# shellcheck disable=SC2034
+
+OSPF_TYPE=point-to-point   # or broadcast
+WREN_PRIO=1 PEER_PRIO=1    # DR election
+OSPF_AUTH=none             # text | md5 (OSPFv2), hmac-sha256 (OSPFv3)
+WREN_KEY=interop1 PEER_KEY=interop1
+OSPF_BFD=0
+OSPF_AREA=0.0.0.0          # the area of the link
+OSPF_AREA_KIND=""          # stub | nssa: what the link's area is
+WREN_STUB_AREA=""          # area of dum0, if it is not the link's
+PEER_STUB_AREA=""
+PEER_ASBR=1                # 0: the peer keeps its static route to itself
+PEER_STUBNET=""            # BIRD: a prefix to announce without an interface for it
+# OSPFv2 runs with short timers. Wren has no timer options for OSPFv3, which runs
+# with the RFC defaults (10 s and 40 s) on both sides.
+OSPF_HELLO=2 OSPF_DEAD=10
+
+wren_conf() {  # [static prefixes to redistribute...]
+  local timers="" area_kind="" auth="" bfd="" redist="" ifs
+  if [[ "$IGP" == ospf ]]; then
+    timers="hello-interval = $OSPF_HELLO"$'\n'"dead-interval = $OSPF_DEAD"
+    [[ -n "$OSPF_AREA_KIND" ]] && area_kind="$OSPF_AREA_KIND-areas = [\"$OSPF_AREA\"]"
+    redist='redistribute = ["static"]'
+  else
+    redist='redistribute-static = true'
+  fi
+  if [[ "$OSPF_AUTH" != none ]]; then
+    auth="auth-type = \"$OSPF_AUTH\""$'\n'"auth-key = \"$WREN_KEY\""
+  fi
+  if (( OSPF_BFD )); then bfd="bfd = true"; fi
+  if (( ! IGP_EXT )); then redist=""; fi
+  ifs="[[$IGP.interface]]
+name = \"$WREN_IF\"
+area = \"$OSPF_AREA\"
+[[$IGP.interface]]
+name = \"${WREN_STUB_IF:-dum0}\"
+area = \"${WREN_STUB_AREA:-$OSPF_AREA}\""
+  cat >"$CASE_DIR/wren.toml" <<CONF
+router-id = "$WREN_RID"
+$(wren_statics "$@")
+[bfd]
+min-tx = 200
+min-rx = 200
+detect-mult = 3
+[$IGP]
+enabled = true
+network-type = "$OSPF_TYPE"
+router-priority = $WREN_PRIO
+$timers
+$area_kind
+$auth
+$bfd
+$redist
+$ifs
+CONF
+}
+
+peer_conf() {
+  case "$PEER/$IGP" in
+    frr/ospf) frr_ospf_conf >"$CASE_DIR/frr/frr.conf" ;;
+    frr/ospf3) frr_ospf3_conf >"$CASE_DIR/frr/frr.conf" ;;
+    bird/*) bird_ospf_conf >"$CASE_DIR/bird.conf" ;;
+  esac
+}
+
+frr_head() {
+  printf 'frr defaults traditional\nhostname peer\n'
+  frr_statics
+  if (( OSPF_BFD )); then
+    printf 'bfd\n profile fast\n  receive-interval 200\n  transmit-interval 200\n  detect-multiplier 3\n exit\nexit\n'
+  fi
+}
+
+frr_ospf_conf() {
+  local auth=""
+  case "$OSPF_AUTH" in
+    text) auth=" ip ospf authentication"$'\n'" ip ospf authentication-key $PEER_KEY" ;;
+    md5) auth=" ip ospf authentication message-digest"$'\n'" ip ospf message-digest-key 1 md5 $PEER_KEY" ;;
+  esac
+  frr_head
+  cat <<CONF
+interface $PEER_IF
+ ip ospf area $OSPF_AREA
+ ip ospf network $OSPF_TYPE
+ ip ospf hello-interval $OSPF_HELLO
+ ip ospf dead-interval $OSPF_DEAD
+ ip ospf priority $PEER_PRIO
+$auth
+$( (( OSPF_BFD )) && printf ' ip ospf bfd\n ip ospf bfd profile fast\n')
+exit
+interface ${PEER_STUB_IF:-dum0}
+ ip ospf area ${PEER_STUB_AREA:-$OSPF_AREA}
+ ip ospf passive
+exit
+router ospf
+ ospf router-id $PEER_RID
+$( [[ -n "$OSPF_AREA_KIND" ]] && echo " area $OSPF_AREA $OSPF_AREA_KIND")
+$( (( IGP_EXT && PEER_ASBR )) && echo " redistribute static")
+exit
+CONF
+}
+
+frr_ospf3_conf() {
+  frr_head
+  cat <<CONF
+interface $PEER_IF
+ ipv6 ospf6 area $OSPF_AREA
+ ipv6 ospf6 network $OSPF_TYPE
+ ipv6 ospf6 priority $PEER_PRIO
+$( [[ "$OSPF_AUTH" != none ]] && echo " ipv6 ospf6 authentication key-id 1 hash-algo hmac-sha-256 key $PEER_KEY")
+$( (( OSPF_BFD )) && printf ' ipv6 ospf6 bfd profile fast\n')
+exit
+interface ${PEER_STUB_IF:-dum0}
+ ipv6 ospf6 area ${PEER_STUB_AREA:-$OSPF_AREA}
+ ipv6 ospf6 passive
+exit
+router ospf6
+ ospf6 router-id $PEER_RID
+$( (( IGP_EXT )) && echo " redistribute static")
+exit
+CONF
+}
+
+bird_ospf_conf() {
+  local type=ptp auth="" v=v2 chan=ipv4 timers
+  [[ "$OSPF_TYPE" == broadcast ]] && type=broadcast
+  timers="hello $OSPF_HELLO; dead $OSPF_DEAD;"
+  if [[ "$IGP" == ospf3 ]]; then v=v3 chan=ipv6 timers="hello 10; dead 40;"; fi
+  case "$OSPF_AUTH" in
+    text) auth="authentication simple; password \"$PEER_KEY\";" ;;
+    md5) auth="authentication cryptographic; password \"$PEER_KEY\" { id 1; };" ;;
+    hmac-sha256) auth="authentication cryptographic; password \"$PEER_KEY\" { id 1; algorithm hmac sha256; };" ;;
+  esac
+  bird_base
+  if (( OSPF_BFD )); then
+    echo "protocol bfd { interface \"$PEER_IF\" { min rx interval 200 ms; min tx interval 200 ms; multiplier 3; }; }"
+  fi
+  cat <<CONF
+protocol ospf $v dut {
+  $chan { import all; export $( ((PEER_ASBR)) && echo "where source = RTS_STATIC" || echo none); };
+  area $OSPF_AREA {
+    $( [[ -n "$OSPF_AREA_KIND" ]] && echo "$OSPF_AREA_KIND; summary yes;")
+    interface "$PEER_IF" {
+      type $type; $timers priority $PEER_PRIO; $auth
+      $( (( OSPF_BFD )) && echo "bfd on;")
+    };
+    $( [[ -z "$PEER_STUB_AREA" && -z "$PEER_STUBNET" ]] && echo "interface \"${PEER_STUB_IF:-dum0}\" { stub; };")
+    $( [[ -n "$PEER_STUBNET" ]] && echo "stubnet $PEER_STUBNET;")
+  };
+  $( [[ -n "$PEER_STUB_AREA" ]] && echo "area $PEER_STUB_AREA { interface \"${PEER_STUB_IF:-dum0}\" { stub; }; };")
+}
+CONF
+}
+
+# The adjacency hangs in the database exchange.
+ospf_stuck() {
+  out_has 'state (ExStart|Exchange|Loading)' wren_cli show "$IGP" neighbors
+}
+# OSPFv3 with FRR fails at the first Database Description packet, in every case.
+ospf3_known_dd() {  # <check id of the adjacency>
+  [[ "$IGP/$PEER" == ospf3/frr ]] || return 0
+  interop_known_fail "$1" \
+    "Wren describes its own OSPFv3 LSAs with length 0, FRR rejects the packet as malformed and the adjacency never reaches Full" \
+    grep -q 'malformed LSA header .*declared length is 0 B' "$CASE_DIR/frr/ospf6d.log"
+}
+ospf_start() {  # [extra FRR daemons]
+  igp_topology
+  # shellcheck disable=SC2046
+  wren_conf $(wren_ext_prefixes)
+  peer_conf
+  igp_peer_start "$@"
+  pcap_start
+  wren_start
+}
+
+# Start both sides again with the configuration the knobs now describe.
+ospf_again() {
+  igp_peer_kill
+  wren_stop
+  # shellcheck disable=SC2046
+  wren_conf $(wren_ext_prefixes)
+  peer_conf
+  igp_peer_again
+  wren_start
+  wait_until 10 "wren answers" wren_cli show routes
+}
+
+# Who is DR, as both sides see it: `ospf_dr <router-id of the DR> <address of the DR>`.
+ospf_dr() {
+  if [[ "$IGP" == ospf ]]; then
+    out_has " dr ${2//./\\.}( |\$)" wren_cli show ospf interfaces || return 1
+  else
+    out_has " dr ${1//./\\.}( |\$)" wren_cli show ospf3 interfaces || return 1
+  fi
+  local state=DR
+  [[ "$1" == "$WREN_RID" ]] || state=Backup
+  if [[ "$PEER" == frr ]]; then
+    if [[ "$IGP" == ospf ]]; then
+      out_has "^${WREN_RID//./\\.} .*Full/$state" vtysh -c "show ip ospf neighbor"
+    else
+      out_has "^DR: ${1//./\\.} |DR: ${1//./\\.}" vtysh -c "show ipv6 ospf6 interface $PEER_IF"
+    fi
+  else
+    [[ $state == Backup ]] && state=BDR
+    out_has "^${WREN_RID//./\\.}.*Full/$state" birdc show ospf neighbors dut
+  fi
+}
+ospf_dr_round() {  # wren-dr|peer-dr <seconds>
+  local side dr="$PEER_RID" addr=10.0.0.2
+  if [[ "$1" == wren-dr ]]; then dr="$WREN_RID" addr=10.0.0.1; fi
+  igp_converged "$1" "$2"
+  check_within 10 "$1-elected" "both sides name $dr as the DR" ospf_dr "$dr" "$addr"
+  for side in peer wren; do
+    igp_link_flap "$side"
+    require_within "$2" "$1-flap-$side" "link down for 3 s at $side: routes and forwarding return" igp_routes_back
+  done
+  check_within 20 "$1-again" "after the flaps both sides are adjacent and name a DR" adjacent
+}
+
+# Authentication: a round with the given scheme and key on Wren's side.
+ospf_auth_round() {  # <phase> <type> <wren key>
+  OSPF_AUTH="$2" WREN_KEY="$3"
+  ospf_again
+  if [[ "$1" != *-wrong ]]; then igp_converged "$1" 40; return; fi
+  check_never 20 "$1-adj" "different keys: no adjacency" wren_adj
+  check "$1-adj-peer" "different keys: none at the peer either" not peer_adj
+  check "$1-rib" "different keys: nothing in Wren's RIB" not in_wren_rib "${PEER_NET[$FAMS]}"
+  check "$1-peer" "different keys: nothing at the peer" not in_peer_rib "$FAMS" "${WREN_NET[$FAMS]}"
+  igp_snapshot "$1"
+}
+
+ospf_big_ping() {
+  local size=8972
+  [[ "$FAMS" == 6 ]] && size=8952
+  ping -"$FAMS" -M "do" -s "$size" -c 1 -W 1 -I "${WREN_ADDR[$FAMS]}" "${PEER_ADDR[$FAMS]}"
+}
+
+in_peer_default() {
+  in_peer_fib 4 default || return 1
+  if [[ "$PEER" == frr ]]; then
+    out_has 'N IA 0\.0\.0\.0/0' vtysh -c "show ip ospf route"
+  else
+    out_has '0\.0\.0\.0/0' birdc show route 0.0.0.0/0
+  fi
+}
+ospf_peer_type5() {  # <network>
+  if [[ "$PEER" == frr ]]; then
+    out_has "Link State ID: ${1//./\\.}" vtysh -c "show ip ospf database external"
+  else
+    # BIRD prints type 5 as 0005 and type 7 as 2007.
+    out_has "^ *0005 +${1//./\\.}" birdc show ospf lsadb type 5 dut
+  fi
+}
+
+# Both sides run OSPF on `lo` and must learn each other's address there.
+ospf_loopback_case() {
+  local f="$FAMS" len=32
+  [[ $f == 6 ]] && len=128
+  igp_topology
+  ip addr add 10.255.0.1/32 dev lo
+  ip -6 addr add 2001:db8:255::1/128 dev lo
+  in_peer ip addr add 10.255.0.2/32 dev lo
+  in_peer ip -6 addr add 2001:db8:255::2/128 dev lo
+  local -A mine=([4]=10.255.0.1 [6]=2001:db8:255::1) theirs=([4]=10.255.0.2 [6]=2001:db8:255::2)
+  # BIRD runs OSPFv3 only on interfaces with a link-local address, which lo has not.
+  [[ $f == 6 ]] && PEER_STUBNET="${theirs[6]}/128"
+  wren_conf
+  peer_conf
+  igp_peer_start
+  pcap_start
+  wren_start
+  ospf3_known_dd adj
+  if [[ $f == 6 && "$PEER" == bird ]]; then
+    interop_known_fail "lo-peer lo-fwd" "Wren skips lo in OSPFv3, because it has no link-local address there, and announces no route for it" \
+      grep -q 'no link-local IPv6 address' "$CASE_DIR/wren.log"
+  elif [[ $f == 4 ]]; then
+    interop_known_fail "lo-peer lo-fwd lo-no-127" "Wren announces lo as its first address, 127.0.0.0/8, and not as the host route 10.255.0.1/32" \
+      in_peer_lsdb_127
+  fi
+  require_within 60 adj "adjacency complete on both sides" adjacent
+  check_within 20 lo-wren "Wren: ${theirs[$f]}/$len in the FIB" in_wren_fib "$f" "${theirs[$f]}"
+  check_within 20 lo-peer "peer: ${mine[$f]}/$len in RIB and FIB" in_peer_all "$f" "${mine[$f]}/$len"
+  check_within 5 lo-fwd "pings between the loopback addresses, both directions" \
+    ospf_ping_pair "${mine[$f]}" "${theirs[$f]}"
+  if [[ $f == 4 ]]; then
+    check lo-no-127 "the peer has no 127.0.0.0/8 from Wren" not in_peer_lsdb_127
+  else
+    check lo-no-1 "the peer has no ::1 from Wren" not in_peer_rib 6 ::1/128
+  fi
+  igp_snapshot up
+  interop_finish
+}
+ospf_ping_pair() { ping_from "$1" "$2" && peer_ping "$2" "$1"; }
+in_peer_lsdb_127() {
+  if [[ "$PEER" == frr ]]; then
+    out_has '127\.0\.0\.0' vtysh -c "show ip ospf database router $WREN_RID"
+  else
+    out_has '127\.0\.0\.0/8' birdc show ospf state all dut
+  fi
+}
