@@ -501,6 +501,11 @@ impl Engine {
             && request.policy == self.authority.policy
             && request.ready_term == self.claim.ready_term
             && request.agent_boot == self.claim.agent_boot;
+        // The owner committed, and applying it outlasted its lease. While the
+        // lease runs a policy change is a renewal (see below); afterwards it
+        // must not need the old policy, which this member no longer has. It
+        // still holds the newest state there is: nobody was granted since.
+        let committed = ours && request.ready_term > 0 && request.ready_term == self.authority.term;
         // A lone survivor. For the whole silence interval (counted from this
         // witness's own start, never from before it) the other member has not
         // asked for authority it could use: it sent nothing this witness could
@@ -533,7 +538,7 @@ impl Engine {
             && (now.saturating_sub(self.holding[1 - slot]) >= self.silence_ns
                 || now.saturating_sub(self.cold_since[slot]) >= self.silence_ns);
         let eligible = request.eligible
-            && (ready || initial || retry || cold_quorum && request.node == 1 || lone);
+            && (ready || initial || retry || committed || cold_quorum && request.node == 1 || lone);
         // A preemption waits out the owner's hold (see PREEMPT_HOLD_MS).
         let held = now.saturating_sub(self.owner_since) >= PREEMPT_HOLD_MS * 1_000_000;
         if current
@@ -1477,6 +1482,48 @@ mod tests {
         let cold = request(2, 0);
         assert!(!engine.request(&cold, SILENCE + 1).unwrap().granted);
         assert!(engine.request(&cold, SILENCE * 3 / 2).unwrap().granted);
+    }
+    #[test]
+    fn an_owner_whose_commit_outlasted_its_lease_is_granted_its_new_policy() {
+        // The owner reloads its tables for a commit and says nothing until its
+        // lease is gone. Its peer is empty and cannot take over meanwhile.
+        let mut engine = Engine::new("ha-test-cluster-01".into(), Authority::default(), 0);
+        let mut now = (TTL_MS + MARGIN_MS) * 1_000_000;
+        assert!(engine.request(&request(1, 0), now).unwrap().granted);
+        let term = engine.authority.term;
+        assert!(engine.request(&request(1, term), now + 1).unwrap().granted);
+        now += 2 * TTL_MS * 1_000_000;
+        assert!(!engine.request(&request(2, 0), now).unwrap().granted);
+        let mut committed = request(1, term);
+        committed.policy = [9; 32];
+        let reply = engine.request(&committed, now + 1).unwrap();
+        assert!(reply.granted, "the owner still holds the newest state");
+        assert_eq!(reply.authority.term, term + 1);
+        assert_eq!(reply.authority.policy, [9; 32]);
+        assert_eq!(reply.claim.ready_term, term);
+    }
+    #[test]
+    fn a_new_policy_after_the_lease_is_only_for_the_owner_with_the_newest_state() {
+        let previous = Authority {
+            term: 5,
+            owner: 1,
+            boot: request(1, 5).boot,
+            policy: [7; 32],
+        };
+        let granted = |change: &dyn Fn(&mut Request)| {
+            let mut engine = Engine::new("ha-test-cluster-01".into(), previous.clone(), 0);
+            let mut asked = request(1, 5);
+            asked.policy = [9; 32];
+            change(&mut asked);
+            let now = (TTL_MS + MARGIN_MS) * 1_000_000;
+            engine.request(&asked, now).unwrap().granted
+        };
+        assert!(granted(&|_| ()));
+        assert!(!granted(&|r| r.node = 2));
+        assert!(!granted(&|r| r.boot = [8; 16]));
+        assert!(!granted(&|r| r.ready_term = 4));
+        assert!(!granted(&|r| r.ready_term = 0));
+        assert!(!granted(&|r| r.eligible = false));
     }
     #[test]
     fn both_cold_members_alive_still_use_the_two_vote_rule() {

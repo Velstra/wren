@@ -186,6 +186,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **HA witness: a commit that takes longer than the lease no longer fences
+  both members.** If the owner was busy applying a configuration until its lease
+  had expired, the witness refused it because its policy had changed. With an
+  empty peer, which cannot take over, nobody forwarded until an agent was
+  restarted. The owner is now granted its new policy as long as it holds the
+  state of the current term.
 - **HA witness: a healthy member no longer stays fenced because the other one
   is broken but still talks.** After a double fault (one member without its
   data links or its agent, the other restarted and therefore empty) nobody
