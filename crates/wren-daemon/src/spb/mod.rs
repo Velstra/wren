@@ -18,8 +18,8 @@
 //!   shares the area (§27.4.1). The link carries SPB traffic only while it is
 //!   "SPB Operationally up" ([`wren_spb::region`]: matching MCIDs, Base VIDs
 //!   in use assigned alike); otherwise this bridge advertises it with
-//!   SPB-Metric `2^24 - 1` and no bridge's computation uses it (§28.2). No
-//!   SPB-Digest is sent until the agreement protocol exists (RFC 6329 §13.2).
+//!   SPB-Metric `2^24 - 1` and no bridge's computation uses it (§28.2). They
+//!   also carry the SPB-Digest sub-TLV of the agreement protocol.
 //! * **LSPs** ([`originate`], [`lsdb`]) carry SPB-Inst, SPBM-SI, SPBV-ADDR and
 //!   one SPB-Metric per up adjacency, split over sub-TLVs, TLVs and fragments,
 //!   never cut. Sequence numbers never wrap (ISO 10589 §7.3.16.1). The database
@@ -37,10 +37,15 @@
 //! * **Computation** ([`compute`]): a change marks the database dirty; at most
 //!   once per [`HOUSEKEEPING_SECS`] a snapshot goes to a worker that computes
 //!   the forwarding state with `wren-spb` off the runner task, within hard
-//!   limits, and returns the difference to the previous state, which is
-//!   streamed to `monitor spb` subscribers as one batch. Nothing is programmed
-//!   into the kernel, which has no 802.1ah: the data plane is fabric's.
+//!   limits, with the Agreement Digest of the snapshot (IEEE 802.1Q-2022
+//!   §28.4). Nothing is programmed into the kernel, which has no 802.1ah: the
+//!   data plane is fabric's.
+//! * **Agreement** ([`agree`]): what each port may forward after a change
+//!   waits until its neighbour has computed the same topology (802.1Q
+//!   §13.17, `digest-convention`); the forwarding state as the agreements
+//!   allow it is streamed to `monitor spb` subscribers, one batch per change.
 
+mod agree;
 mod allocate;
 mod compute;
 mod feed;
@@ -67,6 +72,7 @@ use wren_isis::lsdb::Lsdb;
 use wren_isis::spb::{BvidTuple, Mcid};
 use wren_isis::tlv::Tlv;
 use wren_isis::{LspId, SystemId};
+use wren_spb::digest::{Convention, TopologyDigest};
 use wren_spb::ForwardingState;
 
 use crate::isis::RxFrame;
@@ -285,6 +291,17 @@ struct Runner {
     dirty: bool,
     compute: watch::Sender<Option<Arc<ComputeInput>>>,
     state: ForwardingState,
+    /// The last computation resolved to ports, before the agreement protocol
+    /// holds anything back.
+    computed_feed: FeedState,
+    /// Where the last computation put this bridge on every tree, and the
+    /// topology digest of its database (`None` before the first).
+    trees: agree::Snapshot,
+    topology: Option<TopologyDigest>,
+    /// The Agreement Digest Convention (`digest-convention`).
+    convention: Convention,
+    /// What subscribers have been sent: the computation as the agreements on
+    /// the ports allow it.
     feed: FeedState,
     /// Why the last computation was refused, if it was.
     over_limit: Option<String>,
@@ -317,6 +334,7 @@ impl Runner {
             mcid,
             use_flags,
             tuples,
+            convention: agree::convention(cfg.region.digest_convention),
             auth: cfg.auth.as_ref().map(isis_auth),
             holding: cfg.hello_interval.saturating_mul(cfg.hello_multiplier),
             ports: cfg
@@ -339,6 +357,9 @@ impl Runner {
             dirty: true,
             compute,
             state: ForwardingState::default(),
+            computed_feed: FeedState::default(),
+            trees: agree::Snapshot::default(),
+            topology: None,
             feed: FeedState::default(),
             over_limit: None,
             compute_failures: 0,
@@ -382,7 +403,8 @@ impl Runner {
         self.compute.send_replace(Some(Arc::new(input)));
     }
 
-    /// Take in a finished computation: keep it, and stream its changes.
+    /// Take in a finished computation: keep it, hand its digest to the
+    /// agreement protocol, and stream the changes it allows.
     fn computed(&mut self, out: ComputeOutput) {
         if let Some(why) = out.failed {
             // Logged by the worker; try again with the next snapshot.
@@ -397,19 +419,11 @@ impl Runner {
         let Some(done) = out.result else {
             return;
         };
-        if !done.events.is_empty() {
-            self.last_change = Some(self.now);
-            info!(
-                changes = done.events.len(),
-                unicast = done.feed.spbm_unicast.len(),
-                multicast = done.feed.spbm_multicast.len(),
-                spvid = done.feed.spbv_spvid.len(),
-                "SPB forwarding changed"
-            );
-            compute::publish(&mut self.subscribers, done.events);
-        }
         self.state = done.state;
-        self.feed = done.feed;
+        self.computed_feed = done.feed;
+        self.trees = done.trees;
+        self.topology = Some(done.topology);
+        self.agreement_computed();
     }
 
     /// The computation worker ended (it should not): start a new one, seeded
@@ -422,7 +436,12 @@ impl Runner {
             retry_in_secs = wait,
             "SPB computation worker ended; starting a new one"
         );
-        let seed = compute::Previous::of(&self.state, &self.feed);
+        let seed = compute::Previous::of(
+            &self.state,
+            &self.computed_feed,
+            &self.trees,
+            self.topology.unwrap_or_default(),
+        );
         let (tx, rx) = compute::start(limits, seed, Duration::from_secs(wait));
         self.compute = tx;
         self.dirty = true;
@@ -481,7 +500,10 @@ pub(crate) async fn run(
             }
             _ = hello.tick() => r.send_hellos().await,
             _ = csnp.tick() => r.send_csnps(None).await,
-            _ = pace.tick() => r.serve_requests().await,
+            _ = pace.tick() => {
+                r.send_due_hellos().await;
+                r.serve_requests().await;
+            }
             _ = house.tick() => {
                 r.now = start.elapsed().as_secs();
                 r.housekeeping().await;
