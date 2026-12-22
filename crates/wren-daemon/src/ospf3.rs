@@ -1334,6 +1334,14 @@ impl Ospf {
                     let third_party = lsa.header.advertising_router != self_id;
                     match scope {
                         wren_ospfv3::lsa::Scope::LinkLocal => {
+                            if !third_party {
+                                // Reclaimed like the others: our Link-LSA from before a
+                                // restart must not replace the one we refresh.
+                                self.lsa_seqs
+                                    .insert((LINK_SCOPE, key), lsa.header.ls_seq.wrapping_add(1));
+                                reclaim_self = true;
+                                continue;
+                            }
                             // Link-LSAs are single-hop: install, ack, never reflood.
                             self.ifaces[idx].link_lsdb.install(lsa);
                         }

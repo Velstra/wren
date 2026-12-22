@@ -707,6 +707,30 @@ async fn the_refresh_renews_every_lsa() {
     assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
 }
 
+/// A newer instance of an LSA of ours, from before a restart, is superseded (RFC 2328
+/// §13.4), although its content is the same. The other LSAs stay.
+#[tokio::test]
+async fn a_newer_copy_of_our_own_lsa_is_superseded() {
+    let mut link = Link::border_routers().await;
+    let before = own_lsas(&link.sides[0]);
+    for db in 0..lsdbs(&link.sides[0]).len() {
+        let own = |l: &&Lsa| l.header.advertising_router == LOW;
+        let Some(mut lsa) = lsdbs(&link.sides[0])[db].iter().find(own).cloned() else {
+            continue;
+        };
+        let key = (db, lsa.key());
+        lsa.header.ls_seq += 10;
+        lsa.stamp();
+        let newer = lsa.header.ls_seq;
+        let update = LinkStateUpdate { lsas: vec![lsa] };
+        link.sides[0].handle_lsu(0, HIGH, update, 200).await;
+        let after = own_lsas(&link.sides[0]);
+        assert_eq!(after[&key].0, newer + 1, "{key:?}");
+        assert!(changes(&before, &after).iter().all(|k| k.0 <= db));
+        assert_eq!(changes(&before, &after).last(), Some(&key));
+    }
+}
+
 /// A route that ends because an LSA has reached MaxAge is withdrawn from the other
 /// areas, too.
 #[tokio::test]

@@ -652,6 +652,8 @@ follows [Semantic Versioning](https://semver.org/).
   changed, or by the refresh every 30 minutes. This goes for all LSAs of the router.
 - **The refresh of OSPFv3 external routes reaches the neighbours.** The new instance
   stayed in wren's own database, so the neighbours dropped the route after an hour.
+- **OSPFv3 keeps refreshing its Link-LSA after a restart.** A neighbour's copy from
+  before the restart replaced the current one, and the refreshes were older than it.
 - **Summaries of a route end with the route** when its LSA reaches the maximum age,
   not only at the next change in the area.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
