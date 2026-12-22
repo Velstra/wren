@@ -4,6 +4,22 @@
 //! slow boot. It may also be deleted and created again under the same name, which leaves
 //! the socket that was bound to it deaf. An engine keeps such interfaces in [`Waiting`]
 //! and tries them again on its housekeeping tick, while it serves the others.
+//!
+//! What an engine does on each tick, in this order:
+//!
+//! 1. Ask [`Receiver::is_lost`] for every open interface. If so, withdraw what depends on
+//!    it, drop its state and [`Waiting::add`] it again. An interface created again has
+//!    another index and counts as lost, also if both happened between two ticks.
+//! 2. [`Waiting::poll`], which hands every interface out exactly once per `add`, after it
+//!    exists and the engine's `open` succeeded. `open` also decides whether the addresses
+//!    the engine needs are there; an error keeps the interface waiting.
+//! 3. Read the addresses of the open interfaces and compare them with those in use
+//!    (`connected::addresses`). A failure to read them is an error, never an empty list,
+//!    so an engine keeps what it has.
+//!
+//! These are states, not events: a change is seen one tick later at most, one that is
+//! undone within a tick is not seen, and none is reported twice. Whether the link is up
+//! is not part of it.
 
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
@@ -14,9 +30,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use wren_bfd::AuthConfig;
+use wren_netlink::interface_index;
 
 use crate::bfd::{BfdCommand, BfdConsumer};
-use crate::bfd_echo::name_to_index;
 use crate::bfd_net::Target;
 
 /// The configured interfaces an engine has no socket on, each with what the engine needs
@@ -60,21 +76,20 @@ impl<T> Waiting<T> {
         &mut self,
         open: impl FnMut(&str, &T) -> Result<O>,
     ) -> Vec<(String, T, O)> {
-        self.poll_among(|name| name_to_index(name) != 0, open)
+        self.poll_among(|name| Ok(interface_index(name)?.is_some()), open)
     }
 
     fn poll_among<O>(
         &mut self,
-        exists: impl Fn(&str) -> bool,
+        exists: impl Fn(&str) -> Result<bool>,
         mut open: impl FnMut(&str, &T) -> Result<O>,
     ) -> Vec<(String, T, O)> {
         let mut opened = Vec::new();
         for mut entry in std::mem::take(&mut self.entries) {
-            let result = if exists(&entry.name) {
+            let result = exists(&entry.name).and_then(|exists| {
+                anyhow::ensure!(exists, "the interface does not exist");
                 open(&entry.name, &entry.item)
-            } else {
-                Err(anyhow::anyhow!("the interface does not exist"))
-            };
+            });
             match result {
                 Ok(value) => opened.push((entry.name, entry.item, value)),
                 Err(error) => {
@@ -103,7 +118,7 @@ impl Receiver {
 
     /// Whether the interface `name`, opened as `ifindex`, has to be opened again; logs why.
     pub(crate) fn is_lost(&self, engine: &str, name: &str, ifindex: u32) -> bool {
-        let Some(why) = link_stale(self.0.is_finished(), ifindex, name_to_index(name)) else {
+        let Some(why) = link_stale(self.0.is_finished(), ifindex, index_or(name, ifindex)) else {
             return false;
         };
         info!(interface = %name, reason = why, "{engine} lets go of the interface");
@@ -115,6 +130,12 @@ impl Drop for Receiver {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// The index `name` has now, 0 if there is no such interface. `known` if that can't be
+/// told, for want of descriptors for example: no reason to let go of the interface.
+pub(crate) fn index_or(name: &str, known: u32) -> u32 {
+    interface_index(name).map_or(known, |index| index.unwrap_or(0))
 }
 
 /// Why an open interface must be opened again, if it must: its receiver ended (it gave up
@@ -199,7 +220,7 @@ pub(crate) async fn follow_bfd_peer(
             _ = shutdown.changed() => return,
             _ = tick.tick() => {}
         }
-        let index = name_to_index(&ifname);
+        let index = index_or(&ifname, registered);
         if index == registered || (index != 0 && !has_link_local(&ifname)) {
             continue;
         }
@@ -234,6 +255,9 @@ fn of<'a>(
 ) -> impl Iterator<Item = (&'static str, &'a str)> {
     names.map(move |name| (section, name.as_str()))
 }
+
+/// The sections whose protocol stops if one of its interfaces does not exist at startup.
+const NEEDED_AT_START: [&str; 4] = ["ospf", "ospf3", "isis", "babel"];
 
 /// What `wren check` says about the interfaces of enabled protocols that do not exist
 /// here, one line per protocol and interface. The file is valid all the same.
@@ -280,8 +304,13 @@ pub(crate) fn missing(cfg: &wren_config::Config, exists: impl Fn(&str) -> bool) 
         }
     };
     for (section, name) in used.into_iter().filter(|(_, name)| !exists(name)) {
+        let effect = if NEEDED_AT_START.contains(&section) {
+            "the protocol does not run without it"
+        } else {
+            "the protocol starts on it once it appears"
+        };
         push(format!(
-            "[{section}] interface {name:?} does not exist; the protocol starts on it once it appears"
+            "[{section}] interface {name:?} does not exist; {effect}"
         ));
     }
     for name in cfg.vrrp.iter().map(|v| v.interface.as_str()) {
@@ -308,14 +337,14 @@ mod tests {
         waiting.add("lan0", 1);
         waiting.add("wan0", 2);
 
-        let opened = waiting.poll_among(|name| name == "lan0", |_, item| Ok(*item));
+        let opened = waiting.poll_among(|name| Ok(name == "lan0"), |_, item| Ok(*item));
         assert_eq!(names(&opened), ["lan0"]);
         assert_eq!(opened[0].2, 1);
 
-        let opened = waiting.poll_among(|_| true, |_, _| -> Result<()> { anyhow::bail!("no") });
+        let opened = waiting.poll_among(|_| Ok(true), |_, _| -> Result<()> { anyhow::bail!("no") });
         assert!(opened.is_empty());
 
-        let opened = waiting.poll_among(|_| true, |_, item| Ok(*item));
+        let opened = waiting.poll_among(|_| Ok(true), |_, item| Ok(*item));
         assert_eq!(names(&opened), ["wan0"]);
         assert!(waiting.is_empty());
     }
@@ -324,7 +353,7 @@ mod tests {
     fn a_missing_interface_is_not_opened() {
         let mut waiting = Waiting::new("TEST");
         waiting.add("lan0", ());
-        let opened = waiting.poll_among(|_| false, |_, _| -> Result<()> { panic!("opened") });
+        let opened = waiting.poll_among(|_| Ok(false), |_, _| -> Result<()> { panic!("opened") });
         assert!(opened.is_empty());
         assert!(!waiting.is_empty());
     }
@@ -334,13 +363,13 @@ mod tests {
         let mut waiting = Waiting::new("TEST");
         waiting.add("lan0", ());
         let reason = |w: &Waiting<()>| w.entries[0].reported.clone();
-        waiting.poll_among(|_| false, |_, _| Ok(()));
+        waiting.poll_among(|_| Ok(false), |_, _| Ok(()));
         assert_eq!(
             reason(&waiting).as_deref(),
             Some("the interface does not exist")
         );
         waiting.poll_among(
-            |_| true,
+            |_| Ok(true),
             |_, _| -> Result<()> { anyhow::bail!("no address") },
         );
         assert_eq!(reason(&waiting).as_deref(), Some("no address"));
@@ -423,9 +452,19 @@ mod tests {
             [[bgp.neighbor]]
             address = "10.0.0.2"
             remote-as = 65002
+            [[vrrp]]
+            interface = "wan0"
+            vrid = 51
+            virtual-address = ["192.0.2.254"]
             "#,
         )
         .unwrap();
+        let needed = |section: &str, name: &str| {
+            format!(
+                "[{section}] interface \"{name}\" does not exist; \
+                 the protocol does not run without it"
+            )
+        };
         let starts = |section: &str, name: &str| {
             format!(
                 "[{section}] interface \"{name}\" does not exist; \
@@ -436,9 +475,12 @@ mod tests {
             missing(&cfg, |name| name == "lan0"),
             [
                 starts("rip", "wan0"),
-                starts("ospf", "wan0"),
-                starts("ospf", "tun0"),
+                needed("ospf", "wan0"),
+                needed("ospf", "tun0"),
                 starts("bgp", "wan0"),
+                "[[vrrp]] interface \"wan0\" does not exist; \
+                 it has to when wren starts"
+                    .into(),
             ]
         );
         assert!(missing(&cfg, |_| true).is_empty());

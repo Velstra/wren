@@ -46,9 +46,8 @@ use wren_igmp::proxy::{ForwardingEntry, IgmpProxy, ProxyAction};
 use wren_igmp::wire::{encode_float, GroupRecord, Message, Query, RecordType};
 use wren_igmp::{is_link_local_control, ALL_HOSTS, IGMPV3_ALL_ROUTERS, IGMP_PROTO};
 
-use crate::bfd_echo::name_to_index;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
-use crate::waiting::{is_up, Receiver, Waiting};
+use crate::waiting::{index_or, is_up, Receiver, Waiting};
 
 /// IGMP messages ride with TTL 1 — they never leave the link (§4).
 const IGMP_TTL: i32 = 1;
@@ -140,7 +139,7 @@ impl Upstream {
     /// Whether the interface was deleted, or created again. The socket only sends, so
     /// nothing else would tell.
     fn is_lost(&self) -> bool {
-        name_to_index(&self.name) != self.ifindex
+        index_or(&self.name, self.ifindex) != self.ifindex
     }
 }
 

@@ -13,7 +13,7 @@
 //! link layer below IP. This needs `CAP_NET_RAW`, and the neighbour must have IP
 //! forwarding enabled for the loopback to happen at all. IPv4, single-hop only.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -539,13 +539,10 @@ pub fn is_link_local_v6(ip: &Ipv6Addr) -> bool {
     o[0] == 0xfe && (o[1] & 0xc0) == 0x80
 }
 
-/// `if_nametoindex`, or 0 if the name is invalid or unknown.
+/// The index of the interface `name`, or 0 if it is unknown or can't be looked up.
 pub(crate) fn name_to_index(name: &str) -> u32 {
-    let Ok(cname) = CString::new(name) else {
-        return 0;
-    };
-    // SAFETY: `cname` is a valid NUL-terminated string for the call's duration.
-    unsafe { libc::if_nametoindex(cname.as_ptr()) }
+    let index = wren_netlink::interface_index(name);
+    index.ok().flatten().unwrap_or(0)
 }
 
 /// Resolve the neighbour `peer`'s MAC on `ifname` from the kernel ARP table

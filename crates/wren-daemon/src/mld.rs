@@ -47,10 +47,9 @@ use wren_igmp::{
     MLD_QUERY, MLD_V1_DONE, MLD_V1_REPORT, MLD_V2_REPORT,
 };
 
-use crate::bfd_echo::name_to_index;
 use crate::igmp::QuerierConfig;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
-use crate::waiting::{is_up, Receiver, Waiting};
+use crate::waiting::{index_or, is_up, Receiver, Waiting};
 
 /// MLD messages ride with hop limit 1 — they never leave the link (§5).
 const MLD_HOPS: i32 = 1;
@@ -98,7 +97,7 @@ impl Upstream {
     /// Whether the interface was deleted, or created again. The socket only sends, so
     /// nothing else would tell.
     fn is_lost(&self) -> bool {
-        name_to_index(&self.name) != self.ifindex
+        index_or(&self.name, self.ifindex) != self.ifindex
     }
 }
 
