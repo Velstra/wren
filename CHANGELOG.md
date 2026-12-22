@@ -8,6 +8,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A link without carrier no longer stops all route changes.** When a cable is
+  pulled, Linux keeps the routes of that link and marks them `linkdown`. Wren
+  took the mark for an unsupported route and discarded the whole readback. Until
+  the carrier returned, it changed no route in the kernel on any link, whatever
+  the protocols, BFD or a reload said, and it refused to start. The mark is now
+  ignored, as it already was for multipath routes.
 - **A two-node member no longer drops its VIPs for one late agent report.**
   This corrects the 0.5.0 entry below that says that in two-node mode "the
   election refuses an ineligible request and zeroes the deadline, so the VIPs
