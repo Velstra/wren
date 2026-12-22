@@ -194,17 +194,22 @@ interop_ns_init() {
   WREN_SOCK=/run/wren/wren.sock
 }
 
+# Create a network namespace and put the PID that holds it into variable <name>.
+interop_netns() {  # <name>
+  unshare -n sleep infinity &
+  local pid=$! mine
+  mine="$(readlink /proc/self/ns/net)"
+  for _ in $(seq 1 50); do
+    [[ "$(readlink "/proc/$pid/ns/net" 2>/dev/null)" != "$mine" ]] && break
+    sleep 0.05
+  done
+  printf -v "$1" %s "$pid"
+}
+
 # Create the peer's namespace and the veth between it and Wren's. The peer side
 # gets `peer0`, Wren's side `wren0`; addressing is left to the case.
 interop_topology() {
-  unshare -n sleep infinity &
-  PEER_PID=$!
-  local mine
-  mine="$(readlink /proc/self/ns/net)"
-  for _ in $(seq 1 50); do
-    [[ "$(readlink "/proc/$PEER_PID/ns/net" 2>/dev/null)" != "$mine" ]] && break
-    sleep 0.05
-  done
+  interop_netns PEER_PID
   ip link add "$WREN_IF" type veth peer name "$PEER_IF"
   ip link set "$PEER_IF" netns "$PEER_PID"
   ip link set "$WREN_IF" up
@@ -254,6 +259,7 @@ wren_reload_once() { wren_cli reload >>"$CASE_DIR/wren-reload.txt"; }
 # ---------------------------------------------------------------------------
 
 FRR_RUN=/run/frr
+FRR_NAME=()   # (-N <name>) for a second instance, with FRR_RUN=/run/frr/<name>
 
 frr_bin() { echo "$WREN_INTEROP_FRR/libexec/frr/$1"; }
 
@@ -278,7 +284,7 @@ frr_start() {  # daemons... (mgmtd and zebra are implied)
 
 frr_daemon() {  # <daemon> [extra daemon arguments...]
   local d="$1"; shift
-  in_peer "$(frr_bin "$d")" -d -u frr -g frr "$@" \
+  in_peer "$(frr_bin "$d")" -d -u frr -g frr "${FRR_NAME[@]}" "$@" \
     -i "$FRR_RUN/$d.pid" -z "$FRR_RUN/zserv.api" \
     --vty_socket "$FRR_RUN" --log "file:$CASE_DIR/frr/$d.log" --log-level info \
     >>"$CASE_DIR/frr/start.log" 2>&1
@@ -326,17 +332,18 @@ frr_conf() {
 # ---------------------------------------------------------------------------
 
 BIRD_CTL=/run/bird.ctl
+BIRD_PIDFILE=/run/bird.pid
 
 bird_start() {  # [extra bird arguments, e.g. -R for graceful-restart recovery]
   in_peer "$WREN_INTEROP_BIRD/bin/bird" "$@" -c "$CASE_DIR/bird.conf" -s "$BIRD_CTL" \
-    -P /run/bird.pid >>"$CASE_DIR/bird.start.log" 2>&1 \
+    -P "$BIRD_PIDFILE" >>"$CASE_DIR/bird.start.log" 2>&1 \
     || { say "BIRD failed to start"; cat "$CASE_DIR/bird.start.log"; return 1; }
   wait_until 10 "BIRD control socket" test -S "$BIRD_CTL"
 }
 
 bird_kill() {  # [signal]
   local pid
-  pid="$(cat /run/bird.pid 2>/dev/null)"
+  pid="$(cat "$BIRD_PIDFILE" 2>/dev/null)"
   [[ -n "$pid" ]] && kill "-${1:-TERM}" "$pid" 2>/dev/null
   for _ in $(seq 1 40); do
     kill -0 "$pid" 2>/dev/null || break

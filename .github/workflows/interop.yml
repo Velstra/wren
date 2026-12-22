@@ -100,7 +100,7 @@ jobs:
           WREN_INTEROP_BIRD_ATTR: ${{ matrix.bird }}
           WREN_INTEROP_OUT: ${{ github.workspace }}/interop-evidence
         run: |
-          args=(--peer "$PEERS" --jobs 16)
+          args=(--peer "$PEERS" --jobs 32)
           if [[ -n "$CASES" ]]; then args+=(--case "$CASES"); fi
           bash scripts/interop-matrix.sh "${args[@]}"
 

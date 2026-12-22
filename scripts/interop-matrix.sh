@@ -50,10 +50,15 @@ ALL_CASES=(
   dual-stack unnumbered filters max-prefix bfd evpn withdraw restart bgp-bfd-flap
   ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
   ospf-stub ospf-nssa ospf-forward-addr ospf-loopback ospf-bfd
+  ospf-lan ospf-parallel ospf-quick-restart ospf-same-address
   ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-forward-addr ospf3-loopback ospf3-bfd
-  rip ripng babel babel-dual babel-withdraw babel-flap isis isis-v6 reinstall
+  ospf3-lan ospf3-lan-split ospf3-parallel ospf3-quick-restart
+  rip ripng babel babel-dual babel-withdraw babel-flap babel-quick-restart
+  isis isis-v6 isis-lan isis-attached isis-auth isis-parallel reinstall
 )
 ALL_PEERS=(frr bird)
+# Two minutes and more: started first, so that a parallel run does not end with them.
+SLOW_CASES=" ospf3-bfd ospf3-broadcast ospf3-lan ospf3-lan-split ospf-bfd ospf-broadcast "
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
@@ -146,7 +151,11 @@ cell_result() {  # <case> <peer>
 
 started=$(date +%s)
 running=0
+slow=() quick=()
 for c in "${cases[@]}"; do
+  if (( jobs > 1 )) && [[ "$SLOW_CASES" == *" $c "* ]]; then slow+=("$c"); else quick+=("$c"); fi
+done
+for c in "${slow[@]}" "${quick[@]}"; do
   for p in "${peers[@]}"; do
     if (( running >= jobs )); then wait -n; running=$((running - 1)); fi
     run_cell "$c" "$p" &

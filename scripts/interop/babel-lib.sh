@@ -24,6 +24,10 @@ peer_conf() {
 frr defaults traditional
 hostname peer
 $(frr_statics)
+access-list EXPORT seq 5 permit ${PEER_NET[4]} exact-match
+access-list EXPORT seq 10 permit ${PEER_EXT[4]} exact-match
+ipv6 access-list EXPORT6 seq 5 permit ${PEER_NET[6]} exact-match
+ipv6 access-list EXPORT6 seq 10 permit ${PEER_EXT[6]} exact-match
 interface $PEER_IF
  babel wired
 exit
@@ -37,10 +41,6 @@ router babel
  distribute-list EXPORT out $PEER_IF
  ipv6 distribute-list EXPORT6 out $PEER_IF
 exit
-access-list EXPORT seq 5 permit ${PEER_NET[4]} exact-match
-access-list EXPORT seq 10 permit ${PEER_EXT[4]} exact-match
-ipv6 access-list EXPORT6 seq 5 permit ${PEER_NET[6]} exact-match
-ipv6 access-list EXPORT6 seq 10 permit ${PEER_EXT[6]} exact-match
 CONF
   else
     {
