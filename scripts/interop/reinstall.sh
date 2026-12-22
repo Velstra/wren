@@ -21,9 +21,11 @@ OSPF_DEAD=40
 ospf_start
 interop_known_fail reinstall "Wren puts routes that the kernel dropped with the link back only at its next periodic pass, up to 15 s later, or when the adjacency has formed again"
 adjacent_with_route() { adjacent && in_wren_fib 4 "${PEER_NET[4]}"; }
+# Right after the link came up, both ends can still show the old adjacency.
+settled() { adjacent_with_route && sleep 5 && adjacent_with_route; }
 igp_converged up 30
 igp_link_flap wren
-check_within 40 first "first flap: adjacency and route are back" adjacent_with_route
+check_within 40 first "first flap: adjacency and route are back" settled
 # Down for 3 s from 13.5 s after one pass, up 1.5 s after the next one.
 age=$(( $(igp_ms) - $(stat -c %Y "$WREN_SOCK") * 1000 ))
 sleep "$(( (28500 - age % 15000) % 15000 ))e-3"
