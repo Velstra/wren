@@ -983,3 +983,31 @@ async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
         assert_eq!(link.leftover_withdrawn_at().await, expected);
     }
 }
+
+/// A withdrawn LSA leaves the database once every neighbour has acknowledged it (RFC 2328
+/// §14).
+#[tokio::test]
+async fn a_withdrawn_lsa_is_removed_once_it_is_acknowledged() {
+    let mut link = Link::border_routers().await;
+    attach(&mut link.sides[0], AREA_1, 4);
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.run_spf().await;
+    let held = |speaker: &Ospf| {
+        let ours = |l: &&Lsa| l.header.advertising_router == LOW && l.key().0 == SUMMARY;
+        lsdbs(speaker)[AREA_DB].iter().filter(ours).count()
+    };
+    assert_eq!([held(&link.sides[0]), held(&link.sides[1])], [2, 2]);
+    link.now += 2; // past MinLSArrival
+    link.sides[0].ifaces.pop();
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.sides[0].age_lsdbs(1).await;
+    assert_eq!(held(&link.sides[0]), 2, "not acknowledged yet");
+    link.run_spf().await;
+    for side in &mut link.sides {
+        assert_eq!(held(side), 2);
+        side.age_lsdbs(1).await;
+        assert_eq!(held(side), 1);
+    }
+}

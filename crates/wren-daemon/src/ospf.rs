@@ -2345,10 +2345,27 @@ impl Ospf {
             self.external_lsdb.remove(&key);
             changed = true;
         }
+        self.remove_withdrawn();
         if changed {
             self.originate_summaries().await;
             self.run_spf_and_announce().await;
         }
+    }
+
+    /// Remove the withdrawn LSAs that no neighbour has to acknowledge any more, except
+    /// while a database exchange is under way (RFC 2328 §14).
+    fn remove_withdrawn(&mut self) {
+        if self.any_neighbor_exchanging() {
+            return;
+        }
+        let neighbors = self.ifaces.iter().flat_map(|i| i.neighbors.values());
+        let pending: HashSet<LsaKey> = neighbors
+            .flat_map(|n| n.retransmit_list.keys().copied())
+            .collect();
+        for area in self.areas.values_mut() {
+            area.lsdb.remove_max_aged(&pending);
+        }
+        self.external_lsdb.remove_max_aged(&pending);
     }
 
     /// Age out the summaries and type-7 LSAs of ours from before a restart that we have
@@ -4088,6 +4105,9 @@ mod tests {
 
     /// The databases of a speaker with one interface.
     pub(super) const SUMMARY: LsType = LsType::SummaryNetwork;
+
+    /// The place of the backbone in `lsdbs`.
+    pub(super) const AREA_DB: usize = 0;
 
     pub(super) fn lsdbs(speaker: &Ospf) -> [&Lsdb; 2] {
         [&speaker.areas[&BACKBONE].lsdb, &speaker.external_lsdb]

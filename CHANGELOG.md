@@ -676,6 +676,9 @@ follows [Semantic Versioning](https://semver.org/).
   they have not originated again 10 seconds after a neighbour returned it. The 10 seconds
   start when every link has a Full neighbour or the dead interval is over. With
   `graceful-restart` they start after the grace period.
+- **OSPFv2 and OSPFv3 remove withdrawn LSAs from the database** once all neighbours have
+  acknowledged them. They stayed in memory and in `wren show ospf database` until Wren
+  was restarted.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
 
