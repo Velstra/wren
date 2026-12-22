@@ -14,7 +14,7 @@ use wren_spb::SpbTopology;
 
 use super::super::port::Nbr;
 use super::super::Runner;
-use super::{SYNC_FALLBACK_SECS, SYNC_QUIET_SECS};
+use super::{SYNC_CEILING_SECS, SYNC_FALLBACK_SECS, SYNC_QUIET_SECS};
 
 const ME: [u8; 6] = [0x02, 0, 0x5e, 0, 0, 1];
 const PEER: SystemId = SystemId([0x02, 0, 0x5e, 0, 0, 2]);
@@ -546,4 +546,63 @@ async fn auto_spvids_come_from_the_configured_pool() {
     r.cfg.region.spvid_pool = vec![(301, 302)];
     r.allocate().await;
     assert_eq!(got(&r), (Some(302), Some(301)));
+}
+
+/// An LSP as it arrives through port 0: decoded, with its wire bytes.
+async fn receive(r: &mut Runner, lsp: Lsp) {
+    let raw = wren_isis::pdu::Pdu {
+        max_area_addresses: 0,
+        body: wren_isis::pdu::PduBody::Lsp(lsp.clone()),
+    }
+    .encode();
+    r.process_lsp(0, lsp, &raw).await;
+}
+
+/// The fragment-zero LSP of an unrelated bridge number `n`, at `seq`.
+fn other_bridge(n: u16, seq: u32) -> Lsp {
+    let [hi, lo] = n.to_be_bytes();
+    let mut lsp = peer_lsp(SystemId([0x06, 0, 0, 0, hi, lo]), 0x8000, 0, true, &[]);
+    lsp.sequence_number = seq;
+    lsp
+}
+
+/// Refreshes of LSPs already held arrive all the time in a large database;
+/// they do not keep the port from being quiet.
+#[tokio::test]
+async fn refreshes_of_held_lsps_do_not_delay_the_fallback() {
+    let mut r = runner(settings(true, &[]));
+    r.reoriginate().await;
+    neighbour(&mut r, true);
+    r.adjacency_changed(0, PEER, true).await;
+    receive(&mut r, other_bridge(1, 1)).await; // new at 0 s
+    for now in (2..SYNC_FALLBACK_SECS).step_by(2) {
+        r.now = now;
+        receive(&mut r, other_bridge(1, now as u32)).await;
+        assert!(r.db.contains(&other_bridge(1, 0).lsp_id));
+    }
+    r.now = SYNC_FALLBACK_SECS;
+    receive(&mut r, other_bridge(1, 1000)).await;
+    r.allocate().await;
+    assert_eq!(own_sp_source_id(&r), FIRST_SP_SOURCE_ID);
+}
+
+/// A neighbour whose new LSP IDs never stop (a growing database, or one
+/// inventing IDs) cannot hold the allocation back past the ceiling.
+#[tokio::test]
+async fn new_lsp_ids_without_end_meet_the_ceiling() {
+    let mut r = runner(settings(true, &[]));
+    r.reoriginate().await;
+    neighbour(&mut r, true);
+    r.adjacency_changed(0, PEER, true).await;
+    for now in 1..SYNC_CEILING_SECS {
+        r.now = now;
+        receive(&mut r, other_bridge(now as u16, 1)).await;
+        r.allocate().await;
+        assert_eq!(own_sp_source_id(&r), 0, "at {now} s");
+    }
+    r.now = SYNC_CEILING_SECS;
+    receive(&mut r, other_bridge(SYNC_CEILING_SECS as u16, 1)).await;
+    r.allocate().await;
+    assert!(r.alloc.acquired);
+    assert_ne!(own_sp_source_id(&r), 0);
 }

@@ -117,9 +117,10 @@ follows [Semantic Versioning](https://semver.org/).
   the A bit (VLAN-ID tuple). Nothing is allocated before the database is
   acquired (every up neighbour's CSNPs describe its whole database and every
   LSP they list as newer has arrived, or, as a bounded fallback, the adjacency
-  has been up for 30 s and no new LSP has arrived through it for 10 s; a
-  bridge without adjacencies waits one holding time); until then SPSourceID 0
-  and SPVID 0 are advertised, and a value already held is kept. The
+  has been up for 30 s and no LSP of a new ID has arrived through it for
+  10 s, and in any case after 90 s; a bridge without adjacencies waits one
+  holding time); until then SPSourceID 0 and SPVID 0 are advertised, and a
+  value already held is kept. The
   candidate is the §27.10 one, Bridge ID modulo the number of free values,
   from `1`–`0xfffff` and from the region's `spvid-pool` (by default the 400
   VIDs `3600`–`3999` of §13.8); `spvid = "auto"` needs a non-empty pool.

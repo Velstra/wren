@@ -13,12 +13,13 @@
 //!   described the whole LSP ID space (in any order, see [`DbSync`]) and every
 //!   LSP they list as newer than ours has arrived. As a bounded fallback, it
 //!   is also synchronised once the adjacency has been up for
-//!   [`SYNC_FALLBACK_SECS`] and no new LSP has arrived through it for
-//!   [`SYNC_QUIET_SECS`]. That covers a CSNP lost or sent before our side was
-//!   up, a neighbour that sends CSNPs only at adjacency-up, and an LSP we
-//!   refuse. With no adjacency up, the bridge allocates once one holding
-//!   time has passed since it started, which lets a first adjacency form
-//!   first.
+//!   [`SYNC_FALLBACK_SECS`] and no LSP of an ID new to the database has
+//!   arrived through it for [`SYNC_QUIET_SECS`] (refreshes of LSPs held do
+//!   not count), and in any case once it has been up for
+//!   [`SYNC_CEILING_SECS`]. That covers a CSNP lost or sent before our side
+//!   was up, a neighbour that sends CSNPs only at adjacency-up, an LSP we
+//!   refuse, and a database that keeps growing. With no adjacency up, the bridge allocates once one holding time has
+//!   passed since it started, which lets a first adjacency form first.
 //! * **Re-evaluated every housekeeping second**, after the database changed or
 //!   not: §27.10 sets no timer (NOTE 3 leaves timing to ISIS-SPB), so there is
 //!   no hold-down. A value held is kept until the database is acquired, even
@@ -170,10 +171,16 @@ impl Ranges {
 /// LSP we refuse (`max-lsps`, authentication) never arrives; none of them may
 /// hold the allocation back for good. An implementation choice.
 pub(super) const SYNC_FALLBACK_SECS: u64 = 3 * CSNP_SECS;
-/// And how long no new LSP may have arrived through that port: one CSNP
-/// interval, the time a neighbour still flooding its database would need to
-/// send the next one. An implementation choice.
+/// And how long no LSP of an ID new to the database may have arrived through
+/// that port: one CSNP interval, the time a neighbour still flooding its
+/// database would need to send the next one. Refreshes of LSPs already held
+/// do not count: in a large database they arrive more often than that. An
+/// implementation choice.
 pub(super) const SYNC_QUIET_SECS: u64 = CSNP_SECS;
+/// After this long up a port counts as synchronised even if new LSP IDs keep
+/// arriving through it (a database still growing, or a neighbour inventing
+/// IDs): three times [`SYNC_FALLBACK_SECS`]. An implementation choice.
+pub(super) const SYNC_CEILING_SECS: u64 = 3 * SYNC_FALLBACK_SECS;
 
 /// What is known about one up adjacency's neighbour's database.
 #[derive(Debug)]
@@ -182,7 +189,8 @@ struct PortSync {
     desc: DbSync,
     /// When the adjacency came up (first seen up).
     up_since: u64,
-    /// When an LSP that changed the database last arrived through the port.
+    /// When an LSP of an ID the database did not hold last arrived through
+    /// the port.
     last_new: u64,
 }
 
@@ -195,12 +203,13 @@ impl PortSync {
         }
     }
 
-    /// Fully described and held, or up long enough and quiet: see
-    /// [`SYNC_FALLBACK_SECS`].
+    /// Fully described and held, or up long enough and quiet, or up for
+    /// [`SYNC_CEILING_SECS`]: see [`SYNC_FALLBACK_SECS`].
     fn synchronised(&self, db: &Lsdb, now: u64) -> bool {
+        let up = now.saturating_sub(self.up_since);
         self.desc.complete(db)
-            || (now.saturating_sub(self.up_since) >= SYNC_FALLBACK_SECS
-                && now.saturating_sub(self.last_new) >= SYNC_QUIET_SECS)
+            || (up >= SYNC_FALLBACK_SECS && now.saturating_sub(self.last_new) >= SYNC_QUIET_SECS)
+            || up >= SYNC_CEILING_SECS
     }
 }
 
@@ -242,7 +251,7 @@ impl Runner {
             .csnp(start, end, entries);
     }
 
-    /// An LSP that changed the database arrived through port `idx`.
+    /// An LSP of an ID the database did not hold arrived through port `idx`.
     pub(super) fn note_new_lsp(&mut self, idx: usize) {
         let now = self.now;
         self.alloc
