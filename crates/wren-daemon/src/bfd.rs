@@ -429,7 +429,10 @@ pub async fn run(
         retire_gone_subscribers(&mut sessions);
         service(&mut sessions, &mut |to, port| {
             let tx = net.open(to, port)?;
-            let echo = cfg.echo.and_then(|params| echo_state(params, to, &mut net));
+            // Without a socket to send them on, Echoes would be due for ever.
+            let echo = family(to.peer, &echo_sock, &echo_sock6)
+                .and(cfg.echo)
+                .and_then(|params| echo_state(params, to, &mut net));
             Ok(Opened { tx, echo })
         });
         // Then the Echo function: transmit due Echo packets and fail any session whose
@@ -522,11 +525,9 @@ async fn service_echo(
         if now < echo.next_tx {
             continue;
         }
-        let sock = match peer {
-            IpAddr::V4(_) => echo_sock.as_ref(),
-            IpAddr::V6(_) => echo_sock6.as_ref(),
+        let Some(sock) = family(peer, echo_sock, echo_sock6) else {
+            continue;
         };
-        let Some(sock) = sock else { continue };
         if echo.dst_mac.is_none() {
             // Resolving the neighbour MAC hits the kernel neighbour cache (a blocking
             // /proc read for IPv4, a blocking netlink dump for IPv6). Run it on the
@@ -636,6 +637,14 @@ fn handle_command(
                 }
             }
         }
+    }
+}
+
+/// The socket for the address family of `peer`, if there is one.
+fn family<'a, T>(peer: IpAddr, v4: &'a Option<T>, v6: &'a Option<T>) -> Option<&'a T> {
+    match peer {
+        IpAddr::V4(_) => v4.as_ref(),
+        IpAddr::V6(_) => v6.as_ref(),
     }
 }
 

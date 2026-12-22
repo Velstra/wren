@@ -250,6 +250,9 @@ follows [Semantic Versioning](https://semver.org/).
   when it can no longer send, so that a new route, source address or VRF device is
   used. The first packet no longer waits for a
   second, and the source port is one of those RFC 5881 §4 reserves (49152 and up).
+- **BFD used a whole CPU when Echo was configured but not possible.** Without
+  `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
+  a session was Up. Such sessions now run without Echo, and `show bfd` says so.
 - **Security: BFD accepts single-hop packets from the link only.** wren sent its
   Control packets with a TTL / Hop Limit of 255 but did not check it on packets it
   received, as RFC 5881 §5 requires, so a packet forged from beyond the link could
