@@ -37,9 +37,16 @@ pub const BATCH_MS: u64 = 100;
 const HOUSEKEEPING_MS: u64 = 1000;
 /// A second copy of an update that matters follows after this long (milliseconds).
 const REPEAT_MS: u64 = 1000;
-/// The shortest time between two full dumps on an interface that neighbours ask for
-/// (§3.8.1.1), in milliseconds.
+/// The shortest time between two full dumps on an interface (milliseconds), for those
+/// that neighbours ask for (§3.8.1.1).
 const DUMP_SPACING_MS: u64 = 1000;
+/// How many such dumps there may be in a row. After that there is one in each
+/// [`DUMP_REFILL_MS`], half our update interval.
+const DUMP_BURST: u64 = 4;
+const DUMP_REFILL_MS: u64 = 8000;
+/// How often others can make us raise our sequence number (milliseconds). It must not
+/// come near half its range within the lifetime of a source.
+const SEQNO_SPACING_MS: u64 = 100;
 /// Whether a changed metric is worth a triggered update (§3.7.2).
 const SIGNIFICANT_METRIC_CHANGE: u16 = 64;
 
@@ -120,7 +127,6 @@ pub enum Origin {
 }
 
 /// One of our interfaces (§3.2.3).
-#[derive(Default)]
 struct Iface {
     link_local: Option<Ipv6Addr>,
     /// The next hop we announce for IPv4 routes.
@@ -128,8 +134,22 @@ struct Iface {
     /// When to send a full dump that was asked for.
     dump_due: Option<u64>,
     last_dump: Option<u64>,
+    dumps: Budget,
     /// Prefixes a neighbour asked for.
     replies: BTreeSet<Prefix>,
+}
+
+impl Default for Iface {
+    fn default() -> Self {
+        Iface {
+            link_local: None,
+            ipv4: None,
+            dump_due: None,
+            last_dump: None,
+            dumps: Budget::new(DUMP_BURST, DUMP_REFILL_MS),
+            replies: BTreeSet::new(),
+        }
+    }
 }
 
 /// What we tell our neighbours about a prefix.
@@ -184,6 +204,7 @@ pub struct Speaker {
     router_id: RouterId,
     /// The sequence number of the routes we originate (§3.2.2).
     seqno: u16,
+    seqno_raises: Budget,
     ifaces: BTreeMap<u32, Iface>,
     neighbours: NeighbourTable,
     table: RouteTable,
@@ -240,6 +261,7 @@ impl Speaker {
         Speaker {
             router_id,
             seqno,
+            seqno_raises: Budget::new(1, SEQNO_SPACING_MS),
             ifaces: BTreeMap::new(),
             neighbours: NeighbourTable::new(limits.neighbours),
             table: RouteTable::new(limits),
@@ -365,6 +387,8 @@ impl Speaker {
         let mut next_hop_v4: Option<Ipv4Addr> = None;
         let mut next_hop_v6 = src;
 
+        let wants_ack = |tlv: &Tlv| matches!(tlv, Tlv::AckReq { .. });
+        let wants_ack = packet.body.iter().any(wants_ack);
         for tlv in packet.body {
             match tlv {
                 Tlv::RouterId(id) => router_id = Some(id).filter(valid_router_id),
@@ -421,6 +445,10 @@ impl Speaker {
             self.enqueue(iface, Some(src), self.ihu(&from), now);
         }
         self.settle_links(vec![from], now);
+        if wants_ack {
+            // The interval it leaves us may be shorter than our batches.
+            self.flush_queue(iface, Some(src));
+        }
         Ok(())
     }
 
@@ -446,9 +474,7 @@ impl Speaker {
                 }
             }
             Tlv::AckReq { nonce, .. } => {
-                // The interval it leaves us may be shorter than our batches.
                 self.enqueue(from.iface, Some(from.addr), Tlv::Ack { nonce }, now);
-                self.flush_due = Some(now);
             }
             Tlv::Ack { nonce } => {
                 let ended = self.holds.acknowledged(from, nonce);
@@ -645,7 +671,11 @@ impl Speaker {
         if current.router_id != router_id || !seqno_newer(seqno, current.seqno) {
             self.reply(from.iface, prefix, now);
         } else if router_id == self.router_id {
-            self.seqno = self.seqno.wrapping_add(1);
+            // By one, however much newer the requested one is. If it was raised just
+            // now, whoever still needs a newer one asks again.
+            if self.seqno_raises.spend(1, now) {
+                self.seqno = self.seqno.wrapping_add(1);
+            }
             self.reply(from.iface, prefix, now);
         } else if hop_count >= 2
             && self
@@ -1017,14 +1047,14 @@ impl Speaker {
         }
     }
 
-    /// Send a full dump on `iface` soon, but not too soon after the last one.
+    /// Send a full dump on `iface` soon, but not too soon after the last ones.
     fn request_dump(&mut self, iface: u32, now: u64) {
         let Some(i) = self.ifaces.get_mut(&iface) else {
             return;
         };
         if i.dump_due.is_none() {
             let earliest = i.last_dump.map_or(0, |t| t + DUMP_SPACING_MS);
-            let due = earliest.max(now + BATCH_MS);
+            let due = i.dumps.next(earliest.max(now + BATCH_MS));
             i.dump_due = Some(due);
             self.flush_by(due);
         }
@@ -1099,15 +1129,21 @@ impl Speaker {
         }
     }
 
+    /// Send what is waiting in the queue for `to`.
+    fn flush_queue(&mut self, iface: u32, to: Option<Ipv6Addr>) {
+        let mut writer = PacketWriter::default();
+        for tlv in self.queue.remove(&(iface, to)).unwrap_or_default() {
+            writer.push(&tlv);
+        }
+        send(&mut self.outputs, iface, to, writer);
+    }
+
     /// Send what is due of the queue, the triggered updates and the replies.
     fn flush(&mut self, now: u64) {
         self.flush_due = None;
-        for ((iface, to), tlvs) in std::mem::take(&mut self.queue) {
-            let mut writer = PacketWriter::default();
-            for tlv in &tlvs {
-                writer.push(tlv);
-            }
-            send(&mut self.outputs, iface, to, writer);
+        let waiting: Vec<_> = self.queue.keys().copied().collect();
+        for (iface, to) in waiting {
+            self.flush_queue(iface, to);
         }
 
         let mut triggered = BTreeSet::new();
@@ -1125,6 +1161,7 @@ impl Speaker {
                 continue;
             };
             if i.dump_due.is_some_and(|due| due <= now) {
+                i.dumps.spend(1, now);
                 let mut all = self.full_dump();
                 all.extend(&triggered);
                 self.send_updates(iface, &all, now);

@@ -295,3 +295,73 @@ fn many_neighbours_vanish_in_one_pass() {
     assert!((200..=1000).contains(&selected), "{selected}");
     assert!((20..=70).contains(&links), "{links} of 200");
 }
+
+/// The number of updates of `prefix` in `outputs`.
+fn updates_of(prefix: Prefix, outputs: &[Output]) -> usize {
+    let is_update = |t: &Tlv| matches!(t, Tlv::Update { prefix: p, .. } if *p == prefix);
+    let body = |o: &Output| match o {
+        Output::Send { data, .. } => Packet::decode(data).unwrap().body,
+        _ => Vec::new(),
+    };
+    let tlvs = outputs.iter().flat_map(body);
+    tlvs.filter(is_update).count()
+}
+
+/// A request for all routes is one TLV, the answer may be megabytes. Asking all the time
+/// gets some at once and then one in eight seconds, besides the periodic ones.
+#[test]
+fn full_dumps_cannot_be_asked_for_without_end() {
+    let mut b = Bench::new();
+    b.s.originate(nth(7), Origin::Local, 0, b.now);
+    b.run(60_000);
+    let mut dumps = Vec::new();
+    for _ in 0..800 {
+        b.recv(vec![Tlv::RouteRequest { prefix: None }; 20]);
+        dumps.extend(b.run(100));
+    }
+    let sent = updates_of(nth(7), &dumps);
+    assert!((14..=20).contains(&sent), "{sent} in 80 seconds");
+}
+
+/// Our sequence number goes up by one per packet at most, and not with every packet. It
+/// would be back where it was before others have forgotten it.
+#[test]
+fn seqno_requests_do_not_race_through_the_sequence_numbers() {
+    let mut b = Bench::new();
+    b.s.originate(nth(7), Origin::Local, 0, b.now);
+    b.run(3000);
+    let first = b.s.seqno();
+    let request = |seqno| Tlv::SeqnoRequest {
+        seqno,
+        hop_count: 64,
+        router_id: rid(1),
+        prefix: nth(7),
+    };
+    for _ in 0..500 {
+        let next = b.s.seqno().wrapping_add(1);
+        b.recv((0..50).map(|i| request(next.wrapping_add(i))).collect());
+        b.run(10);
+    }
+    let raised = b.s.seqno().wrapping_sub(first);
+    assert!((40..=51).contains(&raised), "{raised} in 5 seconds");
+}
+
+/// An acknowledgment is sent at once, and only that: one packet for one, and nothing
+/// that is waiting for its batch goes out early.
+#[test]
+fn acknowledgments_do_not_flush_everything() {
+    let mut b = Bench::new();
+    b.run(5000);
+    b.s.originate(nth(7), Origin::Local, 0, b.now);
+    b.recv(vec![
+        Tlv::AckReq {
+            nonce: 7,
+            interval: 1
+        };
+        30
+    ]);
+    let out = b.s.take_outputs();
+    assert_eq!((out.len(), unicasts(&out)), (1, 1));
+    assert_eq!(updates_of(nth(7), &b.run(0)), 0);
+    assert_eq!(updates_of(nth(7), &b.run(200)), 1);
+}

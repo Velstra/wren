@@ -24,6 +24,11 @@ impl Budget {
         self.burst.saturating_sub(missing)
     }
 
+    /// When there is a unit to spend, `now` or later.
+    pub fn next(&self, now: u64) -> u64 {
+        now.max(self.full_at.saturating_sub((self.burst - 1) * self.refill))
+    }
+
     /// Spend `units`, if that many are left.
     pub fn spend(&mut self, units: u64, now: u64) -> bool {
         let allowed = units <= self.left(now);
@@ -45,7 +50,9 @@ mod tests {
         assert!(!b.spend(4, 5000));
         assert!(b.spend(2, 5000) && b.spend(1, 5000) && !b.spend(1, 5000));
         assert!(!b.spend(1, 5099));
+        assert_eq!(b.next(5050), 5100);
         assert!(b.spend(1, 5100) && !b.spend(1, 5100));
+        assert_eq!((b.next(5100), b.next(5300)), (5200, 5300));
         assert_eq!(b.left(5300), 2);
         assert_eq!(b.left(9000), 3, "no more than the burst");
     }
