@@ -688,8 +688,8 @@ pub struct Ospf3 {
     /// OSPFv3 has no cleartext-password mode.
     #[serde(rename = "auth-type")]
     pub auth_type: Option<String>,
-    /// The shared HMAC key (`auth-type = "hmac-sha256"`). Any length — it is fed
-    /// straight into HMAC (keys longer than the 64-byte block are hashed first).
+    /// The shared key (`auth-type = "hmac-sha256"`), of any length. BIRD does not
+    /// follow RFC 7166 §4.5 for keys of 31 to 62 bytes.
     #[serde(rename = "auth-key")]
     pub auth_key: Option<String>,
     /// The RFC 7166 Security Association identifier stamped into the trailer,

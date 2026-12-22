@@ -233,6 +233,13 @@ follows [Semantic Versioning](https://semver.org/).
   prefix that another router leaked down from level 2; only between equals does the
   metric decide (RFC 5302 §3.2, RFC 5308 §5). **Upgrading:** where a prefix is known at
   both levels, a level-1-2 router may use another path than before.
+- **Upgrade all routers of a link with OSPFv3 authentication together.** The digest
+  of `[ospf3] auth-type = "hmac-sha256"` was not the one of RFC 7166 (see *Fixed*).
+  Wren 0.6 and older and this release drop each other's packets, so there is no
+  adjacency between them until both are upgraded, and there is no option for the old
+  digest. To keep routing in the meantime, remove `auth-type` and `auth-key` from
+  `[ospf3]` on every router of the link first and set them again after the upgrade.
+  Links without OSPFv3 authentication and OSPFv2 are not affected.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -590,6 +597,14 @@ follows [Semantic Versioning](https://semver.org/).
   `redistribute = ["connected"]`.
 - **An address with a label, such as `lo:1`, is no longer overlooked.** It counted for
   an interface of that name, not for `lo`.
+- **OSPFv3 authentication works with other implementations (RFC 7166).** Wren
+  computed the HMAC-SHA-256 digest with the bare key. The RFC appends the OSPFv3
+  Cryptographic Protocol ID to it (§4.4) and hashes the result when it is longer than
+  32 bytes (§4.5), so FRR and BIRD dropped every packet from wren and wren every
+  packet from them. A Link-Local Signaling block in front of the trailer is now
+  skipped instead of making the packet invalid, and a Hello or Database Description
+  without the AT-bit is dropped (§4.6). BIRD treats keys of 31 to 62 bytes
+  differently from the RFC; use a key of at most 30 bytes with it.
 
 - **Babel works with other implementations, and its routes come back.** The
   protocol was rewritten after RFC 8966 and tested against FRR 10.7.1 and BIRD

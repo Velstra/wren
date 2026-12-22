@@ -80,6 +80,13 @@ const AT_FIXED_LEN: usize = 16;
 /// Description sets it to announce that every packet on this link carries an
 /// Authentication Trailer.
 pub const OPTION_AT_BIT: u32 = 0x0000_0400;
+/// The L-bit in the Options field (RFC 5613 §2.1): a Link-Local Signaling block
+/// follows the packet.
+const OPTION_L_BIT: u32 = 0x0000_0200;
+/// The checksum and the length in front of a Link-Local Signaling block.
+const LLS_HEADER_LEN: usize = 4;
+/// The OSPFv3 Cryptographic Protocol ID (RFC 7166 §7), appended to the key.
+const CRYPTO_PROTOCOL_ID: [u8; 2] = [0, 1];
 
 /// OSPFv3 cryptographic authentication for a packet (RFC 7166). `None` sends and
 /// expects a plain checksummed packet; `Hmac` appends and verifies an
@@ -94,7 +101,7 @@ pub enum Auth {
     Hmac {
         /// Security Association id (maps to the algorithm and key on the peer).
         sa_id: u16,
-        /// The shared authentication key.
+        /// The shared authentication key, without the Cryptographic Protocol ID.
         key: Vec<u8>,
         /// The cryptographic sequence number stamped into the trailer on send.
         seq: u64,
@@ -111,6 +118,58 @@ fn apad(src: Ipv6Addr) -> [u8; hmac::DIGEST_LEN] {
         chunk.copy_from_slice(&0x878F_E1F3u32.to_be_bytes());
     }
     a
+}
+
+/// The digest of `message`, whose Authentication Data is set to [`apad`], under the
+/// configured `key` (RFC 7166 §4.5).
+///
+/// The Cryptographic Protocol ID is appended to the key first. A result longer than
+/// the *digest* is hashed; plain HMAC does that only from the block size on, so the
+/// two differ for keys of 31 to 62 bytes.
+fn trailer_digest(key: &[u8], message: &[u8]) -> [u8; hmac::DIGEST_LEN] {
+    let specific = [key, &CRYPTO_PROTOCOL_ID].concat();
+    if specific.len() > hmac::DIGEST_LEN {
+        hmac::hmac_sha256(&hmac::sha256(&specific), message)
+    } else {
+        hmac::hmac_sha256(&specific, message)
+    }
+}
+
+/// The Options field of an encoded Hello or Database Description; the other packet
+/// types have none.
+fn wire_options(packet: &[u8]) -> Option<u32> {
+    let at = match PacketType::from_u8(*packet.get(1)?)? {
+        PacketType::Hello => HEADER_LEN + 5,
+        PacketType::DatabaseDescription => HEADER_LEN + 1,
+        _ => return None,
+    };
+    let o = packet.get(at..at + 3)?;
+    Some(u32::from_be_bytes([0, o[0], o[1], o[2]]))
+}
+
+/// Where the Authentication Trailer in `buf` starts (RFC 7166 §4.6): after the OSPFv3
+/// packet and after the Link-Local Signaling block, if the L-bit announces one.
+/// `None` when the lengths do not leave room for a trailer.
+fn trailer_start(buf: &[u8]) -> Option<usize> {
+    let stated = usize::from(u16::from_be_bytes([*buf.get(2)?, *buf.get(3)?]));
+    if stated < HEADER_LEN {
+        return None;
+    }
+    let packet = buf.get(..stated)?;
+    let lls_len = match wire_options(packet) {
+        Some(options) if options & OPTION_L_BIT != 0 => {
+            let lls = buf.get(stated..stated + LLS_HEADER_LEN)?;
+            // The length is in 32-bit words and includes the header.
+            let len = usize::from(u16::from_be_bytes([lls[2], lls[3]])) * 4;
+            if len < LLS_HEADER_LEN {
+                return None;
+            }
+            len
+        }
+        _ => 0,
+    };
+    let start = stated + lls_len;
+    (buf.len() >= start + AT_FIXED_LEN).then_some(start)
 }
 
 /// Constant-time byte-slice equality, so a wrong digest cannot be probed by
@@ -578,7 +637,7 @@ impl Packet {
         // replace that placeholder.
         let digest_at = out.len();
         out.extend_from_slice(&apad(src));
-        let digest = hmac::hmac_sha256(key, &out);
+        let digest = trailer_digest(key, &out);
         out[digest_at..].copy_from_slice(&digest);
         out
     }
@@ -586,10 +645,11 @@ impl Packet {
     /// Parse a packet carrying an RFC 7166 Authentication Trailer, verifying its
     /// HMAC against `auth`. With [`Auth::None`] this is the plain [`decode`].
     ///
-    /// The trailer follows the OSPFv3 packet, whose Length field does not count
-    /// it, so the packet is `buf[..stated]` and the trailer `buf[stated..]`. The
-    /// checksum is not verified (it is zero, §4.2); integrity rests on the HMAC,
-    /// compared in constant time.
+    /// The trailer follows the OSPFv3 packet, whose Length field does not count it, and
+    /// the Link-Local Signaling block if there is one. The digest covers that block,
+    /// which is otherwise ignored. The checksum is not verified but digested as
+    /// received (§4.2); integrity rests on the HMAC, compared in constant time. A Hello
+    /// or Database Description with the AT-bit clear is rejected (§4.6).
     ///
     /// [`decode`]: Packet::decode
     pub fn decode_auth(
@@ -604,50 +664,39 @@ impl Packet {
         if buf.len() < HEADER_LEN {
             return Err(DecodeError::TooShort);
         }
-        let stated = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        if stated < HEADER_LEN || buf.len() != stated + AT_FIXED_LEN + hmac::DIGEST_LEN {
-            return Err(DecodeError::BadAuth);
-        }
-        let trailer = &buf[stated..];
-        if u16::from_be_bytes([trailer[0], trailer[1]]) != AUTH_TYPE_HMAC
+        let start = trailer_start(buf).ok_or(DecodeError::BadAuth)?;
+        let trailer = &buf[start..];
+        if trailer.len() != AT_FIXED_LEN + hmac::DIGEST_LEN
+            || u16::from_be_bytes([trailer[0], trailer[1]]) != AUTH_TYPE_HMAC
             || u16::from_be_bytes([trailer[2], trailer[3]]) as usize != trailer.len()
             || u16::from_be_bytes([trailer[6], trailer[7]]) != *sa_id
         {
             return Err(DecodeError::BadAuth);
         }
-        // Recompute the digest over the checksum-zeroed packet + trailer fixed
-        // header + Apad, then compare it against the received digest.
-        let mut scratch = Vec::with_capacity(stated + AT_FIXED_LEN + hmac::DIGEST_LEN);
-        scratch.extend_from_slice(&buf[..stated]);
-        scratch[12] = 0;
-        scratch[13] = 0;
-        scratch.extend_from_slice(&trailer[..AT_FIXED_LEN]);
-        scratch.extend_from_slice(&apad(src));
-        let expected = hmac::hmac_sha256(key, &scratch);
-        if !ct_eq(&expected, &trailer[AT_FIXED_LEN..]) {
+        // Recompute the digest over everything before the Authentication Data + Apad,
+        // then compare it against the received digest.
+        let digest_at = start + AT_FIXED_LEN;
+        let message = [&buf[..digest_at], &apad(src)].concat();
+        if !ct_eq(&trailer_digest(key, &message), &buf[digest_at..]) {
             return Err(DecodeError::BadAuth);
         }
-        Self::parse_unchecked(&buf[..stated])
+        let stated = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+        let packet = &buf[..stated];
+        if wire_options(packet).is_some_and(|options| options & OPTION_AT_BIT == 0) {
+            return Err(DecodeError::BadAuth);
+        }
+        Self::parse_unchecked(packet)
     }
 
     /// The 64-bit RFC 7166 cryptographic sequence number of an authenticated
     /// packet, or `None` when `buf` has no well-formed HMAC trailer. Used by the
     /// daemon for anti-replay (a sequence that fails to advance is a replay).
     pub fn crypto_seq(buf: &[u8]) -> Option<u64> {
-        if buf.len() < HEADER_LEN {
+        let trailer = &buf[trailer_start(buf)?..];
+        if u16::from_be_bytes([trailer[0], trailer[1]]) != AUTH_TYPE_HMAC {
             return None;
         }
-        let stated = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        if stated < HEADER_LEN || buf.len() < stated + AT_FIXED_LEN {
-            return None;
-        }
-        let t = &buf[stated..];
-        if u16::from_be_bytes([t[0], t[1]]) != AUTH_TYPE_HMAC {
-            return None;
-        }
-        Some(u64::from_be_bytes([
-            t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
-        ]))
+        Some(u64::from_be_bytes(trailer[8..16].try_into().ok()?))
     }
 
     /// Borrow the Hello body, if this is a Hello packet.
@@ -1063,7 +1112,10 @@ mod tests {
 
     #[test]
     fn hmac_auth_trailer_roundtrips_and_rejects_tampering() {
-        let pkt = sample_hello();
+        let mut pkt = sample_hello();
+        if let Body::Hello(hello) = &mut pkt.body {
+            hello.options |= OPTION_AT_BIT;
+        }
         let auth = Auth::Hmac {
             sa_id: 7,
             key: b"a-shared-secret".to_vec(),
