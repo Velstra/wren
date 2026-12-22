@@ -65,6 +65,7 @@ impl Runner {
         let id = lsp.lsp_id;
         if self.db.install(lsp).changed() {
             self.dirty = true;
+            self.note_new_lsp(idx);
             for port in &mut self.ports {
                 port.requested.remove(&id);
             }

@@ -116,12 +116,15 @@ follows [Semantic Versioning](https://semver.org/).
   802.1Q-2022 §27.10 describes and advertise it with the V bit (SPB-Inst) or
   the A bit (VLAN-ID tuple). Nothing is allocated before the database is
   acquired (every up neighbour's CSNPs describe its whole database and every
-  LSP they list as newer has arrived; a bridge without adjacencies waits one
-  holding time); until then SPSourceID 0 and SPVID 0 are advertised. The
+  LSP they list as newer has arrived, or, as a bounded fallback, the adjacency
+  has been up for 30 s and no new LSP has arrived through it for 10 s; a
+  bridge without adjacencies waits one holding time); until then SPSourceID 0
+  and SPVID 0 are advertised, and a value already held is kept. The
   candidate is the §27.10 one, Bridge ID modulo the number of free values,
   from `1`–`0xfffff` and from the 400-VID SPVID pool `3600`–`3999` of §13.8.
-  A value lost to another bridge is replaced at once, without a hold-down, and
-  values held by a purged or aged-out LSP are free again. An auto-allocated
+  Once the database is acquired, a value lost to another bridge is replaced at
+  once, without a hold-down, and values held by a purged or aged-out LSP are
+  free again. An auto-allocated
   value also gives way to a configured one with a greater Bridge ID, so such
   a clash ends whichever rule the other bridge follows. Configured values
   stay the default. `show spb` marks auto-allocated values and says why one is

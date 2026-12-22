@@ -14,6 +14,7 @@ use wren_spb::SpbTopology;
 
 use super::super::port::Nbr;
 use super::super::Runner;
+use super::{SYNC_FALLBACK_SECS, SYNC_QUIET_SECS};
 
 const ME: [u8; 6] = [0x02, 0, 0x5e, 0, 0, 1];
 const PEER: SystemId = SystemId([0x02, 0, 0x5e, 0, 0, 2]);
@@ -71,8 +72,15 @@ fn runner(cfg: SpbSettings) -> Runner {
 
 /// Bring up the adjacency with [`PEER`] on the only port.
 fn adjacency_up(r: &mut Runner) {
+    neighbour(r, true);
+}
+
+/// [`PEER`] on the only port, with our side of the adjacency up or not yet.
+fn neighbour(r: &mut Runner, up: bool) {
     let mut adj = Adjacency::new(PEER, IsLevel::L1);
-    adj.handle(AdjEvent::HelloTwoWay);
+    if up {
+        adj.handle(AdjEvent::HelloTwoWay);
+    }
     let mut nbr = Nbr::new(PEER, [0xaa, 0, 0, 0, 0, 2], 0, 3);
     nbr.adj = adj;
     nbr.ext_id = Some(1);
@@ -343,4 +351,117 @@ async fn spbv_addresses_wait_for_their_auto_spvid() {
     r.now = 10;
     r.allocate().await;
     assert_eq!(addrs(&r), [FIRST_SPVID]);
+}
+
+/// The SPSourceID our own fragment zero advertises.
+fn own_sp_source_id(r: &Runner) -> u32 {
+    own_instance(r).sp_source_id
+}
+
+/// The neighbour went Up first and sent its CSNPs while our side was still
+/// initialising: they are dropped, and it sends no more. The bounded fallback
+/// allocates after [`SYNC_FALLBACK_SECS`] anyway.
+#[tokio::test]
+async fn a_csnp_sent_before_our_side_was_up_does_not_block_allocation() {
+    let mut r = runner(settings(true, &[]));
+    r.reoriginate().await;
+    neighbour(&mut r, false);
+    r.now = 5;
+    r.process_csnp(0, csnp(vec![])).await;
+    neighbour(&mut r, true);
+    r.adjacency_changed(0, PEER, true).await;
+    r.now = 5 + SYNC_FALLBACK_SECS - 1;
+    r.allocate().await;
+    assert_eq!(own_sp_source_id(&r), 0);
+    assert!(!r.alloc.acquired);
+    r.now = 5 + SYNC_FALLBACK_SECS;
+    r.allocate().await;
+    assert!(r.alloc.acquired);
+    assert_eq!(own_sp_source_id(&r), FIRST_SP_SOURCE_ID);
+}
+
+/// A neighbour that never sends a CSNP (none is required on point-to-point
+/// links after adjacency-up).
+#[tokio::test]
+async fn a_neighbour_that_never_sends_a_csnp_does_not_block_allocation() {
+    let mut r = runner(settings(true, &[]));
+    r.reoriginate().await;
+    neighbour(&mut r, true);
+    r.adjacency_changed(0, PEER, true).await;
+    for now in 1..SYNC_FALLBACK_SECS {
+        r.now = now;
+        r.allocate().await;
+        assert_eq!(own_sp_source_id(&r), 0, "at {now} s");
+    }
+    r.now = SYNC_FALLBACK_SECS;
+    r.allocate().await;
+    assert_eq!(own_sp_source_id(&r), FIRST_SP_SOURCE_ID);
+}
+
+/// A CSNP lists an LSP we never take in (refused: `max-lsps`, a failed
+/// authentication or checksum). The fallback allocates once the port has been
+/// quiet for [`SYNC_QUIET_SECS`]; an LSP still arriving postpones it.
+#[tokio::test]
+async fn a_refused_lsp_does_not_block_allocation_but_a_flooding_neighbour_delays_it() {
+    let mut r = runner(settings(true, &[]));
+    r.reoriginate().await;
+    neighbour(&mut r, true);
+    r.adjacency_changed(0, PEER, true).await;
+    let refused = LspEntry {
+        remaining_lifetime: 1200,
+        lsp_id: LspId::new(SystemId([0x02, 0, 0x5e, 0, 0, 0x77]), 0, 0),
+        sequence_number: 1,
+        checksum: 0x1234,
+    };
+    r.process_csnp(0, csnp(vec![refused])).await;
+    // Another LSP arrives through the port late in the fallback period.
+    let late = SYNC_FALLBACK_SECS - 5;
+    r.now = late;
+    let theirs = peer_lsp(PEER, 0x8000, 0, true, &[]);
+    let raw = wren_isis::pdu::Pdu {
+        max_area_addresses: 0,
+        body: wren_isis::pdu::PduBody::Lsp(theirs.clone()),
+    }
+    .encode();
+    r.process_lsp(0, theirs, &raw).await;
+    assert!(r.db.contains(&LspId::new(PEER, 0, 0)));
+    r.now = late + SYNC_QUIET_SECS - 1;
+    r.allocate().await;
+    assert_eq!(own_sp_source_id(&r), 0, "the port is not quiet yet");
+    r.now = late + SYNC_QUIET_SECS;
+    r.allocate().await;
+    assert_eq!(own_sp_source_id(&r), FIRST_SP_SOURCE_ID);
+}
+
+/// A clash seen while the database is not acquired (here: a new adjacency
+/// joins two networks) is not acted on; once it is acquired, the least Bridge
+/// ID keeps the value and we move.
+#[tokio::test]
+async fn a_held_value_is_kept_until_the_database_is_acquired_then_a_lost_clash_moves_it() {
+    let mut r = runner(settings(true, &[]));
+    r.now = 10;
+    r.allocate().await;
+    assert_eq!(own_sp_source_id(&r), FIRST_SP_SOURCE_ID);
+    r.now = 20;
+    neighbour(&mut r, true);
+    r.adjacency_changed(0, PEER, true).await;
+    let lesser = SystemId([0x02, 0, 0x5e, 0, 0, 0]);
+    r.db.install(peer_lsp(lesser, 0x8000, FIRST_SP_SOURCE_ID, true, &[]));
+    r.now = 21;
+    r.allocate().await;
+    assert!(!r.alloc.acquired);
+    assert_eq!(own_sp_source_id(&r), FIRST_SP_SOURCE_ID, "kept meanwhile");
+    // The neighbour describes its database, which we hold: acquired.
+    let entry = LspEntry {
+        remaining_lifetime: 1200,
+        lsp_id: LspId::new(lesser, 0, 0),
+        sequence_number: 1,
+        checksum: 0x1234,
+    };
+    r.process_csnp(0, csnp(vec![entry])).await;
+    r.now = 22;
+    r.allocate().await;
+    assert!(r.alloc.acquired);
+    let moved = own_sp_source_id(&r);
+    assert!(moved != 0 && moved != FIRST_SP_SOURCE_ID, "{moved:#x}");
 }

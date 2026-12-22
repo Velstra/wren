@@ -187,10 +187,13 @@ pub fn pick(bridge_id: BridgeId, space: RangeInclusive<u32>, taken: &BTreeSet<u3
 /// One allocation step for one auto-allocated value of a bridge with Bridge
 /// ID `me`, against the claims of the *other* bridges.
 ///
-/// * The `current` value is kept unless it must be given up ([`yields_to`]) or
-///   is listed in `reserved` (values that may never be used, such as Base VIDs
-///   for an SPVID).
-/// * Otherwise, and only when `may_pick` (the database is acquired), a new
+/// * The `current` value is given up if it is listed in `reserved` (values
+///   that may never be used, such as Base VIDs for an SPVID), or if the
+///   database is acquired (`may_pick`) and another bridge's claim wins it
+///   ([`yields_to`]). Otherwise it is kept: while the database is not
+///   acquired a clash is not acted on, because the claims seen may be
+///   incomplete; once it is, the least Bridge ID settles it.
+/// * A value given up, or none held, is replaced only when `may_pick`: a new
 ///   value is picked from `space` minus every value the others claim and
 ///   `reserved`. With nothing free, or before the database is acquired, the
 ///   result is `None`: advertise 0.
@@ -203,7 +206,7 @@ pub fn step(
     may_pick: bool,
 ) -> Option<u32> {
     if let Some(v) = current {
-        if !reserved.contains(&v) && yields_to(me, v, true, others).is_none() {
+        if !reserved.contains(&v) && (!may_pick || yields_to(me, v, true, others).is_none()) {
             return Some(v);
         }
     }
@@ -379,13 +382,24 @@ mod tests {
     fn nothing_is_picked_before_the_database_is_acquired() {
         let none = BTreeSet::new();
         assert_eq!(step(bid(1), None, POOL, &[], &none, false), None);
-        // A value already held is kept meanwhile; a lost one is dropped (0).
+        // A value already held is kept meanwhile, even one a lesser Bridge ID
+        // also claims: the clash is settled once the database is acquired.
         assert_eq!(
             step(bid(2), Some(3700), POOL, &[], &none, false),
             Some(3700)
         );
         let lesser = [claim(1, 0x8000, 3700, true)];
-        assert_eq!(step(bid(2), Some(3700), POOL, &lesser, &none, false), None);
+        assert_eq!(
+            step(bid(2), Some(3700), POOL, &lesser, &none, false),
+            Some(3700)
+        );
+        assert_ne!(
+            step(bid(2), Some(3700), POOL, &lesser, &none, true),
+            Some(3700)
+        );
+        // A reserved value goes at once, and nothing replaces it yet.
+        let reserved = BTreeSet::from([3700]);
+        assert_eq!(step(bid(2), Some(3700), POOL, &[], &reserved, false), None);
     }
 
     #[test]

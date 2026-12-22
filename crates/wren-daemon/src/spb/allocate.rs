@@ -7,19 +7,26 @@
 //! * **Nothing before the database is acquired** (§27.10): until then the
 //!   bridge advertises SPSourceID 0, so the other bridges leave it out of
 //!   their SPF, and SPVID 0, so nobody installs state for its traffic.
-//! * **Acquired** is not defined by §27.10; the implementation choice is:
-//!   every up adjacency's neighbour has described its whole database in CSNPs
-//!   since the adjacency came up (ranges joining from the lowest LSP ID to the
-//!   highest), and every LSP those CSNPs list as newer than ours has arrived.
-//!   With no adjacency up, the bridge allocates once one holding time has
-//!   passed since it started, which lets a first adjacency form first. A
-//!   database held at `max-lsps` may never be acquired.
+//! * **Acquired** is not defined by §27.10; the implementation choice is
+//!   that every port with an up adjacency is synchronised. A port is
+//!   synchronised once its neighbour's CSNPs since the adjacency came up have
+//!   described the whole LSP ID space (in any order, see [`DbSync`]) and every
+//!   LSP they list as newer than ours has arrived. As a bounded fallback, it
+//!   is also synchronised once the adjacency has been up for
+//!   [`SYNC_FALLBACK_SECS`] and no new LSP has arrived through it for
+//!   [`SYNC_QUIET_SECS`]. That covers a CSNP lost or sent before our side was
+//!   up, a neighbour that sends CSNPs only at adjacency-up, and an LSP we
+//!   refuse. With no adjacency up, the bridge allocates once one holding
+//!   time has passed since it started, which lets a first adjacency form
+//!   first.
 //! * **Re-evaluated every housekeeping second**, after the database changed or
 //!   not: §27.10 sets no timer (NOTE 3 leaves timing to ISIS-SPB), so there is
-//!   no hold-down. A value held is kept while no other bridge takes it away; a
-//!   value lost is replaced at once if the database is acquired, else 0 is
-//!   advertised until it is. A value is lost to a lesser Bridge ID and, being
-//!   auto-allocated, to any configured claim (see [`wren_spb::allocation`]).
+//!   no hold-down. A value held is kept until the database is acquired, even
+//!   if another bridge claims it too: the claims seen may be incomplete
+//!   (after a new adjacency, say), and the least Bridge ID settles the clash
+//!   once it is acquired. Then a value lost is replaced at once. A value is
+//!   lost to a lesser Bridge ID and, being auto-allocated, to any configured
+//!   claim (see [`wren_spb::allocation`]).
 //! * **Freed with the LSPs**: claims are read from live LSPs only, so a purged
 //!   or aged-out bridge's values become candidates again.
 //! * SPVIDs come from [`SPB_DEFAULT_SPVID_POOL`], minus every Base VID and
@@ -41,7 +48,7 @@ use wren_isis::LspId;
 use wren_spb::allocation::{self, Claims, SP_SOURCE_ID_SPACE};
 use wren_spb::BridgeId;
 
-use super::Runner;
+use super::{Runner, CSNP_SECS};
 
 /// An LSP ID as the 64-bit number CSNP ranges are ordered by.
 fn id_key(id: &LspId) -> u64 {
@@ -155,11 +162,53 @@ impl Ranges {
     }
 }
 
+/// How long an adjacency must have been up before its port may count as
+/// synchronised without a complete CSNP description: three CSNP intervals.
+/// ISO 10589 does not require periodic CSNPs on point-to-point links, a CSNP
+/// sent before our side of the three-way handshake is up is dropped, and an
+/// LSP we refuse (`max-lsps`, authentication) never arrives; none of them may
+/// hold the allocation back for good. An implementation choice.
+pub(super) const SYNC_FALLBACK_SECS: u64 = 3 * CSNP_SECS;
+/// And how long no new LSP may have arrived through that port: one CSNP
+/// interval, the time a neighbour still flooding its database would need to
+/// send the next one. An implementation choice.
+pub(super) const SYNC_QUIET_SECS: u64 = CSNP_SECS;
+
+/// What is known about one up adjacency's neighbour's database.
+#[derive(Debug)]
+struct PortSync {
+    /// Its CSNPs since the adjacency came up.
+    desc: DbSync,
+    /// When the adjacency came up (first seen up).
+    up_since: u64,
+    /// When an LSP that changed the database last arrived through the port.
+    last_new: u64,
+}
+
+impl PortSync {
+    fn new(now: u64) -> Self {
+        PortSync {
+            desc: DbSync::default(),
+            up_since: now,
+            last_new: now,
+        }
+    }
+
+    /// Fully described and held, or up long enough and quiet: see
+    /// [`SYNC_FALLBACK_SECS`].
+    fn synchronised(&self, db: &Lsdb, now: u64) -> bool {
+        self.desc.complete(db)
+            || (now.saturating_sub(self.up_since) >= SYNC_FALLBACK_SECS
+                && now.saturating_sub(self.last_new) >= SYNC_QUIET_SECS)
+    }
+}
+
 /// The runner's allocation state.
 #[derive(Default, Debug)]
 pub(super) struct Allocation {
-    /// Per port index with an up adjacency: its database description.
-    syncs: BTreeMap<usize, DbSync>,
+    /// Per port index with an up adjacency: how far its neighbour's database
+    /// is known.
+    syncs: BTreeMap<usize, PortSync>,
     /// Whether the database counted as acquired at the last evaluation.
     pub(super) acquired: bool,
     /// Base VIDs whose SPVID could not be allocated, logged once.
@@ -183,17 +232,32 @@ fn spvid_space(pool: &[(u16, u16)]) -> Option<(RangeInclusive<u32>, BTreeSet<u32
 impl Runner {
     /// A CSNP from the neighbour on port `idx` (whose adjacency is up).
     pub(super) fn note_csnp(&mut self, idx: usize, start: LspId, end: LspId, entries: &[LspEntry]) {
+        let now = self.now;
         self.alloc
             .syncs
             .entry(idx)
-            .or_default()
+            .or_insert_with(|| PortSync::new(now))
+            .desc
             .csnp(start, end, entries);
     }
 
-    /// The adjacency on port `idx` came up or went down: its description
-    /// starts afresh.
+    /// An LSP that changed the database arrived through port `idx`.
+    pub(super) fn note_new_lsp(&mut self, idx: usize) {
+        let now = self.now;
+        self.alloc
+            .syncs
+            .entry(idx)
+            .or_insert_with(|| PortSync::new(now))
+            .last_new = now;
+    }
+
+    /// The adjacency on port `idx` came up or went down: what is known of its
+    /// neighbour's database starts afresh.
     pub(super) fn forget_sync(&mut self, idx: usize) {
         self.alloc.syncs.remove(&idx);
+        if self.ports[idx].up() {
+            self.alloc.syncs.insert(idx, PortSync::new(self.now));
+        }
     }
 
     /// Whether the database counts as acquired (see the module docs).
@@ -204,9 +268,14 @@ impl Runner {
         if up.is_empty() {
             return self.now >= u64::from(self.holding);
         }
-        let db = &self.db;
+        let (db, now) = (&self.db, self.now);
         let syncs = &mut self.alloc.syncs;
-        up.iter().all(|i| syncs.entry(*i).or_default().complete(db))
+        up.iter().all(|i| {
+            syncs
+                .entry(*i)
+                .or_insert_with(|| PortSync::new(now))
+                .synchronised(db, now)
+        })
     }
 
     /// One allocation pass: allocate, keep or replace the auto-allocated
