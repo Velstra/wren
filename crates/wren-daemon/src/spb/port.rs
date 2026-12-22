@@ -20,6 +20,7 @@ use crate::isis::{
     auth_tlv, mac_str, open_isis_socket, spawn_receiver, strip_llc, verify_pdu_auth, PacketSock,
     RxFrame,
 };
+use crate::waiting::link_stale;
 
 /// The longest wait between two attempts to open a missing port (seconds).
 const MAX_OPEN_BACKOFF: u64 = 16;
@@ -83,22 +84,6 @@ impl Drop for Link {
     fn drop(&mut self) {
         // The receiver holds the socket too: release it with the link.
         self.receiver.abort();
-    }
-}
-
-/// Why an open port must be opened again, if it must: its receiver ended (it
-/// gave up on the socket), or the interface is gone or is another one now
-/// (deleted, perhaps created again under the same name). `current` is the
-/// interface index the name has now, 0 if none.
-pub(super) fn link_stale(receiver_ended: bool, ifindex: u32, current: u32) -> Option<&'static str> {
-    if receiver_ended {
-        Some("its receiver ended")
-    } else if current == 0 {
-        Some("the interface is gone")
-    } else if current != ifindex {
-        Some("the interface was replaced")
-    } else {
-        None
     }
 }
 

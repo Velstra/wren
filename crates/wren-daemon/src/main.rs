@@ -63,6 +63,18 @@ mod rtr;
 mod spb;
 #[cfg(feature = "vrrp")]
 mod vrrp;
+// Every protocol uses some of it; only a build with all of them uses everything.
+#[cfg_attr(
+    not(all(
+        feature = "ospf",
+        feature = "ospf3",
+        feature = "rip",
+        feature = "isis",
+        feature = "pim"
+    )),
+    allow(dead_code)
+)]
+mod waiting;
 // Always compiled: BFD (always-on) uses `setsockopt_int` for IPv6 hop limit /
 // `IPV6_V6ONLY`, on top of every `_rawsock` protocol runner.
 mod sockopt;
@@ -160,6 +172,7 @@ enum Command {
     /// import/export attachments and the VRF route-maps, build the static routes
     /// and the BGP neighbour set. A file that passes here is one the running
     /// daemon would accept; a file that does not names what is wrong with it.
+    /// Interfaces that do not exist (yet) are named in a warning.
     ///
     /// Nothing is started, no socket is opened and the kernel is not touched, so
     /// this is safe to run against a box that is already routing — which is the
@@ -276,6 +289,9 @@ async fn main() -> Result<()> {
                 s.services.len()
             ),
             None => println!("  spb             disabled"),
+        }
+        for line in waiting::missing(&cfg.cfg, |name| bfd_echo::name_to_index(name) != 0) {
+            eprintln!("warning: {line}");
         }
         return Ok(());
     }
@@ -1004,11 +1020,22 @@ async fn main() -> Result<()> {
                         }
                     };
                     match parse_neighbor_addr(&n.address) {
-                        Ok((peer, scope)) => {
+                        Ok((peer, Some(ifname))) => {
+                            proto_handles.push(tokio::spawn(waiting::follow_bfd_peer(
+                                peer,
+                                ifname,
+                                table,
+                                auth,
+                                bfd_register_tx.clone(),
+                                bfd_down_tx.clone(),
+                                shutdown_tx.subscribe(),
+                            )));
+                        }
+                        Ok((peer, None)) => {
                             let _ = bfd_register_tx
                                 .send(bfd::BfdCommand::Register {
                                     peer,
-                                    scope_id: scope.unwrap_or(0),
+                                    scope_id: 0,
                                     table,
                                     consumer: bfd::BfdConsumer::Bgp,
                                     notify: bfd_down_tx.clone(),
@@ -1933,8 +1960,9 @@ fn build_ospf3_auth(ospf3: &wren_config::Ospf3) -> Result<wren_ospfv3::packet::A
 /// the peers and the originated networks.
 /// Parse a BGP neighbour address: an IPv4 or IPv6 address, optionally with an IPv6
 /// link-local interface scope (`fe80::1%eth0`). Returns the address and, for a scoped
-/// link-local, the interface's index (so the connector can dial `fe80::/10`).
-fn parse_neighbor_addr(s: &str) -> Result<(std::net::IpAddr, Option<u32>)> {
+/// link-local, the interface's name (the connector needs it to dial `fe80::/10`). The
+/// interface need not exist yet.
+fn parse_neighbor_addr(s: &str) -> Result<(std::net::IpAddr, Option<String>)> {
     let (addr_part, scope) = match s.split_once('%') {
         Some((a, ifname)) => (a, Some(ifname)),
         None => (s, None),
@@ -1942,21 +1970,10 @@ fn parse_neighbor_addr(s: &str) -> Result<(std::net::IpAddr, Option<u32>)> {
     let addr: std::net::IpAddr = addr_part
         .parse()
         .with_context(|| format!("bgp neighbor address {s:?} must be an IP address"))?;
-    let scope_id = match scope {
-        Some(ifname) => {
-            let cstr = std::ffi::CString::new(ifname).with_context(|| {
-                format!("bgp neighbor interface {ifname:?} is not a valid name")
-            })?;
-            // SAFETY: `cstr` is a valid NUL-terminated C string; if_nametoindex reads it.
-            let idx = unsafe { libc::if_nametoindex(cstr.as_ptr()) };
-            if idx == 0 {
-                anyhow::bail!("bgp neighbor interface {ifname:?} not found (for address {s:?})");
-            }
-            Some(idx)
-        }
-        None => None,
-    };
-    Ok((addr, scope_id))
+    if let Some(ifname) = scope.filter(|name| !waiting::is_interface_name(name)) {
+        anyhow::bail!("bgp neighbor interface {ifname:?} is not a valid name (for address {s:?})");
+    }
+    Ok((addr, scope.map(str::to_string)))
 }
 
 /// Parse a BGP Role name (RFC 9234 §4) into a [`wren_bgp::capability::BgpRole`]. The
@@ -2699,7 +2716,7 @@ fn build_bgp_config(
     for n in &bgp.neighbor {
         // The transport address: IPv4, or IPv6 for an unnumbered/RFC 5549 session. An
         // IPv6 link-local may carry an interface scope (`fe80::1%eth0`) to dial it on.
-        let (addr, scope_id) = parse_neighbor_addr(&n.address)?;
+        let (addr, scope) = parse_neighbor_addr(&n.address)?;
         // TCP-MD5 (RFC 2385) and TCP-AO (RFC 5925) apply to both IPv4 and IPv6 transport
         // (A8-rest): the key is installed on the session socket with the peer's own
         // address family, so it flows through for any neighbour regardless of family.
@@ -2771,7 +2788,7 @@ fn build_bgp_config(
         }
         peers.push(bgp::BgpPeerCfg {
             addr,
-            scope_id,
+            scope,
             remote_as: n.remote_as,
             passive: n.passive,
             rr_client: n.route_reflector_client,

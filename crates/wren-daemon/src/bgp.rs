@@ -92,6 +92,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the connector backs off between connection attempts (a simple
 /// stand-in for the §8 ConnectRetryTimer, which the connector owns here).
 const CONNECT_RETRY: Duration = Duration::from_secs(5);
+/// How often to look for the interface of a link-local peer while it does not exist.
+const INTERFACE_RETRY: Duration = Duration::from_secs(1);
 /// A far-future deadline used to mean "this timer is disabled".
 const FAR: Duration = Duration::from_secs(86_400);
 /// How long a session write may wait for a peer to drain its socket when the hold time
@@ -356,9 +358,10 @@ pub struct BgpPeerCfg {
     /// The peer's transport address — IPv4, or IPv6 for an unnumbered/RFC 5549
     /// session (the BGP TCP connection itself rides over IPv6).
     pub addr: IpAddr,
-    /// The IPv6 scope id (interface index) for a link-local peer address
-    /// (`fe80::…%iface`), needed to dial it. `None` for global or IPv4 addresses.
-    pub scope_id: Option<u32>,
+    /// The interface of a link-local peer address (`fe80::…%iface`), needed to dial it.
+    /// `None` for global or IPv4 addresses. Kept by name: the interface may appear
+    /// after us, or be created again with another index.
+    pub scope: Option<String>,
     /// The peer's AS (eBGP if it differs from [`BgpConfig::local_as`]).
     pub remote_as: u32,
     /// Whether to wait for the peer to connect rather than dialling it.
@@ -912,8 +915,6 @@ struct AddPathRoute {
 #[derive(Clone, Copy)]
 struct PeerInfo {
     addr: IpAddr,
-    /// IPv6 scope id for a link-local peer address (`fe80::…%iface`); `None` otherwise.
-    scope_id: Option<u32>,
     remote_as: u32,
     /// Whether this iBGP peer is a route-reflector client (RFC 4456).
     rr_client: bool,
@@ -5254,11 +5255,13 @@ fn should_advertise(communities: &[u32], to_type: PeerType) -> bool {
 /// Actively dial a peer, run the session, and retry on failure.
 async fn connector(
     peer: PeerInfo,
+    scope: Option<String>,
     auth: TcpAuth,
     local: Arc<Local>,
     tx: mpsc::Sender<PeerMsg>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut waiting_reported = false;
     loop {
         // The neighbour was de-configured by a live reload (SIGHUP): stop dialling.
         if *cancel.borrow() {
@@ -5273,6 +5276,21 @@ async fn connector(
             }
             continue;
         }
+        // The interface index of a link-local address, looked up for every attempt.
+        let scope_id = scope.as_deref().map(crate::bfd_echo::name_to_index);
+        if scope_id == Some(0) {
+            if !waiting_reported {
+                warn!(peer = %peer.addr, interface = scope.as_deref().unwrap_or_default(),
+                    "BGP cannot use the interface yet; waiting for it");
+                waiting_reported = true;
+            }
+            tokio::select! {
+                _ = cancel.changed() => return,
+                _ = sleep(INTERFACE_RETRY) => {}
+            }
+            continue;
+        }
+        waiting_reported = false;
         // An authenticated peer needs its key installed on the socket before the
         // handshake, so it gets a hand-built connect; an ordinary peer uses tokio's.
         // Bind every dial to the VRF (L3 master) device, if any, so the connection
@@ -5286,11 +5304,11 @@ async fn connector(
                 // An authenticated (TCP-MD5/AO) peer — IPv4 or IPv6 — needs its key
                 // installed on the socket before the SYN, so it gets a hand-built connect.
                 _ if auth.is_enabled() => {
-                    connect_authed(peer.addr, peer.scope_id, &auth, vrf, source).await
+                    connect_authed(peer.addr, scope_id, &auth, vrf, source).await
                 }
                 // Everything else — plain IPv4, or an IPv6 (unnumbered) peer, whose
                 // link-local address carries a scope id (interface) to dial it on.
-                _ => connect_bound(peer.addr, peer.scope_id, vrf, source).await,
+                _ => connect_bound(peer.addr, scope_id, vrf, source).await,
             }
         };
         // Race the dial against cancellation: a de-configure while we are connecting (no
@@ -5341,7 +5359,6 @@ fn spawn_bgp_connector(
 ) -> tokio::sync::watch::Sender<bool> {
     let info = PeerInfo {
         addr: peer.addr,
-        scope_id: peer.scope_id,
         remote_as: peer.remote_as,
         rr_client: peer.rr_client,
         // Classify against the effective local AS (the `local-as` override if set).
@@ -5362,8 +5379,9 @@ fn spawn_bgp_connector(
         hold_time: peer.hold_time,
     };
     let auth = peer.tcp_auth();
+    let scope = peer.scope.clone();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move { connector(info, auth, local, tx, cancel_rx).await });
+    tokio::spawn(async move { connector(info, scope, auth, local, tx, cancel_rx).await });
     cancel_tx
 }
 
@@ -5425,7 +5443,6 @@ async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<
                 }
                 let peer = PeerInfo {
                     addr: ip,
-                    scope_id: None,
                     remote_as: props.remote_as,
                     rr_client: props.rr_client,
                     peer_type: props.peer_type,
@@ -9305,7 +9322,6 @@ mod tests {
     fn test_peer(addr: IpAddr) -> PeerInfo {
         PeerInfo {
             addr,
-            scope_id: None,
             remote_as: 65001,
             rr_client: false,
             peer_type: PeerType::Ibgp,
