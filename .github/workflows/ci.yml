@@ -56,6 +56,16 @@ jobs:
       - name: Clippy (all targets, warnings are errors)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # An embedder can build the daemon with a subset of the protocols, and code
+      # that one of them borrows from another breaks only there.
+      - name: Clippy (each protocol alone)
+        run: |
+          set -euo pipefail
+          for f in ospf ospf3 rip babel isis vrrp igmp pim spb; do
+            echo "== $f"
+            cargo clippy -p wren-daemon --all-targets --locked --no-default-features --features "$f" -- -D warnings
+          done
+
       # The unit/integration tests are pure and need no privileges. The
       # convergence smoke scripts under scripts/ need CAP_NET_RAW + network
       # namespaces and run in the `smokes` job below.

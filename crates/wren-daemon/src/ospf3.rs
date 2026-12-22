@@ -66,6 +66,8 @@ use wren_ospfv3::{
 use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
 use crate::local_addrs::LocalAddrs;
+
+use crate::ospf_exchange::dd_seqnum_mismatch;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -1142,7 +1144,7 @@ impl Ospf {
         // part of the neighbour's database.
         if n.fsm.state != NeighborState::Exchange
             || dd.dd_sequence != expected
-            || crate::ospf::dd_seqnum_mismatch(recv_init, recv_master, master)
+            || dd_seqnum_mismatch(recv_init, recv_master, master)
         {
             let acts = n
                 .fsm
