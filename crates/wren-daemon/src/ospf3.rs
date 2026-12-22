@@ -628,7 +628,7 @@ pub async fn run(
         local,
         uses_forwarding: false,
     };
-    ospf.originate_externals();
+    ospf.originate_externals().await;
     ospf.reoriginate_and_flood().await;
     ospf.run_spf_and_announce().await;
 
@@ -706,10 +706,7 @@ pub async fn run(
             _ = tokio::time::sleep_until(spf_due.unwrap_or_else(tokio::time::Instant::now)), if spf_due.is_some() => {
                 ospf.scheduled_spf().await;
             }
-            _ = refresh.tick() => {
-                ospf.originate_externals();
-                ospf.reoriginate_and_flood().await;
-            }
+            _ = refresh.tick() => ospf.refresh_own_lsas().await,
             _ = rxmt.tick() => {
                 ospf.retransmit_pending().await;
             }
@@ -1439,7 +1436,7 @@ impl Ospf {
         if reclaim_self {
             // Re-originate our LSAs with the advanced sequence numbers so the fresh
             // instances supersede the foreign copies of our own LSAs.
-            self.originate_externals();
+            self.originate_externals().await;
             self.reoriginate_and_flood().await;
         }
 
@@ -1682,10 +1679,9 @@ impl Ospf {
         !self.cfg.redistribute.is_empty()
     }
 
-    /// Build and install this ASBR's AS-external LSAs into the AS-wide database,
-    /// and flush (MaxAge) the ones it no longer redistributes. Returns every LSA
-    /// installed, fresh or flushed, for a caller that floods them.
-    fn originate_externals(&mut self) -> Vec<Lsa> {
+    /// Originate this ASBR's AS-external LSAs that are new or changed, age out the ones
+    /// it no longer redistributes, and flood them.
+    async fn originate_externals(&mut self) {
         let mut want = HashSet::new();
         let mut changed = Vec::new();
         for r in 0..self.cfg.redistribute.len() {
@@ -1695,7 +1691,7 @@ impl Ospf {
                 continue; // OSPFv3 carries IPv6 prefixes only
             };
             let lsid = self.alloc_external_id(prefix);
-            let mut lsa = Lsa {
+            let lsa = Lsa {
                 header: self.self_header(LsType::AsExternal, lsid),
                 body: LsaBody::AsExternal(AsExternalLsa {
                     external_type2: true,
@@ -1707,25 +1703,25 @@ impl Ospf {
                     referenced_link_state_id: None,
                 }),
             };
-            let key = lsa.key();
-            lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-            let lsa = self.external_lsdb.originate(lsa);
-            want.insert(key);
-            changed.push(lsa);
-            info!(prefix = %prefix, metric, "OSPFv3 redistributing external route");
+            want.insert(lsa.key());
+            if let Some(lsa) = self.install_originated(AS_SCOPE, lsa) {
+                info!(prefix = %prefix, metric, "OSPFv3 redistributing external route");
+                changed.push(lsa);
+            }
         }
         // Age out what we no longer originate, AS-wide, so neighbours drop it now
         // rather than at MaxAge.
         for key in retired_externals(&self.originated_externals, &want) {
             if let Some(mut lsa) = self.external_lsdb.get(&key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
-                lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-                let lsa = self.external_lsdb.originate(lsa);
-                changed.push(lsa);
+                info!(lsid = %lsa.header.link_state_id, "OSPFv3 withdrawing redistributed external route");
+                changed.extend(self.install_originated(AS_SCOPE, lsa));
             }
         }
         self.originated_externals = want;
-        changed
+        for lsa in &changed {
+            self.flood_external_except(lsa, Ipv6Addr::UNSPECIFIED).await;
+        }
     }
 
     /// Fold a redistribution change from the central router into the external
@@ -1741,13 +1737,7 @@ impl Ospf {
         if !fold_redistribution(&mut self.cfg.redistribute, r, metric) {
             return;
         }
-        for lsa in self.originate_externals() {
-            if lsa.header.ls_age == MAX_AGE {
-                info!(lsid = %lsa.header.link_state_id, "OSPFv3 withdrawing redistributed external route");
-            }
-            self.flood_external_except(&lsa, Ipv6Addr::UNSPECIFIED)
-                .await;
-        }
+        self.originate_externals().await;
         if self.is_asbr() != was_asbr {
             self.reoriginate_and_flood().await;
         }
@@ -1767,12 +1757,48 @@ impl Ospf {
         }
     }
 
-    /// Set the next sequence number for `lsa` in the area scope, install it into
-    /// the area database and return it.
-    fn install_area(&mut self, area: Ipv4Addr, mut lsa: Lsa) -> Lsa {
-        let key = lsa.key();
-        lsa.header.ls_seq = self.next_seq(area, key);
-        self.areas.get_mut(&area).unwrap().lsdb.originate(lsa)
+    /// Install `lsa` in the database of `scope` with its next sequence number and return
+    /// it to be flooded. `None` if our last instance is still in the database and says
+    /// the same: a new one would make every router compute its routes again, and two
+    /// border routers would answer each other's for ever. Only the refresh renews such an
+    /// LSA, see [`Self::refresh_own_lsas`].
+    fn install_originated(&mut self, scope: Ipv4Addr, mut lsa: Lsa) -> Option<Lsa> {
+        let db = match scope {
+            AS_SCOPE => &mut self.external_lsdb,
+            LINK_SCOPE => {
+                // The Link State ID is the Interface ID.
+                let id = u32::from(lsa.header.link_state_id);
+                let iface = self.ifaces.iter_mut().find(|i| i.interface_id == id)?;
+                &mut iface.link_lsdb
+            }
+            area => &mut self.areas.get_mut(&area)?.lsdb,
+        };
+        let next_seq = self
+            .lsa_seqs
+            .entry((scope, lsa.key()))
+            .or_insert(INITIAL_SEQUENCE_NUMBER);
+        let is_current = db.get(&lsa.key()).is_some_and(|held| {
+            held.header.ls_seq.wrapping_add(1) == *next_seq
+                && held.header.ls_age.max(lsa.header.ls_age) < MAX_AGE
+                && held.body == lsa.body
+        });
+        if is_current {
+            return None;
+        }
+        lsa.header.ls_seq = *next_seq;
+        *next_seq = next_seq.wrapping_add(1);
+        Some(db.originate(lsa))
+    }
+
+    /// Originate all our LSAs anew, before the neighbours age them out (RFC 2328 §12.4).
+    /// No LSA in the database counts as current once its sequence number is not the last
+    /// one any more, so that also those without a change are renewed.
+    async fn refresh_own_lsas(&mut self) {
+        for next_seq in self.lsa_seqs.values_mut() {
+            *next_seq = next_seq.wrapping_add(1);
+        }
+        self.originate_externals().await;
+        self.reoriginate_and_flood().await;
     }
 
     /// Re-originate all of this router's LSAs into every area and onto every link
@@ -1782,20 +1808,19 @@ impl Ospf {
     async fn reoriginate_and_flood(&mut self) {
         // Per-link: the Link-LSA (link-local scope).
         for idx in 0..self.ifaces.len() {
-            let mut lsa = self.build_link_lsa(idx);
-            let key = lsa.key();
-            lsa.header.ls_seq = self.next_seq(LINK_SCOPE, key);
-            let lsa = self.ifaces[idx].link_lsdb.originate(lsa);
-            self.flood_link_lsa(idx, &lsa).await;
+            let lsa = self.build_link_lsa(idx);
+            if let Some(lsa) = self.install_originated(LINK_SCOPE, lsa) {
+                self.flood_link_lsa(idx, &lsa).await;
+            }
         }
 
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
         for area in areas {
             let mut to_flood = Vec::new();
             let rl = self.build_router_lsa(area);
-            to_flood.push(self.install_area(area, rl));
+            to_flood.extend(self.install_originated(area, rl));
             let rp = self.build_router_prefix_lsa(area);
-            to_flood.push(self.install_area(area, rp));
+            to_flood.extend(self.install_originated(area, rp));
 
             let mut want_net = HashSet::new();
             let mut want_pfx = HashSet::new();
@@ -1812,11 +1837,11 @@ impl Ospf {
                 }
                 if let Some(lsa) = self.build_network_lsa(idx) {
                     want_net.insert(lsa.key());
-                    to_flood.push(self.install_area(area, lsa));
+                    to_flood.extend(self.install_originated(area, lsa));
                 }
                 if let Some(lsa) = self.build_network_prefix_lsa(idx) {
                     want_pfx.insert(lsa.key());
-                    to_flood.push(self.install_area(area, lsa));
+                    to_flood.extend(self.install_originated(area, lsa));
                 }
             }
             self.flush_stale(area, &mut to_flood, want_net, |a| {
@@ -1846,7 +1871,7 @@ impl Ospf {
         for key in prev.difference(&want) {
             if let Some(mut lsa) = self.areas[&area].lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
-                to_flood.push(self.install_area(area, lsa));
+                to_flood.extend(self.install_originated(area, lsa));
             }
         }
         *slot(self.areas.get_mut(&area).unwrap()) = want;
@@ -1888,7 +1913,7 @@ impl Ospf {
             for (prefix, cost) in &want_routes {
                 if let Some(lsa) = self.build_summary_lsa(dest, *prefix, *cost) {
                     want_keys.insert(lsa.key());
-                    to_flood.push(self.install_area(dest, lsa));
+                    to_flood.extend(self.install_originated(dest, lsa));
                 }
             }
             self.flush_stale(dest, &mut to_flood, want_keys, |a| {
@@ -1904,19 +1929,40 @@ impl Ospf {
     /// On reaching Full: re-originate our LSAs, flood them and re-run SPF.
     async fn on_adjacency_full(&mut self, idx: usize, nbr_id: Ipv4Addr) {
         info!(interface = %self.ifaces[idx].name, neighbor = %nbr_id, "OSPFv3 adjacency Full");
-        self.originate_externals();
-        let externals: Vec<Lsa> = self
-            .external_lsdb
-            .iter()
-            .filter(|lsa| lsa.header.advertising_router == self.cfg.router_id)
-            .cloned()
-            .collect();
-        for lsa in externals {
-            self.flood_external_except(&lsa, Ipv6Addr::UNSPECIFIED)
-                .await;
-        }
         self.reoriginate_and_flood().await;
+        self.send_own_lsas(idx, nbr_id).await;
         self.run_spf_and_announce().await;
+    }
+
+    /// Send a new neighbour our own LSAs, also those it did not ask for. After a quick
+    /// restart it may still hold the ones we withdrew. These count as newer, so it wants
+    /// none of ours, and it does not tell, because a Database Description leaves out what
+    /// has reached MaxAge (RFC 2328 §10.3). Now it takes ours or answers with its own copy
+    /// (§13 step 8), which we then supersede (§13.4).
+    async fn send_own_lsas(&mut self, idx: usize, nbr_id: Ipv4Addr) {
+        let iface = &self.ifaces[idx];
+        let lsas: Vec<Lsa> = [
+            &iface.link_lsdb,
+            &self.areas[&iface.area].lsdb,
+            &self.external_lsdb,
+        ]
+        .into_iter()
+        .flat_map(|db| db.iter())
+        .filter(|lsa| lsa.header.advertising_router == self.cfg.router_id)
+        .cloned()
+        .collect();
+        let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) else {
+            return;
+        };
+        let addr = n.addr;
+        // What was just flooded to it is on the list already.
+        let lsas: Vec<Lsa> = lsas
+            .into_iter()
+            .filter(|lsa| n.retransmit_list.insert(lsa.key(), lsa.clone()).is_none())
+            .collect();
+        let iface = &self.ifaces[idx];
+        let packets = self.update_packets(iface, lsas, addr);
+        send_all(&iface.sock, addr, iface.ifindex, &packets).await;
     }
 
     /// Withdraw our link-, area- and AS-scoped LSAs before a configuration
@@ -2066,6 +2112,7 @@ impl Ospf {
             changed = true;
         }
         if changed {
+            self.originate_summaries().await;
             self.run_spf_and_announce().await;
         }
     }
@@ -2500,17 +2547,6 @@ impl Ospf {
         let id = self.alloc_lsid();
         self.external_ids.insert(prefix, id);
         id
-    }
-
-    /// The next LS sequence number for the LSA `key` in `scope`.
-    fn next_seq(&mut self, scope: Ipv4Addr, key: LsaKey) -> i32 {
-        let slot = self
-            .lsa_seqs
-            .entry((scope, key))
-            .or_insert(INITIAL_SEQUENCE_NUMBER);
-        let v = *slot;
-        *slot = slot.wrapping_add(1);
-        v
     }
 
     /// The database that holds `ls_type` arriving on interface `idx`: the
@@ -3257,6 +3293,29 @@ mod tests {
     }
 
     /// The databases of a speaker with one interface.
+    /// Give `speaker` another interface, on the network `net` in `area`.
+    pub(super) fn attach(speaker: &mut Ospf, area: Ipv4Addr, net: u8) {
+        let id = speaker.ifaces.len() as u32 + 1;
+        let network = Ipv6Addr::new(0x2001, 0xdb8, net.into(), 0, 0, 0, 0, 0);
+        speaker.ifaces.push(Iface {
+            name: "test1".into(),
+            ifindex: id,
+            interface_id: id,
+            link_local: Ipv6Addr::LOCALHOST,
+            prefixes: vec![(network, 64)],
+            area,
+            sock: speaker.ifaces[0].sock.clone(),
+            mtu: LinkMtu::fixed(1500),
+            fsm: Interface::new(speaker.cfg.router_id, 1, InterfaceType::PointToPoint),
+            neighbors: HashMap::new(),
+            wait_deadline: None,
+            link_lsdb: Lsdb::new(),
+        });
+        speaker.areas.entry(area).or_insert_with(Area::new);
+    }
+
+    pub(super) const SUMMARY: LsType = LsType::InterAreaPrefix;
+
     pub(super) fn lsdbs(speaker: &Ospf) -> [&Lsdb; 3] {
         [
             &speaker.ifaces[0].link_lsdb,

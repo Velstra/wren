@@ -644,6 +644,18 @@ follows [Semantic Versioning](https://semver.org/).
 - **An OSPFv2 border router translates only the type-7 LSAs it may (RFC 3101 §3.2):**
   those with the P-bit and a forwarding address that is reachable in the NSSA. It
   translated all of them.
+- **Two OSPF border routers no longer keep each other busy for ever.** After every
+  route computation OSPFv2 and OSPFv3 originated all summaries again, with a new
+  sequence number and the same content. Another border router of the same areas took
+  them for news, computed its routes and did the same. An idle pair flooded about
+  three updates a second. An LSA is now originated again only when its content
+  changed, or by the refresh every 30 minutes. This goes for all LSAs of the router.
+- **The refresh of OSPFv3 external routes reaches the neighbours.** The new instance
+  stayed in wren's own database, so the neighbours dropped the route after an hour.
+- **Summaries of a route end with the route** when its LSA reaches the maximum age,
+  not only at the next change in the area.
+- **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
+  an NSSA announce it. The translations of all of them replaced each other.
 
 - **Babel works with other implementations, and its routes come back.** The
   protocol was rewritten after RFC 8966 and tested against FRR 10.7.1 and BIRD

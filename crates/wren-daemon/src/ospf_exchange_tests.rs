@@ -580,3 +580,191 @@ async fn lower_numbers_are_dropped_only_while_the_neighbour_is_known() {
     low.handle_packet(&raw(&old), 60, false).await;
     assert_eq!(neighbor(&low).last_seen, 60);
 }
+
+const AREA_1: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
+
+/// Every LSA of its own that a speaker holds, with the sequence number and the age.
+fn own_lsas(speaker: &Ospf) -> BTreeMap<(usize, LsaKey), (i32, u16)> {
+    lsdbs(speaker)
+        .into_iter()
+        .chain([&speaker.areas[&AREA_1].lsdb])
+        .enumerate()
+        .flat_map(|(i, db)| db.iter().map(move |l| (i, l.header)))
+        .filter(|(_, h)| h.advertising_router == speaker.cfg.router_id)
+        .map(|(i, h)| ((i, h.key()), (h.ls_seq, h.ls_age)))
+        .collect()
+}
+
+/// The LSAs that are new or another instance in `after`.
+fn changes(
+    before: &BTreeMap<(usize, LsaKey), (i32, u16)>,
+    after: &BTreeMap<(usize, LsaKey), (i32, u16)>,
+) -> Vec<(usize, LsaKey)> {
+    let changed = |key| before.get(key).map(|v| v.0) != after.get(key).map(|v| v.0);
+    after.keys().filter(|k| changed(k)).copied().collect()
+}
+
+impl Link {
+    /// Two area border routers, Full on the backbone, each with a network in area 1 and
+    /// the second one with another in the backbone.
+    async fn border_routers() -> Self {
+        let mut link = Link::new(1500, [0, 0]).await;
+        attach(&mut link.sides[0], AREA_1, 1);
+        attach(&mut link.sides[1], AREA_1, 2);
+        attach(&mut link.sides[1], BACKBONE, 3);
+        assert!(link.run(5, |_| 1).await, "{}", link.describe());
+        link.run_spf().await;
+        assert!(link.run(5, |_| 1).await, "{}", link.describe());
+        link
+    }
+
+    /// Deliver everything and run the SPFs that are due until nothing is. Returns how
+    /// many it took.
+    async fn run_spf(&mut self) -> usize {
+        for runs in 0..20 {
+            while !self.wire.is_empty() {
+                self.step(1).await;
+            }
+            let due = |s: &Ospf| s.spf_due.is_some();
+            let Some(side) = self.sides.iter().position(due) else {
+                return runs;
+            };
+            self.sides[side].scheduled_spf().await;
+            self.collect(side);
+        }
+        panic!("the SPF runs do not end");
+    }
+}
+
+/// Neither an SPF nor an adjacency that is complete makes a router originate the same
+/// LSA again: two border routers would keep each other busy for ever.
+#[tokio::test]
+async fn an_lsa_that_did_not_change_is_not_originated_again() {
+    let mut link = Link::border_routers().await;
+    let before = link.sides.each_ref().map(own_lsas);
+    // A Router-LSA for each area, a summary into each.
+    assert!(before.iter().all(|own| own.len() >= 4), "{before:?}");
+    for side in 0..2 {
+        link.sides[side].scheduled_spf().await;
+        link.sides[side].reoriginate_and_flood().await;
+        link.collect(side);
+    }
+    assert!(link.wire.is_empty());
+    assert_eq!(link.sides.each_ref().map(own_lsas), before);
+}
+
+/// A change goes out at once, and only what changed.
+#[tokio::test]
+async fn an_lsa_that_changed_is_originated_at_once() {
+    let mut link = Link::border_routers().await;
+    let external = |own: &BTreeMap<(usize, LsaKey), (i32, u16)>| {
+        let mut found = own
+            .iter()
+            .filter(|((_, key), _)| key.0 == LsType::AsExternal);
+        found.next().map(|(_, instance)| *instance)
+    };
+    for (step, metric) in [("announced", 20), ("metric", 30)] {
+        link.now += 2; // past MinLSArrival
+        let before = own_lsas(&link.sides[0]);
+        link.sides[0].cfg.redistribute_metric = metric;
+        let announce = Redistribution::Announce(external_route());
+        link.sides[0].apply_redistribution(announce).await;
+        link.collect(0);
+        let after = own_lsas(&link.sides[0]);
+        // At first the Router-LSAs of both areas change too, they get the E-bit.
+        let expected = if metric == 20 { 3 } else { 1 };
+        assert_eq!(changes(&before, &after).len(), expected, "{step}");
+        assert_eq!(link.run_spf().await, 1, "{step}");
+        assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+    }
+    // Withdrawn and announced again, before it is gone from the database.
+    let (seq, _) = external(&own_lsas(&link.sides[0])).unwrap();
+    let withdraw = Redistribution::Withdraw(external_route().prefix);
+    link.sides[0].apply_redistribution(withdraw).await;
+    let withdrawn = external(&own_lsas(&link.sides[0]));
+    assert_eq!(withdrawn, Some((seq + 1, MAX_AGE)));
+    let announce = Redistribution::Announce(external_route());
+    link.sides[0].apply_redistribution(announce).await;
+    assert_eq!(external(&own_lsas(&link.sides[0])), Some((seq + 2, 0)));
+}
+
+/// The refresh timer renews every LSA, also those that did not change, and the
+/// neighbour gets them.
+#[tokio::test]
+async fn the_refresh_renews_every_lsa() {
+    let mut link = Link::border_routers().await;
+    let announce = Redistribution::Announce(external_route());
+    link.sides[0].apply_redistribution(announce).await;
+    link.collect(0);
+    link.run_spf().await;
+    let before = own_lsas(&link.sides[0]);
+    link.now += 2; // past MinLSArrival
+    link.sides[0].refresh_own_lsas().await;
+    link.collect(0);
+    let after = own_lsas(&link.sides[0]);
+    assert_eq!(changes(&before, &after).len(), before.len());
+    assert!(link.run_spf().await <= 1);
+    assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+}
+
+/// A route that ends because an LSA has reached MaxAge is withdrawn from the other
+/// areas, too.
+#[tokio::test]
+async fn an_lsa_that_ages_out_takes_its_summaries_along() {
+    let mut link = Link::border_routers().await;
+    let low = &mut link.sides[0];
+    let summaries = |own: BTreeMap<(usize, LsaKey), (i32, u16)>| {
+        let last = own.keys().map(|k| k.0).max().unwrap();
+        own.into_iter()
+            .filter(|((db, key), (_, age))| *db == last && key.0 == SUMMARY && *age < MAX_AGE)
+            .count()
+    };
+    let before = summaries(own_lsas(low));
+    let backbone = &mut low.areas.get_mut(&BACKBONE).unwrap().lsdb;
+    let theirs: Vec<Lsa> = backbone
+        .iter()
+        .filter(|l| l.header.advertising_router == HIGH)
+        .cloned()
+        .collect();
+    for mut lsa in theirs {
+        backbone.remove(&lsa.key());
+        lsa.header.ls_age = MAX_AGE - 1;
+        backbone.install(lsa);
+    }
+    low.age_lsdbs(1).await;
+    assert!(summaries(own_lsas(low)) < before, "{before}");
+}
+
+/// After a quick restart a neighbour may still hold our LSAs as we withdrew them. They
+/// count as newer than the first ones we originate now, so it does not ask for those, and
+/// it need not list what has reached MaxAge. It gets them when the adjacency is complete.
+#[tokio::test]
+async fn a_new_neighbour_is_sent_our_own_lsas() {
+    let mut speaker = speaker(LOW, HIGH, 1500, 3).await;
+    attach(&mut speaker, AREA_1, 1);
+    let announce = Redistribution::Announce(external_route());
+    speaker.apply_redistribution(announce).await;
+    speaker.reoriginate_and_flood().await;
+    let theirs = router_lsa([9, 9, 9, 9], [9, 9, 9, 9], 1);
+    let area = speaker.areas.get_mut(&BACKBONE).unwrap();
+    area.lsdb.install(theirs);
+    let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+    n.fsm.state = NeighborState::Loading;
+    sent();
+
+    settle(&mut speaker).await;
+    assert_eq!(state(&speaker), NeighborState::Full);
+    let own: Vec<(LsaKey, i32)> = lsdbs(&speaker)
+        .into_iter()
+        .flat_map(|db| db.iter().map(|l| (l.key(), l.header.ls_seq)))
+        .filter(|(key, _)| key.2 == LOW)
+        .collect();
+    let list = &neighbor(&speaker).retransmit_list;
+    assert!(own.len() >= 3, "{own:?}");
+    assert_eq!(list.len(), own.len());
+    for (key, seq) in &own {
+        assert_eq!(list[key].header.ls_seq, *seq, "{key:?}");
+    }
+    let updates = sent().iter().filter(|p| kind(p) == UPDATE).count();
+    assert!((1..=own.len()).contains(&updates), "{updates}");
+}
