@@ -21,14 +21,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use wren_core::Prefix;
 
+pub mod limits;
 pub mod neighbor;
 pub mod old_neighbor;
+pub mod old_table;
 pub mod table;
 pub mod tlv;
 
+pub use limits::{Limit, Limits};
 pub use neighbor::NeighbourId;
 pub use old_neighbor::NeighbourTable;
-pub use table::{BabelEvent, RouteTable, RouterId};
+pub use old_table::{BabelEvent, RouteTable};
+pub use table::RouterId;
 pub use tlv::Tlv;
 
 // ===========================================================================
