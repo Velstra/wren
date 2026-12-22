@@ -659,6 +659,7 @@ async fn send_retractions(state: &State, ifaces: &[Iface]) {
             seqno: OUR_SEQNO,
             metric: METRIC_INFINITY,
             prefix,
+            v4_via_v6: false,
         });
     }
     if tlvs.len() == 1 {
@@ -690,6 +691,7 @@ fn build_update_tlvs(state: &State) -> Vec<Tlv> {
                 seqno,
                 metric,
                 prefix,
+                v4_via_v6: false,
             });
         };
 
@@ -1143,6 +1145,7 @@ mod tests {
                 seqno: 1,
                 metric: 0,
                 prefix: pfx(&format!("10.0.{i}.0/24")),
+                v4_via_v6: false,
             });
         }
         let packets = chunk_updates(&tlvs);

@@ -24,6 +24,9 @@ use wren_core::Prefix;
 
 use crate::METRIC_INFINITY;
 
+/// The 8-octet identity of the router that originates a route (§4.1.3).
+pub type RouterId = [u8; 8];
+
 /// Whether sequence number `a` is strictly more recent than `b`, compared modulo
 /// 2¹⁶ (§3.2.1): `a` is newer when `(a - b) mod 65536` lies in `1..=32767`.
 pub fn seqno_newer(a: u16, b: u16) -> bool {

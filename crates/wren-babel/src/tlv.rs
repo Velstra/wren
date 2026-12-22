@@ -2,15 +2,18 @@
 //!
 //! Each TLV is `type(1) · length(1) · body` — except [`Tlv::Pad1`], a lone zero
 //! byte with no length. [`Tlv::encode`] writes the whole TLV (patching the length);
-//! [`Tlv::decode`] parses one body. Compressed `Update` prefixes are reconstructed
-//! against the packet's [`Compress`](crate::Compress) register, so decoding happens
+//! `Tlv::decode` parses one body. Compressed `Update` prefixes are reconstructed
+//! against the packet's `Compress` register, so decoding happens
 //! in packet context (see [`crate::Packet::decode`]).
 
 use std::net::IpAddr;
 
 use wren_core::Prefix;
 
-use crate::{read_address, read_prefix, write_address, write_prefix, Compress, AE_WILDCARD};
+use crate::{
+    read_address, read_prefix, write_address, write_prefix, Compress, RouterId, AE_IPV6_LL,
+    AE_V4_VIA_V6, AE_WILDCARD, METRIC_INFINITY,
+};
 
 /// Pad1 (§4.6.1) — a single padding byte.
 pub const TYPE_PAD1: u8 = 0;
@@ -38,6 +41,18 @@ pub const TYPE_SEQNO_REQUEST: u8 = 10;
 /// The Update flag (§4.6.9) marking the advertised prefix as the new default
 /// prefix for subsequent compressed Updates in the packet.
 pub const UPDATE_FLAG_DEFAULT_PREFIX: u8 = 0x80;
+
+/// The Update flag (§4.6.9) that derives the router-id of this and the following
+/// Updates from the advertised prefix; see [`router_id_from_prefix`].
+pub const UPDATE_FLAG_ROUTER_ID: u8 = 0x40;
+
+/// The Hello flag (§4.6.5) marking a Unicast Hello, which has a sequence number of
+/// its own.
+pub const HELLO_FLAG_UNICAST: u16 = 0x8000;
+
+/// Sub-TLV types with this bit set are mandatory: a receiver that does not know the
+/// type ignores the whole enclosing TLV (§4.4).
+const SUB_TLV_MANDATORY: u8 = 0x80;
 
 /// One Babel TLV.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -92,6 +107,17 @@ pub enum Tlv {
         metric: u16,
         /// The destination prefix.
         prefix: Prefix,
+        /// Whether an IPv4 prefix is encoded as v4-via-v6 (AE 4, RFC 9229): its next
+        /// hop is the current IPv6 next hop. Always `false` for an IPv6 prefix.
+        v4_via_v6: bool,
+    },
+    /// Retract every route the sender has advertised on this interface: an Update
+    /// with AE 0 and an infinite metric (§4.6.9).
+    RetractAll {
+        /// The advertised interval, in centiseconds.
+        interval: u16,
+        /// A sequence number, which means nothing in a retraction.
+        seqno: u16,
     },
     /// Request the current Update for a prefix, or the whole table (§4.6.10).
     RouteRequest {
@@ -109,7 +135,8 @@ pub enum Tlv {
         /// The prefix in question.
         prefix: Prefix,
     },
-    /// A TLV type this implementation does not model, kept verbatim.
+    /// A TLV that is to be ignored, kept verbatim: an unknown type, a malformed body
+    /// or an unknown mandatory sub-TLV.
     Unknown {
         /// The TLV type code.
         tlv_type: u8,
@@ -130,7 +157,7 @@ impl Tlv {
             Tlv::Ihu { .. } => TYPE_IHU,
             Tlv::RouterId(_) => TYPE_ROUTER_ID,
             Tlv::NextHop(_) => TYPE_NEXT_HOP,
-            Tlv::Update { .. } => TYPE_UPDATE,
+            Tlv::Update { .. } | Tlv::RetractAll { .. } => TYPE_UPDATE,
             Tlv::RouteRequest { .. } => TYPE_ROUTE_REQUEST,
             Tlv::SeqnoRequest { .. } => TYPE_SEQNO_REQUEST,
             Tlv::Unknown { tlv_type, .. } => *tlv_type,
@@ -202,6 +229,7 @@ impl Tlv {
                 seqno,
                 metric,
                 prefix,
+                v4_via_v6,
             } => {
                 let ae_pos = out.len();
                 out.push(AE_WILDCARD); // AE, patched below
@@ -213,8 +241,14 @@ impl Tlv {
                 out.extend_from_slice(&seqno.to_be_bytes());
                 out.extend_from_slice(&metric.to_be_bytes());
                 let (ae, plen) = write_prefix(out, prefix);
-                out[ae_pos] = ae;
+                out[ae_pos] = if *v4_via_v6 { AE_V4_VIA_V6 } else { ae };
                 out[plen_pos] = plen;
+            }
+            Tlv::RetractAll { interval, seqno } => {
+                out.extend_from_slice(&[AE_WILDCARD, 0, 0, 0]); // AE, flags, plen, omitted
+                out.extend_from_slice(&interval.to_be_bytes());
+                out.extend_from_slice(&seqno.to_be_bytes());
+                out.extend_from_slice(&METRIC_INFINITY.to_be_bytes());
             }
             Tlv::RouteRequest { prefix } => match prefix {
                 None => {
@@ -254,96 +288,163 @@ impl Tlv {
     }
 
     /// Decode one TLV of `tlv_type` from its `body`, using `ctx` to de-compress an
-    /// `Update` prefix. Returns `None` for an unknown type or a malformed body
-    /// (the caller preserves it as [`Tlv::Unknown`]).
+    /// `Update` prefix. Returns `None` for a TLV that is to be ignored, which the
+    /// caller preserves as [`Tlv::Unknown`]: an unknown type, a malformed body or an
+    /// unknown mandatory sub-TLV (§4.4). No sub-TLV is known here.
+    ///
+    /// An ignored TLV still changes the parser state (§4.5): a Router-Id and a Next
+    /// Hop do nothing else, so they are returned in any case, and an ignored Update
+    /// that sets the router-id comes back as the [`Tlv::RouterId`] it amounts to.
     pub(crate) fn decode(tlv_type: u8, body: &[u8], ctx: &mut Compress) -> Option<Tlv> {
-        match tlv_type {
-            TYPE_PADN => Some(Tlv::PadN(body.len() as u8)),
+        let (tlv, used) = match tlv_type {
+            TYPE_PADN => return Some(Tlv::PadN(body.len() as u8)),
             TYPE_ACK_REQ => {
                 let nonce = be16(body, 2)?;
                 let interval = be16(body, 4)?;
-                Some(Tlv::AckReq { nonce, interval })
+                (Tlv::AckReq { nonce, interval }, 6)
             }
-            TYPE_ACK => Some(Tlv::Ack {
-                nonce: be16(body, 0)?,
-            }),
-            TYPE_HELLO => Some(Tlv::Hello {
-                flags: be16(body, 0)?,
-                seqno: be16(body, 2)?,
-                interval: be16(body, 4)?,
-            }),
+            TYPE_ACK => {
+                let nonce = be16(body, 0)?;
+                (Tlv::Ack { nonce }, 2)
+            }
+            TYPE_HELLO => {
+                let hello = Tlv::Hello {
+                    flags: be16(body, 0)?,
+                    seqno: be16(body, 2)?,
+                    interval: be16(body, 4)?,
+                };
+                (hello, 6)
+            }
             TYPE_IHU => {
                 let ae = *body.first()?;
                 let rxcost = be16(body, 2)?;
                 let interval = be16(body, 4)?;
-                let address = if ae == AE_WILDCARD {
-                    None
+                let (address, len) = if ae == AE_WILDCARD {
+                    (None, 0)
                 } else {
-                    Some(read_address(ae, body.get(6..)?)?.0)
+                    let (ip, len) = read_address(ae, body.get(6..)?)?;
+                    (Some(ip), len)
                 };
-                Some(Tlv::Ihu {
+                let ihu = Tlv::Ihu {
                     rxcost,
                     interval,
                     address,
-                })
+                };
+                (ihu, 6 + len)
             }
             TYPE_ROUTER_ID => {
-                let id: [u8; 8] = body.get(2..10)?.try_into().ok()?;
-                Some(Tlv::RouterId(id))
+                let id: RouterId = body.get(2..10)?.try_into().ok()?;
+                return Some(Tlv::RouterId(id));
             }
             TYPE_NEXT_HOP => {
                 let ae = *body.first()?;
                 let (ip, _) = read_address(ae, body.get(2..)?)?;
-                Some(Tlv::NextHop(ip))
+                return Some(Tlv::NextHop(ip));
             }
-            TYPE_UPDATE => {
-                let ae = *body.first()?;
-                let flags = *body.get(1)?;
-                let plen = *body.get(2)?;
-                let omitted = *body.get(3)?;
-                let interval = be16(body, 4)?;
-                let seqno = be16(body, 6)?;
-                let metric = be16(body, 8)?;
-                let (prefix, _) = read_prefix(ae, plen, omitted, body.get(10..)?, ctx)?;
-                if flags & UPDATE_FLAG_DEFAULT_PREFIX != 0 {
-                    ctx.set_default(&prefix);
-                }
-                Some(Tlv::Update {
-                    flags,
-                    interval,
-                    seqno,
-                    metric,
-                    prefix,
-                })
-            }
+            TYPE_UPDATE => return Self::decode_update(body, ctx),
             TYPE_ROUTE_REQUEST => {
                 let ae = *body.first()?;
                 let plen = *body.get(1)?;
                 if ae == AE_WILDCARD {
-                    return Some(Tlv::RouteRequest { prefix: None });
+                    if plen != 0 {
+                        return None;
+                    }
+                    (Tlv::RouteRequest { prefix: None }, 2)
+                } else {
+                    let (prefix, len) = read_prefix(ae, plen, 0, body.get(2..)?, ctx)?;
+                    let prefix = Some(prefix);
+                    (Tlv::RouteRequest { prefix }, 2 + len)
                 }
-                let (prefix, _) = read_prefix(ae, plen, 0, body.get(2..)?, ctx)?;
-                Some(Tlv::RouteRequest {
-                    prefix: Some(prefix),
-                })
             }
             TYPE_SEQNO_REQUEST => {
                 let ae = *body.first()?;
                 let plen = *body.get(1)?;
                 let seqno = be16(body, 2)?;
                 let hop_count = *body.get(4)?;
-                let router_id: [u8; 8] = body.get(6..14)?.try_into().ok()?;
-                let (prefix, _) = read_prefix(ae, plen, 0, body.get(14..)?, ctx)?;
-                Some(Tlv::SeqnoRequest {
+                let router_id: RouterId = body.get(6..14)?.try_into().ok()?;
+                let (prefix, len) = read_prefix(ae, plen, 0, body.get(14..)?, ctx)?;
+                let request = Tlv::SeqnoRequest {
                     seqno,
                     hop_count,
                     router_id,
                     prefix,
-                })
+                };
+                (request, 14 + len)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        sub_tlvs_allow(body.get(used..)?).then_some(tlv)
     }
+
+    /// Decode an Update (§4.6.9), including the parser state it sets.
+    fn decode_update(body: &[u8], ctx: &mut Compress) -> Option<Tlv> {
+        let ae = *body.first()?;
+        let flags = *body.get(1)?;
+        let plen = *body.get(2)?;
+        let omitted = *body.get(3)?;
+        let interval = be16(body, 4)?;
+        let seqno = be16(body, 6)?;
+        let metric = be16(body, 8)?;
+        let rest = body.get(10..)?;
+        if ae == AE_WILDCARD {
+            let valid = metric == METRIC_INFINITY && plen == 0 && omitted == 0;
+            return (valid && sub_tlvs_allow(rest)).then_some(Tlv::RetractAll { interval, seqno });
+        }
+        if ae == AE_IPV6_LL {
+            // A link-local prefix is never routed, but its interface-id may be the
+            // router-id of the Updates after it. The implied 8 octets are not sent.
+            let len = (plen.min(128) as usize).div_ceil(8).checked_sub(8)?;
+            let mut id = RouterId::default();
+            id[..len].copy_from_slice(rest.get(..len)?);
+            return (flags & UPDATE_FLAG_ROUTER_ID != 0).then_some(Tlv::RouterId(id));
+        }
+        let (prefix, len) = read_prefix(ae, plen, omitted, rest, ctx)?;
+        if flags & UPDATE_FLAG_DEFAULT_PREFIX != 0 {
+            ctx.set_default(ae, &prefix);
+        }
+        if !sub_tlvs_allow(&rest[len..]) {
+            return (flags & UPDATE_FLAG_ROUTER_ID != 0)
+                .then(|| Tlv::RouterId(router_id_from_prefix(&prefix)));
+        }
+        Some(Tlv::Update {
+            flags,
+            interval,
+            seqno,
+            metric,
+            prefix,
+            v4_via_v6: ae == AE_V4_VIA_V6,
+        })
+    }
+}
+
+/// The router-id an Update with [`UPDATE_FLAG_ROUTER_ID`] establishes: the last 8
+/// octets of the prefix's address, or an IPv4 address with zeroes before it (§4.6.9).
+pub fn router_id_from_prefix(prefix: &Prefix) -> RouterId {
+    let mut id = RouterId::default();
+    match prefix.addr() {
+        IpAddr::V4(a) => id[4..].copy_from_slice(&a.octets()),
+        IpAddr::V6(a) => id.copy_from_slice(&a.octets()[8..]),
+    }
+    id
+}
+
+/// Whether a TLV may be processed in view of the sub-TLVs after its body: all of
+/// them optional, and well-formed (§4.4). `Pad1` and `PadN` are optional as well.
+fn sub_tlvs_allow(mut buf: &[u8]) -> bool {
+    while let Some((&sub_type, rest)) = buf.split_first() {
+        if sub_type == TYPE_PAD1 {
+            buf = rest;
+            continue;
+        }
+        let Some((&len, rest)) = rest.split_first() else {
+            return false;
+        };
+        if sub_type & SUB_TLV_MANDATORY != 0 || rest.len() < len as usize {
+            return false;
+        }
+        buf = &rest[len as usize..];
+    }
+    true
 }
 
 /// Read a big-endian `u16` at `off` in `buf`.
@@ -355,7 +456,7 @@ fn be16(buf: &[u8], off: usize) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Packet, MAGIC, METRIC_INFINITY, VERSION};
+    use crate::{Packet, MAGIC, VERSION};
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
@@ -411,6 +512,7 @@ mod tests {
             seqno: 7,
             metric: 256,
             prefix: p("10.0.0.0/8"),
+            v4_via_v6: false,
         });
         roundtrip(Tlv::Update {
             flags: 0,
@@ -418,6 +520,7 @@ mod tests {
             seqno: 7,
             metric: METRIC_INFINITY,
             prefix: p("2001:db8::/32"),
+            v4_via_v6: false,
         });
         // The default route encodes with zero prefix octets.
         roundtrip(Tlv::Update {
@@ -426,6 +529,7 @@ mod tests {
             seqno: 1,
             metric: 0,
             prefix: p("0.0.0.0/0"),
+            v4_via_v6: false,
         });
     }
 
@@ -455,6 +559,7 @@ mod tests {
             seqno: 1,
             metric: 100,
             prefix: p("10.1.0.0/16"),
+            v4_via_v6: false,
         }
         .encode(&mut body);
         // Update 2 (hand-built): AE 1, flags 0, plen 24, omitted 2, then 1 octet (7)
@@ -592,6 +697,7 @@ mod tests {
             seqno: 0x1122,
             metric: 0x3344,
             prefix: p("10.9.8.0/24"),
+            v4_via_v6: false,
         }]);
         let b = pkt.encode();
         assert_eq!(b[4], 8, "the Update TLV type is 8");
@@ -618,6 +724,7 @@ mod tests {
             seqno: 1,
             metric: METRIC_INFINITY,
             prefix: p("2001:db8::/32"),
+            v4_via_v6: false,
         }])
         .encode();
         let v = &b[6..];
