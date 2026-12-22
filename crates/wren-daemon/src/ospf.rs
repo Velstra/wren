@@ -57,6 +57,7 @@ use wren_ospf::{
     OPT_E, OPT_NP,
 };
 
+use crate::connected;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -311,6 +312,9 @@ struct Iface {
     ifindex: u32,
     addr: Ipv4Addr,
     mask_len: u8,
+    /// The other subnets on this interface, as (network, prefix length). We form no
+    /// adjacency on them; each is a stub link in the Router-LSA.
+    more_subnets: Vec<(Ipv4Addr, u8)>,
     /// The area this interface belongs to.
     area: Ipv4Addr,
     sock: Arc<UdpSocket>,
@@ -336,6 +340,15 @@ impl Iface {
     fn on_link(&self, addr: Ipv4Addr) -> bool {
         on_same_subnet(addr, self.addr, self.mask_len)
     }
+}
+
+/// A loopback interface OSPF covers. It has no socket and no neighbours; each of its
+/// addresses is a host route in the Router-LSA (RFC 2328 §12.4.1).
+struct Loopback {
+    name: String,
+    addrs: Vec<Ipv4Addr>,
+    /// The area it belongs to.
+    area: Ipv4Addr,
 }
 
 /// RFC 2328 §8.2: on a multi-access link a packet's source must be on the
@@ -383,6 +396,7 @@ struct RawPacket {
 struct Ospf {
     cfg: OspfConfig,
     ifaces: Vec<Iface>,
+    loopbacks: Vec<Loopback>,
     /// One link-state database per area.
     areas: BTreeMap<Ipv4Addr, Area>,
     /// The AS-wide database of AS-external (type-5) LSAs (not area-scoped).
@@ -675,12 +689,29 @@ pub async fn run(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::new();
+    let mut loopbacks = Vec::new();
     let mut areas: BTreeMap<Ipv4Addr, Area> = BTreeMap::new();
     for ic in &cfg.interfaces {
         let name = &ic.name;
+        let mut addrs = ipv4_addrs(name).into_iter();
+        if connected::is_loopback(name) {
+            let addrs: Vec<Ipv4Addr> = addrs.map(|(addr, _)| addr).collect();
+            if addrs.is_empty() {
+                warn!(interface = %name, "no IPv4 address outside 127.0.0.0/8 — nothing for OSPF to advertise on this loopback");
+                continue;
+            }
+            info!(interface = %name, ?addrs, area = %ic.area, "OSPF advertising loopback addresses");
+            areas.entry(ic.area).or_insert_with(Area::new);
+            loopbacks.push(Loopback {
+                name: name.clone(),
+                addrs,
+                area: ic.area,
+            });
+            continue;
+        }
         let (ifindex, std_sock) =
             open_ospf_socket(name).with_context(|| format!("opening OSPF socket on {name:?}"))?;
-        let Some((addr, mask_len)) = iface_ipv4(name) else {
+        let Some((addr, mask_len)) = addrs.next() else {
             warn!(interface = %name, "no IPv4 address — skipping OSPF on this interface");
             continue;
         };
@@ -703,6 +734,7 @@ pub async fn run(
             ifindex,
             addr,
             mask_len,
+            more_subnets: more_subnets((addr, mask_len), addrs),
             area: ic.area,
             sock,
             mtu,
@@ -737,6 +769,7 @@ pub async fn run(
     let mut ospf = Ospf {
         cfg,
         ifaces,
+        loopbacks,
         areas,
         external_lsdb: Lsdb::new(),
         externals,
@@ -899,20 +932,30 @@ impl Ospf {
         out
     }
 
-    /// Snapshot every OSPF interface, for `show ospf interfaces`.
+    /// Snapshot every OSPF interface, for `show ospf interfaces`: the speaking ones,
+    /// then one entry per loopback address.
     fn iface_infos(&self) -> Vec<OspfIfaceInfo> {
-        self.ifaces
-            .iter()
-            .map(|iface| OspfIfaceInfo {
-                name: iface.name.clone(),
-                area: iface.area,
-                addr: iface.addr,
-                state: iface.fsm.state,
-                dr: iface.fsm.dr,
-                bdr: iface.fsm.bdr,
-                priority: iface.fsm.priority,
+        let speaking = self.ifaces.iter().map(|iface| OspfIfaceInfo {
+            name: iface.name.clone(),
+            area: iface.area,
+            addr: iface.addr,
+            state: iface.fsm.state,
+            dr: iface.fsm.dr,
+            bdr: iface.fsm.bdr,
+            priority: iface.fsm.priority,
+        });
+        let loopbacks = self.loopbacks.iter().flat_map(|lo| {
+            lo.addrs.iter().map(|addr| OspfIfaceInfo {
+                name: lo.name.clone(),
+                area: lo.area,
+                addr: *addr,
+                state: InterfaceState::Loopback,
+                dr: Ipv4Addr::UNSPECIFIED,
+                bdr: Ipv4Addr::UNSPECIFIED,
+                priority: 0,
             })
-            .collect()
+        });
+        speaking.chain(loopbacks).collect()
     }
 
     /// Snapshot the whole link-state database, for `show ospf database`: every LSA in
@@ -1834,12 +1877,13 @@ impl Ospf {
     /// are an area border router.
     fn build_router_lsa(&self, area: Ipv4Addr) -> Lsa {
         let cost = self.cfg.cost;
-        let stub = |iface: &Iface| RouterLink {
-            link_id: iface.network(),
-            link_data: len_to_mask(iface.mask_len),
+        let subnet = |network: Ipv4Addr, len: u8, metric: u16| RouterLink {
+            link_id: network,
+            link_data: len_to_mask(len),
             link_type: RouterLinkType::Stub,
-            metric: cost,
+            metric,
         };
+        let stub = |iface: &Iface| subnet(iface.network(), iface.mask_len, cost);
         let mut links = Vec::new();
         for iface in self.ifaces.iter().filter(|i| i.area == area) {
             if iface.passive {
@@ -1873,6 +1917,12 @@ impl Ospf {
             } else {
                 links.push(stub(iface));
             }
+            for (network, len) in &iface.more_subnets {
+                links.push(subnet(*network, *len, cost));
+            }
+        }
+        for lo in self.loopbacks.iter().filter(|lo| lo.area == area) {
+            links.extend(lo.addrs.iter().map(|addr| subnet(*addr, 32, 0)));
         }
         let mut flags = 0u8;
         if self.is_abr() {
@@ -2993,10 +3043,11 @@ impl Ospf {
     /// Whether this router has interfaces in more than one area.
     fn is_abr(&self) -> bool {
         let mut seen: Option<Ipv4Addr> = None;
-        for i in &self.ifaces {
+        let loopbacks = self.loopbacks.iter().map(|lo| lo.area);
+        for area in self.ifaces.iter().map(|i| i.area).chain(loopbacks) {
             match seen {
-                None => seen = Some(i.area),
-                Some(a) if a != i.area => return true,
+                None => seen = Some(area),
+                Some(a) if a != area => return true,
                 _ => {}
             }
         }
@@ -3311,39 +3362,37 @@ fn join_group(fd: i32, group: Ipv4Addr, ifindex: u32) -> Result<()> {
     setsockopt_struct(fd, libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP, &mreq)
 }
 
-/// The primary IPv4 address and prefix length of `ifname`, via `getifaddrs`.
-fn iface_ipv4(ifname: &str) -> Option<(Ipv4Addr, u8)> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`; freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
-    }
-    let mut result = None;
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
-            continue;
+/// The IPv4 addresses of `ifname` with their prefix lengths, the primary first.
+fn ipv4_addrs(ifname: &str) -> Vec<(Ipv4Addr, u8)> {
+    connected::addresses(ifname)
+        .into_iter()
+        .filter_map(|a| match a.addr {
+            IpAddr::V4(addr) => Some((addr, a.len)),
+            IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// The subnets of an interface's further addresses that its `primary` one and each
+/// other do not cover yet. A virtual IP address inside the subnet is thus not
+/// advertised as a host route, which would outlast its move to another router.
+fn more_subnets(
+    primary: (Ipv4Addr, u8),
+    others: impl Iterator<Item = (Ipv4Addr, u8)>,
+) -> Vec<(Ipv4Addr, u8)> {
+    let mut others: Vec<_> = others.collect();
+    others.sort_by_key(|(_, len)| *len);
+    let mut found: Vec<(Ipv4Addr, u8)> = Vec::new();
+    for (addr, len) in others {
+        let covered = std::iter::once(&primary)
+            .chain(&found)
+            .any(|(net, l)| *l <= len && on_same_subnet(addr, *net, *l));
+        if !covered {
+            let network = u32::from(addr) & u32::from(len_to_mask(len));
+            found.push((Ipv4Addr::from(network), len));
         }
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        // SAFETY: reading sa_family is valid for any sockaddr.
-        if name != ifname || unsafe { (*ifa.ifa_addr).sa_family } as i32 != libc::AF_INET {
-            continue;
-        }
-        // SAFETY: family is AF_INET, so both sockaddrs are really sockaddr_in.
-        let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-        let mask = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
-        let a = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-        let m = u32::from_be(mask.sin_addr.s_addr);
-        result = Some((a, m.count_ones() as u8));
-        break;
     }
-    // SAFETY: freeing exactly the list getifaddrs allocated.
-    unsafe { libc::freeifaddrs(head) };
-    result
+    found
 }
 
 /// Remove from a neighbour's retransmission list every LSA the acknowledged
@@ -3627,6 +3676,7 @@ mod tests {
             ifindex: 1,
             addr: Ipv4Addr::LOCALHOST,
             mask_len: 24,
+            more_subnets: Vec::new(),
             area: BACKBONE,
             sock: Arc::new(sock),
             mtu: LinkMtu::fixed(mtu),
@@ -3643,6 +3693,7 @@ mod tests {
         Ospf {
             cfg,
             ifaces: vec![iface],
+            loopbacks: Vec::new(),
             areas: BTreeMap::from([(BACKBONE, area)]),
             external_lsdb: Lsdb::new(),
             externals: BTreeMap::new(),
@@ -3793,5 +3844,80 @@ mod tests {
             speaker.handle_dd(0, address, &init_dd(1500, 7)).await;
             assert_eq!(neighbor(&speaker).fsm.state, state);
         }
+    }
+
+    /// The stub links of a speaker's Router-LSA for `area`, as (network, mask, metric).
+    fn stubs(speaker: &Ospf, area: Ipv4Addr) -> Vec<(String, String, u16)> {
+        let LsaBody::Router(router) = speaker.build_router_lsa(area).body else {
+            panic!("not a router LSA");
+        };
+        router
+            .links
+            .iter()
+            .filter(|l| l.link_type == RouterLinkType::Stub)
+            .map(|l| (l.link_id.to_string(), l.link_data.to_string(), l.metric))
+            .collect()
+    }
+
+    fn link(network: &str, mask: &str, metric: u16) -> (String, String, u16) {
+        (network.into(), mask.into(), metric)
+    }
+
+    #[tokio::test]
+    async fn a_loopback_address_is_a_host_route_without_cost() {
+        let other = Ipv4Addr::new(0, 0, 0, 1);
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.ifaces[0].addr = Ipv4Addr::new(10, 0, 0, 1);
+        speaker.loopbacks = vec![Loopback {
+            name: "lo".into(),
+            addrs: vec![Ipv4Addr::new(10, 255, 0, 1), Ipv4Addr::new(10, 255, 1, 1)],
+            area: BACKBONE,
+        }];
+        let host = "255.255.255.255";
+        assert_eq!(
+            stubs(&speaker, BACKBONE),
+            [
+                link("10.0.0.0", "255.255.255.0", 10),
+                link("10.255.0.1", host, 0),
+                link("10.255.1.1", host, 0),
+            ]
+        );
+        assert!(!speaker.is_abr());
+        let shown = render_ospf_interfaces(&speaker.iface_infos());
+        assert!(
+            shown.contains("lo area 0.0.0.0 10.255.1.1 state Loopback pri 0"),
+            "{shown}"
+        );
+
+        // In an area of its own it makes this router an area border router.
+        speaker.loopbacks[0].area = other;
+        assert_eq!(stubs(&speaker, BACKBONE).len(), 1);
+        assert_eq!(stubs(&speaker, other).len(), 2);
+        assert!(speaker.is_abr());
+    }
+
+    #[tokio::test]
+    async fn every_subnet_of_an_interface_is_advertised_once() {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let primary = (Ipv4Addr::new(10, 0, 0, 1), 24);
+        let others = [
+            (Ipv4Addr::new(10, 1, 2, 100), 32), // inside a subnet listed after it
+            (Ipv4Addr::new(10, 1, 2, 1), 24),
+            (Ipv4Addr::new(10, 0, 0, 9), 24), // the primary's subnet
+            (Ipv4Addr::new(10, 0, 0, 100), 32),
+            (Ipv4Addr::new(192, 0, 2, 7), 32),
+        ];
+        let iface = &mut speaker.ifaces[0];
+        iface.addr = primary.0;
+        iface.more_subnets = more_subnets(primary, others.into_iter());
+        let expected = [
+            link("10.0.0.0", "255.255.255.0", 10),
+            link("10.1.2.0", "255.255.255.0", 10),
+            link("192.0.2.7", "255.255.255.255", 10),
+        ];
+        assert_eq!(stubs(&speaker, BACKBONE), expected);
+
+        speaker.ifaces[0].passive = true;
+        assert_eq!(stubs(&speaker, BACKBONE), expected);
     }
 }

@@ -49,6 +49,26 @@ stateDiagram-v2
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/ospf-show-smoke.sh).
 
+## Advertise a loopback address {#loopback}
+
+Add `lo` to the interfaces to make a router reachable at an address that does not depend on one link, for example for iBGP between loopbacks:
+
+```toml
+[ospf]
+enabled = true
+interfaces = ["veth0", "lo"]
+network-type = "point-to-point"
+```
+
+- Every IPv4 address on `lo` is advertised as a host route (`/32`) with metric 0, whatever its configured mask (RFC 2328 §12.4.1). An address in `127.0.0.0/8` is never used or advertised, on any interface.
+- Wren sends no OSPF packets on a loopback. `wren show ospf interfaces` lists each of its addresses in state `Loopback`.
+- On any other interface, a dummy for example, the subnet is advertised with the interface cost.
+- If an interface has addresses in several subnets, Wren forms adjacencies in the subnet of the first one and advertises the others as stub networks. An address inside a subnet that is already advertised, such as a virtual IP address, adds nothing.
+
+Wren reads the addresses when OSPF starts.
+
+[Lab source](https://github.com/Velstra/wren/blob/main/scripts/loopback-prefix-smoke.sh), for all protocols.
+
 ## Use the same MTU on both ends {#mtu}
 
 Each Database Description packet names the MTU of the interface it leaves on. A router rejects one that names a larger MTU than its own interface has (RFC 2328 §10.6), so with unequal MTUs the Hellos keep working and the adjacency stays in `ExStart` or `Exchange`. Wren reads the MTU from the interface. The router with the smaller MTU logs one warning per neighbor with both values:
