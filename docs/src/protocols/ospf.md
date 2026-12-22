@@ -59,7 +59,7 @@ WARN OSPFv2 Database Description rejected: the neighbour's MTU is larger than th
 
 Set the same MTU on both interfaces. Wren looks at the MTU every second: a waiting adjacency continues without a restart, and one that is already `Full` stays up. If the MTU cannot be read, Wren logs a warning and keeps the last known value, or 1500 if there is none.
 
-The MTU also limits what Wren sends. Database descriptions, requests, updates and acknowledgments are split into packets that fit. Only a single LSA that is larger than the MTU is left to IP fragmentation.
+The MTU also limits what Wren sends. Database descriptions, requests, updates and acknowledgments are split into packets that fit. Only a single LSA that is larger than the MTU is left to IP fragmentation, and a database description that has to be repeated just after the MTU was lowered.
 
 If the MTUs cannot be made equal, disable the check on the router with the smaller one. This applies to all OSPF interfaces, and packets larger than its MTU can still be lost on the link:
 
@@ -68,7 +68,19 @@ If the MTUs cannot be made equal, disable the check on the router with the small
 mtu-ignore = true
 ```
 
-[Lab source](https://github.com/Velstra/wren/blob/main/scripts/ospf-mtu-smoke.sh), for OSPFv2 and OSPFv3.
+Lab sources, for OSPFv2 and OSPFv3: [MTU](https://github.com/Velstra/wren/blob/main/scripts/ospf-mtu-smoke.sh), [packet loss and an MTU change during the exchange](https://github.com/Velstra/wren/blob/main/scripts/ospf-loss-smoke.sh).
+
+### Upgrade from Wren 0.6 or older {#mtu-upgrade}
+
+Wren 0.6 and older always names an MTU of 1500, whatever the interface has, and rejects a neighbor that names more. If the MTU of a link is not 1500, the adjacency between an old and a new Wren stays down from the restart of the first router until the second one is upgraded too. Links with an MTU of 1500 are not affected.
+
+| MTU on both ends | What happens with one end upgraded | What to do |
+|------------------|------------------------------------|------------|
+| 1500 | The adjacency forms. | Upgrade in any order. |
+| More than 1500 | The old router rejects the new one, without a warning in its log. `mtu-ignore` on the new router does not help. | Upgrade both ends together, or set the MTU of both interfaces to 1500 first and raise it again when both are upgraded. |
+| Less than 1500, such as a tunnel | The new router rejects the old one and logs the MTU warning. | Upgrade both ends together, or set `mtu-ignore = true` on the new router until the old one is upgraded. |
+
+Two old routers also became neighbors when the MTUs of their interfaces differed. After the upgrade they do not: set the same MTU on both ends.
 
 <a id="stub-areas-rfc-2328-36"></a>
 <a id="nssa-areas-rfc-3101"></a>

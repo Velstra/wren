@@ -171,6 +171,18 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Upgrade both ends of an OSPF link together if its MTU is not 1500.** Wren 0.6
+  and older names an MTU of 1500 on every link and rejects a neighbour that names
+  more; this release names the real one (see *Fixed*). With only one end upgraded
+  the OSPFv2 or OSPFv3 adjacency stays down until the other end is upgraded too:
+  - MTU above 1500: the old router rejects the new one, and `mtu-ignore` on the new
+    one does not help. If both ends cannot be upgraded together, set both
+    interfaces to MTU 1500 first and raise them again afterwards.
+  - MTU below 1500 (a tunnel, for example): the new router rejects the old one. Set
+    `mtu-ignore = true` on the new one until the other end is upgraded.
+
+  Links with MTU 1500 are not affected. Two wren routers whose interface MTUs differ
+  used to become neighbours and no longer do; give both ends the same MTU.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -294,7 +306,7 @@ follows [Semantic Versioning](https://semver.org/).
   links.** Wren compared its Router ID with the neighbour's interface address. If
   Router IDs and addresses did not sort alike, both routers could take themselves
   for the slave and restarted the exchange thousands of times per second.
- **OSPFv2 and OSPFv3 store a flushed or re-originated LSA with its new checksum.**
+- **OSPFv2 and OSPFv3 store a flushed or re-originated LSA with its new checksum.**
   The database kept the checksum of the instance before, so Database Descriptions
   named another instance than the one wren then sent. A neighbour could request
   such an LSA again and again and restart the adjacency each time.
