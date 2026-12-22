@@ -21,6 +21,7 @@ mod bmp_feed;
 mod connected;
 mod control;
 mod fib;
+mod fibwatch;
 #[cfg(feature = "igmp")]
 mod igmp;
 #[cfg(feature = "isis")]
@@ -36,6 +37,8 @@ mod mroute;
 mod ospf;
 #[cfg(feature = "ospf3")]
 mod ospf3;
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
+mod ospf_mtu;
 #[cfg(feature = "pim")]
 mod pim;
 mod query;
@@ -331,6 +334,13 @@ async fn main() -> Result<()> {
     // netlink syscalls then never run on — and never stall — the async runtime.
     // Everything below talks to it through this async handle.
     let fib = fib::spawn(fib_backend);
+    // What the kernel says changes, for the router to restore routes promptly.
+    // Subscribed before the first route is written: a link that goes down during
+    // startup is then seen, not missed. The in-memory backend loses nothing.
+    let kernel_events = match backend {
+        Backend::Kernel => fibwatch::watch_kernel(),
+        Backend::Memory => mpsc::channel(1).1,
+    };
 
     // Resolve configured statics before reconciling previous owned FIB state.
     let statics = cfg.static_routes().context("resolving static routes")?;
@@ -1542,6 +1552,7 @@ async fn main() -> Result<()> {
         reload_rx,
         reload_status.clone(),
         &vrf_exports,
+        kernel_events,
     );
     tokio::pin!(router_fut);
     loop {
@@ -1755,6 +1766,7 @@ fn build_ospf_config(
         nssa_default_areas,
         auth,
         auth_replay_protection: ospf.auth_replay_protection.unwrap_or(true),
+        mtu_ignore: ospf.mtu_ignore,
         graceful_restart: ospf.graceful_restart,
         grace_period: ospf.graceful_restart_period.unwrap_or(120),
         bfd: ospf.bfd,
@@ -1880,6 +1892,7 @@ fn build_ospf3_config(
         bfd: ospf3.bfd,
         auth: build_ospf3_auth(ospf3)?,
         auth_replay_protection: ospf3.auth_replay_protection.unwrap_or(true),
+        mtu_ignore: ospf3.mtu_ignore,
     })
 }
 
@@ -4307,6 +4320,7 @@ mod tests {
                 reload_rx,
                 status.clone(),
                 &Default::default(),
+                mpsc::channel(1).1,
             )
             .await;
         };
@@ -4662,6 +4676,7 @@ default = "reject"
                 rrx,
                 status,
                 &std::collections::HashMap::new(),
+                mpsc::channel(1).1,
             )
             .await;
         };

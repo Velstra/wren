@@ -106,7 +106,12 @@ impl Lsdb {
     /// as any instance already held (RFC 2328 §13.1). Returns the [`Install`]
     /// outcome; the caller uses [`Install::changed`] to decide whether to flood
     /// it on and re-run SPF.
-    pub fn install(&mut self, lsa: Lsa) -> Install {
+    pub fn install(&mut self, mut lsa: Lsa) -> Install {
+        // One we built ourselves arrives with length and checksum still unset; the
+        // database holds what the wire would carry (see [`Lsa::stamp`]).
+        if lsa.header.length == 0 {
+            lsa.stamp();
+        }
         let key = lsa.key();
         match self.entries.get(&key) {
             None => {
@@ -122,6 +127,20 @@ impl Lsdb {
                 std::cmp::Ordering::Less => Install::HaveNewer,
             },
         }
+    }
+
+    /// Install an LSA this router originates, or originates again with a changed
+    /// header (a new sequence number, MaxAge), and return it as stored.
+    ///
+    /// Unlike [`install`](Self::install) this always computes the length and
+    /// checksum: an LSA taken from the database and changed still carries the values
+    /// of the instance before, and with a wrong checksum a neighbour takes the header
+    /// in a Database Description and the LSA itself for two different instances
+    /// (RFC 2328 §13.1).
+    pub fn originate(&mut self, mut lsa: Lsa) -> Lsa {
+        lsa.stamp();
+        self.install(lsa.clone());
+        lsa
     }
 
     /// Remove an LSA outright (e.g. once a flushed MaxAge LSA has been
@@ -189,6 +208,21 @@ mod tests {
                 prefixes: vec![],
             }),
         }
+    }
+
+    /// A Database Description sends the stored header as it is.
+    #[test]
+    fn an_originated_lsa_is_stored_with_the_length_and_checksum_of_the_wire() {
+        let mut lsa = router_lsa([10, 0, 0, 1], 5, 0);
+        lsa.header.length = 0;
+        let wire = lsa.encode();
+        let (sent, _) = Lsa::decode(&wire).unwrap();
+        let mut db = Lsdb::new();
+        db.install(lsa.clone());
+        let stored = db.header(&lsa.key()).unwrap();
+        assert_eq!(*stored, sent.header);
+        assert_eq!(usize::from(stored.length), wire.len());
+        assert_ne!(stored.ls_checksum, 0);
     }
 
     #[test]
@@ -262,5 +296,25 @@ mod tests {
         assert!(db.remove(&k).is_some());
         assert!(db.is_empty());
         assert!(db.remove(&k).is_none());
+    }
+
+    /// An LSA that is changed after it was stored gets the checksum of what it now
+    /// is, while a neighbour's keeps the one it came with.
+    #[test]
+    fn originate_stamps_a_changed_lsa_again() {
+        let mut db = Lsdb::new();
+        let first = db.originate(router_lsa([1, 1, 1, 1], INITIAL_SEQUENCE_NUMBER, 0));
+        let mut changed = first.clone();
+        changed.header.ls_seq += 1;
+        changed.header.ls_age = MAX_AGE;
+        let changed = db.originate(changed);
+        assert_ne!(changed.header.ls_checksum, first.header.ls_checksum);
+        assert_eq!(db.header(&changed.key()), Some(&changed.header));
+        let wire = changed.encode();
+        assert_eq!(
+            wire[16..18],
+            changed.header.ls_checksum.to_be_bytes(),
+            "the database and the wire agree"
+        );
     }
 }

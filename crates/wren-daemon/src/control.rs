@@ -1841,6 +1841,7 @@ mod tests {
                 reload_rx,
                 status,
                 &Default::default(),
+                mpsc::channel(1).1,
             )
             .await;
         };

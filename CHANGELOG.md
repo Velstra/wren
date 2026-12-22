@@ -165,9 +165,24 @@ follows [Semantic Versioning](https://semver.org/).
   `docs/src/protocols/spb.md`. The no-false-match guarantee holds between wren
   bridges; against a bridge that follows the standard's procedure literally, a
   false match stays possible, rarely, when Hellos are reordered.
+- **`mtu-ignore` for OSPFv2 and OSPFv3.** With `mtu-ignore = true` in `[ospf]` or
+  `[ospf3]`, a neighbour whose Database Description names a larger MTU than the
+  interface has is accepted. Off by default.
 
 ### Changed
 
+- **Upgrade both ends of an OSPF link together if its MTU is not 1500.** Wren 0.6
+  and older names an MTU of 1500 on every link and rejects a neighbour that names
+  more; this release names the real one (see *Fixed*). With only one end upgraded
+  the OSPFv2 or OSPFv3 adjacency stays down until the other end is upgraded too:
+  - MTU above 1500: the old router rejects the new one, and `mtu-ignore` on the new
+    one does not help. If both ends cannot be upgraded together, set both
+    interfaces to MTU 1500 first and raise them again afterwards.
+  - MTU below 1500 (a tunnel, for example): the new router rejects the old one. Set
+    `mtu-ignore = true` on the new one until the other end is upgraded.
+
+  Links with MTU 1500 are not affected. Two wren routers whose interface MTUs differ
+  used to become neighbours and no longer do; give both ends the same MTU.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -211,6 +226,27 @@ follows [Semantic Versioning](https://semver.org/).
   outstanding lease has expired. Update the witness and both members: an older
   member that lost a data interface does not report the state it holds, so the
   extra wait does not apply to it.
+- **Routes return as soon as the link does, not up to 15 s later.** Linux
+  removes gateway routes when a link or an address goes away. Wren noticed only
+  at its next periodic pass, so every flap of an uplink cost up to 15 s of
+  connectivity beyond the outage itself. It now follows the kernel's link,
+  address and route changes and restores its routes about 0.1 s after they
+  become possible again: all protocols, IPv4 and IPv6, and VRF tables. A route
+  deleted or replaced by hand is put back as promptly; before, that also took
+  up to 15 s. Bursts are answered once, a flapping link costs at most one
+  comparison per second after the first ten, lost notifications cause a full
+  comparison, and the 15 s pass stays as a safety net.
+  `scripts/fib-reinstall-smoke.sh` checks this against the kernel.
+- **`route installation pending` no longer floods the log.** It is logged at
+  most once a minute per route (it was every 15 s) and for ten routes per pass
+  with a count of the rest, names the table, and `pending route installed`
+  marks the return.
+- **A link without carrier no longer stops all route repair.** When a cable is
+  pulled, Linux keeps the routes of that link and marks them `linkdown`. Wren
+  took the mark for an unsupported route and discarded the whole readback, so
+  until the carrier returned it restored no route on any link, and reloads
+  stayed pending. The mark is now ignored, as it already was for multipath
+  routes.
 - **`monitor spb` says when the SPSourceID changes.** The `+ spb local` line
   was sent in the snapshot only. With `sp-source-id = "auto"`, a subscriber
   from before the allocation kept `0x00000`, and a data plane that builds the
@@ -248,6 +284,49 @@ follows [Semantic Versioning](https://semver.org/).
   an unknown LSP with zero lifetime, checksum or sequence number was answered
   with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
   purge back into the database.
+- **OSPFv3 describes its own LSAs with their real length and checksum.** Both were
+  0 in the LSA headers of Database Description packets. FRR rejects such a packet
+  as malformed, so no OSPFv3 adjacency with it reached Full.
+- **OSPFv2 and OSPFv3 use the MTU of the interface.** Both sent an Interface MTU
+  of 1500 in every Database Description packet and rejected a neighbour that
+  named more, so on a link with a larger MTU an adjacency with another
+  implementation stayed in ExStart for ever, without a word in the log. The MTU
+  is now read per interface and followed while the daemon runs. A neighbour with
+  a larger MTU is still rejected (RFC 2328 §10.6), with one warning that names
+  both MTUs.
+- **A database of more than about 450 LSAs can be exchanged again.** OSPFv2 and
+  OSPFv3 described the whole database in one packet and sent the requested LSAs,
+  acknowledgments and retransmissions the same way. That relied on IP
+  fragmentation, and a packet above 9000 bytes was cut off in wren's own receive
+  buffer, so the adjacency never left Exchange. All of these are now split to fit
+  the interface MTU, and the receive buffer takes the largest IP packet. The
+  master of the exchange also repeats an unanswered Database Description, and the
+  slave repeats its last answer instead of sending an empty one.
+- **OSPFv2 chooses the master of a database exchange by Router ID on broadcast
+  links.** Wren compared its Router ID with the neighbour's interface address. If
+  Router IDs and addresses did not sort alike, both routers could take themselves
+  for the slave and restarted the exchange thousands of times per second.
+- **OSPFv2 and OSPFv3 store a flushed or re-originated LSA with its new checksum.**
+  The database kept the checksum of the instance before, so Database Descriptions
+  named another instance than the one wren then sent. A neighbour could request
+  such an LSA again and again and restart the adjacency each time.
+- **OSPFv2 and OSPFv3 keep to the DD sequence (RFC 2328 §10.6).** A repeat of the
+  master's first Database Description restarted the exchange instead of getting the
+  same answer again, and a stale one was taken for the next, which skipped part of
+  the database. A repeated Database Description now names the current MTU, so an
+  MTU lowered on both ends during an exchange no longer stops it.
+- **OSPFv2 and OSPFv3 flood to neighbours that are still exchanging databases (RFC
+  2328 §13.3).** An LSA that arrived while a neighbour was in Exchange or Loading
+  was not sent to it, and its database stayed behind although the adjacency reached
+  Full. Such LSAs are now sent and retransmitted from Exchange on, and an update
+  from a neighbour that is not in Exchange yet is dropped. A neighbour whose last
+  missing LSA arrived from another router no longer stays in Loading.
+- **OSPFv2 and OSPFv3 load a large database step by step.** All Link State Requests
+  went out at once, and every packet of the answers started an SPF run. One request
+  is now outstanding at a time (RFC 2328 §10.9), and SPF runs for received changes
+  are at least 50 ms apart; the first one still starts at once. A request for an
+  LSA that wren no longer has restarts the exchange (§10.7) instead of leaving the
+  neighbour in Loading.
 
 ## [0.6.0] — 2026-12-17
 

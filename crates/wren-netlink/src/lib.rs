@@ -16,6 +16,10 @@
 //! protocol (`proto rip`, `proto ospf`, `proto bgp`, …), so an operator can see —
 //! and selectively flush — exactly which daemon owns each route.
 //!
+//! [`KernelMonitor`] is the other direction: the link, address and route changes the
+//! kernel announces, which tell the daemon when a route it installed is gone or one
+//! that was refused can be installed.
+//!
 //! Requires `CAP_NET_ADMIN` (real root, or root inside a user+network namespace).
 
 use std::ffi::{CStr, CString};
@@ -25,6 +29,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use wren_core::{Fib, FibChange, FibError, NextHop, Prefix, Protocol, Route};
+
+mod monitor;
+
+pub use monitor::{KernelEvent, KernelMonitor, RouteChange};
 
 // --- rtnetlink constants (stable kernel ABI; not all are in `libc`) ----------
 
@@ -863,10 +871,12 @@ fn parse_owned_route_with(
     {
         return Err(invalid("unrepresentable owned route family/source/type"));
     }
-    // Only informational hardware-offload/trap state may be discarded. In
-    // particular, do not treat an ONLINK route as an ordinary gateway route.
+    // Only informational hardware-offload/trap state and the state of the link
+    // (DEAD, LINKDOWN: a route stays installed when its link loses the carrier) may
+    // be discarded. In particular, do not treat an ONLINK route as an ordinary
+    // gateway route.
     let flags = u32::from_ne_bytes(message[24..28].try_into().unwrap());
-    if flags & !(0x4000 | 0x8000 | 0x2000_0000) != 0 {
+    if flags & !(0x01 | 0x10 | 0x4000 | 0x8000 | 0x2000_0000) != 0 {
         return Err(invalid("unsupported owned route flags"));
     }
     let mut destination = None;
@@ -1816,6 +1826,16 @@ mod tests {
                 let mut unsupported = good.clone();
                 unsupported[24..28].copy_from_slice(&flags.to_ne_bytes());
                 assert!(parse_owned_route(&unsupported).is_err());
+            }
+            // A link without carrier marks its routes. They are still ours, and
+            // one of them must not make the whole inventory unreadable.
+            for flags in [0x10u32, 0x11] {
+                let mut marked = good.clone();
+                marked[24..28].copy_from_slice(&flags.to_ne_bytes());
+                assert_eq!(
+                    parse_owned_route(&marked).unwrap(),
+                    parse_owned_route(&good).unwrap()
+                );
             }
         }
         let mut hop = build_multipath(

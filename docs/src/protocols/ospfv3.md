@@ -34,6 +34,12 @@ On the running lab, the neighbor appears as `10.0.0.2 via fe80:… dev veth0 sta
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/ospf3-show-smoke.sh).
 
+## Use the same MTU on both ends {#mtu}
+
+The MTU rules are those of [OSPFv2](ospf.md#mtu), including the warning for a neighbor with a larger MTU and the `mtu-ignore` option, here in `[ospf3]`. Wren uses the IPv6 MTU of the interface: the device MTU, or `net.ipv6.conf.<interface>.mtu` if that is smaller. The field in the packet has 16 bits, so a larger MTU is sent as 65535.
+
+If the MTU of a link is not 1500, a router with this version does not become a neighbor of one with Wren 0.6 or older. Upgrade both ends together, or follow [the steps for OSPFv2](ospf.md#mtu-upgrade), which apply to `[ospf3]` in the same way.
+
 <a id="not-yet-implemented"></a>
 
 ## Validate additional requirements {#what-is-implemented}

@@ -26,6 +26,18 @@ wren show routes
 ip -4 route show proto bgp
 ```
 
+## Keep the kernel in step {#kernel-reconciliation}
+
+Linux removes gateway routes when a link or an address goes away, and refuses them until both are back. Wren follows the kernel's link, address and route changes. When one of them may have removed a route Wren installed, or may allow one the kernel refused, Wren compares the kernel with the RIB and writes what is missing. This covers every protocol, IPv4 and IPv6, and every VRF table:
+
+- A link that returns with its address gets its routes back about 0.1 s later.
+- An IPv6 route returns with the address, too. Linux still takes 1–2 s to check a new address for duplicates before it sends from it; if the kernel refuses the route until then, Wren installs it right after.
+- A route that someone else deletes or replaces is put back. Change the Wren configuration instead of the kernel table.
+
+A burst of changes is answered once, 50 ms after its last change and at most 250 ms after its first. Up to ten comparisons can follow each other directly; under a constantly flapping link there is then one per second. If notifications are lost, Wren compares everything. Without any notification it still does so every 15 s.
+
+A route the kernel refuses is logged as `route installation pending`, at most once a minute per route and for ten routes per comparison; `pending route installed` marks its return. [Link, address and hand-deletion test](https://github.com/Velstra/wren/blob/main/scripts/fib-reinstall-smoke.sh)
+
 ## Compare competing sources {#best-path-selection}
 
 Within a table and prefix, higher administrative preference wins, followed by lower metric. Defaults include Connected 240, Static 200, OSPF 150, IS-IS 145, RIP 120, Babel 115, BGP 100, and Kernel 10. A BGP path first competes with other BGP paths inside the protocol. A configured static administrative `distance` uses the opposite scale: a larger distance makes it a weaker candidate.
@@ -39,6 +51,6 @@ Within a table and prefix, higher administrative preference wins, followed by lo
 | [wren-core](core.md) | Prefixes, next hops, route identity, best-route selection, and the FIB trait |
 | [wren-filter](https://github.com/Velstra/wren/tree/main/crates/wren-filter) | Apply rule sets at import and export |
 | [wren-daemon](https://github.com/Velstra/wren/tree/main/crates/wren-daemon) | Sockets, timers, control queries, the router loop, and configuration reload |
-| [wren-netlink](https://github.com/Velstra/wren/tree/main/crates/wren-netlink) | Encode decisions as Linux kernel route updates |
+| [wren-netlink](https://github.com/Velstra/wren/tree/main/crates/wren-netlink) | Encode decisions as Linux kernel route updates; decode the kernel's link, address and route changes |
 
 Other processes can [subscribe to forwarding changes](monitoring.md#streaming-the-forwarding-table--wren-monitor-routes) over the local control socket.

@@ -12,22 +12,26 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use wren_core::{FibChange, Prefix, Protocol, Rib, Route};
 use wren_filter::{Decision, Filter};
+use wren_netlink::KernelEvent;
 
 use crate::fib::FibHandle;
+use crate::fibwatch::{calls_for_pass, Throttle, Trigger};
 use crate::monitor::{fanout, Feed, Subscriber};
 use crate::redist::Relay;
 
-/// How often the router re-tries prefixes whose last FIB write failed. A transient
-/// kernel error (ENOBUFS/EINTR — see the netlink backend's own bounded retry) can
-/// still exhaust its retries and leave a best-path route out of the kernel FIB; on
-/// each tick the router re-derives the desired state for those prefixes from the RIB
-/// and re-applies it, so a dropped route self-heals within one interval instead of
-/// lingering until its next independent change (review finding M8).
-const FIB_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+/// How often the router compares the kernel with the RIB when nothing else asks for
+/// it. A transient kernel error (ENOBUFS/EINTR — see the netlink backend's own bounded
+/// retry) can still exhaust its retries and leave a best-path route out of the kernel
+/// FIB; on each tick the router re-derives the desired state from the RIB and
+/// re-applies it, so a dropped route self-heals within one interval instead of
+/// lingering until its next independent change (review finding M8). This is the safety
+/// net: a change the kernel announces is answered at once (see [`crate::fibwatch`]).
+pub(crate) const FIB_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Upper bound on how many queued protocol updates the router folds into the RIB
 /// before it programs the forwarding plane. During a flap storm many updates for the
@@ -36,6 +40,10 @@ const FIB_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 /// netlink round-trips into one (review finding M7). The bound caps worst-case
 /// latency: anything beyond it is programmed on the next loop iteration.
 const MAX_COALESCE_BATCH: usize = 1024;
+
+/// How many kernel events the router looks at together. A bound for a flood only; a
+/// full update batch announces a few thousand.
+const MAX_QUEUED_EVENTS: usize = 16 * MAX_COALESCE_BATCH;
 
 /// Per-protocol import filters: applied to each route a protocol announces before
 /// it enters the RIB. A protocol with no entry imports everything unchanged.
@@ -365,6 +373,9 @@ pub(crate) const SUBSCRIBER_CAP: usize = 1024;
 /// against a shutdown signal in `tokio::select!`). Besides protocol `updates`, the
 /// loop also answers read-only `queries` from the control socket out of the RIB it
 /// owns — keeping best-path, FIB programming and `show` all single-threaded.
+/// `kernel_events` says what changed in the kernel; the router answers what may have
+/// cost or enabled a route with a reconciliation pass. A closed channel leaves only
+/// the periodic pass.
 #[allow(clippy::too_many_arguments)] // the router wires together every cross-cutting input
 pub async fn run(
     rib: &mut Rib,
@@ -381,6 +392,7 @@ pub async fn run(
     mut reloads: mpsc::Receiver<RouterReload>,
     status: watch::Sender<ReloadStatus>,
     vrf_exports: &HashMap<u32, Filter>,
+    mut kernel_events: mpsc::Receiver<Vec<KernelEvent>>,
 ) {
     // Policy and admitted statics change together in the reload arm.
     let mut imports = imports.clone();
@@ -409,6 +421,8 @@ pub async fn run(
     let mut reconcile = tokio::time::interval(FIB_RECONCILE_INTERVAL);
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconcile.tick().await;
+    let mut trigger = Trigger::new(Instant::now());
+    let mut log = PassLog::default();
     // The redistribution targets registered so far. Routes seeded into the RIB before
     // the loop runs (the static routes, installed directly in `main`) never pass
     // through the fan-out, so every target starts with the current best routes.
@@ -451,11 +465,12 @@ pub async fn run(
                             .map(|route| ((route.table, route.prefix), route))
                     }).collect();
                     let pass = reconcile_selected(&desired, fib,
-                        &mut exported, &mut subscribers, &mut failed, &changed, &mut monitor_valid).await;
+                        &mut exported, &mut subscribers, &mut failed, &changed, &mut monitor_valid, &mut log).await;
                     for change in coalesced.values() {
                         targets.redistribute(&redist_event(change));
                     }
                     publish_completion(&status, generation, &failed, &pass);
+                    trigger.finish(Instant::now(), log.settled(&pass));
                     managed.retain(|key| failed.contains(key) || exported.contains_key(key));
                 }
                 None => break, // every protocol sender dropped — shut the router down
@@ -505,20 +520,125 @@ pub async fn run(
                 vrf_exports = reload.vrf_exports;
                 generation = reload.generation;
                 let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
-                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid).await;
+                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid, &mut log).await;
                 for change in changes.values() {
                     targets.redistribute(&redist_event(change));
                 }
                 publish_completion(&status, generation, &failed, &pass);
+                trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
             }
-            _ = reconcile.tick(), if status.borrow().generation == generation => {
+            Some(mut events) = kernel_events.recv() => {
+                // Take everything queued: a bulk update announces more routes per
+                // iteration than one batch holds, and falling behind loses events.
+                while events.len() < MAX_QUEUED_EVENTS {
+                    match kernel_events.try_recv() {
+                        Ok(more) => events.extend(more),
+                        Err(_) => break,
+                    }
+                }
+                if events.contains(&KernelEvent::Lost) {
+                    debug!("kernel notifications lost");
+                }
+                if calls_for_pass(&events, &exported, &failed) {
+                    trigger.request(Instant::now());
+                }
+            }
+            _ = next_pass(&mut reconcile, trigger.due()), if status.borrow().generation == generation => {
+                let requested = trigger.start(Instant::now());
+                debug!(requested, "forwarding-plane pass");
                 begin_attempt(&status, generation);
                 let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
-                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid).await;
+                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid, &mut log).await;
                 publish_completion(&status, generation, &failed, &pass);
+                trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
             }
+        }
+    }
+}
+
+/// Wait for the periodic tick or for `due`, whichever comes first.
+async fn next_pass(tick: &mut tokio::time::Interval, due: Option<Instant>) {
+    let Some(due) = due else {
+        tick.tick().await;
+        return;
+    };
+    tokio::select! {
+        _ = tick.tick() => {}
+        _ = tokio::time::sleep_until(due) => {}
+    }
+}
+
+/// What went wrong in a pass, and what is logged about it. Passes run as often as the
+/// kernel changes, and a route it refuses is refused by each of them, so the log is
+/// kept in proportion.
+#[derive(Default)]
+struct PassLog {
+    /// The routes whose writes failed in this pass.
+    errors: BTreeSet<(u32, Prefix)>,
+    refused: Throttle<(u32, Prefix)>,
+    restored: Throttle<(u32, Prefix)>,
+    problems: Throttle<&'static str>,
+}
+
+impl PassLog {
+    fn begin(&mut self) {
+        let now = Instant::now();
+        self.errors.clear();
+        self.refused.begin(now);
+        self.restored.begin(now);
+        self.problems.begin(now);
+    }
+
+    /// The pass itself could not be completed.
+    fn problem(&mut self, what: &'static str, error: &wren_core::FibError) {
+        if self.problems.admit(what, Instant::now()) {
+            warn!(%error, "{what}");
+        } else {
+            debug!(%error, "{what}");
+        }
+    }
+
+    /// The kernel refused to install or remove one route.
+    fn refused(&mut self, what: &'static str, route: &Route, error: &wren_core::FibError) {
+        let (table, prefix) = (route.table, route.prefix);
+        self.errors.insert((table, prefix));
+        if self.refused.admit((table, prefix), Instant::now()) {
+            warn!(%error, %prefix, table, "{what}");
+        } else {
+            debug!(%error, %prefix, table, "{what}");
+        }
+    }
+
+    fn installed(&mut self, route: &Route) {
+        let key = (route.table, route.prefix);
+        if self.refused.mentioned(&key) && self.restored.admit(key, Instant::now()) {
+            info!(prefix = %route.prefix, table = route.table, "pending route installed");
+        }
+    }
+
+    fn end(&self) {
+        let more = self.refused.withheld();
+        if more > 0 {
+            warn!(more, "further route changes pending");
+        }
+        let more = self.restored.withheld();
+        if more > 0 {
+            info!(more, "further pending routes installed");
+        }
+    }
+
+    /// Whether the pass leaves nothing to look at again soon. A route that is out of
+    /// place although the kernel refused nothing was changed by someone else during
+    /// the pass.
+    fn settled(&self, pass: &Pass) -> bool {
+        match pass {
+            Pass::Converged => true,
+            Pass::Unknown => false,
+            Pass::Refused(routes) => routes
+                .iter()
+                .all(|route| self.errors.contains(&(route.table, route.prefix))),
         }
     }
 }
@@ -675,6 +795,7 @@ async fn reconcile_desired_checked(
     failed: &mut BTreeSet<(u32, Prefix)>,
     managed: &BTreeSet<(u32, Prefix)>,
     monitor_valid: &mut bool,
+    log: &mut PassLog,
 ) -> Pass {
     let desired: ExportedRoutes = rib
         .iter_best()
@@ -700,10 +821,12 @@ async fn reconcile_desired_checked(
         failed,
         &keys,
         monitor_valid,
+        log,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_selected(
     desired: &ExportedRoutes,
     fib: &FibHandle,
@@ -712,7 +835,9 @@ async fn reconcile_selected(
     failed: &mut BTreeSet<(u32, Prefix)>,
     keys: &BTreeSet<(u32, Prefix)>,
     monitor_valid: &mut bool,
+    log: &mut PassLog,
 ) -> Pass {
+    log.begin();
     *monitor_valid = false;
     failed.extend(keys.iter().copied());
     let obsolete = |have: &Route| {
@@ -726,7 +851,7 @@ async fn reconcile_selected(
         Ok(routes) => routes,
         Err(error) => {
             subscribers.clear();
-            warn!(%error, "routing reconciliation inventory failed");
+            log.problem("routing reconciliation inventory failed", &error);
             return Pass::Unknown;
         }
     };
@@ -736,7 +861,7 @@ async fn reconcile_selected(
         removed = true;
         if let Err(error) = fib.remove_owned(route.clone()).await {
             writes_ok = false;
-            warn!(%error, prefix = %route.prefix, "exact route withdrawal pending");
+            log.refused("exact route withdrawal pending", route, &error);
         }
     }
     let after_removals = if removed {
@@ -744,7 +869,7 @@ async fn reconcile_selected(
             Ok(routes) => routes,
             Err(error) => {
                 subscribers.clear();
-                warn!(%error, "route withdrawal readback failed");
+                log.problem("route withdrawal readback failed", &error);
                 return Pass::Unknown;
             }
         }
@@ -753,6 +878,7 @@ async fn reconcile_selected(
     };
     *monitor_valid = observed_exports(desired, &after_removals, keys, exported, subscribers);
     if !writes_ok || after_removals.iter().any(obsolete) {
+        log.end();
         return Pass::Unknown;
     }
     let index = inventory_index(&after_removals);
@@ -765,17 +891,20 @@ async fn reconcile_selected(
             installed = true;
             if let Err(error) = fib.apply(FibChange::Install(route.clone())).await {
                 writes_ok = false;
-                warn!(%error, prefix = %route.prefix, "route installation pending");
+                log.refused("route installation pending", route, &error);
+            } else {
+                log.installed(route);
             }
         }
     }
+    log.end();
     let final_routes = if installed {
         match fib.owned_routes().await {
             Ok(routes) => routes,
             Err(error) => {
                 *monitor_valid = false;
                 subscribers.clear();
-                warn!(%error, "route installation readback failed");
+                log.problem("route installation readback failed", &error);
                 return Pass::Unknown;
             }
         }
@@ -840,6 +969,7 @@ async fn reconcile_desired(
         failed,
         managed,
         &mut true,
+        &mut PassLog::default(),
     )
     .await
     .converged()
@@ -1881,6 +2011,7 @@ mod tests {
             rrx,
             status,
             &vrf_exports,
+            mpsc::channel(1).1,
         );
         let driver = async move {
             let (tx, mut rx) = mpsc::channel(4);
@@ -2254,6 +2385,7 @@ mod tests {
                 rrx,
                 status,
                 &HashMap::new(),
+                mpsc::channel(1).1,
             )
             .await;
         };
@@ -2778,7 +2910,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut PassLog::default()
         )
         .await
         .converged());
@@ -2795,7 +2928,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut PassLog::default()
         )
         .await
         .converged());
@@ -2811,7 +2945,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut PassLog::default()
         )
         .await
         .converged());
@@ -2843,7 +2978,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut PassLog::default()
         )
         .await
         .converged());
@@ -2856,7 +2992,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut PassLog::default()
         )
         .await
         .converged());
@@ -3031,6 +3168,7 @@ mod tests {
                 reload_rx,
                 status.clone(),
                 &HashMap::new(),
+                mpsc::channel(1).1,
             )
             .await;
         };
@@ -3193,6 +3331,7 @@ mod tests {
             reload_rx,
             status.clone(),
             &vrf_exports,
+            mpsc::channel(1).1,
         );
         let driver = async {
             for route in learned {
@@ -3431,6 +3570,7 @@ mod tests {
                 rrx,
                 status,
                 &HashMap::new(),
+                mpsc::channel(1).1,
             )
             .await;
         };
@@ -3601,6 +3741,7 @@ mod tests {
                 rrx,
                 status,
                 &HashMap::new(),
+                mpsc::channel(1).1,
             )
             .await;
         };
@@ -3705,6 +3846,228 @@ mod tests {
                 })
                 .collect();
             assert_eq!(prefixes.len(), items.len(), "nothing was sent twice");
+        })
+        .await;
+    }
+
+    /// A kernel that loses routes, refuses them while its link is down, and counts
+    /// how often it is asked.
+    #[derive(Default)]
+    struct Kernel {
+        inner: MemoryFib,
+        link_down: bool,
+        interrupted_dumps: usize,
+        /// A route someone deletes right after the next install.
+        deleted_meanwhile: Option<Route>,
+        dumps: usize,
+        installs: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedKernel(std::sync::Arc<std::sync::Mutex<Kernel>>);
+
+    impl SharedKernel {
+        fn with<T>(&self, change: impl FnOnce(&mut Kernel) -> T) -> T {
+            change(&mut self.0.lock().unwrap())
+        }
+
+        fn link_down(&self) {
+            self.with(|kernel| {
+                kernel.inner = MemoryFib::default();
+                kernel.link_down = true;
+            });
+        }
+
+        async fn holds(&self, want: &[Route], limit: Duration) -> bool {
+            let held = || {
+                let have = self.with(|kernel| kernel.inner.owned_routes().unwrap());
+                want.iter().all(|route| have.contains(route))
+            };
+            let wait = async {
+                while !held() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(limit, wait).await.is_ok()
+        }
+    }
+
+    impl Fib for SharedKernel {
+        fn apply(&mut self, change: &FibChange) -> Result<(), wren_core::FibError> {
+            self.with(|kernel| {
+                kernel.installs += 1;
+                if kernel.link_down {
+                    return Err(wren_core::FibError("Network is unreachable".into()));
+                }
+                kernel.inner.apply(change)?;
+                match kernel.deleted_meanwhile.take() {
+                    Some(route) => kernel.inner.remove_owned(&route),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn owned_routes(&mut self) -> Result<Vec<Route>, wren_core::FibError> {
+            self.with(|kernel| {
+                kernel.dumps += 1;
+                if kernel.interrupted_dumps > 0 {
+                    kernel.interrupted_dumps -= 1;
+                    return Err(wren_core::FibError("interrupted netlink dump".into()));
+                }
+                kernel.inner.owned_routes()
+            })
+        }
+
+        fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
+            self.with(|kernel| kernel.inner.remove_owned(route))
+        }
+    }
+
+    /// Well below the periodic interval, and what an operator would call prompt.
+    const PROMPT: Duration = Duration::from_secs(1);
+
+    /// IPv4 and IPv6, static and learned, main table and VRF.
+    fn installed_routes() -> Vec<Route> {
+        let route = |prefix: &str, gateway: &str, protocol, table| {
+            Route::new(
+                prefix.parse().unwrap(),
+                protocol,
+                vec![NextHop::via(gateway.parse().unwrap())],
+                10,
+            )
+            .with_table(table)
+        };
+        let main = wren_core::RT_TABLE_MAIN;
+        vec![
+            route("0.0.0.0/0", "192.0.2.1", Protocol::Static, main),
+            route("::/0", "2001:db8::1", Protocol::Static, main),
+            route("0.0.0.0/0", "198.51.100.1", Protocol::Bgp, 100),
+            route("2001:db8:9::/48", "2001:db8::1", Protocol::Ospf, 100),
+        ]
+    }
+
+    /// Run the real router loop with `installed_routes` in RIB and kernel, and
+    /// `driver` playing the kernel's part.
+    async fn with_kernel_events<F, D>(driver: D)
+    where
+        F: std::future::Future<Output = ()>,
+        D: FnOnce(SharedKernel, mpsc::Sender<Vec<KernelEvent>>) -> F,
+    {
+        let kernel = SharedKernel::default();
+        let fib = crate::fib::spawn(Box::new(kernel.clone()));
+        let mut rib = Rib::new();
+        let routes = installed_routes();
+        let exported = seed_startup_routes(&mut rib, &fib, &routes, &HashMap::new(), None)
+            .await
+            .unwrap();
+        let (updates, updates_rx) = mpsc::channel(4);
+        let (_queries, queries_rx) = mpsc::channel(4);
+        let (_subscribe, subscribe_rx) = mpsc::channel(4);
+        let (_reloads, reload_rx) = mpsc::channel(4);
+        let (status, _progress) = watch::channel(ReloadStatus::startup());
+        let (events, events_rx) = mpsc::channel(4);
+        let (imports, vrf_exports) = (ImportFilters::new(), HashMap::new());
+        let router = run(
+            &mut rib,
+            &fib,
+            updates_rx,
+            &imports,
+            None,
+            watch::channel(RedistTargets::new()).1,
+            &[],
+            queries_rx,
+            subscribe_rx,
+            &[],
+            exported,
+            reload_rx,
+            status,
+            &vrf_exports,
+            events_rx,
+        );
+        let driver = async {
+            driver(kernel, events).await;
+            drop(updates);
+        };
+        tokio::join!(router, driver);
+    }
+
+    #[tokio::test]
+    async fn routes_the_kernel_dropped_return_as_soon_as_the_link_does() {
+        with_kernel_events(|kernel, events| async move {
+            kernel.link_down();
+            events.send(vec![KernelEvent::Link]).await.unwrap();
+            // Refused while the link is down, and not tried over and over.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let refused = kernel.with(|kernel| kernel.installs);
+            assert_eq!(refused, 2 * installed_routes().len());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(kernel.with(|kernel| kernel.installs), refused);
+
+            kernel.with(|kernel| kernel.link_down = false);
+            events
+                .send(vec![KernelEvent::Link, KernelEvent::Address])
+                .await
+                .unwrap();
+            assert!(kernel.holds(&installed_routes(), PROMPT).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_route_removed_by_hand_returns_and_the_repair_is_not_repaired_again() {
+        with_kernel_events(|kernel, events| async move {
+            for route in installed_routes() {
+                kernel.with(|kernel| kernel.inner.remove_owned(&route).unwrap());
+                let change = |removed| {
+                    vec![KernelEvent::Route(wren_netlink::RouteChange {
+                        removed,
+                        table: route.table,
+                        prefix: route.prefix,
+                        protocol: Some(route.protocol),
+                        route: Some(route.clone()),
+                        on_link: false,
+                    })]
+                };
+                events.send(change(true)).await.unwrap();
+                assert!(kernel.holds(&installed_routes(), PROMPT).await);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let dumps = kernel.with(|kernel| kernel.dumps);
+                // The kernel announces the router's own repair, too.
+                events.send(change(false)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(kernel.with(|kernel| kernel.dumps), dumps);
+            }
+        })
+        .await;
+    }
+
+    /// Deleted between a pass's first look and its last: the pass did not restore it,
+    /// and its announcement arrives when the route already counts as missing.
+    #[tokio::test]
+    async fn a_route_removed_during_a_pass_returns_too() {
+        with_kernel_events(|kernel, events| async move {
+            let routes = installed_routes();
+            kernel.with(|kernel| {
+                kernel.inner.remove_owned(&routes[0]).unwrap();
+                kernel.deleted_meanwhile = Some(routes[1].clone());
+            });
+            events.send(vec![KernelEvent::Lost]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(kernel.holds(&routes, PROMPT).await);
+            assert!(kernel.with(|kernel| kernel.deleted_meanwhile.is_none()));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lost_notifications_and_an_interrupted_dump_still_end_in_a_repair() {
+        with_kernel_events(|kernel, events| async move {
+            kernel.with(|kernel| {
+                kernel.inner = MemoryFib::default();
+                kernel.interrupted_dumps = 2;
+            });
+            events.send(vec![KernelEvent::Lost]).await.unwrap();
+            assert!(kernel.holds(&installed_routes(), PROMPT).await);
         })
         .await;
     }

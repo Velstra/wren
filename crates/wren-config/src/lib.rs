@@ -585,6 +585,12 @@ pub struct Ospf {
     /// auth types. Defaults to true.
     #[serde(rename = "auth-replay-protection")]
     pub auth_replay_protection: Option<bool>,
+    /// Accept a neighbour's Database Description even when it names a larger MTU than
+    /// this interface has. By default such a neighbour is rejected and stays in ExStart
+    /// (RFC 2328 §10.6). Applies to every interface; only for links whose MTUs
+    /// cannot be made equal. Defaults to false.
+    #[serde(default, rename = "mtu-ignore")]
+    pub mtu_ignore: bool,
     /// Seconds between Hellos on every OSPF interface (must match a neighbour's).
     /// Defaults to the RFC 2328 recommendation (10 s).
     #[serde(rename = "hello-interval")]
@@ -690,6 +696,12 @@ pub struct Ospf3 {
     /// so a captured packet cannot be replayed. Defaults to true.
     #[serde(rename = "auth-replay-protection")]
     pub auth_replay_protection: Option<bool>,
+    /// Accept a neighbour's Database Description even when it names a larger MTU than
+    /// this interface has. By default such a neighbour is rejected and stays in ExStart
+    /// (RFC 5340 §A.3.3). Applies to every interface; only for links whose MTUs
+    /// cannot be made equal. Defaults to false.
+    #[serde(default, rename = "mtu-ignore")]
+    pub mtu_ignore: bool,
 }
 
 /// BGP-4 protocol configuration (`[bgp]`).
@@ -2606,6 +2618,24 @@ distance = 254
         )
         .expect("valid config");
         assert!(!cfg.ospf3.expect("ospf3 present").bfd);
+    }
+
+    #[test]
+    fn parses_ospf_mtu_ignore() {
+        for (section, line, want) in [
+            ("ospf", "mtu-ignore = true", true),
+            ("ospf", "", false),
+            ("ospf3", "mtu-ignore = true", true),
+            ("ospf3", "", false),
+        ] {
+            let toml = format!("router-id = \"10.0.0.1\"\n[{section}]\nenabled = true\n{line}\n");
+            let cfg = Config::from_toml(&toml).expect("valid config");
+            let got = match section {
+                "ospf" => cfg.ospf.expect("ospf present").mtu_ignore,
+                _ => cfg.ospf3.expect("ospf3 present").mtu_ignore,
+            };
+            assert_eq!(got, want, "[{section}] {line}");
+        }
     }
 
     #[test]

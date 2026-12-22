@@ -188,7 +188,7 @@ mod tests {
     }
 
     fn router_lsa(advr: [u8; 4], seq: i32, age: u16) -> Lsa {
-        Lsa {
+        let mut lsa = Lsa {
             header: LsaHeader {
                 ls_age: age,
                 ls_type: LsType::Router,
@@ -203,7 +203,10 @@ mod tests {
                 options: OPT_V6 | OPT_R,
                 links: vec![],
             }),
-        }
+        };
+        // As every LSA here is: off the wire, or stamped on its way into the database.
+        lsa.stamp();
+        lsa
     }
 
     /// A baseline input: someone else's LSA, no list membership, nobody exchanging.

@@ -20,7 +20,7 @@
 //! Raw sockets need `CAP_NET_RAW`; the `unshare -Urn` netns used to smoke-test
 //! the other runners grants it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::mem;
@@ -48,7 +48,7 @@ use wren_ospf::neighbor::{
     Neighbor, NeighborAction, NeighborContext, NeighborEvent, NeighborState,
 };
 use wren_ospf::packet::{
-    Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
+    max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE,
 };
 use wren_ospf::spf::{self, SpfRoute};
@@ -57,6 +57,7 @@ use wren_ospf::{
     OPT_E, OPT_NP,
 };
 
+use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 
@@ -68,18 +69,13 @@ const HOUSEKEEPING_SECS: u64 = 1;
 /// the standard default; kept well above the sub-millisecond ack latency of a
 /// healthy adjacency so only genuinely lost packets are retransmitted.
 const RXMT_INTERVAL_SECS: u64 = 5;
-/// The MTU we advertise in Database Description packets and enforce on received
-/// ones (RFC 2328 §10.6). A neighbour advertising a larger MTU could flood LSUs we
-/// cannot receive, so its DD is rejected and the adjacency does not form.
-const OSPF_IFACE_MTU: u16 = 1500;
 /// The longest graceful-restart grace period we will honour as a helper (RFC 3623
 /// §3 lets the helper cap the requested value). A neighbour asking for more —
 /// up to the 32-bit maximum of ~136 years — would otherwise pin our adjacency
 /// against both inactivity and BFD-down teardown for that long.
 const MAX_GRACE_PERIOD: u64 = 1800;
-/// Receive buffer: the raw socket delivers the IP header too, and an LSU can be
-/// link-MTU sized.
-const RECV_BUF: usize = 9000;
+/// The least time between two SPF runs for changes that neighbours flood.
+const SPF_SPACING: Duration = Duration::from_millis(50);
 /// The OSPF backbone area (0.0.0.0), to which inter-area summaries condense.
 const BACKBONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 /// A pseudo-area key for AS-wide (type-5) LSA sequence numbers — these are not
@@ -146,6 +142,9 @@ pub struct OspfConfig {
     /// replayed even though its keyed digest still verifies. Has no effect unless
     /// [`Self::auth`] is [`Auth::Md5`]. Defaults to on.
     pub auth_replay_protection: bool,
+    /// Accept a Database Description whatever MTU it names, instead of rejecting one
+    /// that names a larger MTU than the interface has (RFC 2328 §10.6).
+    pub mtu_ignore: bool,
     /// Act as a graceful-restart (RFC 3623) restarting router: flood a Grace-LSA on a
     /// planned shutdown so neighbours keep forwarding through the restart. Helper
     /// behaviour (honouring a neighbour's Grace-LSA) is always on, independent of this.
@@ -188,10 +187,21 @@ struct OspfNeighbor {
     dd_seq: u32,
     /// Whether we are the master of the DD exchange.
     master: bool,
-    /// Whether we have put our database summary on the wire yet.
-    summary_sent: bool,
-    /// The LSAs we still need from this neighbour (§10.9 request list).
-    request_list: Vec<LsaKey>,
+    /// The LSA headers we still have to describe to this neighbour (RFC 2328 §10
+    /// "Database summary list"), filled when the negotiation is done.
+    summary_list: VecDeque<LsaHeader>,
+    /// The last Database Description sent in Exchange, for retransmission.
+    last_dd: Option<DatabaseDescription>,
+    /// The last Database Description accepted from the neighbour, to tell a repeated
+    /// one from the next (§10.6).
+    last_received_dd: Option<DdIdentity>,
+    /// The MTU check on this neighbour's Database Descriptions.
+    mtu_check: MtuCheck,
+    /// The LSAs we still need from this neighbour (§10.9 request list), with the
+    /// header of the instance it has.
+    request_list: BTreeMap<LsaKey, LsaHeader>,
+    /// The LSAs our last Link State Request asked for.
+    requested: Vec<LsaKey>,
     /// The link-state retransmission list (RFC 2328 §13.5 / §10): every LSA we
     /// have flooded to this neighbour that it has not yet acknowledged, keyed by
     /// LSA identity and holding the exact instance we sent. The [`RXMT_INTERVAL_SECS`]
@@ -210,10 +220,88 @@ impl OspfNeighbor {
             last_seen: now,
             dd_seq: 0,
             master: false,
-            summary_sent: false,
-            request_list: Vec::new(),
+            summary_list: VecDeque::new(),
+            last_dd: None,
+            last_received_dd: None,
+            mtu_check: MtuCheck::default(),
+            request_list: BTreeMap::new(),
+            requested: Vec::new(),
             retransmit_list: HashMap::new(),
         }
+    }
+
+    /// Build the next Database Description of the Exchange state into `last_dd` (RFC
+    /// 2328 §10.8): as much of the summary list as fits, with the M-bit set while
+    /// there is more.
+    fn prepare_next_dd(&mut self, interface_mtu: u16, options: u8, max_headers: usize) {
+        let count = max_headers.min(self.summary_list.len());
+        let lsa_headers = self.summary_list.drain(..count).collect();
+        let mut flags = 0;
+        if self.master {
+            flags |= DD_FLAG_MASTER;
+        }
+        if !self.summary_list.is_empty() {
+            flags |= DD_FLAG_MORE;
+        }
+        self.last_dd = Some(DatabaseDescription {
+            interface_mtu,
+            options,
+            flags,
+            dd_sequence: self.dd_seq,
+            lsa_headers,
+        });
+    }
+
+    /// The neighbour itself sent `lsa`: that answers a request for it, unless it is an
+    /// instance from before the one it described. Only the sequence number counts
+    /// here. Wren up to 0.6 described a flushed LSA with the checksum of the instance
+    /// before, which the LSA it then sends never matches.
+    fn answered(&mut self, lsa: &LsaHeader) {
+        let key = lsa.key();
+        if let Some(wanted) = self.request_list.get(&key) {
+            if lsa.ls_seq >= wanted.ls_seq {
+                self.request_list.remove(&key);
+            }
+        }
+    }
+
+    /// Whether to ask for the next part of the request list: only once the last Link
+    /// State Request is answered, there is never more than one outstanding (§10.9).
+    fn wants_request(&self) -> bool {
+        matches!(
+            self.fsm.state,
+            NeighborState::Exchange | NeighborState::Loading
+        ) && !self.request_list.is_empty()
+            && !self
+                .requested
+                .iter()
+                .any(|key| self.request_list.contains_key(key))
+    }
+
+    /// Whether the new LSA `lsa` has to be flooded to this neighbour (RFC 2328 §13.3
+    /// step 1a and 1b). During the database exchange that depends on the instance
+    /// the neighbour has described: one we still wait for may be the newer one, and
+    /// is not needed any more if it is not.
+    fn takes_flooded(&mut self, lsa: &LsaHeader) -> bool {
+        if self.fsm.state < NeighborState::Exchange {
+            return false;
+        }
+        let key = lsa.key();
+        let Some(theirs) = self.request_list.get(&key) else {
+            return true;
+        };
+        let recency = lsa.compare_recency(theirs);
+        if recency != std::cmp::Ordering::Less {
+            self.request_list.remove(&key);
+        }
+        recency == std::cmp::Ordering::Greater
+    }
+
+    /// Whether the last Database Description we sent was our final one (M-bit clear).
+    fn described_all(&self) -> bool {
+        self.last_dd
+            .as_ref()
+            .is_some_and(|dd| dd.flags & DD_FLAG_MORE == 0)
     }
 }
 
@@ -226,6 +314,9 @@ struct Iface {
     /// The area this interface belongs to.
     area: Ipv4Addr,
     sock: Arc<UdpSocket>,
+    /// The interface's IP MTU: named in our Database Descriptions, the limit for the
+    /// neighbours' ones and for the size of every packet we send.
+    mtu: LinkMtu,
     fsm: Interface,
     neighbors: HashMap<Ipv4Addr, OspfNeighbor>,
     wait_deadline: Option<u64>,
@@ -317,6 +408,10 @@ struct Ospf {
     lsa_installed_at: HashMap<(Ipv4Addr, LsaKey), u64>,
     /// A counter handing out fresh DD sequence numbers per adjacency.
     next_dd_seq: u32,
+    /// When the scheduled SPF run is due, if there is one, and when the last one
+    /// ended.
+    spf_due: Option<tokio::time::Instant>,
+    last_spf: Option<tokio::time::Instant>,
     /// The prefixes we currently have announced to the RIB (for reconciliation).
     announced: HashSet<Prefix>,
     updates: mpsc::Sender<RouteUpdate>,
@@ -592,6 +687,7 @@ pub async fn run(
         let sock =
             Arc::new(UdpSocket::from_std(std_sock).context("registering OSPF socket with tokio")?);
         let passive = cfg.passive_interfaces.contains(name);
+        let mtu = LinkMtu::read(&*sock, name, Family::V4);
         let mut fsm = Interface::new(cfg.router_id, cfg.priority, cfg.iface_type);
         // A passive interface forms no adjacency, so it never leaves Down; only an
         // active interface runs the InterfaceUp transition (Hellos + DR election).
@@ -600,7 +696,7 @@ pub async fn run(
                 debug!(interface = %name, ?act, "interface up");
             }
         }
-        info!(interface = %name, ifindex, %addr, area = %ic.area, kind = ?cfg.iface_type, passive, "OSPF up (proto 89)");
+        info!(interface = %name, ifindex, %addr, mtu = mtu.get(), area = %ic.area, kind = ?cfg.iface_type, passive, "OSPF up (proto 89)");
         areas.entry(ic.area).or_insert_with(Area::new);
         ifaces.push(Iface {
             name: name.clone(),
@@ -609,6 +705,7 @@ pub async fn run(
             mask_len,
             area: ic.area,
             sock,
+            mtu,
             fsm,
             neighbors: HashMap::new(),
             wait_deadline: Some(cfg.dead_interval as u64),
@@ -648,6 +745,8 @@ pub async fn run(
         lsa_seqs: HashMap::new(),
         lsa_installed_at: HashMap::new(),
         next_dd_seq: 0x0100_0000,
+        spf_due: None,
+        last_spf: None,
         announced: HashSet::new(),
         updates,
         bfd_register,
@@ -686,6 +785,7 @@ pub async fn run(
     let mut last_aged: u64 = 0;
 
     loop {
+        let spf_due = ospf.spf_due;
         tokio::select! {
             _ = shutdown.changed() => {
                 // Graceful restart (RFC 3623) restarting side: flood a Grace-LSA so
@@ -725,6 +825,7 @@ pub async fn run(
             }
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
+                ospf.refresh_mtus();
                 ospf.age_neighbors(now).await;
                 ospf.fire_wait_timers(now).await;
                 ospf.retransmit_init_dds().await;
@@ -736,6 +837,9 @@ pub async fn run(
                     last_aged = now;
                     ospf.age_lsdbs(elapsed.min(MAX_AGE as u64) as u16).await;
                 }
+            }
+            _ = tokio::time::sleep_until(spf_due.unwrap_or_else(tokio::time::Instant::now)), if spf_due.is_some() => {
+                ospf.scheduled_spf().await;
             }
             _ = refresh.tick() => {
                 ospf.originate_externals().await;
@@ -764,6 +868,7 @@ pub async fn run(
                 }
             }
         }
+        ospf.advance_loading().await;
         // Keep the set of registered BFD sessions in step with the Full neighbours
         // (a no-op when `[ospf] bfd` is off). Cheap: a few neighbours per interface.
         ospf.reconcile_bfd().await;
@@ -1121,8 +1226,11 @@ impl Ospf {
                 NeighborAction::ClearAdjacency => {
                     if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
                         n.request_list.clear();
+                        n.requested.clear();
                         n.retransmit_list.clear();
-                        n.summary_sent = false;
+                        n.summary_list.clear();
+                        n.last_dd = None;
+                        n.last_received_dd = None;
                     }
                 }
                 _ => {}
@@ -1144,11 +1252,14 @@ impl Ospf {
             };
             n.dd_seq = seq;
             n.master = true; // tentatively, until negotiation
-            n.summary_sent = false;
+            n.summary_list.clear();
+            n.last_dd = None;
+            n.last_received_dd = None;
             n.request_list.clear();
+            n.requested.clear();
             n.retransmit_list.clear();
             let dd = DatabaseDescription {
-                interface_mtu: OSPF_IFACE_MTU,
+                interface_mtu: iface.mtu.get(),
                 options,
                 flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
                 dd_sequence: seq,
@@ -1162,156 +1273,180 @@ impl Ospf {
 
     async fn handle_dd(&mut self, idx: usize, nbr_id: Ipv4Addr, dd: &DatabaseDescription) {
         let self_id = self.cfg.router_id;
-        let state = match self.ifaces[idx].neighbors.get(&nbr_id) {
-            Some(n) => n.fsm.state,
-            None => return,
+        let mtu_ignore = self.cfg.mtu_ignore;
+        let iface = &mut self.ifaces[idx];
+        let Some(n) = iface.neighbors.get_mut(&nbr_id) else {
+            return;
         };
-        // RFC 2328 §10.6: a DD whose advertised Interface MTU is larger than ours is
-        // rejected — accepting it risks LSUs we cannot receive. An MTU of 0 is
-        // "unspecified" (some stacks send it to disable the check) and is allowed.
-        if dd.interface_mtu != 0 && dd.interface_mtu > OSPF_IFACE_MTU {
+        let state = n.fsm.state;
+        // The higher Router ID is the master. Not `nbr_id`: on a broadcast link that is
+        // the neighbour's address, and if both ends compare unlike things each can take
+        // itself for the slave, over and over.
+        let nbr_router_id = n.fsm.router_id;
+        // RFC 2328 §10.6: reject a DD that names a larger Interface MTU than ours —
+        // the neighbour could send packets that this interface cannot receive.
+        if !n.mtu_check.accepts(
+            "OSPFv2",
+            &iface.name,
+            nbr_router_id,
+            (dd.interface_mtu, iface.mtu.get()),
+            mtu_ignore,
+        ) {
             return;
         }
         let is_init = dd.flags & DD_FLAG_INIT != 0
             && dd.flags & DD_FLAG_MORE != 0
             && dd.flags & DD_FLAG_MASTER != 0
             && dd.lsa_headers.is_empty();
-        let recv_more = dd.flags & DD_FLAG_MORE != 0;
 
         match state {
             NeighborState::ExStart => {
-                if is_init && u32::from(nbr_id) > u32::from(self_id) {
+                if is_init && u32::from(nbr_router_id) > u32::from(self_id) {
+                    n.last_received_dd = Some(dd_identity(dd));
                     self.negotiation_done(idx, nbr_id, false, dd.dd_sequence)
                         .await;
                 } else if dd.flags & DD_FLAG_INIT == 0
                     && dd.flags & DD_FLAG_MASTER == 0
-                    && u32::from(nbr_id) < u32::from(self_id)
+                    && u32::from(nbr_router_id) < u32::from(self_id)
                 {
-                    let our_seq = self.ifaces[idx].neighbors[&nbr_id].dd_seq;
+                    let our_seq = n.dd_seq;
                     if dd.dd_sequence == our_seq {
+                        n.last_received_dd = Some(dd_identity(dd));
                         self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
-                        self.negotiation_done(idx, nbr_id, true, our_seq + 1).await;
+                        self.negotiation_done(idx, nbr_id, true, our_seq.wrapping_add(1))
+                            .await;
                     }
                 }
             }
             NeighborState::Exchange | NeighborState::Loading | NeighborState::Full => {
-                self.exchange_dd(idx, nbr_id, dd, recv_more).await;
+                self.exchange_dd(idx, nbr_id, dd).await;
             }
             _ => {}
         }
     }
 
-    /// Finish negotiation and send our first Exchange DD with the database summary.
+    /// Finish negotiation: take stock of our database (§10.3 "NegotiationDone") and
+    /// send the first Exchange DD with the start of that summary.
     async fn negotiation_done(&mut self, idx: usize, nbr_id: Ipv4Addr, master: bool, seq: u32) {
+        let headers = self.db_headers(self.ifaces[idx].area);
         {
             let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
             n.master = master;
             n.dd_seq = seq;
+            n.summary_list = headers.into();
             n.fsm
                 .handle(NeighborEvent::NegotiationDone, NeighborContext::default());
         }
         self.send_exchange_dd(idx, nbr_id).await;
     }
 
-    /// Handle a DD packet while in Exchange and drive the lockstep to completion.
-    async fn exchange_dd(
-        &mut self,
-        idx: usize,
-        nbr_id: Ipv4Addr,
-        dd: &DatabaseDescription,
-        recv_more: bool,
-    ) {
-        let (master, our_seq, summary_sent) = {
-            let n = &self.ifaces[idx].neighbors[&nbr_id];
-            (n.master, n.dd_seq, n.summary_sent)
+    /// Handle a Database Description received past ExStart (§10.6): repeat our answer
+    /// to a duplicate, take the next one in sequence, and start over on any other.
+    async fn exchange_dd(&mut self, idx: usize, nbr_id: Ipv4Addr, dd: &DatabaseDescription) {
+        let recv_more = dd.flags & DD_FLAG_MORE != 0;
+        let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+        let master = n.master;
+        // Before anything else: a repeat of the master's first DD still has the Init
+        // bit set, and of its last one still arrives when we are Full.
+        if n.last_received_dd == Some(dd_identity(dd)) {
+            if !master {
+                // Our answer was lost, so repeat that. The master drops duplicates.
+                self.resend_dd(idx, nbr_id).await;
+            }
+            return;
+        }
+        let our_seq = n.dd_seq;
+        let expected = if master {
+            our_seq
+        } else {
+            our_seq.wrapping_add(1)
         };
-        // RFC 2328 §10.6: once past ExStart, a DD that sets the Init bit, or whose
-        // Master/Slave bit contradicts the negotiated roles, means the neighbour
-        // restarted its exchange or the roles desynced. Generate SeqNumberMismatch
-        // to drop straight back to ExStart and resynchronise now — otherwise the
-        // adjacency is stuck (the packet is silently ignored) until the inactivity
-        // timer expires, a dead-interval of lost forwarding. We are master ⇒ the
-        // neighbour must be slave (MS=0); we are slave ⇒ it must be master (MS=1).
         let recv_master = dd.flags & DD_FLAG_MASTER != 0;
         let recv_init = dd.flags & DD_FLAG_INIT != 0;
-        if dd_seqnum_mismatch(recv_init, recv_master, master) {
-            let acts = self.ifaces[idx]
-                .neighbors
-                .get_mut(&nbr_id)
-                .unwrap()
+        // Generate SeqNumberMismatch to drop straight back to ExStart and
+        // resynchronise now; ignoring the packet would leave the adjacency stuck
+        // until the inactivity timer expires, and taking a stale one would skip
+        // part of the neighbour's database.
+        if n.fsm.state != NeighborState::Exchange
+            || dd.dd_sequence != expected
+            || dd_seqnum_mismatch(recv_init, recv_master, master)
+        {
+            let acts = n
                 .fsm
                 .handle(NeighborEvent::SeqNumberMismatch, NeighborContext::default());
+            debug!(neighbor = %nbr_id, sequence = dd.dd_sequence, expected, flags = dd.flags, "OSPF Database Description out of sequence: starting the exchange over");
             self.act_on_neighbor(idx, nbr_id, acts).await;
             return;
         }
+        n.last_received_dd = Some(dd_identity(dd));
+        let described_all = n.described_all();
+        n.dd_seq = dd.dd_sequence;
+        self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
         if master {
-            if dd.dd_sequence != our_seq {
-                return;
-            }
-            self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
-            if summary_sent && !recv_more {
+            if described_all && !recv_more {
                 self.exchange_done(idx, nbr_id).await;
             } else {
-                self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap().dd_seq = our_seq + 1;
+                let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+                n.dd_seq = our_seq.wrapping_add(1);
                 self.send_exchange_dd(idx, nbr_id).await;
             }
         } else {
-            if dd.dd_sequence == our_seq {
-                self.send_exchange_dd(idx, nbr_id).await;
-                return;
-            }
-            self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap().dd_seq = dd.dd_sequence;
-            self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
             self.send_exchange_dd(idx, nbr_id).await;
-            if !recv_more {
+            // Done once a DD without the M-bit has gone each way (§10.8).
+            if !recv_more && self.ifaces[idx].neighbors[&nbr_id].described_all() {
                 self.exchange_done(idx, nbr_id).await;
             }
         }
     }
 
-    /// Send an Exchange DD: our (area) database summary the first time, empty after.
+    /// Send the next Exchange DD: the part of our database summary that fits the
+    /// interface MTU, empty once all of it is described.
     async fn send_exchange_dd(&mut self, idx: usize, nbr_id: Ipv4Addr) {
-        let area = self.ifaces[idx].area;
-        let options = self.area_options(area);
-        let headers = self.db_headers(area);
-        let (sock, dst, bytes) = {
-            let iface = &mut self.ifaces[idx];
-            let n = iface.neighbors.get_mut(&nbr_id).unwrap();
-            let send_headers = if n.summary_sent { vec![] } else { headers };
-            n.summary_sent = true;
-            let mut flags = 0u8;
-            if n.master {
-                flags |= DD_FLAG_MASTER;
-            }
-            let dd = DatabaseDescription {
-                interface_mtu: OSPF_IFACE_MTU,
-                options,
-                flags,
-                dd_sequence: n.dd_seq,
-                lsa_headers: send_headers,
-            };
-            (iface.sock.clone(), n.addr, self.dd_packet(area, dd))
+        let options = self.area_options(self.ifaces[idx].area);
+        let max_headers = DatabaseDescription::max_headers(self.max_body(&self.ifaces[idx]));
+        let iface = &mut self.ifaces[idx];
+        let mtu = iface.mtu.get();
+        let n = iface.neighbors.get_mut(&nbr_id).unwrap();
+        n.prepare_next_dd(mtu, options, max_headers);
+        self.resend_dd(idx, nbr_id).await;
+    }
+
+    /// Send the last Exchange DD again (§10.8): as the master when the slave does not
+    /// answer, as the slave when the master repeats its own.
+    ///
+    /// It names the MTU of now, not of when it was built: if both ends were lowered
+    /// in between, the neighbour would reject every repeat. Its size stays (the
+    /// neighbour may have the first copy, and a duplicate has to be one), so in that
+    /// one case IP fragments it.
+    async fn resend_dd(&self, idx: usize, nbr_id: Ipv4Addr) {
+        let iface = &self.ifaces[idx];
+        let Some(n) = iface.neighbors.get(&nbr_id) else {
+            return;
         };
-        send(&sock, dst, &bytes).await;
+        if let Some(dd) = &n.last_dd {
+            let dd = DatabaseDescription {
+                interface_mtu: iface.mtu.get(),
+                ..dd.clone()
+            };
+            let bytes = self.dd_packet(iface.area, dd);
+            send(&iface.sock, n.addr, &bytes).await;
+        }
     }
 
     /// Note which of the neighbour's advertised LSAs we need (§10.6 / §10.9).
     fn process_dd_headers(&mut self, idx: usize, nbr_id: Ipv4Addr, headers: &[LsaHeader]) {
         let area = self.ifaces[idx].area;
-        let needed: Vec<LsaKey> = headers
+        let needed: Vec<LsaHeader> = headers
             .iter()
             .filter(|h| self.need_lsa(area, h))
-            .map(|h| h.key())
+            .copied()
             .collect();
         let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
-        for key in needed {
-            if !n.request_list.contains(&key) {
-                n.request_list.push(key);
-            }
-        }
+        n.request_list
+            .extend(needed.into_iter().map(|h| (h.key(), h)));
     }
 
-    /// Exchange finished: go to Full (request list empty) or Loading (send LSRs).
+    /// Exchange finished: go to Full, or to Loading if we still wait for LSAs.
     async fn exchange_done(&mut self, idx: usize, nbr_id: Ipv4Addr) {
         let acts = {
             let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
@@ -1321,63 +1456,67 @@ impl Ospf {
             };
             n.fsm.handle(NeighborEvent::ExchangeDone, ctx)
         };
-        let loading = self.ifaces[idx].neighbors[&nbr_id].fsm.state == NeighborState::Loading;
-        if loading {
-            self.send_lsr(idx, nbr_id).await;
-        }
         self.act_on_neighbor(idx, nbr_id, acts).await;
     }
 
     // --- Link State Request / Update (§10.9, §13) -------------------------
 
+    /// Ask for the beginning of the neighbour's request list: as much as fits one
+    /// packet (§10.9). The rest follows when that is answered, so a large database
+    /// arrives at the pace we take it in.
     async fn send_lsr(&mut self, idx: usize, nbr_id: Ipv4Addr) {
-        let area = self.ifaces[idx].area;
-        let (sock, dst, bytes) = {
-            let iface = &self.ifaces[idx];
-            let n = &iface.neighbors[&nbr_id];
-            if n.request_list.is_empty() {
-                return;
-            }
-            let entries = n
-                .request_list
-                .iter()
-                .map(|(ls_type, lsid, advr)| LsRequest {
-                    ls_type: *ls_type,
-                    link_state_id: *lsid,
-                    advertising_router: *advr,
-                })
-                .collect();
-            let pkt = self.packet(area, Body::LinkStateRequest(LinkStateRequest { entries }));
-            (iface.sock.clone(), n.addr, pkt)
+        let count = LinkStateRequest::max_entries(self.max_body(&self.ifaces[idx]));
+        let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) else {
+            return;
         };
-        send(&sock, dst, &bytes).await;
+        n.requested = n.request_list.keys().take(count).copied().collect();
+        let entries = n
+            .requested
+            .iter()
+            .map(|(ls_type, lsid, advr)| LsRequest {
+                ls_type: *ls_type,
+                link_state_id: *lsid,
+                advertising_router: *advr,
+            })
+            .collect();
+        let addr = n.addr;
+        let iface = &self.ifaces[idx];
+        let body = Body::LinkStateRequest(LinkStateRequest { entries });
+        let bytes = self.packet(iface.area, body);
+        send(&iface.sock, addr, &bytes).await;
     }
 
-    /// Answer a neighbour's Link State Request with the requested LSAs (§10.9).
+    /// Answer a neighbour's Link State Request with the requested LSAs (§10.7).
     async fn handle_lsr(&mut self, idx: usize, nbr_id: Ipv4Addr, req: &LinkStateRequest) {
         let area = self.ifaces[idx].area;
-        let lsas: Vec<Lsa> = req
+        match self.ifaces[idx].neighbors.get(&nbr_id) {
+            Some(n) if n.fsm.state >= NeighborState::Exchange => {}
+            _ => return,
+        }
+        let lsas: Option<Vec<Lsa>> = req
             .entries
             .iter()
-            .filter_map(|e| {
-                self.lsdb_for(area, e.ls_type).get(&(
-                    e.ls_type,
-                    e.link_state_id,
-                    e.advertising_router,
-                ))
+            .map(|e| {
+                self.lsdb_for(area, e.ls_type)
+                    .get(&(e.ls_type, e.link_state_id, e.advertising_router))
+                    .cloned()
             })
-            .cloned()
             .collect();
-        if lsas.is_empty() {
+        let Some(lsas) = lsas else {
+            // It asks for an LSA that we described and have dropped since, and would
+            // ask for ever. A new exchange describes what there is now.
+            debug!(neighbor = %nbr_id, "Link State Request for an unknown LSA: starting the exchange over");
+            let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+            let acts = n
+                .fsm
+                .handle(NeighborEvent::BadLsReq, NeighborContext::default());
+            self.act_on_neighbor(idx, nbr_id, acts).await;
             return;
-        }
-        let dst = match self.ifaces[idx].neighbors.get(&nbr_id) {
-            Some(n) => n.addr,
-            None => return,
         };
-        let sock = self.ifaces[idx].sock.clone();
-        let bytes = self.packet(area, Body::LinkStateUpdate(LinkStateUpdate { lsas }));
-        send(&sock, dst, &bytes).await;
+        let iface = &self.ifaces[idx];
+        let addr = iface.neighbors[&nbr_id].addr;
+        let packets = self.update_packets(iface, lsas);
+        send_all(&iface.sock, addr, &packets).await;
     }
 
     /// Act on a Grace-LSA (RFC 3623 §3) received from `nbr_id`: enter graceful-restart
@@ -1454,9 +1593,10 @@ impl Ospf {
     async fn handle_lsu(&mut self, idx: usize, nbr_id: Ipv4Addr, upd: LinkStateUpdate, now: u64) {
         let self_id = self.cfg.router_id;
         let area = self.ifaces[idx].area;
+        // §13: a neighbour in a lesser state than Exchange takes no part in flooding.
         let src_addr = match self.ifaces[idx].neighbors.get(&nbr_id) {
-            Some(n) => n.addr,
-            None => return,
+            Some(n) if n.fsm.state >= NeighborState::Exchange => n.addr,
+            _ => return,
         };
         let mut installed = false;
         let mut reclaim_self = false;
@@ -1491,7 +1631,7 @@ impl Ospf {
             let on_request_list = self.ifaces[idx]
                 .neighbors
                 .get(&nbr_id)
-                .map(|n| n.request_list.contains(&lsa.key()))
+                .map(|n| n.request_list.contains_key(&lsa.key()))
                 .unwrap_or(false);
             // Seconds since we last installed this LSA identity, clamped to u16, so
             // decide_flood can apply the MinLSArrival rate limit (§13 step 5a).
@@ -1533,7 +1673,10 @@ impl Ospf {
                     // one route crossed it. A fresh pair of routers never sees
                     // this — both databases start empty — but a peer that has
                     // been up while we restarted always does.
-                    self.drop_from_request_lists(&key);
+                    // (Other neighbours' lists are looked at when it is flooded.)
+                    if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
+                        n.answered(&lsa.header);
+                    }
                     let third_party = lsa.header.advertising_router != self_id;
                     if !third_party {
                         // RFC 2328 §13.4: this is a more-recent instance of one of
@@ -1613,11 +1756,9 @@ impl Ospf {
                 .iter()
                 .filter_map(|key| self.lsdb_for(area, key.0).get(key).cloned())
                 .collect();
-            if !lsas.is_empty() {
-                let sock = self.ifaces[idx].sock.clone();
-                let bytes = self.packet(area, Body::LinkStateUpdate(LinkStateUpdate { lsas }));
-                send(&sock, src_addr, &bytes).await;
-            }
+            let iface = &self.ifaces[idx];
+            let packets = self.update_packets(iface, lsas);
+            send_all(&iface.sock, src_addr, &packets).await;
         }
 
         if !implied_acks.is_empty() {
@@ -1626,14 +1767,9 @@ impl Ospf {
             }
         }
         if !ack_headers.is_empty() {
-            let sock = self.ifaces[idx].sock.clone();
-            let bytes = self.packet(
-                area,
-                Body::LinkStateAck(LinkStateAck {
-                    lsa_headers: ack_headers,
-                }),
-            );
-            send(&sock, src_addr, &bytes).await;
+            let iface = &self.ifaces[idx];
+            let packets = self.ack_packets(iface, ack_headers);
+            send_all(&iface.sock, src_addr, &packets).await;
         }
         for lsa in &reflood_area {
             self.flood_lsa_except(area, lsa, src_addr).await;
@@ -1649,25 +1785,45 @@ impl Ospf {
             self.reoriginate_and_flood().await;
         }
 
-        let loading_done = {
-            let n = self.ifaces[idx].neighbors.get(&nbr_id);
-            n.map(|n| n.fsm.state == NeighborState::Loading && n.request_list.is_empty())
-                .unwrap_or(false)
-        };
-        if loading_done {
-            let acts = {
-                let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
-                n.fsm
-                    .handle(NeighborEvent::LoadingDone, NeighborContext::default())
+        if installed {
+            self.schedule_spf();
+        }
+    }
+
+    /// Take every neighbour whose request list has become empty from Loading to Full
+    /// (§10.9). Run after each event: the last LSA a neighbour was asked for can also
+    /// arrive from another one, or be superseded by an instance of our own. Then send
+    /// the Link State Requests that are due.
+    async fn advance_loading(&mut self) {
+        loop {
+            let done = self.ifaces.iter().enumerate().find_map(|(idx, iface)| {
+                iface
+                    .neighbors
+                    .iter()
+                    .find(|(_, n)| {
+                        n.fsm.state == NeighborState::Loading && n.request_list.is_empty()
+                    })
+                    .map(|(nbr_id, _)| (idx, *nbr_id))
+            });
+            let Some((idx, nbr_id)) = done else {
+                break;
             };
+            let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+            let acts = n
+                .fsm
+                .handle(NeighborEvent::LoadingDone, NeighborContext::default());
             self.act_on_neighbor(idx, nbr_id, acts).await;
         }
-
-        if installed {
-            // A changed area database can change the inter-area summaries an ABR
-            // injects into the other areas, so recompute them too.
-            self.originate_summaries().await;
-            self.run_spf_and_announce().await;
+        for idx in 0..self.ifaces.len() {
+            let due: Vec<Ipv4Addr> = self.ifaces[idx]
+                .neighbors
+                .iter()
+                .filter(|(_, n)| n.wants_request())
+                .map(|(nbr_id, _)| *nbr_id)
+                .collect();
+            for nbr_id in due {
+                self.send_lsr(idx, nbr_id).await;
+            }
         }
     }
 
@@ -1765,7 +1921,7 @@ impl Ospf {
             };
             let key = lsa.key();
             lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-            self.external_lsdb.install(lsa.clone());
+            let lsa = self.external_lsdb.originate(lsa);
             want.insert(key);
             to_flood.push(lsa);
         }
@@ -1775,7 +1931,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, *key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 to_flood.push(lsa);
             }
         }
@@ -1841,7 +1997,7 @@ impl Ospf {
                 };
                 let key = lsa.key();
                 lsa.header.ls_seq = self.next_seq(area, key);
-                self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
+                let lsa = self.areas.get_mut(&area).unwrap().lsdb.originate(lsa);
                 want.insert(key);
                 to_flood.push(lsa);
             }
@@ -1851,7 +2007,7 @@ impl Ospf {
                 if let Some(mut lsa) = self.areas[&area].lsdb.get(key).cloned() {
                     lsa.header.ls_age = MAX_AGE;
                     lsa.header.ls_seq = self.next_seq(area, *key);
-                    self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
+                    let lsa = self.areas.get_mut(&area).unwrap().lsdb.originate(lsa);
                     to_flood.push(lsa);
                 }
             }
@@ -1979,8 +2135,7 @@ impl Ospf {
     fn install_originated(&mut self, area: Ipv4Addr, mut lsa: Lsa) -> Lsa {
         let key = lsa.key();
         lsa.header.ls_seq = self.next_seq(area, key);
-        self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
-        lsa
+        self.areas.get_mut(&area).unwrap().lsdb.originate(lsa)
     }
 
     /// Advance every LSDB's age by `secs` (RFC 2328 §14) and remove any LSA that
@@ -2191,7 +2346,7 @@ impl Ospf {
                 };
                 let key = lsa.key();
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 want.insert(key);
                 to_flood.push(lsa);
             }
@@ -2202,7 +2357,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, *key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 to_flood.push(lsa);
             }
         }
@@ -2215,10 +2370,8 @@ impl Ospf {
     /// On reaching Full: re-originate our LSAs, flood them and re-run SPF.
     async fn on_adjacency_full(&mut self, idx: usize, nbr_id: Ipv4Addr) {
         info!(interface = %self.ifaces[idx].name, neighbor = %nbr_id, "OSPF adjacency Full");
-        // Self-LSA reclamation can advance an external's sequence while this
-        // neighbour is still exchanging databases. That generation was not
-        // flooded to it: external flooding targets Full neighbours only. Send a
-        // fresh generation now, including after a rapid withdraw/re-add.
+        // Send a fresh generation of our externals, also after a rapid
+        // withdraw/re-add while this neighbour was still exchanging databases.
         self.originate_externals().await;
         let retired: Vec<Lsa> = self
             .external_lsdb
@@ -2307,15 +2460,16 @@ impl Ospf {
         }
     }
 
-    /// Flood one LSA to every Full neighbour on an interface in `area`.
+    /// Flood one LSA to every neighbour on an interface in `area` that needs it.
     async fn flood_lsa(&mut self, area: Ipv4Addr, lsa: &Lsa) {
         self.flood_lsa_except(area, lsa, Ipv4Addr::UNSPECIFIED)
             .await;
     }
 
-    /// Flood one LSA to every Full neighbour in `area` except the one at `except`,
-    /// recording it on each recipient's retransmission list (§13.5) so it is
-    /// resent until acknowledged.
+    /// Flood one LSA to every neighbour in `area` that needs it (§13.3: from Exchange
+    /// on, see [`OspfNeighbor::takes_flooded`]) except the one at `except`, recording
+    /// it on each recipient's retransmission list (§13.5) so it is resent until
+    /// acknowledged.
     async fn flood_lsa_except(&mut self, area: Ipv4Addr, lsa: &Lsa, except: Ipv4Addr) {
         let bytes = self.packet(
             area,
@@ -2326,7 +2480,7 @@ impl Ospf {
         let key = lsa.key();
         for iface in self.ifaces.iter_mut().filter(|i| i.area == area) {
             for n in iface.neighbors.values_mut() {
-                if n.fsm.state == NeighborState::Full && n.addr != except {
+                if n.takes_flooded(&lsa.header) && n.addr != except {
                     send(&iface.sock, n.addr, &bytes).await;
                     n.retransmit_list.insert(key, lsa.clone());
                 }
@@ -2334,8 +2488,8 @@ impl Ospf {
         }
     }
 
-    /// Flood an AS-external (type-5) LSA AS-wide: to every Full neighbour in every
-    /// area except the one at `except`, recording it on each recipient's
+    /// Flood an AS-external (type-5) LSA AS-wide: to every neighbour that needs it in
+    /// every area except the one at `except`, recording it on each recipient's
     /// retransmission list (§13.5).
     async fn flood_external_except(&mut self, lsa: &Lsa, except: Ipv4Addr) {
         let key = lsa.key();
@@ -2363,7 +2517,7 @@ impl Ospf {
                 continue;
             };
             for n in iface.neighbors.values_mut() {
-                if n.fsm.state == NeighborState::Full && n.addr != except {
+                if n.takes_flooded(&lsa.header) && n.addr != except {
                     send(&iface.sock, n.addr, &bytes).await;
                     n.retransmit_list.insert(key, lsa.clone());
                 }
@@ -2372,6 +2526,26 @@ impl Ospf {
     }
 
     // --- SPF → RIB --------------------------------------------------------
+
+    /// Have the routes computed again after a change that came from a neighbour: at
+    /// once, but not sooner than [`SPF_SPACING`] after the last time. A database that
+    /// arrives in hundreds of packets then costs a few runs, not one per packet.
+    fn schedule_spf(&mut self) {
+        let earliest = self
+            .last_spf
+            .map_or_else(tokio::time::Instant::now, |t| t + SPF_SPACING);
+        self.spf_due.get_or_insert(earliest);
+    }
+
+    /// The run asked for by [`Self::schedule_spf`]. A changed area database can change
+    /// the inter-area summaries an ABR injects into the other areas, so recompute them
+    /// too.
+    async fn scheduled_spf(&mut self) {
+        self.spf_due = None;
+        self.originate_summaries().await;
+        self.run_spf_and_announce().await;
+        self.last_spf = Some(tokio::time::Instant::now());
+    }
 
     /// Run an SPF per area, fold in the inter-area routes (§16.2) and reconcile
     /// the announced routes with the router. Intra-area routes win over inter-area
@@ -2652,7 +2826,7 @@ impl Ospf {
             for n in iface.neighbors.values() {
                 if n.fsm.state == NeighborState::ExStart {
                     let dd = DatabaseDescription {
-                        interface_mtu: OSPF_IFACE_MTU,
+                        interface_mtu: iface.mtu.get(),
                         options: self.area_options(iface.area),
                         flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
                         dd_sequence: n.dd_seq,
@@ -2668,45 +2842,41 @@ impl Ospf {
     }
 
     /// Retransmit everything a neighbour has not acknowledged (RFC 2328 §13.5,
-    /// §10.9): every LSA still on its link-state retransmission list, resent as one
-    /// LSU, and — while it is still synchronising — its outstanding Link State
-    /// Request list. Runs every RxmtInterval; a matching LSAck empties the
-    /// retransmission list and a received LSU empties the request list, so a
-    /// converged, lossless adjacency retransmits nothing.
+    /// §10.8, §10.9): every LSA still on its link-state retransmission list, and —
+    /// while it is still synchronising — its outstanding Link State Request list and,
+    /// if we are the master of the exchange, our last Database Description. Runs every
+    /// RxmtInterval; a matching LSAck empties the retransmission list and a received
+    /// LSU empties the request list, so a converged, lossless adjacency retransmits
+    /// nothing.
     async fn retransmit_pending(&mut self) {
-        let mut out = Vec::new();
-        for iface in &self.ifaces {
-            for n in iface.neighbors.values() {
-                if n.fsm.state == NeighborState::Full && !n.retransmit_list.is_empty() {
-                    let lsas: Vec<Lsa> = n.retransmit_list.values().cloned().collect();
-                    let bytes =
-                        self.packet(iface.area, Body::LinkStateUpdate(LinkStateUpdate { lsas }));
-                    out.push((iface.sock.clone(), n.addr, bytes));
+        for idx in 0..self.ifaces.len() {
+            let nbr_ids: Vec<Ipv4Addr> = self.ifaces[idx].neighbors.keys().copied().collect();
+            for nbr_id in nbr_ids {
+                let iface = &self.ifaces[idx];
+                let n = &iface.neighbors[&nbr_id];
+                let state = n.fsm.state;
+                if state < NeighborState::Exchange {
+                    continue;
                 }
-                if matches!(
-                    n.fsm.state,
-                    NeighborState::Exchange | NeighborState::Loading
-                ) && !n.request_list.is_empty()
-                {
-                    let entries = n
-                        .request_list
-                        .iter()
-                        .map(|(ls_type, lsid, advr)| LsRequest {
-                            ls_type: *ls_type,
-                            link_state_id: *lsid,
-                            advertising_router: *advr,
-                        })
-                        .collect();
-                    let bytes = self.packet(
-                        iface.area,
-                        Body::LinkStateRequest(LinkStateRequest { entries }),
-                    );
-                    out.push((iface.sock.clone(), n.addr, bytes));
+                let resend_dd = state == NeighborState::Exchange && n.master;
+                let resend_request = !n.request_list.is_empty();
+                let lsas = n.retransmit_list.values().cloned().collect();
+                let packets = self.update_packets(iface, lsas);
+                send_all(&iface.sock, n.addr, &packets).await;
+                if resend_request {
+                    self.send_lsr(idx, nbr_id).await;
+                }
+                if resend_dd {
+                    self.resend_dd(idx, nbr_id).await;
                 }
             }
         }
-        for (sock, dst, bytes) in out {
-            send(&sock, dst, &bytes).await;
+    }
+
+    /// Notice an interface MTU that was changed while we run.
+    fn refresh_mtus(&mut self) {
+        for iface in &mut self.ifaces {
+            iface.mtu.refresh(&*iface.sock, &iface.name, Family::V4);
         }
     }
 
@@ -2892,14 +3062,6 @@ impl Ospf {
         headers
     }
 
-    fn drop_from_request_lists(&mut self, key: &LsaKey) {
-        for iface in &mut self.ifaces {
-            for n in iface.neighbors.values_mut() {
-                n.request_list.retain(|k| k != key);
-            }
-        }
-    }
-
     fn packet(&self, area: Ipv4Addr, body: Body) -> Vec<u8> {
         let header = Header {
             router_id: self.cfg.router_id,
@@ -2924,6 +3086,27 @@ impl Ospf {
             },
             other => other.clone(),
         }
+    }
+
+    /// The largest packet body that leaves `iface` without IP fragmentation.
+    fn max_body(&self, iface: &Iface) -> usize {
+        max_body_len(iface.mtu.get(), &self.cfg.auth)
+    }
+
+    /// `lsas` as Link State Updates that fit the MTU of `iface`.
+    fn update_packets(&self, iface: &Iface, lsas: Vec<Lsa>) -> Vec<Vec<u8>> {
+        LinkStateUpdate::split(lsas, self.max_body(iface))
+            .into_iter()
+            .map(|u| self.packet(iface.area, Body::LinkStateUpdate(u)))
+            .collect()
+    }
+
+    /// Acknowledgments for `headers` that fit the MTU of `iface`.
+    fn ack_packets(&self, iface: &Iface, headers: Vec<LsaHeader>) -> Vec<Vec<u8>> {
+        LinkStateAck::split(headers, self.max_body(iface))
+            .into_iter()
+            .map(|a| self.packet(iface.area, Body::LinkStateAck(a)))
+            .collect()
     }
 
     fn dd_packet(&self, area: Ipv4Addr, dd: DatabaseDescription) -> Vec<u8> {
@@ -2977,9 +3160,23 @@ fn candidates(iface: &Iface) -> Vec<Candidate> {
 }
 
 /// Send `bytes` to `dst` (port-less raw IP), warning on error.
+#[cfg(not(test))]
 async fn send(sock: &UdpSocket, dst: Ipv4Addr, bytes: &[u8]) {
     if let Err(e) = sock.send_to(bytes, (dst, 0)).await {
         warn!(%dst, error = %e, "sending OSPF packet");
+    }
+}
+
+/// In the tests the packets are kept for them to deliver.
+#[cfg(test)]
+async fn send(_: &UdpSocket, _: Ipv4Addr, bytes: &[u8]) {
+    exchange_tests::SENT.with_borrow_mut(|sent| sent.push(bytes.to_vec()));
+}
+
+/// [`send`] each of `packets` to `dst`.
+async fn send_all(sock: &UdpSocket, dst: Ipv4Addr, packets: &[Vec<u8>]) {
+    for bytes in packets {
+        send(sock, dst, bytes).await;
     }
 }
 
@@ -3031,14 +3228,22 @@ fn len_to_mask(len: u8) -> Ipv4Addr {
     Ipv4Addr::from(bits)
 }
 
+/// What makes two Database Descriptions in a row duplicates (RFC 2328 §10.6): the
+/// same I, M and MS bits, Options and DD sequence number.
+type DdIdentity = (u8, u8, u32);
+
+fn dd_identity(dd: &DatabaseDescription) -> DdIdentity {
+    let flags = dd.flags & (DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER);
+    (flags, dd.options, dd.dd_sequence)
+}
+
 /// Whether a Database Description received in an adjacency-forming state past
 /// ExStart is a SeqNumberMismatch per RFC 2328 §10.6: the Init bit is set (the
 /// neighbour restarted its exchange), or its Master/Slave bit contradicts the
 /// negotiated roles (`we_are_master` ⇒ the neighbour must be slave, and vice
 /// versa). Either means we must drop back to ExStart and resynchronise rather than
-/// wait out the inactivity timer. Deliberately does *not* judge the DD sequence
-/// number itself — telling a benign duplicate from a real desync there needs the
-/// previous-sequence history, which the lockstep in `exchange_dd` already handles.
+/// wait out the inactivity timer. The caller has dealt with duplicates before, and
+/// checks the DD sequence number itself.
 pub(crate) fn dd_seqnum_mismatch(recv_init: bool, recv_master: bool, we_are_master: bool) -> bool {
     recv_init || recv_master == we_are_master
 }
@@ -3178,6 +3383,12 @@ fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Op
     retired.header.ls_age = MAX_AGE;
     Some(retired)
 }
+
+// Shared with the OSPFv3 runner on purpose: the same tests against its own types.
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "ospf_exchange_tests.rs"]
+mod exchange_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3326,7 +3537,7 @@ mod tests {
         assert_eq!(strip_ip_header(&[0x45; 10]), None);
     }
 
-    fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
+    pub(super) fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
         Lsa {
             header: LsaHeader {
                 ls_age: 0,
@@ -3336,7 +3547,7 @@ mod tests {
                 advertising_router: Ipv4Addr::from(adv),
                 ls_seq: seq,
                 ls_checksum: 0,
-                length: wren_ospf::lsa::LSA_HEADER_LEN as u16,
+                length: 0,
             },
             body: LsaBody::Router(wren_ospf::lsa::RouterLsa {
                 flags: 0,
@@ -3373,5 +3584,214 @@ mod tests {
         // A fresh ack for B's real instance now clears it.
         clear_acked_lsas(&mut rxmt, &[b.header]);
         assert!(rxmt.is_empty(), "matching ack for B clears the last entry");
+    }
+
+    /// The slave (lower Router ID) and the master of the database exchanges below.
+    pub(super) const LOW: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    pub(super) const HIGH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+    /// A speaker with `lsas` LSAs and one neighbour, `peer`, in ExStart, on an
+    /// interface with MTU `mtu`. What it sends goes nowhere; the tests carry the
+    /// Database Descriptions over themselves.
+    pub(super) async fn speaker(router_id: Ipv4Addr, peer: Ipv4Addr, mtu: u16, lsas: u32) -> Ospf {
+        let cfg = OspfConfig {
+            router_id,
+            iface_type: InterfaceType::PointToPoint,
+            priority: 1,
+            cost: 10,
+            hello_interval: 10,
+            dead_interval: 40,
+            interfaces: Vec::new(),
+            passive_interfaces: HashSet::new(),
+            redistribute: Vec::new(),
+            redistribute_metric: 20,
+            stub_areas: HashSet::new(),
+            stub_default_cost: 1,
+            nssa_areas: HashSet::new(),
+            totally_stubby_areas: HashSet::new(),
+            totally_nssa_areas: HashSet::new(),
+            nssa_default_areas: HashSet::new(),
+            auth: Auth::Null,
+            auth_replay_protection: true,
+            mtu_ignore: false,
+            graceful_restart: false,
+            grace_period: 120,
+            bfd: false,
+            vrf_table: wren_core::RT_TABLE_MAIN,
+        };
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut neighbor = OspfNeighbor::new(peer, Ipv4Addr::LOCALHOST, 0);
+        neighbor.fsm.state = NeighborState::ExStart;
+        let iface = Iface {
+            name: "test0".into(),
+            ifindex: 1,
+            addr: Ipv4Addr::LOCALHOST,
+            mask_len: 24,
+            area: BACKBONE,
+            sock: Arc::new(sock),
+            mtu: LinkMtu::fixed(mtu),
+            fsm: Interface::new(router_id, 1, InterfaceType::PointToPoint),
+            neighbors: HashMap::from([(peer, neighbor)]),
+            wait_deadline: None,
+            passive: false,
+        };
+        let mut area = Area::new();
+        for i in 0..lsas {
+            let id = (u32::from(router_id) << 16 | i).to_be_bytes();
+            area.lsdb.install(router_lsa(id, id, 1));
+        }
+        Ospf {
+            cfg,
+            ifaces: vec![iface],
+            areas: BTreeMap::from([(BACKBONE, area)]),
+            external_lsdb: Lsdb::new(),
+            externals: BTreeMap::new(),
+            originated_externals: HashSet::new(),
+            originated_translated: HashSet::new(),
+            lsa_seqs: HashMap::new(),
+            lsa_installed_at: HashMap::new(),
+            next_dd_seq: 0,
+            spf_due: None,
+            last_spf: None,
+            announced: HashSet::new(),
+            updates: mpsc::channel(1).0,
+            bfd_register: mpsc::channel(1).0,
+            bfd_notify: mpsc::channel(1).0,
+            bfd_registered: HashSet::new(),
+            crypto_seqs: HashMap::new(),
+            helping: HashMap::new(),
+        }
+    }
+
+    /// A route to redistribute.
+    pub(super) fn external_route() -> wren_core::Route {
+        wren_core::Route::new(
+            "198.51.100.0/24".parse().unwrap(),
+            wren_core::Protocol::Static,
+            vec![wren_core::NextHop::via("192.0.2.1".parse().unwrap())],
+            0,
+        )
+    }
+
+    /// A packet as the receiver task hands it over, with an IPv4 header in front.
+    pub(super) fn raw(packet: &[u8]) -> RawPacket {
+        let mut data = vec![0; 20];
+        data[0] = 0x45;
+        data.extend_from_slice(packet);
+        RawPacket {
+            ifindex: 1,
+            src: Ipv4Addr::LOCALHOST,
+            data,
+        }
+    }
+
+    /// The databases of a speaker with one interface.
+    pub(super) fn lsdbs(speaker: &Ospf) -> [&Lsdb; 2] {
+        [&speaker.areas[&BACKBONE].lsdb, &speaker.external_lsdb]
+    }
+
+    pub(super) fn neighbor(speaker: &Ospf) -> &OspfNeighbor {
+        speaker.ifaces[0].neighbors.values().next().unwrap()
+    }
+
+    pub(super) fn last_dd(speaker: &Ospf) -> DatabaseDescription {
+        neighbor(speaker).last_dd.clone().unwrap()
+    }
+
+    pub(super) fn init_dd(interface_mtu: u16, dd_sequence: u32) -> DatabaseDescription {
+        DatabaseDescription {
+            interface_mtu,
+            options: OPT_E,
+            flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
+            dd_sequence,
+            lsa_headers: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_database_is_described_in_packets_that_fit_the_mtu() {
+        // Either side may have more to say than the other, or nothing at all.
+        for (low_lsas, high_lsas) in [(900, 200), (200, 900), (0, 500), (500, 0), (0, 0)] {
+            let mut low = speaker(LOW, HIGH, 1500, low_lsas).await;
+            let mut high = speaker(HIGH, LOW, 1500, high_lsas).await;
+            let fits = DatabaseDescription::max_headers(low.max_body(&low.ifaces[0]));
+            assert!(fits < 100);
+
+            low.handle_dd(0, HIGH, &init_dd(1500, neighbor(&high).dd_seq))
+                .await;
+            for _ in 0..100 {
+                let answer = last_dd(&low);
+                assert!(answer.lsa_headers.len() <= fits);
+                assert_eq!(answer.interface_mtu, 1500);
+                high.handle_dd(0, LOW, &answer).await;
+                if neighbor(&high).fsm.state != NeighborState::Exchange {
+                    break;
+                }
+                let next = last_dd(&high);
+                assert!(next.lsa_headers.len() <= fits);
+                low.handle_dd(0, HIGH, &next).await;
+                // A repeated DD gets the same answer again, not the next one.
+                let answer = last_dd(&low);
+                low.handle_dd(0, HIGH, &next).await;
+                assert_eq!(last_dd(&low), answer);
+            }
+            for (side, wants) in [(&low, high_lsas), (&high, low_lsas)] {
+                let n = neighbor(side);
+                assert_eq!(n.request_list.len(), wants as usize);
+                let state = if wants == 0 {
+                    NeighborState::Full
+                } else {
+                    NeighborState::Loading
+                };
+                assert_eq!(n.fsm.state, state, "{low_lsas} and {high_lsas} LSAs");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_larger_neighbour_mtu_holds_the_adjacency_in_exstart() {
+        let mut low = speaker(LOW, HIGH, 1500, 1).await;
+        low.handle_dd(0, HIGH, &init_dd(9100, 7)).await;
+        assert_eq!(neighbor(&low).fsm.state, NeighborState::ExStart);
+
+        // The interface's MTU is what counts, whatever its size.
+        low.ifaces[0].mtu = LinkMtu::fixed(9100);
+        low.handle_dd(0, HIGH, &init_dd(9100, 7)).await;
+        assert_eq!(neighbor(&low).fsm.state, NeighborState::Exchange);
+        assert_eq!(last_dd(&low).interface_mtu, 9100);
+
+        let mut low = speaker(LOW, HIGH, 1500, 1).await;
+        low.cfg.mtu_ignore = true;
+        low.handle_dd(0, HIGH, &init_dd(9100, 7)).await;
+        assert_eq!(neighbor(&low).fsm.state, NeighborState::Exchange);
+        assert_eq!(last_dd(&low).interface_mtu, 1500);
+    }
+
+    /// On a broadcast link neighbours are keyed by address, and addresses need not
+    /// sort like Router IDs: the Router IDs alone decide who is master (§10.8).
+    #[tokio::test]
+    async fn the_router_id_and_not_the_address_decides_the_master() {
+        for (router_id, peer, address, state) in [
+            // The neighbour has the higher Router ID: we follow its sequence.
+            (
+                LOW,
+                HIGH,
+                Ipv4Addr::new(9, 0, 0, 1),
+                NeighborState::Exchange,
+            ),
+            // It has the lower one: it is the slave and has to answer our DD.
+            (
+                HIGH,
+                LOW,
+                Ipv4Addr::new(11, 0, 0, 1),
+                NeighborState::ExStart,
+            ),
+        ] {
+            let mut speaker = speaker(router_id, peer, 1500, 1).await;
+            let n = speaker.ifaces[0].neighbors.remove(&peer).unwrap();
+            speaker.ifaces[0].neighbors.insert(address, n);
+            speaker.handle_dd(0, address, &init_dd(1500, 7)).await;
+            assert_eq!(neighbor(&speaker).fsm.state, state);
+        }
     }
 }
