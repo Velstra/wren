@@ -39,6 +39,7 @@ fn settings(mt_id: u16) -> SpbSettings {
         ],
         services: vec![],
         spbv_macs: vec![],
+        region: Default::default(),
     }
 }
 

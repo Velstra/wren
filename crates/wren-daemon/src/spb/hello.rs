@@ -233,6 +233,7 @@ mod tests {
                 .collect(),
             services: vec![],
             spbv_macs: vec![],
+            region: Default::default(),
         }
     }
 

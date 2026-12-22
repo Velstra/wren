@@ -396,3 +396,106 @@ fn authentication_resolves_like_isis() {
     .unwrap();
     assert!(!format!("{s:?}").contains("s3cret"));
 }
+
+// --- the SPT Region: MCID name and revision, SPVID pool, MCID check ----------
+
+#[test]
+fn region_defaults_follow_the_802_1q_spb_default() {
+    let s = resolve(BASE).expect("valid");
+    assert_eq!(s.region.mcid_name, "IEEE802.1 SPB Default");
+    assert_eq!(s.region.mcid_revision, 0);
+    assert_eq!(s.region.mcid_check, SpbMcidCheck::Strict);
+    // SPBV is configured: the §13.8 default pool, not written by the operator.
+    assert_eq!(s.region.spvid_pool, vec![(3600, 3999)]);
+    assert!(!s.region.spvid_pool_configured);
+}
+
+#[test]
+fn an_existing_spbv_configuration_with_an_spvid_outside_the_default_pool_still_loads() {
+    // BASE has spvid = 101, outside 3600-3999: loads as it did before the
+    // pool existed, and the SPVID is reported as outside the pool.
+    let s = resolve(BASE).expect("still valid");
+    assert_eq!(s.spvids_outside_pool(), vec![101]);
+    let inside = resolve(&base_with("spvid = 101", "spvid = 3601")).unwrap();
+    assert!(inside.spvids_outside_pool().is_empty());
+}
+
+#[test]
+fn without_spbv_the_default_pool_is_empty() {
+    let spbm_only = BASE
+        .replace(
+            "[[spb.bvid]]\nvid = 100\nmode = \"spbv\"\nect = 1\nspvid = 101\n",
+            "",
+        )
+        .replace(
+            "[[spb.spbv-mac]]\nvid = 100\nmac = \"01:00:5e:00:00:01\"\nreceive = false\n",
+            "",
+        );
+    let s = resolve(&spbm_only).expect("valid");
+    assert!(s.bvids.iter().all(|b| b.mode == SpbMode::Spbm));
+    assert!(s.region.spvid_pool.is_empty());
+}
+
+#[test]
+fn the_default_pool_leaves_out_a_configured_bvid_inside_it() {
+    // An existing configuration with a B-VID in 3600-3999 next to SPBV.
+    let s = resolve(&base_with("vid = 4051", "vid = 3700").replace("bvid = 4051", "bvid = 3700"))
+        .expect("still valid");
+    assert_eq!(s.region.spvid_pool, vec![(3600, 3699), (3701, 3999)]);
+}
+
+#[test]
+fn a_configured_pool_is_parsed_and_merged() {
+    let s = resolve(&spb_with("spvid-pool = \"101-105, 3600-3602,104,3603\"")).unwrap();
+    assert_eq!(s.region.spvid_pool, vec![(101, 105), (3600, 3603)]);
+    assert!(s.region.spvid_pool_configured);
+    assert!(s.spvids_outside_pool().is_empty());
+    assert_eq!(parse_vid_ranges(""), Ok(vec![]));
+    assert_eq!(parse_vid_ranges("7"), Ok(vec![(7, 7)]));
+    assert_eq!(parse_vid_ranges("1-2,3"), Ok(vec![(1, 3)]));
+}
+
+#[test]
+fn pool_rules() {
+    for (pool, want) in [
+        ("\"0-5\"", "not a usable VID"),
+        ("\"4090-4095\"", "not a usable VID"),
+        ("\"x\"", "not a VID"),
+        ("\"200-100\"", "runs backwards"),
+        ("\"101,,102\"", "empty item"),
+        // A B-VID or Base VID inside the pool (IEEE 802.1Q §27.11).
+        ("\"100-110\"", "contains 100"),
+        ("\"101,4051\"", "contains 4051"),
+        // The configured SPVID must come from the pool.
+        ("\"3600-3999\"", "spvid 101 is not in spvid-pool"),
+        ("\"\"", "spvid 101 is not in spvid-pool"),
+    ] {
+        let e = err(&spb_with(&format!("spvid-pool = {pool}")));
+        assert!(e.contains(want), "{pool}: {e}");
+    }
+}
+
+#[test]
+fn mcid_name_revision_and_check() {
+    let s = resolve(&spb_with(
+        "mcid-name = \"campus-a\"\nmcid-revision = 7\nmcid-check = \"ignore\"",
+    ))
+    .unwrap();
+    assert_eq!(s.region.mcid_name, "campus-a");
+    assert_eq!(s.region.mcid_revision, 7);
+    assert_eq!(s.region.mcid_check, SpbMcidCheck::Ignore);
+    let exactly_32 = "x".repeat(32);
+    assert_eq!(
+        resolve(&spb_with(&format!("mcid-name = \"{exactly_32}\"")))
+            .unwrap()
+            .region
+            .mcid_name,
+        exactly_32
+    );
+    let e = err(&spb_with(&format!("mcid-name = \"{}\"", "x".repeat(33))));
+    assert!(e.contains("at most 32"), "{e}");
+    let e = err(&spb_with("mcid-name = \"a\\u0000b\""));
+    assert!(e.contains("NUL"), "{e}");
+    assert!(err(&spb_with("mcid-check = \"lenient\"")).contains("mcid-check"));
+    assert!(err(&spb_with("mcid-revision = 70000")).contains("mcid-revision"));
+}

@@ -47,6 +47,7 @@ fn settings() -> SpbSettings {
         }],
         services: vec![],
         spbv_macs: vec![],
+        region: Default::default(),
     }
 }
 

@@ -40,6 +40,7 @@ fn bridge(n: u16, sp_source_id: u32, isids: u32) -> SpbSettings {
             })
             .collect(),
         spbv_macs: vec![],
+        region: Default::default(),
     }
 }
 
