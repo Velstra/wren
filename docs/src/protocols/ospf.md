@@ -156,3 +156,8 @@ If the file is lost and the clock was set back, the neighbors drop Wren's packet
 Configure redistribution deliberately on the ASBR and inspect the receiving router’s database. Separate regression cases cover [redistribution](https://github.com/Velstra/wren/blob/main/scripts/ospf-redistribute-smoke.sh) and [authentication](https://github.com/Velstra/wren/blob/main/scripts/ospf-auth-smoke.sh). Review the [coverage notes](../roadmap.md) before relying on an optional extension.
 
 If networks have the same address and different masks, such as 10.0.0.0/8 and 10.0.0.0/16, only one of them can have 10.0.0.0 as its Link State ID. The other one has an ID with host bits set, such as 10.0.255.255, in `wren show ospf database` (RFC 2328 appendix E). The mask in the LSA decides which network is meant. A network keeps its ID as long as it is announced. After a restart of Wren the networks can have swapped their IDs, because the one that comes first gets the plain address. Neighbors replace the old LSAs then.
+
+## Limits {#limits}
+
+- Wren neither originates nor uses ASBR-summary LSAs (type 4). An external route from an ASBR in another area is therefore only found if its LSA has a forwarding address that the router can reach. This concerns Wren behind any border router, and any router behind Wren as the border router.
+- Every Wren border router of an NSSA translates type-7 LSAs to type 5. RFC 3101 has the border routers elect one of them. The routes are the same, but the backbone carries an LSA from each.
