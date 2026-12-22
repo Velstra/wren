@@ -35,6 +35,8 @@ pub struct Bridge {
     pub sys: SystemId,
     pub priority: u16,
     pub sp_source_id: u32,
+    /// The V bit: the SPSourceID was auto-allocated.
+    pub auto_sp_source_id: bool,
     pub trees: Vec<VlanIdTuple>,
     pub services: Vec<SpbmServiceId>,
     pub spbv_addrs: Vec<SpbvAddr>,
@@ -55,6 +57,7 @@ impl Bridge {
             sys,
             priority: 0,
             sp_source_id: sp,
+            auto_sp_source_id: false,
             trees: Vec::new(),
             services: Vec::new(),
             spbv_addrs: Vec::new(),
@@ -89,6 +92,14 @@ impl Bridge {
             base_vid,
             spvid,
         });
+        self
+    }
+
+    /// Add an SPBV Base VID whose SPVID was auto-allocated (A bit set; 0 =
+    /// not allocated yet).
+    pub fn spbv_auto(mut self, base_vid: u16, ect: u8, spvid: u16) -> Self {
+        self = self.spbv(base_vid, ect, spvid);
+        self.trees.last_mut().expect("just added").auto_spvid = true;
         self
     }
 
@@ -160,7 +171,7 @@ impl Bridge {
             cist_external_root_path_cost: 0,
             bridge_priority: self.priority,
             reserved: 0,
-            auto_sp_source_id: false,
+            auto_sp_source_id: self.auto_sp_source_id,
             sp_source_id: self.sp_source_id,
             trees: self.trees.clone(),
         })];

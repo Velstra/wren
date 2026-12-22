@@ -140,12 +140,17 @@ pub enum Issue {
         kept: SystemId,
         dropped: SystemId,
     },
-    /// Several bridges advertise one SPSourceID. Multicast DAs would be
-    /// ambiguous, so none of them gets SPBM multicast state until the
-    /// allocation settles.
+    /// Two bridges advertise one SPSourceID. IEEE 802.1Q-2022 §27.10 grants it
+    /// to the least Bridge ID (`kept`); `dropped` gets no SPBM multicast trees
+    /// until it advertises another one. A bridge whose value was auto-allocated
+    /// (`*_auto`, the V bit) picks a new one by itself; when both were
+    /// configured, the operator must resolve the clash. One issue per loser.
     SpSourceIdConflict {
         sp_source_id: u32,
-        bridges: Vec<SystemId>,
+        kept: SystemId,
+        kept_auto: bool,
+        dropped: SystemId,
+        dropped_auto: bool,
     },
     /// A transmitting bridge still advertises SPSourceID 0 (allocation not
     /// complete, RFC 6329 §4.4): its trees get no state yet.
@@ -153,13 +158,20 @@ pub enum Issue {
     /// An SPBV-ADDR sub-TLV whose SPVID is 0 or not one its advertiser owns:
     /// it cannot be tied to a Base VID, so its MACs are skipped.
     SpbvAddrUnplaced { bridge: SystemId, spvid: u16 },
-    /// Several bridges advertise one SPVID; the highest Bridge ID keeps it
-    /// (RFC 6329 §14.1, A bit).
+    /// Two bridges advertise one SPVID; the least Bridge ID keeps it (§27.10),
+    /// the other roots no tree with it. The flags are the A bits, as for
+    /// [`Issue::SpSourceIdConflict`]. One issue per loser.
     SpvidConflict {
         spvid: u16,
         kept: SystemId,
+        kept_auto: bool,
         dropped: SystemId,
+        dropped_auto: bool,
     },
+    /// A bridge lists an SPBV Base VID with SPVID 0 (allocation pending, or
+    /// no SPVID free): it roots no tree for the VLAN (§28.12.5 h3), but stays
+    /// on the other bridges' trees.
+    SpvidUnassigned { bridge: SystemId, base_vid: u16 },
 }
 
 /// Everything one bridge installs for one SPB instance.

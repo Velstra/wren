@@ -90,48 +90,61 @@ fn a_transmit_only_member_feeds_the_receivers_only() {
 }
 
 #[test]
-fn colliding_or_unassigned_sp_source_ids_build_no_multicast_trees() {
-    // :1 and :3 both claim SPSourceID 0x12345 and transmit: the DAs would be
-    // ambiguous, so neither tree is installed and the conflict is reported.
-    let topo = topology(&line(|n, mut b| {
-        if n != 2 {
-            b.sp_source_id = 0x12345;
-        }
-        b.isid(100, 7, true, true)
-    }));
-    let s2 = wren_spb::compute(&topo, sid(2));
-    let sources: Vec<_> = s2.spbm_multicast.keys().map(|k| k.source).collect();
+fn a_clashing_sp_source_id_belongs_to_the_least_bridge_id() {
+    // IEEE 802.1Q-2022 §27.10: a clash is resolved by granting the value to
+    // the bridge with the numerically least Bridge ID. :1 and :3 both claim
+    // SPSourceID 0x12345 and transmit; :1 (lesser System ID, same priority)
+    // keeps it, so only :3's tree is missing.
+    let clash = |p1: u16, p3: u16, auto1: bool, auto3: bool| {
+        topology(&line(|n, mut b| {
+            if n != 2 {
+                b.sp_source_id = 0x12345;
+            }
+            match n {
+                1 => (b.priority, b.auto_sp_source_id) = (p1, auto1),
+                3 => (b.priority, b.auto_sp_source_id) = (p3, auto3),
+                _ => {}
+            }
+            b.isid(100, 7, true, true)
+        }))
+    };
+    let sources = |s: &wren_spb::ForwardingState| -> Vec<_> {
+        s.spbm_multicast.keys().map(|k| k.source).collect()
+    };
+    let s2 = wren_spb::compute(&clash(0, 0, false, false), sid(2));
+    assert_eq!(sources(&s2), [sid(1), sid(2)], ":3's tree goes, :1's stays");
     assert_eq!(
-        sources,
-        [sid(2)],
-        ":2's own tree stays, the clashing ones go"
+        s2.spbm_multicast.values().next().unwrap().sp_source_id,
+        0x12345
     );
     assert!(s2.issues.contains(&Issue::SpSourceIdConflict {
         sp_source_id: 0x12345,
-        bridges: vec![sid(1), sid(3)],
+        kept: sid(1),
+        kept_auto: false,
+        dropped: sid(3),
+        dropped_auto: false,
     }));
     // Unicast is unaffected.
     assert_eq!(s2.spbm_unicast.len(), 2);
 
-    // SPSourceID 0: allocation not finished.
-    let topo = topology(&line(|n, mut b| {
-        if n == 1 {
-            b.sp_source_id = 0;
-        }
-        b.isid(100, 7, true, true)
+    // The Bridge Priority comes first: with :3 at 0x1000 and :1 at 0x2000,
+    // :3 keeps it. The flags only describe the claims, they do not rank them.
+    let s2 = wren_spb::compute(&clash(0x2000, 0x1000, false, true), sid(2));
+    assert_eq!(sources(&s2), [sid(2), sid(3)]);
+    assert!(s2.issues.contains(&Issue::SpSourceIdConflict {
+        sp_source_id: 0x12345,
+        kept: sid(3),
+        kept_auto: true,
+        dropped: sid(1),
+        dropped_auto: false,
     }));
-    let s2 = wren_spb::compute(&topo, sid(2));
-    assert!(s2.spbm_multicast.keys().all(|k| k.source != sid(1)));
-    assert!(s2
-        .issues
-        .contains(&Issue::SpSourceIdUnassigned { bridge: sid(1) }));
 }
 
 #[test]
-fn an_spvid_claimed_twice_belongs_to_the_highest_bridge_id() {
-    // §14.1: on an SPVID clash "the highest Bridge Identifier is used to select
-    // the winner". :1 and :3 both claim SPVID 301; :3 has the higher Bridge
-    // ID, so the SPVID 301 tree is :3's.
+fn an_spvid_claimed_twice_belongs_to_the_least_bridge_id() {
+    // §27.10 (not RFC 6329 §14.1, which says the highest): :1 and :3 both
+    // claim SPVID 301; :1 has the lesser Bridge ID, so the SPVID 301 tree is
+    // :1's and :3 roots none.
     let mut b: Vec<Bridge> = (1..=3)
         .map(|n| {
             let spvid = if n == 2 { 302 } else { 301 };
@@ -140,16 +153,63 @@ fn an_spvid_claimed_twice_belongs_to_the_highest_bridge_id() {
         .collect();
     connect(&mut b, 0, 1, 1);
     connect(&mut b, 1, 2, 1);
-    let topo = topology(&b);
-    let s2 = wren_spb::compute(&topo, sid(2));
-    assert_eq!(s2.spbv_spvid[&301].source, sid(3));
-    assert_eq!(s2.spbv_spvid[&301].incoming, Some(sid(3)));
+    let s2 = wren_spb::compute(&topology(&b), sid(2));
+    assert_eq!(s2.spbv_spvid[&301].source, sid(1));
+    assert_eq!(s2.spbv_spvid[&301].incoming, Some(sid(1)));
     assert_eq!(s2.spbv_spvid.len(), 2);
     assert!(s2.issues.contains(&Issue::SpvidConflict {
         spvid: 301,
-        kept: sid(3),
-        dropped: sid(1),
+        kept: sid(1),
+        kept_auto: false,
+        dropped: sid(3),
+        dropped_auto: false,
     }));
+
+    // An auto-allocated claim with a lesser Bridge ID still wins (§27.10
+    // ranks by Bridge ID only); the flags are reported.
+    b[0] = Bridge::new(sid(1)).spbv(300, 1, 301);
+    b[2] = Bridge::new(sid(3)).spbv_auto(300, 1, 301);
+    b[2].priority = 0x1000;
+    b[0].priority = 0x2000;
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 2, 1, 1);
+    let s2 = wren_spb::compute(&topology(&b), sid(2));
+    assert_eq!(s2.spbv_spvid[&301].source, sid(3));
+    assert!(s2.issues.contains(&Issue::SpvidConflict {
+        spvid: 301,
+        kept: sid(3),
+        kept_auto: true,
+        dropped: sid(1),
+        dropped_auto: false,
+    }));
+}
+
+#[test]
+fn a_bridge_without_an_spvid_roots_no_tree_and_the_others_keep_theirs() {
+    // §28.12.5 h3: no FDB state "for traffic from a Bridge that has an SPVID
+    // of 0" (allocation pending, or the pool is exhausted). The others keep
+    // their trees, and :3 is still on them.
+    let mut b: Vec<Bridge> = (1..=3)
+        .map(|n| match n {
+            3 => Bridge::new(sid(n)).spbv_auto(300, 1, 0),
+            _ => Bridge::new(sid(n)).spbv(300, 1, 300 + u16::from(n)),
+        })
+        .collect();
+    connect(&mut b, 0, 1, 1);
+    connect(&mut b, 1, 2, 1);
+    let topo = topology(&b);
+    let s2 = wren_spb::compute(&topo, sid(2));
+    assert_eq!(
+        s2.spbv_spvid.keys().copied().collect::<Vec<_>>(),
+        [301, 302]
+    );
+    assert_eq!(s2.spbv_spvid[&301].outgoing, [sid(3)].into());
+    assert!(s2.issues.contains(&Issue::SpvidUnassigned {
+        bridge: sid(3),
+        base_vid: 300,
+    }));
+    let s3 = wren_spb::compute(&topo, sid(3));
+    assert_eq!(s3.spbv_spvid.len(), 2, ":3 still receives on both trees");
 }
 
 #[test]
