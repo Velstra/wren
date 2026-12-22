@@ -537,15 +537,19 @@ follows [Semantic Versioning](https://semver.org/).
     `max-routes-per-neighbor` (100,000) in `[babel]`. Wren logs when a limit is
     reached. Updates of senders without Hellos are ignored.
 
-  **Older wren neighbours:** on a link with IPv4 addresses, 0.6.0 and this
-  version exchange routes in both directions. The older side still has its own
-  faults: it does not take back a route that was withdrawn or lost with the
-  link until it is restarted, so update both ends. It does not acknowledge
-  retractions either, so a prefix that was lost stays unreachable for the full 56
-  seconds. On a link without an IPv4
-  address the older side no longer learns IPv4 routes from this version, because
-  it does not know RFC 9229; IPv6 routes are not affected. Give the link an IPv4
-  address until both ends are updated.
+  **Upgrading from 0.6.0 or earlier:** update all routers that speak Babel in one
+  maintenance window, from one end of the network to the other. Until both ends
+  of a link are updated:
+  - The older side does not take back the routes of a neighbour that was
+    restarted, and updating is a restart. Traffic between the two fails until
+    the older side is updated or restarted. This is so between two older
+    routers, too.
+  - On a link without an IPv4 address the older side does not learn IPv4 routes
+    from the updated one, even after a restart, because it does not know RFC
+    9229. IPv6 routes are not affected. To avoid it, give both ends an IPv4
+    address before the first update.
+  - The older side does not acknowledge retractions, so a prefix that was lost
+    stays unreachable for the full 56 seconds.
 
 ## [0.6.0] — 2026-12-17
 

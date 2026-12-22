@@ -39,7 +39,7 @@ The lab finds a link-local neighbor with numeric `rxcost` and `cost` values, the
 Wren implements RFC 8966 and is tested against FRR and BIRD, for IPv4 and IPv6. These points matter in a mixed network:
 
 - **IPv4 next hops.** An interface with an IPv4 address announces it as the next hop of IPv4 routes. An interface without one announces them with its IPv6 link-local address (RFC 9229). The neighbor must support that; wren 0.6.0 and earlier do not.
-- **Link cost.** Every working link costs 256, and link quality is not measured. FRR and BIRD use 96 for a wired link by default, so set their receive cost if paths through both must compare.
+- **Link cost.** Every working link costs 256. This cannot be configured, and link quality is not measured. FRR and BIRD use 96 for a wired link by default, so set their receive cost if paths through both must compare.
 - **Lost routes.** A neighbor is given up when it misses its announced Hello or IHU interval, and a route when it is not announced again within 3.5 update intervals. Enable BFD for faster detection.
 - **Unreachable for a moment.** When a prefix is lost, wren discards its packets until every neighbor has acknowledged the retraction, instead of sending them along a default route, where they could loop. FRR and BIRD acknowledge at once. Wren 0.6.0 and earlier do not, so with them it takes 56 seconds. `wren show routes` marks such a prefix `hold-down`. A route of another protocol to the same prefix is used at once.
 - **Restarted neighbors.** A router that starts again with a lower sequence number than before is refused at first, because its routes could form a loop. Its routes return after at most three minutes. FRR picks a random number at each start, so this happens after about half of its restarts.
@@ -54,6 +54,14 @@ max-routes-per-neighbor = 100000
 ```
 
 The values shown are the defaults.
+
+### Upgrade from 0.6.0 or earlier {#upgrade}
+
+Versions up to 0.6.0 do not take back the routes of a neighbor that was restarted, and an upgrade is a restart. Traffic between an upgraded router and an older neighbor therefore fails until the neighbor is upgraded or restarted. Plan one maintenance window for all routers that speak Babel:
+
+1. Look for links between them that have no IPv4 address. On these, an older router learns no IPv4 routes from an upgraded one, not even after a restart. If you carry IPv4, give both ends an address first.
+2. Upgrade the routers one after the other, from one end of the network to the other. All of them reach each other again when the last one is upgraded.
+3. Compare `wren show babel routes` on each router with what you expect.
 
 <a id="not-yet-implemented"></a>
 
