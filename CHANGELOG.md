@@ -111,6 +111,39 @@ follows [Semantic Versioning](https://semver.org/).
   and isolates each bridge until its neighbours have the same change: there is
   no migration through the Aux MCID (§27.4.1, §27.10). Make such changes on
   all bridges of a region at once.
+- **SPB SPSourceID and SPVID auto-allocation (`[spb]`).** `sp-source-id =
+  "auto"` and `spvid = "auto"` have the bridge allocate the value as IEEE
+  802.1Q-2022 §27.10 describes and advertise it with the V bit (SPB-Inst) or
+  the A bit (VLAN-ID tuple). Nothing is allocated before the database is
+  acquired (every up neighbour's CSNPs describe its whole database and every
+  LSP they list as newer has arrived; a bridge without adjacencies waits one
+  holding time); until then SPSourceID 0 and SPVID 0 are advertised. The
+  candidate is the §27.10 one, Bridge ID modulo the number of free values,
+  from `1`–`0xfffff` and from the 400-VID SPVID pool `3600`–`3999` of §13.8.
+  A value lost to another bridge is replaced at once, without a hold-down, and
+  values held by a purged or aged-out LSP are free again. An auto-allocated
+  value also gives way to a configured one with a greater Bridge ID, so such
+  a clash ends whichever rule the other bridge follows. Configured values
+  stay the default. `show spb` marks auto-allocated values and says why one is
+  missing; `scripts/spb-smoke.sh` runs one bridge with `sp-source-id = "auto"`.
+
+### Changed
+
+- **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
+  two bridges advertise now belongs to the bridge with the *least* Bridge ID;
+  wren used to give it to the highest, after RFC 6329 §14.1. This is a
+  behaviour change: on an existing SPVID clash, the other bridge's tree is now
+  the one built. A clashing SPSourceID, which used to give no bridge SPBM
+  multicast trees, now belongs to the least Bridge ID as well, and every
+  bridge's SPSourceID counts, not only those of SPBM bridges. `show spb` names
+  the bridge that keeps the value and says when two configured values need
+  the operator.
+- **SPB bridges advertising SPSourceID 0 are left out of SPF.** Per §27.10 and
+  §28.12.5 g, such a bridge is still acquiring the database. wren used to keep
+  it as transit and only skipped its multicast trees; it now leaves it out of
+  the computation entirely. Because of this, a configured SPSourceID can no
+  longer be 0 on an SPBV-only bridge either: a System ID whose low 20 bits are
+  zero needs an explicit `sp-source-id` or `"auto"`.
 
 ### Fixed
 

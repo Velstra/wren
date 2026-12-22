@@ -83,7 +83,7 @@ Equal-cost paths are split between B-VIDs by their ECT algorithms. In a square, 
 | `enabled` | `false` | Run the SPB instance. |
 | `system-id` | required | The nodal B-MAC, as `xxxx.xxxx.xxxx` or `xx:xx:xx:xx:xx:xx`. Must be a unicast MAC and not all zero. |
 | `bridge-priority` | `0x8000` | The 16-bit bridge priority: the high half of the Bridge ID that ECT tie-breaking uses. A multiple of 4096 (`0x1000`): IEEE 802.1Q keeps the low 12 bits for the system ID extension. |
-| `sp-source-id` | low 20 bits of `system-id` | The SPSourceID used in SPBM group addresses, `1`–`0xfffff`. Must be unique in the region; a clash is reported in `show spb`. |
+| `sp-source-id` | low 20 bits of `system-id` | The SPSourceID used in SPBM group addresses: `1`–`0xfffff`, or `"auto"` to have it allocated (see [Identifier allocation](#allocation)). A configured one must be unique in the region; on a clash the least Bridge ID keeps it, and `show spb` reports it. It is never 0: if the low 20 bits of `system-id` are zero, set it. |
 | `mt-id` | `0` | The IS-IS topology of the instance: `0` or `5`–`4094`. `1`–`4` are the IP topologies of RFC 5120 and `4095` is reserved. A non-zero MT ID adds the Multi-Topology TLV and uses TLV 222 for adjacencies. The SPB-MCID sub-TLV is still sent in the MT-Port-Cap TLV of MTID 0, as IEEE 802.1Q §28.12.2 requires. |
 | `mcid-name` | `"IEEE802.1 SPB Default"` | The Configuration Name of the MCID (IEEE 802.1Q §13.8), at most 32 bytes. Identical on every bridge of the region. |
 | `mcid-revision` | `0` | The Revision Level of the MCID, `0`–`65535`. Identical on every bridge of the region. |
@@ -112,7 +112,7 @@ Equal-cost paths are split between B-VIDs by their ECT algorithms. In a square, 
 | `vid` | required | A B-VID (SPBM) or Base VID (SPBV), `1`–`4094`, each listed once. At most 29, the limit of the SPB-Inst sub-TLV. |
 | `mode` | required | `"spbm"` or `"spbv"`. |
 | `ect` | `1` | ECT algorithm index `1`–`16`, meaning `00-80-C2-01` to `00-80-C2-10`. |
-| `spvid` | — | SPBV only, and required there: this bridge's SPVID for the Base VID, `1`–`4094`, distinct from every configured VID, and one of the `spvid-pool` VIDs (IEEE 802.1Q §12.25.4.1.2). An SPVID outside the default pool is still accepted, with a warning at start, so configurations written before the pool existed keep loading; set `spvid-pool` to include it. |
+| `spvid` | — | SPBV only, and required there: this bridge's SPVID for the Base VID, `1`–`4094`, distinct from every configured VID, and one of the `spvid-pool` VIDs (IEEE 802.1Q §12.25.4.1.2). An SPVID outside the default pool is still accepted, with a warning at start, so configurations written before the pool existed keep loading; set `spvid-pool` to include it. Or `"auto"` to have one allocated (see [Identifier allocation](#allocation)). |
 
 ### `[[spb.service]]` — SPBM I-SIDs
 
@@ -180,6 +180,26 @@ Changing the `ect` or `mode` of a Base VID whose Use-Flag is set is the error ch
 
 `mcid-check = "ignore"` skips check 1. The Base VID checks still apply. Some deployed bridges send an all-zero MCID and Aux MCID; with `"strict"` a link to such a bridge stays SPB operationally down, as the standard requires. `"ignore"` is not conformant: a neighbour with another VID allocation can then share SPB traffic with this bridge, with the duplicated or lost frames the MCID exists to prevent (§13.8). Use it only on links to such bridges, after checking their VID allocation by hand.
 
+## Identifier allocation {#allocation}
+
+Every bridge needs a region-wide unique SPSourceID, and every SPBV bridge an SPVID per Base VID. Wren follows IEEE 802.1Q-2022 §27.10 for both:
+
+- **Clashes.** When two bridges advertise the same SPSourceID, or the same SPVID, the bridge with the numerically least Bridge ID (bridge priority, then System ID) keeps it, configured or not. The other one gets no SPBM multicast trees, or roots no SPBV tree, until it advertises another value. `show spb` names both bridges. A bridge whose value was auto-allocated moves by itself; when both values are configured, the operator has to change one. Earlier builds gave a clashing SPVID to the *highest* Bridge ID (RFC 6329 §14.1) and a clashing SPSourceID to nobody.
+- **SPSourceID 0** means "not allocated yet". A bridge that advertises it is left out of every bridge's computation, as transit too, and `show spb` lists it as having no SPSourceID yet. A bridge that advertises SPVID 0 for a Base VID roots no tree for it but stays on the others' trees.
+- **`"auto"`.** The bridge advertises 0 until it has acquired the database. Then it takes the free values in ascending order (`1`–`0xfffff` for an SPSourceID; `3600`–`3999` minus every Base VID for an SPVID, the 802.1Q default SPVID pool), and of them the one at position *Bridge ID modulo the number of free values*. Values any other bridge advertises are never picked. The LSP carries the V bit (SPSourceID) or the A bit (SPVID). A second auto SPVID is picked the same way from what is left.
+- **Losing and freeing.** The allocation is re-evaluated every second. An auto-allocated value that another bridge with a lesser Bridge ID also claims is replaced at once. Values held by a bridge whose LSP is purged or ages out are free again.
+- **Exhaustion.** With no SPVID free, the Base VID keeps SPVID 0 and `show spb` says `none free`; values already held are kept.
+
+Where §27.10 leaves the choice open, wren does the following:
+
+- *Acquired* means that every neighbour with an up adjacency has described its whole database in CSNPs since the adjacency came up, and every LSP those CSNPs list as newer than the local copy has arrived. A new adjacency restarts this for its port; a value already held is kept meanwhile. A bridge with no up adjacency allocates once one holding time (`hello-interval` × `hello-multiplier`) has passed since it started, so a first adjacency can form first. A database that is full (`max-lsps`) may never count as acquired.
+- An auto-allocated value also gives way to a configured value of a bridge with a *greater* Bridge ID. §27.10 would grant the value to the auto bridge, while RFC 6329 lets configured values win; giving way ends the clash under both rules.
+- There is no hold-down: a lost value is replaced at the next evaluation, and the set of values to avoid grows with every loss.
+- Allocations are not kept across a restart (§27.10 makes reusing them optional).
+- An SPVID is allocated for every Base VID with `spvid = "auto"`; wren treats itself as a potential source on each.
+
+`show spb` prints an auto-allocated value with `(auto)`, or `- (auto, waiting for the database)` before it has one. The `+ spb local` line of a `monitor spb` snapshot carries the SPSourceID current at that moment (`0x00000` before allocation) and is not repeated when it changes. The multicast entries carry their DA and SPSourceID themselves, and are replaced when it changes.
+
 ## Observe the result {#inspecting-it}
 
 ```sh
@@ -220,7 +240,7 @@ A new port is announced before any entry names it, and a removed port after the 
 bash scripts/spb-smoke.sh
 ```
 
-Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key and a sixth that runs one B-VID under another ECT algorithm, rootless in throwaway namespaces. The lab checks that all adjacencies of the square come up and are in SPB use, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. The sixth bridge's adjacency comes up, but its link is SPB operationally down on both ends and advertised with SPB-Metric `0xffffff`. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item, including the MCID, byte for byte against a digest computed offline.
+Four bridges in a square with HMAC-SHA-256 authentication, plus a fifth with the wrong key and a sixth that runs one B-VID under another ECT algorithm, rootless in throwaway namespaces. The lab checks that all adjacencies of the square come up and are in SPB use, that a port missing at start is opened once it appears, and that the wrong-key bridge never gets an adjacency. The sixth bridge's adjacency comes up, but its link is SPB operationally down on both ends and advertised with SPB-Metric `0xffffff`. It checks that every bridge's `show spb fdb` equals the expectation `cargo test -p wren-daemon spb::smoke` computes offline from the same configuration files, and that the two B-VIDs take different equal-cost paths. One bridge runs with `sp-source-id = "auto"`; the lab checks that it allocates a value and sets the V bit. It checks that `monitor spb` moves the path when a link goes down and back when it returns, and that Wireshark dissects the captured Hellos and LSPs as configured with no expert or malformed item, including the MCID, byte for byte against a digest computed offline.
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/spb-smoke.sh).
 
@@ -239,5 +259,5 @@ With authentication, the HMAC schemes of RFC 5304 and RFC 5310 do not cover an L
 - **Hitless MCID migration.** The Aux MCID is always the MCID. A configuration change that changes the MCID makes every link to a bridge not yet changed a region boundary until that bridge is changed too. IEEE 802.1Q §27.4.1 lets a bridge keep advertising its previous MCID as the Aux MCID during such a change; wren does not.
 - **CST at region boundaries.** Wren has no CIST and sends no spanning-tree BPDUs. A link at a region boundary is simply not used for SPB traffic.
 - **MSTP and PBB-TE VIDs in the MCID.** The table maps only B-VIDs, Base VIDs and the SPVID pool. Every other VID maps to the CIST (0); MSTIs and the TE-MSTID (`0xFFE`) are never assigned.
-- **Automatic SPSourceID and SPVID allocation.** Both are configured; the A bit is never set.
+- **Allocation leftovers.** The SPVID pool is fixed to `3600`–`3999`. Past dynamic allocations are not kept across a restart. A bridge that cannot get an SPVID does not fall back to the common spanning tree for that VLAN as 802.1Q §27.10 describes: wren has no CST, so the bridge just sends nothing on the VLAN until it has an SPVID.
 - **Data plane.** Wren streams the FDB; programming 802.1ah or SPVID forwarding is the consumer's job.
