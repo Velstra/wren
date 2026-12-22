@@ -2672,8 +2672,9 @@ impl Ospf {
             // Our interfaces may just have become ones in a single area: we do not reach the
             // others any more.
             for area in areas {
-                self.originate_networks(area, LsType::SummaryNetwork, BTreeMap::new())
-                    .await;
+                for kind in [LsType::SummaryNetwork, LsType::SummaryAsbr] {
+                    self.originate_networks(area, kind, BTreeMap::new()).await;
+                }
             }
             if !mem::take(&mut self.translated).is_empty() {
                 self.originate_type_5().await;

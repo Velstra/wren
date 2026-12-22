@@ -142,7 +142,7 @@ impl Receiver {
     }
 
     /// For an interface that nothing is received on.
-    #[cfg(feature = "ospf")]
+    #[cfg(any(feature = "ospf", test))]
     pub(crate) fn none() -> Self {
         Self::with(None)
     }
@@ -351,7 +351,7 @@ fn of<'a>(
 }
 
 /// The sections whose protocol stops if one of its interfaces does not exist at startup.
-const NEEDED_AT_START: [&str; 3] = ["ospf3", "isis", "babel"];
+const NEEDED_AT_START: [&str; 2] = ["isis", "babel"];
 
 /// What `wren check` says about the interfaces of enabled protocols that do not exist
 /// here, one line per protocol and interface. The file is valid all the same.

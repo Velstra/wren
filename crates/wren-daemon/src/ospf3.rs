@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
@@ -64,13 +65,14 @@ use wren_ospfv3::{
 };
 
 use crate::auth_seq::{clock_secs, SeqStore};
-use crate::connected;
+use crate::connected::{self, IfaceAddrs};
 use crate::local_addrs::LocalAddrs;
 
 use crate::ospf_exchange::dd_seqnum_mismatch;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::{with_link_local, Receiver, Waiting};
 
 /// How often (seconds) the housekeeping timer advances dead/wait timers.
 const HOUSEKEEPING_SECS: u64 = 1;
@@ -306,6 +308,7 @@ struct Iface {
     /// The area this interface belongs to.
     area: Ipv4Addr,
     sock: Arc<UdpSocket>,
+    receiver: Receiver,
     /// The interface's IP MTU: named in our Database Descriptions, the limit for the
     /// neighbours' ones and for the size of every packet we send.
     mtu: LinkMtu,
@@ -316,6 +319,25 @@ struct Iface {
     link_lsdb: Lsdb,
 }
 
+impl Iface {
+    /// Whether the interface still has the link-local address we use on it, with `addrs` as
+    /// those it has now. Logs if not. Also takes over its other networks, and sets `changed`
+    /// if they differ from before.
+    fn follow_addresses(&mut self, addrs: &[connected::IfaceAddr], changed: &mut bool) -> bool {
+        if !link_locals(addrs).any(|addr| addr == self.link_local) {
+            info!(interface = %self.name, link_local = %self.link_local, "OSPFv3 lets go of the interface: its link-local address was removed");
+            return false;
+        }
+        let prefixes = global_networks(addrs);
+        if prefixes != self.prefixes {
+            info!(interface = %self.name, ?prefixes, "OSPFv3 interface has other prefixes now");
+            self.prefixes = prefixes;
+            *changed = true;
+        }
+        true
+    }
+}
+
 /// A loopback interface OSPFv3 covers. It has no socket, no neighbours and needs no
 /// link-local address; each of its global addresses is a host prefix of the router
 /// (RFC 5340 §4.4.3.9).
@@ -324,6 +346,21 @@ struct Loopback {
     addrs: Vec<Ipv6Addr>,
     /// The area it belongs to.
     area: Ipv4Addr,
+}
+
+/// What OSPFv3 needs to start on an interface that was waited for.
+enum Opened {
+    Link(OpenLink),
+    /// Its addresses.
+    Loopback(Vec<Ipv6Addr>),
+}
+
+struct OpenLink {
+    ifindex: u32,
+    sock: Arc<UdpSocket>,
+    link_local: Ipv6Addr,
+    /// Its other networks.
+    prefixes: Vec<(Ipv6Addr, u8)>,
 }
 
 /// Per-area link-state state. Area-scoped types live here; each area has its own
@@ -361,6 +398,8 @@ struct Ospf {
     cfg: Ospf3Config,
     ifaces: Vec<Iface>,
     loopbacks: Vec<Loopback>,
+    /// The interfaces that cannot be used yet, with their area.
+    waiting: Waiting<Ipv4Addr>,
     /// One link-state database per area.
     areas: BTreeMap<Ipv4Addr, Area>,
     /// The AS-wide database of AS-external LSAs (not area-scoped).
@@ -551,69 +590,15 @@ pub async fn run(
     mut bfd_down: mpsc::Receiver<crate::bfd_path::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut ifaces = Vec::new();
-    let mut loopbacks = Vec::new();
-    let mut areas: BTreeMap<Ipv4Addr, Area> = BTreeMap::new();
-    for ic in &cfg.interfaces {
-        let name = &ic.name;
-        if connected::is_loopback(name) {
-            let (_, prefixes) = iface_ipv6(name);
-            let addrs: Vec<Ipv6Addr> = prefixes.into_iter().map(|(addr, _)| addr).collect();
-            if addrs.is_empty() {
-                warn!(interface = %name, "no global IPv6 address — nothing for OSPFv3 to advertise on this loopback");
-                continue;
-            }
-            info!(interface = %name, ?addrs, area = %ic.area, "OSPFv3 advertising loopback addresses");
-            areas.entry(ic.area).or_insert_with(Area::new);
-            loopbacks.push(Loopback {
-                name: name.clone(),
-                addrs,
-                area: ic.area,
-            });
-            continue;
-        }
-        let (ifindex, std_sock) = open_ospf3_socket(name)
-            .with_context(|| format!("opening OSPFv3 socket on {name:?}"))?;
-        let (link_local, prefixes) = iface_ipv6(name);
-        let Some(link_local) = link_local else {
-            warn!(interface = %name, "no link-local IPv6 address — skipping OSPFv3 on this interface");
-            continue;
-        };
-        let sock = Arc::new(
-            UdpSocket::from_std(std_sock).context("registering OSPFv3 socket with tokio")?,
-        );
-        let mtu = LinkMtu::read(&*sock, name, Family::V6);
-        let mut fsm = Interface::new(cfg.router_id, cfg.priority, cfg.iface_type);
-        for act in fsm.handle(InterfaceEvent::InterfaceUp, &[]) {
-            debug!(interface = %name, ?act, "interface up");
-        }
-        info!(interface = %name, ifindex, %link_local, mtu = mtu.get(), area = %ic.area, kind = ?cfg.iface_type, "OSPFv3 up (proto 89)");
-        areas.entry(ic.area).or_insert_with(Area::new);
-        ifaces.push(Iface {
-            name: name.clone(),
-            ifindex,
-            interface_id: ifindex,
-            link_local,
-            prefixes,
-            area: ic.area,
-            sock,
-            mtu,
-            fsm,
-            neighbors: HashMap::new(),
-            wait_deadline: Some(cfg.dead_interval as u64),
-            link_lsdb: Lsdb::new(),
-        });
-    }
-    if ifaces.is_empty() {
-        warn!("OSPFv3 is enabled but no usable interfaces — nothing to do");
+    if cfg.interfaces.is_empty() {
+        warn!("OSPFv3 is enabled but no interfaces are configured — nothing to do");
         return Ok(());
     }
-
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<RawPacket>(256);
-    for iface in &ifaces {
-        spawn_receiver(iface.sock.clone(), iface.ifindex, pkt_tx.clone());
+    let mut waiting = Waiting::new("OSPFv3");
+    for ic in &cfg.interfaces {
+        waiting.add(&ic.name, ic.area);
     }
-    drop(pkt_tx);
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<RawPacket>(256);
 
     let seq_store = match cfg.auth {
         Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id), u64::MAX),
@@ -622,9 +607,10 @@ pub async fn run(
     let local = LocalAddrs::read(cfg.interfaces.iter().map(|i| i.name.clone()));
     let mut ospf = Ospf {
         cfg,
-        ifaces,
-        loopbacks,
-        areas,
+        ifaces: Vec::new(),
+        loopbacks: Vec::new(),
+        waiting,
+        areas: BTreeMap::new(),
         external_lsdb: Lsdb::new(),
         originated_externals: HashSet::new(),
         lsa_seqs: HashMap::new(),
@@ -648,11 +634,12 @@ pub async fn run(
         routes_known_at: None,
     };
     ospf.originate_externals().await;
-    ospf.reoriginate_and_flood().await;
-    ospf.run_spf_and_announce().await;
+    ospf.follow_interfaces(&pkt_tx, 0).await;
 
     let start = Instant::now();
+    // An interface sends its first Hello when it is opened.
     let mut hello = tokio::time::interval(Duration::from_secs(ospf.cfg.hello_interval as u64));
+    hello.tick().await;
     hello.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeeping.tick().await;
@@ -695,11 +682,7 @@ pub async fn run(
                 info!("OSPFv3 shutting down");
                 return Ok(());
             }
-            received = pkt_rx.recv() => {
-                let Some(pkt) = received else {
-                    warn!("all OSPFv3 receivers stopped");
-                    break;
-                };
+            Some(pkt) = pkt_rx.recv() => {
                 let now = start.elapsed().as_secs();
                 ospf.handle_packet(&pkt, now, false).await;
             }
@@ -708,6 +691,7 @@ pub async fn run(
             }
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
+                ospf.follow_interfaces(&pkt_tx, now).await;
                 ospf.refresh_mtus();
                 ospf.follow_local_addresses();
                 ospf.age_neighbors(now).await;
@@ -752,10 +736,136 @@ pub async fn run(
         // (a no-op when `[ospf3] bfd` is off).
         ospf.reconcile_bfd().await;
     }
-    Ok(())
 }
 
 impl Ospf {
+    /// Let go of the interfaces that are gone, or lost their link-local address, follow the
+    /// prefixes of the others, and start on those waited for that can be used now.
+    async fn follow_interfaces(&mut self, pkt_tx: &mpsc::Sender<RawPacket>, now: u64) {
+        // Failing to read the addresses does not mean that there are none.
+        let addrs = IfaceAddrs::read().context("reading the interface addresses");
+        let let_go = self.let_go_of_interfaces(addrs.as_ref().ok());
+        let opened = self.open_interfaces(&addrs, pkt_tx, now).await;
+        if let_go || opened {
+            self.reoriginate_and_flood().await;
+            self.run_spf_and_announce().await;
+        }
+    }
+
+    /// Wait again for the interfaces that are gone, or lost their link-local address in
+    /// `addrs`. Returns whether that or anything else about the interfaces changed.
+    fn let_go_of_interfaces(&mut self, addrs: Option<&IfaceAddrs>) -> bool {
+        let mut changed = false;
+        for mut iface in mem::take(&mut self.ifaces) {
+            if !iface.receiver.is_lost("OSPFv3", &iface.name, iface.ifindex)
+                && addrs.is_none_or(|all| iface.follow_addresses(all.of(&iface.name), &mut changed))
+            {
+                self.ifaces.push(iface);
+                continue;
+            }
+            changed = true;
+            for id in iface.neighbors.keys() {
+                info!(interface = %iface.name, neighbor = %id, "OSPFv3 neighbour down (interface)");
+            }
+            self.waiting.add(iface.name, iface.area);
+        }
+        for lo in mem::take(&mut self.loopbacks) {
+            if addrs.is_none_or(|all| loopback_addrs(all.of(&lo.name)) == lo.addrs) {
+                self.loopbacks.push(lo);
+            } else {
+                // Taken up again at once if it has other addresses now.
+                changed = true;
+                self.waiting.add(lo.name, lo.area);
+            }
+        }
+        changed
+    }
+
+    /// Start on the interfaces waited for that can be used now. Returns whether there were
+    /// any.
+    async fn open_interfaces(
+        &mut self,
+        addrs: &Result<IfaceAddrs>,
+        pkt_tx: &mpsc::Sender<RawPacket>,
+        now: u64,
+    ) -> bool {
+        let mut usable = None;
+        let opened = self.waiting.poll(|name, _| {
+            let all = addrs.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let addrs = all.of(name);
+            if connected::is_loopback(name) {
+                let addrs = loopback_addrs(addrs);
+                anyhow::ensure!(!addrs.is_empty(), "the loopback has no global IPv6 address");
+                return Ok(Opened::Loopback(addrs));
+            }
+            let link_local = link_locals(addrs)
+                .next()
+                .filter(|_| usable.get_or_insert_with(with_link_local).contains(name))
+                .context("the interface has no usable link-local IPv6 address")?;
+            let (ifindex, sock) = open_ospf3_socket(name)?;
+            Ok(Opened::Link(OpenLink {
+                ifindex,
+                sock: Arc::new(UdpSocket::from_std(sock)?),
+                link_local,
+                prefixes: global_networks(addrs),
+            }))
+        });
+        let any = !opened.is_empty();
+        for (name, area, opened) in opened {
+            self.areas.entry(area).or_insert_with(Area::new);
+            match opened {
+                Opened::Link(link) => {
+                    let iface = self.start_interface(name, area, link, pkt_tx, now);
+                    self.send_hello(&iface).await;
+                    self.ifaces.push(iface);
+                }
+                Opened::Loopback(addrs) => {
+                    info!(interface = %name, ?addrs, %area, "OSPFv3 advertising loopback addresses");
+                    self.loopbacks.push(Loopback { name, addrs, area });
+                }
+            }
+        }
+        any
+    }
+
+    /// Set up an interface that was just opened.
+    fn start_interface(
+        &self,
+        name: String,
+        area: Ipv4Addr,
+        link: OpenLink,
+        pkt_tx: &mpsc::Sender<RawPacket>,
+        now: u64,
+    ) -> Iface {
+        let OpenLink {
+            ifindex,
+            sock,
+            link_local,
+            prefixes,
+        } = link;
+        let mtu = LinkMtu::read(&*sock, &name, Family::V6);
+        let mut fsm = Interface::new(self.cfg.router_id, self.cfg.priority, self.cfg.iface_type);
+        for act in fsm.handle(InterfaceEvent::InterfaceUp, &[]) {
+            debug!(interface = %name, ?act, "interface up");
+        }
+        info!(interface = %name, ifindex, %link_local, mtu = mtu.get(), %area, kind = ?self.cfg.iface_type, "OSPFv3 up (proto 89)");
+        Iface {
+            name,
+            ifindex,
+            interface_id: ifindex,
+            link_local,
+            prefixes,
+            area,
+            receiver: Receiver::new(spawn_receiver(sock.clone(), ifindex, pkt_tx.clone())),
+            sock,
+            mtu,
+            fsm,
+            neighbors: HashMap::new(),
+            wait_deadline: Some(now + self.cfg.dead_interval as u64),
+            link_lsdb: Lsdb::new(),
+        }
+    }
+
     /// Snapshot every interface's neighbours for `show ospf3 neighbors`.
     fn neighbor_infos(&self) -> Vec<Ospf3NeighborInfo> {
         let mut out = Vec::new();
@@ -1930,7 +2040,8 @@ impl Ospf {
     }
 
     /// Since when, after our start, the neighbours have told us what they know: every link
-    /// has a Full one and none is still in the exchange, or the time for it is over.
+    /// has a Full one, also those we still wait for, and none is still in the exchange, or the
+    /// time for it is over.
     fn routes_known_since(&mut self, now: u64) -> Option<u64> {
         let latest = u64::from(self.cfg.dead_interval);
         let is_full = |n: &Ospf3Neighbor| n.fsm.state == NeighborState::Full;
@@ -1938,10 +2049,11 @@ impl Ospf {
             use NeighborState::{ExStart, Exchange, Loading};
             matches!(n.fsm.state, ExStart | Exchange | Loading)
         };
-        let all_full = self.ifaces.iter().all(|i| {
-            let mut neighbors = i.neighbors.values();
-            neighbors.clone().any(is_full) && !neighbors.any(in_exchange)
-        });
+        let all_full = self.waiting.is_empty()
+            && self.ifaces.iter().all(|i| {
+                let mut neighbors = i.neighbors.values();
+                neighbors.clone().any(is_full) && !neighbors.any(in_exchange)
+            });
         if self.routes_known_at.is_none() && (all_full || now >= latest) {
             self.routes_known_at = Some(now.min(latest));
         }
@@ -2040,10 +2152,21 @@ impl Ospf {
     /// non-backbone area, the routes of all other areas, also those known only from
     /// the Inter-Area-Prefix-LSAs in the backbone (RFC 2328 §12.4.3).
     async fn originate_summaries(&mut self) {
+        let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
         if !self.is_abr() {
+            // Our interfaces may just have become ones in a single area: we do not reach the
+            // others any more.
+            for area in areas {
+                let mut to_flood = Vec::new();
+                self.flush_stale(area, &mut to_flood, HashSet::new(), |a| {
+                    &mut a.originated_summaries
+                });
+                for lsa in &to_flood {
+                    self.flood_lsa(area, lsa).await;
+                }
+            }
             return;
         }
-        let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
         let links = self.link_union();
         let intra: BTreeMap<Ipv4Addr, spf::SpfResult> = areas
             .iter()
@@ -2786,24 +2909,28 @@ impl Ospf {
 
     async fn send_hellos(&self) {
         for iface in &self.ifaces {
-            let hello = Hello {
-                interface_id: iface.interface_id,
-                router_priority: iface.fsm.priority,
-                options: SELF_OPTIONS,
-                hello_interval: self.cfg.hello_interval,
-                dead_interval: self.cfg.dead_interval,
-                designated_router: iface.fsm.dr,
-                backup_designated_router: iface.fsm.bdr,
-                neighbors: iface
-                    .neighbors
-                    .values()
-                    .filter(|n| n.fsm.state >= NeighborState::Init)
-                    .map(|n| n.fsm.router_id)
-                    .collect(),
-            };
-            let bytes = self.encode(iface, Body::Hello(hello), ALL_SPF_ROUTERS);
-            send(&iface.sock, ALL_SPF_ROUTERS, iface.ifindex, &bytes).await;
+            self.send_hello(iface).await;
         }
+    }
+
+    async fn send_hello(&self, iface: &Iface) {
+        let hello = Hello {
+            interface_id: iface.interface_id,
+            router_priority: iface.fsm.priority,
+            options: SELF_OPTIONS,
+            hello_interval: self.cfg.hello_interval,
+            dead_interval: self.cfg.dead_interval,
+            designated_router: iface.fsm.dr,
+            backup_designated_router: iface.fsm.bdr,
+            neighbors: iface
+                .neighbors
+                .values()
+                .filter(|n| n.fsm.state >= NeighborState::Init)
+                .map(|n| n.fsm.router_id)
+                .collect(),
+        };
+        let bytes = self.encode(iface, Body::Hello(hello), ALL_SPF_ROUTERS);
+        send(&iface.sock, ALL_SPF_ROUTERS, iface.ifindex, &bytes).await;
     }
 
     // --- Helpers ----------------------------------------------------------
@@ -3016,7 +3143,11 @@ async fn send_all(sock: &UdpSocket, dst: Ipv6Addr, ifindex: u32, packets: &[Vec<
 }
 
 /// Spawn a task reading raw OSPFv3 datagrams from one interface into `pkt_tx`.
-fn spawn_receiver(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<RawPacket>) {
+fn spawn_receiver(
+    sock: Arc<UdpSocket>,
+    ifindex: u32,
+    pkt_tx: mpsc::Sender<RawPacket>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
@@ -3038,7 +3169,7 @@ fn spawn_receiver(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<RawPa
                 }
             }
         }
-    });
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3107,25 +3238,32 @@ fn join_group(fd: i32, group: Ipv6Addr, ifindex: u32) -> Result<()> {
     setsockopt_struct(fd, libc::IPPROTO_IPV6, libc::IPV6_ADD_MEMBERSHIP, &mreq)
 }
 
-/// The interface's link-local address and its other IPv6 networks (address and
-/// length), each once. On a loopback these are its addresses, with length 128.
-fn iface_ipv6(ifname: &str) -> (Option<Ipv6Addr>, Vec<(Ipv6Addr, u8)>) {
-    fn v6(addr: IpAddr) -> Option<Ipv6Addr> {
-        match addr {
-            IpAddr::V6(addr) => Some(addr),
-            IpAddr::V4(_) => None,
-        }
+fn v6(addr: IpAddr) -> Option<Ipv6Addr> {
+    match addr {
+        IpAddr::V6(addr) => Some(addr),
+        IpAddr::V4(_) => None,
     }
-    let addrs = connected::addresses(ifname).unwrap_or_default();
-    let link_local = addrs
-        .iter()
-        .find(|a| a.is_link_local())
-        .and_then(|a| v6(a.addr));
-    let prefixes = connected::networks(&addrs)
-        .into_iter()
+}
+
+/// The link-local ones among the addresses of an interface.
+fn link_locals(addrs: &[connected::IfaceAddr]) -> impl Iterator<Item = Ipv6Addr> + '_ {
+    let link_local = addrs.iter().filter(|a| a.is_link_local());
+    link_local.filter_map(|a| v6(a.addr))
+}
+
+/// The other IPv6 networks of an interface with these addresses, each once. On a loopback
+/// these are its addresses, with length 128.
+fn global_networks(addrs: &[connected::IfaceAddr]) -> Vec<(Ipv6Addr, u8)> {
+    let networks = connected::networks(addrs).into_iter();
+    networks
         .filter_map(|net| Some((v6(net.addr())?, net.len())))
-        .collect();
-    (link_local, prefixes)
+        .collect()
+}
+
+/// The addresses of a loopback that OSPFv3 advertises.
+fn loopback_addrs(addrs: &[connected::IfaceAddr]) -> Vec<Ipv6Addr> {
+    let networks = global_networks(addrs).into_iter();
+    networks.map(|(addr, _)| addr).collect()
 }
 
 /// What makes two Database Descriptions in a row duplicates (RFC 2328 §10.6): the
@@ -3283,6 +3421,74 @@ mod tests {
 
     /// As in OSPFv2: the forwarding address of an external is a virtual address that moves
     /// to us and away, on the shared network or on an interface without OSPF.
+    /// "test0" does not exist, so it counts as deleted.
+    #[tokio::test]
+    async fn a_deleted_interface_leaves_the_router_lsa_and_is_waited_for() {
+        let mut speaker = speaker(HIGH, LOW, 1500, 0).await;
+        let iface = &mut speaker.ifaces[0];
+        iface.neighbors.get_mut(&LOW).unwrap().fsm.state = NeighborState::Full;
+        iface.fsm.handle(InterfaceEvent::InterfaceUp, &[]);
+        speaker.reoriginate_and_flood().await;
+        let links = |speaker: &Ospf| {
+            let lsdb = &speaker.areas[&BACKBONE].lsdb;
+            let lsa = lsdb.iter().find(|l| l.header.ls_type == LsType::Router);
+            match &lsa.unwrap().body {
+                LsaBody::Router(r) => r.links.len(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(links(&speaker), 1);
+
+        let (pkt_tx, _pkt_rx) = mpsc::channel(1);
+        speaker.follow_interfaces(&pkt_tx, 5).await;
+        assert!(speaker.ifaces.is_empty() && !speaker.waiting.is_empty());
+        assert_eq!(links(&speaker), 0);
+        // Its neighbours may still tell us something once it is there.
+        let dead = u64::from(speaker.cfg.dead_interval);
+        assert_eq!(speaker.routes_known_since(5), None);
+        assert_eq!(speaker.routes_known_since(dead + 3), Some(dead));
+    }
+
+    #[tokio::test]
+    async fn the_summaries_go_with_the_last_interface_of_the_other_area() {
+        const OTHER: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
+        let mut speaker = speaker(HIGH, LOW, 1500, 0).await;
+        attach(&mut speaker, OTHER, 2);
+        speaker.reoriginate_and_flood().await;
+        let ages = |speaker: &Ospf| -> Vec<u16> {
+            let lsas = speaker.areas[&BACKBONE].lsdb.iter();
+            let summaries = lsas.filter(|l| l.header.ls_type == LsType::InterAreaPrefix);
+            summaries.map(|l| l.header.ls_age).collect()
+        };
+        assert_eq!(ages(&speaker), [0]);
+
+        speaker.ifaces.pop();
+        assert!(!speaker.is_abr());
+        speaker.reoriginate_and_flood().await;
+        assert_eq!(ages(&speaker), [MAX_AGE]);
+    }
+
+    #[tokio::test]
+    async fn an_interface_follows_its_prefixes_and_goes_with_its_link_local_address() {
+        let on = |addr: &str| connected::IfaceAddr {
+            addr: addr.parse().unwrap(),
+            len: 64,
+            loopback: false,
+        };
+        let mut speaker = speaker(HIGH, LOW, 1500, 0).await;
+        let iface = &mut speaker.ifaces[0];
+        iface.link_local = "fe80::1".parse().unwrap();
+        iface.prefixes = vec![("2001:db8:1::".parse().unwrap(), 64)];
+        // Another link-local address in front changes nothing.
+        let same = [on("fe80::2"), on("fe80::1"), on("2001:db8:1::1")];
+        let mut changed = false;
+        assert!(iface.follow_addresses(&same, &mut changed) && !changed);
+        let other = [on("fe80::1"), on("2001:db8:2::1")];
+        assert!(iface.follow_addresses(&other, &mut changed) && changed);
+        assert_eq!(iface.prefixes, [("2001:db8:2::".parse().unwrap(), 64)]);
+        assert!(!iface.follow_addresses(&other[1..], &mut changed));
+    }
+
     #[tokio::test]
     async fn a_forwarding_address_that_moves_to_us_and_away_is_followed() {
         const LOW: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
@@ -3554,6 +3760,7 @@ mod tests {
             prefixes: Vec::new(),
             area: BACKBONE,
             sock: Arc::new(sock),
+            receiver: Receiver::none(),
             mtu: LinkMtu::fixed(mtu),
             fsm: Interface::new(router_id, 1, InterfaceType::PointToPoint),
             neighbors: HashMap::from([(peer, neighbor)]),
@@ -3569,6 +3776,7 @@ mod tests {
             cfg,
             ifaces: vec![iface],
             loopbacks: Vec::new(),
+            waiting: Waiting::new("OSPFv3"),
             areas: BTreeMap::from([(BACKBONE, area)]),
             external_lsdb: Lsdb::new(),
             originated_externals: HashSet::new(),
@@ -3635,6 +3843,7 @@ mod tests {
             prefixes: vec![(network, 64)],
             area,
             sock: speaker.ifaces[0].sock.clone(),
+            receiver: Receiver::none(),
             mtu: LinkMtu::fixed(1500),
             fsm: Interface::new(speaker.cfg.router_id, 1, InterfaceType::PointToPoint),
             neighbors: HashMap::new(),
