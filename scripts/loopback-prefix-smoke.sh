@@ -21,10 +21,7 @@
 #   * nothing for 127.0.0.0/8 or ::1;
 #   * no route to a virtual address, neither while A has it nor after it has moved to B
 #     (by hand, or because B is the VRRP master);
-# and a ping from loopback to loopback must be answered in both families. The IS-IS
-# phase reads the table of B's wren and sends no ping: wren takes the next hops of an
-# IS-IS neighbour from all addresses in its LSP, and the kernel refuses those that are
-# not on the link. For OSPF,
+# and a ping from loopback to loopback must be answered in both families. For OSPF,
 # `lo` is shown in state Loopback and adds nothing to the metric (RFC 2328 §12.4.1).
 #
 # Usage:  bash scripts/loopback-prefix-smoke.sh [PHASE...]
@@ -96,11 +93,8 @@ smoke_ns --timeout 400 bash -c '
   sleep 1
 
   has() { local r; r="$(learned)"; grep -qE "^$1(/[0-9]+)? via" <<<"$r"; }
-  # What a protocol of B learned, as far as the phase can tell.
-  learned() {
-    if [[ $phase == isis ]]; then in_b "$WREN" --socket "$WORK/b.sock" show routes 2>/dev/null || true
-    else in_b ip route show; in_b ip -6 route show; fi
-  }
+  # What is in the kernel of B.
+  learned() { in_b ip route show; in_b ip -6 route show; }
   VIRTUAL=(10.0.0.100/32 2001:db8:1::100/128)
   # No route to a virtual address on either router; the argument says when.
   no_virtual() {
@@ -111,7 +105,6 @@ smoke_ns --timeout 400 bash -c '
   }
   b_is_master() { grep -q "inet 10\.9\.0\.100/" <<<"$(in_b ip addr show dev veth1)"; }
   answers() {
-    [[ $phase == isis ]] && return
     ping -c1 -W1 -I 10.255.0.1 10.255.0.2 >/dev/null 2>&1 &&
       ping -6 -c1 -W1 -I 2001:db8:ffff::1 2001:db8:ffff::2 >/dev/null 2>&1
   }
