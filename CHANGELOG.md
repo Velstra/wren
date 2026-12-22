@@ -56,9 +56,12 @@ follows [Semantic Versioning](https://semver.org/).
   snapshot and then changes, for a data plane to program. Nothing is
   programmed into the kernel. The configuration is validated up front
   (duplicate VIDs and I-SIDs, ECT range, SPVID and VID ranges, the reserved
-  I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). The MCID
-  and Agreement Digest in Hellos are placeholders until the agreement protocol
-  exists. `scripts/spb-smoke.sh` runs four bridges in a square, rootless:
+  I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). Until the
+  agreement protocol exists, Hellos carry an all-zero MCID that is not
+  compared and no SPB-Digest: RFC 6329 §13.2 turns digest loop prevention off
+  on both ends when one side does not send it, where a placeholder digest
+  could make a digest-capable neighbour block the link indefinitely.
+  `scripts/spb-smoke.sh` runs four bridges in a square, rootless:
   every FDB must equal the expectation computed offline from the same
   configuration files, the two B-VIDs must take different equal-cost paths,
   `monitor spb` must follow two link flaps, and Wireshark must dissect the

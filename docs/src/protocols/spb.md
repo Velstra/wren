@@ -183,6 +183,6 @@ With authentication, the HMAC schemes of RFC 5304 and RFC 5310 do not cover an L
 
 ## Not yet implemented {#not-yet-implemented}
 
-- **Agreement protocol.** The SPB-MCID and SPB-Digest in Hellos are placeholders (an all-zero MCID, digest convention V=0, all-zero digest) and are not compared. A neighbour whose B-VID/ECT set differs is refused outright, where RFC 6329 instead advertises the link at maximum metric until the digests agree.
+- **Agreement protocol.** Hellos carry no SPB-Digest sub-TLV, and a received one is ignored. RFC 6329 §13.2 says that "when one peer supports this TLV and the other does not, loop prevention by Agreement Digest Must Not be done by either side". A placeholder digest would make a digest-capable neighbour treat wren as taking part, and since the digests would never agree, that neighbour could block forwarding on the link indefinitely. Leaving the sub-TLV out turns digest loop prevention off on both ends. The SPB-MCID is sent with an all-zero MCID and Aux MCID and is not compared. A neighbour whose B-VID/ECT set differs is refused outright, where RFC 6329 §15.1 lets the adjacency form and advertises the link at the maximum SPB metric (2^24 - 1) for incompatible SPB configuration.
 - **Automatic SPSourceID and SPVID allocation.** Both are configured; the A bit is never set.
 - **Data plane.** Wren streams the FDB; programming 802.1ah or SPVID forwarding is the consumer's job.
