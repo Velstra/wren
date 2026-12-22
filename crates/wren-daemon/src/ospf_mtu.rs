@@ -194,7 +194,7 @@ impl MtuCheck {
                 %neighbor,
                 neighbor_mtu = theirs,
                 interface_mtu = ours,
-                "{protocol} Database Description rejected: the neighbour's MTU is larger than this interface's, so the adjacency stays in ExStart; set the same MTU on both ends"
+                "{protocol} Database Description rejected: the neighbour's MTU is larger than this interface's, so no adjacency can form; set the same MTU on both ends"
             );
         }
         false

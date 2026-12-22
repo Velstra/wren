@@ -298,6 +298,11 @@ follows [Semantic Versioning](https://semver.org/).
   The database kept the checksum of the instance before, so Database Descriptions
   named another instance than the one wren then sent. A neighbour could request
   such an LSA again and again and restart the adjacency each time.
+- **OSPFv2 and OSPFv3 keep to the DD sequence (RFC 2328 §10.6).** A repeat of the
+  master's first Database Description restarted the exchange instead of getting the
+  same answer again, and a stale one was taken for the next, which skipped part of
+  the database. A repeated Database Description now names the current MTU, so an
+  MTU lowered on both ends during an exchange no longer stops it.
 
 ## [0.6.0] — 2026-12-17
 

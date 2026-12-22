@@ -158,6 +158,9 @@ struct Ospf3Neighbor {
     summary_list: VecDeque<LsaHeader>,
     /// The last Database Description sent in Exchange, for retransmission.
     last_dd: Option<DatabaseDescription>,
+    /// The last Database Description accepted from the neighbour, to tell a repeated
+    /// one from the next (§10.6).
+    last_received_dd: Option<DdIdentity>,
     /// The MTU check on this neighbour's Database Descriptions.
     mtu_check: MtuCheck,
     /// The LSAs we still need from this neighbour (§10.9 request list).
@@ -179,6 +182,7 @@ impl Ospf3Neighbor {
             master: false,
             summary_list: VecDeque::new(),
             last_dd: None,
+            last_received_dd: None,
             mtu_check: MtuCheck::default(),
             request_list: Vec::new(),
             retransmit_list: HashMap::new(),
@@ -865,6 +869,7 @@ impl Ospf {
                         n.retransmit_list.clear();
                         n.summary_list.clear();
                         n.last_dd = None;
+                        n.last_received_dd = None;
                     }
                 }
                 _ => {}
@@ -885,6 +890,7 @@ impl Ospf {
             n.master = true; // tentatively, until negotiation
             n.summary_list.clear();
             n.last_dd = None;
+            n.last_received_dd = None;
             n.request_list.clear();
             n.retransmit_list.clear();
             n.addr
@@ -927,26 +933,28 @@ impl Ospf {
             && dd.flags & DD_FLAG_MORE != 0
             && dd.flags & DD_FLAG_MASTER != 0
             && dd.lsa_headers.is_empty();
-        let recv_more = dd.flags & DD_FLAG_MORE != 0;
 
         match state {
             NeighborState::ExStart => {
                 if is_init && u32::from(nbr_id) > u32::from(self_id) {
+                    n.last_received_dd = Some(dd_identity(dd));
                     self.negotiation_done(idx, nbr_id, false, dd.dd_sequence)
                         .await;
                 } else if dd.flags & DD_FLAG_INIT == 0
                     && dd.flags & DD_FLAG_MASTER == 0
                     && u32::from(nbr_id) < u32::from(self_id)
                 {
-                    let our_seq = self.ifaces[idx].neighbors[&nbr_id].dd_seq;
+                    let our_seq = n.dd_seq;
                     if dd.dd_sequence == our_seq {
+                        n.last_received_dd = Some(dd_identity(dd));
                         self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
-                        self.negotiation_done(idx, nbr_id, true, our_seq + 1).await;
+                        self.negotiation_done(idx, nbr_id, true, our_seq.wrapping_add(1))
+                            .await;
                     }
                 }
             }
             NeighborState::Exchange | NeighborState::Loading | NeighborState::Full => {
-                self.exchange_dd(idx, nbr_id, dd, recv_more).await;
+                self.exchange_dd(idx, nbr_id, dd).await;
             }
             _ => {}
         }
@@ -967,56 +975,57 @@ impl Ospf {
         self.send_exchange_dd(idx, nbr_id).await;
     }
 
-    /// Handle a DD packet while in Exchange and drive the lockstep to completion.
-    async fn exchange_dd(
-        &mut self,
-        idx: usize,
-        nbr_id: Ipv4Addr,
-        dd: &DatabaseDescription,
-        recv_more: bool,
-    ) {
-        let (master, our_seq, described_all, exchanging) = {
-            let n = &self.ifaces[idx].neighbors[&nbr_id];
-            let exchanging = n.fsm.state == NeighborState::Exchange;
-            (n.master, n.dd_seq, n.described_all(), exchanging)
+    /// Handle a Database Description received past ExStart (§10.6): repeat our answer
+    /// to a duplicate, take the next one in sequence, and start over on any other.
+    async fn exchange_dd(&mut self, idx: usize, nbr_id: Ipv4Addr, dd: &DatabaseDescription) {
+        let recv_more = dd.flags & DD_FLAG_MORE != 0;
+        let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+        let master = n.master;
+        // Before anything else: a repeat of the master's first DD still has the Init
+        // bit set, and of its last one still arrives when we are Full.
+        if n.last_received_dd == Some(dd_identity(dd)) {
+            if !master {
+                // Our answer was lost, so repeat that. The master drops duplicates.
+                self.resend_dd(idx, nbr_id).await;
+            }
+            return;
+        }
+        let our_seq = n.dd_seq;
+        let expected = if master {
+            our_seq
+        } else {
+            our_seq.wrapping_add(1)
         };
-        // RFC 2328 §10.6 (RFC 5340): past ExStart, a DD that sets the Init bit or
-        // whose Master/Slave bit contradicts the negotiated roles means the
-        // neighbour restarted its exchange or the roles desynced — generate
-        // SeqNumberMismatch to resynchronise from ExStart now instead of stalling
-        // until the inactivity timer expires. See `dd_seqnum_mismatch`.
         let recv_master = dd.flags & DD_FLAG_MASTER != 0;
         let recv_init = dd.flags & DD_FLAG_INIT != 0;
-        if crate::ospf::dd_seqnum_mismatch(recv_init, recv_master, master) {
-            let acts = self.ifaces[idx]
-                .neighbors
-                .get_mut(&nbr_id)
-                .unwrap()
+        // Generate SeqNumberMismatch to drop straight back to ExStart and
+        // resynchronise now; ignoring the packet would leave the adjacency stuck
+        // until the inactivity timer expires, and taking a stale one would skip
+        // part of the neighbour's database.
+        if n.fsm.state != NeighborState::Exchange
+            || dd.dd_sequence != expected
+            || crate::ospf::dd_seqnum_mismatch(recv_init, recv_master, master)
+        {
+            let acts = n
                 .fsm
                 .handle(NeighborEvent::SeqNumberMismatch, NeighborContext::default());
+            debug!(neighbor = %nbr_id, sequence = dd.dd_sequence, expected, flags = dd.flags, "OSPFv3 Database Description out of sequence: starting the exchange over");
             self.act_on_neighbor(idx, nbr_id, acts).await;
             return;
         }
+        n.last_received_dd = Some(dd_identity(dd));
+        let described_all = n.described_all();
+        n.dd_seq = dd.dd_sequence;
+        self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
         if master {
-            // Not the answer to our last DD, or a second copy of the final answer.
-            if dd.dd_sequence != our_seq || !exchanging {
-                return;
-            }
-            self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
             if described_all && !recv_more {
                 self.exchange_done(idx, nbr_id).await;
             } else {
-                self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap().dd_seq = our_seq + 1;
+                let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+                n.dd_seq = our_seq.wrapping_add(1);
                 self.send_exchange_dd(idx, nbr_id).await;
             }
         } else {
-            if dd.dd_sequence == our_seq {
-                // The master repeats itself: our answer was lost, so repeat that.
-                self.resend_dd(idx, nbr_id).await;
-                return;
-            }
-            self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap().dd_seq = dd.dd_sequence;
-            self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
             self.send_exchange_dd(idx, nbr_id).await;
             // Done once a DD without the M-bit has gone each way (§10.8).
             if !recv_more && self.ifaces[idx].neighbors[&nbr_id].described_all() {
@@ -1038,13 +1047,22 @@ impl Ospf {
 
     /// Send the last Exchange DD again (§10.8): as the master when the slave does not
     /// answer, as the slave when the master repeats its own.
+    ///
+    /// It names the MTU of now, not of when it was built: if both ends were lowered
+    /// in between, the neighbour would reject every repeat. Its size stays (the
+    /// neighbour may have the first copy, and a duplicate has to be one), so in that
+    /// one case IP fragments it.
     async fn resend_dd(&self, idx: usize, nbr_id: Ipv4Addr) {
         let iface = &self.ifaces[idx];
         let Some(n) = iface.neighbors.get(&nbr_id) else {
             return;
         };
         if let Some(dd) = &n.last_dd {
-            let bytes = self.dd_bytes(iface, n.addr, dd.clone());
+            let dd = DatabaseDescription {
+                interface_mtu: iface.mtu.get(),
+                ..dd.clone()
+            };
+            let bytes = self.dd_bytes(iface, n.addr, dd);
             send(&iface.sock, n.addr, iface.ifindex, &bytes).await;
         }
     }
@@ -2583,6 +2601,15 @@ fn network_v6(addr: Ipv6Addr, len: u8) -> Ipv6Addr {
     Ipv6Addr::from(bits & mask)
 }
 
+/// What makes two Database Descriptions in a row duplicates (RFC 2328 §10.6): the
+/// same I, M and MS bits, Options and DD sequence number.
+type DdIdentity = (u8, u32, u32);
+
+fn dd_identity(dd: &DatabaseDescription) -> DdIdentity {
+    let flags = dd.flags & (DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER);
+    (flags, dd.options, dd.dd_sequence)
+}
+
 /// Remove from a neighbour's retransmission list every LSA the acknowledged
 /// headers confirm (RFC 2328 §13.7, applied by RFC 5340). An entry is cleared only
 /// when the ack is for the same or a newer instance than the one we hold pending,
@@ -2892,6 +2919,15 @@ mod tests {
     /// A route to redistribute.
     pub(super) fn external_route() -> wren_core::Route {
         v6_static("2001:db8:11::/64")
+    }
+
+    /// A packet as the receiver task hands it over.
+    pub(super) fn raw(packet: &[u8]) -> RawPacket {
+        RawPacket {
+            ifindex: 1,
+            src: Ipv6Addr::LOCALHOST,
+            data: packet.to_vec(),
+        }
     }
 
     /// The databases of a speaker with one interface.
