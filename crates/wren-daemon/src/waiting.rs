@@ -70,6 +70,12 @@ impl<T> Waiting<T> {
         self.entries.is_empty()
     }
 
+    /// What is still waited for.
+    #[cfg(feature = "vrrp")]
+    pub(crate) fn items(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|entry| &entry.item)
+    }
+
     /// Try every interface once with `open`. Those it succeeds for are returned and no
     /// longer waited for. Why one failed is logged once, and again when it changes.
     pub(crate) fn poll<O>(
@@ -316,7 +322,7 @@ pub(crate) fn missing(cfg: &wren_config::Config, exists: impl Fn(&str) -> bool) 
     for name in cfg.vrrp.iter().map(|v| v.interface.as_str()) {
         if !exists(name) {
             push(format!(
-                "[[vrrp]] interface {name:?} does not exist; it has to when wren starts"
+                "[[vrrp]] interface {name:?} does not exist; the virtual router starts on it once it appears"
             ));
         }
     }
@@ -479,7 +485,7 @@ mod tests {
                 needed("ospf", "tun0"),
                 starts("bgp", "wan0"),
                 "[[vrrp]] interface \"wan0\" does not exist; \
-                 it has to when wren starts"
+                 the virtual router starts on it once it appears"
                     .into(),
             ]
         );
