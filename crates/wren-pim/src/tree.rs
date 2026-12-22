@@ -273,6 +273,21 @@ impl TreeTable {
         actions
     }
 
+    /// Forget the interface `ifindex`, which was deleted: nothing is forwarded to it any
+    /// more. Returns the upstream Prunes for the entries that were only for it.
+    pub fn drop_interface<R: RpfLookup>(&mut self, ifindex: u32, rpf: &R) -> Vec<JoinPruneAction> {
+        let keys: Vec<_> = self.entries.keys().copied().collect();
+        let mut actions = Vec::new();
+        for key in keys {
+            if let Some(e) = self.entries.get_mut(&key) {
+                e.local_oifs.remove(&ifindex);
+                e.join_oifs.remove(&ifindex);
+            }
+            actions.extend(self.reconcile(key, rpf));
+        }
+        actions
+    }
+
     /// Re-emit the upstream Join for every currently-joined entry — the periodic
     /// refresh (§4.11 `t_periodic`) and the response to a neighbour restart. Only
     /// entries that still have an OIF and a non-local RPF produce an action.
@@ -497,6 +512,28 @@ mod tests {
         let oifs = t.oifs_for(ip("198.51.100.1"), ip("239.1.1.1"), 2).unwrap();
         assert!(oifs.contains(&5));
         assert!(!oifs.contains(&2));
+    }
+
+    #[test]
+    fn a_deleted_interface_leaves_every_tree() {
+        let now = Instant::now();
+        let rpf = MockRpf::new().via("10.0.9.9", 2, Some("10.0.2.1")).via(
+            "10.0.8.8",
+            2,
+            Some("10.0.2.1"),
+        );
+        let mut t = table("10.0.9.9");
+        t.on_membership(5, ip("239.1.1.1"), None, true, &rpf);
+        t.on_membership(5, ip("239.2.2.2"), None, true, &rpf);
+        t.on_received_join(now, 6, ip("239.2.2.2"), None, &rpf);
+        t.on_received_join(now, 5, ip("239.3.3.3"), Some(ip("10.0.8.8")), &rpf);
+        // Interface 6 still wants 239.2.2.2; the other two were only for 5.
+        let actions = t.drop_interface(5, &rpf);
+        let pruned: Vec<_> = actions.iter().map(|a| (a.join, a.group)).collect();
+        assert_eq!(pruned, [(false, ip("239.1.1.1")), (false, ip("239.3.3.3"))]);
+        assert_eq!(t.len(), 1);
+        let oifs = t.oifs_for(ip("10.0.8.8"), ip("239.2.2.2"), 2).unwrap();
+        assert_eq!(oifs, BTreeSet::from([6]));
     }
 
     #[test]

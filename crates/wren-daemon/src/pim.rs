@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
@@ -70,6 +71,7 @@ use crate::igmp::MembershipUpdate;
 use crate::mroute::{self, MrouteSocket, Upcall, IGMPMSG_NOCACHE, IGMPMSG_WRONGVIF};
 use crate::query::QueryRequest;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::{Receiver, Waiting};
 
 /// PIM control messages ride with TTL 1 — they never leave the link (§4.9).
 const PIM_TTL: i32 = 1;
@@ -106,10 +108,13 @@ pub type PimQueryRequest = QueryRequest<PimQuery>;
 struct PimIface {
     name: String,
     sock: Arc<UdpSocket>,
+    receiver: Receiver,
     neighbors: NeighborTable,
     /// Our own primary IPv4 address on this interface (the Hello IP source / the
-    /// Join/Prune upstream check).
+    /// Join/Prune upstream check). Unspecified until it has one.
     addr: Ipv4Addr,
+    /// The first Hello with that address is still to be sent.
+    hello_due: bool,
 }
 
 /// A datagram received on a PIM socket, tagged with its arrival interface.
@@ -152,12 +157,17 @@ pub async fn run(
 ) -> Result<()> {
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(256);
 
-    // Open a PIM socket per interface and register each as a kernel VIF.
+    if cfg.interfaces.is_empty() {
+        warn!("PIM configured but no interface — nothing to do");
+        return Ok(());
+    }
+    let mut waiting = Waiting::new("PIM");
+    for name in &cfg.interfaces {
+        waiting.add(name, ());
+    }
     let mut ifaces: HashMap<u32, PimIface> = HashMap::new();
-    let mut name_to_index: HashMap<String, u32> = HashMap::new();
     let mut vif_to_index: HashMap<u16, u32> = HashMap::new();
     let mut index_to_vif: HashMap<u32, u16> = HashMap::new();
-    let mut next_vifi: u16 = 0;
 
     // Become the netns multicast router. If this fails (no CAP_NET_ADMIN, or the
     // kernel lacks multicast routing) PIM still runs its control plane — neighbours
@@ -170,52 +180,16 @@ pub async fn run(
         }
     };
 
-    for name in &cfg.interfaces {
-        match open_pim_socket(name) {
-            Ok((ifindex, sock)) => {
-                let sock = Arc::new(sock);
-                spawn_reader(sock.clone(), ifindex, pkt_tx.clone());
-                let addr = iface_ipv4(name).unwrap_or(Ipv4Addr::UNSPECIFIED);
-                let vifi = next_vifi;
-                next_vifi += 1;
-                if let Some(m) = &mroute {
-                    if let Err(e) = m.add_vif(vifi, ifindex) {
-                        warn!(iface = %name, error = %e, "PIM: MRT_ADD_VIF failed");
-                    }
-                }
-                name_to_index.insert(name.clone(), ifindex);
-                vif_to_index.insert(vifi, ifindex);
-                index_to_vif.insert(ifindex, vifi);
-                ifaces.insert(
-                    ifindex,
-                    PimIface {
-                        name: name.clone(),
-                        sock,
-                        neighbors: NeighborTable::new(),
-                        addr,
-                    },
-                );
-                info!(iface = %name, addr = %addr, vif = vifi, "PIM interface active");
-            }
-            Err(e) => warn!(iface = %name, error = %e, "PIM: skipping interface"),
-        }
-    }
-
-    if ifaces.is_empty() {
-        warn!("PIM configured but no usable interface — nothing to do");
-        return Ok(());
-    }
-
-    let rpf = RouteRpf {
+    let mut rpf = RouteRpf {
         local_addrs: all_local_ipv4(),
-        name_to_index: name_to_index.clone(),
+        name_to_index: HashMap::new(),
     };
     let mut tree = TreeTable::new(cfg.rp, Duration::from_secs(DEFAULT_JP_HOLDTIME_SECS as u64));
     // The (S,G) forwarding entries currently installed in the kernel, and the ifindex
     // of the incoming interface each was installed with.
     let mut installed: HashMap<(Ipv4Addr, Ipv4Addr), u32> = HashMap::new();
 
-    info!(rp = %cfg.rp, interfaces = ifaces.len(), "PIM-SM active (static RP)");
+    info!(rp = %cfg.rp, interfaces = cfg.interfaces.len(), "PIM-SM active (static RP)");
 
     // The upcall reader: read `NOCACHE` upcalls off the mroute socket into a channel.
     let (upcall_tx, mut upcall_rx) = mpsc::channel::<Upcall>(256);
@@ -227,11 +201,9 @@ pub async fn run(
     // restarts, which is exactly what a neighbour uses to detect our restart).
     let gen_id = generation_id();
 
-    // Send the startup Hello, then on every Hello tick.
-    send_hello_all(&ifaces, cfg.hello_interval, gen_id).await;
     let mut hello_tick = tokio::time::interval(cfg.hello_interval);
     hello_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    hello_tick.reset();
+    hello_tick.reset(); // housekeeping sends the first Hello on each interface
     let mut jp_tick =
         tokio::time::interval(Duration::from_secs(wren_pim::DEFAULT_JP_PERIOD_SECS as u64));
     jp_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -250,7 +222,68 @@ pub async fn run(
             }
             _ = housekeep.tick() => {
                 let now = Instant::now();
+                let lost = |(ifindex, i): &(&u32, &PimIface)| i.receiver.is_lost("PIM", &i.name, **ifindex);
+                let lost: Vec<u32> = ifaces.iter().filter(lost).map(|(ifindex, _)| *ifindex).collect();
+                for ifindex in lost {
+                    // The entries that came in on it are of no use to its successor.
+                    installed.retain(|(source, group), iif| {
+                        if *iif == ifindex {
+                            if let Some(m) = &mroute {
+                                let _ = m.del_mfc(*source, *group);
+                            }
+                        }
+                        *iif != ifindex
+                    });
+                    if let Some(vifi) = index_to_vif.remove(&ifindex) {
+                        vif_to_index.remove(&vifi);
+                        if let Some(m) = &mroute {
+                            // Fails if the kernel removed it together with the interface.
+                            let _ = m.del_vif(vifi);
+                        }
+                    }
+                    if let Some(iface) = ifaces.remove(&ifindex) {
+                        rpf.name_to_index.remove(&iface.name);
+                        waiting.add(&iface.name, ());
+                    }
+                    let actions = tree.drop_interface(ifindex, &rpf);
+                    send_join_prune_actions(&ifaces, &actions).await;
+                }
+                for (name, (), (ifindex, sock)) in waiting.poll(|name, ()| open_pim_socket(name)) {
+                    let vifi = free_vif(&vif_to_index);
+                    if let Some(m) = &mroute {
+                        if let Err(e) = m.add_vif(vifi, ifindex) {
+                            warn!(iface = %name, error = %e, "PIM: MRT_ADD_VIF failed");
+                        }
+                    }
+                    rpf.name_to_index.insert(name.clone(), ifindex);
+                    vif_to_index.insert(vifi, ifindex);
+                    index_to_vif.insert(ifindex, vifi);
+                    let sock = Arc::new(sock);
+                    let receiver = Receiver::new(spawn_reader(sock.clone(), ifindex, pkt_tx.clone()));
+                    info!(iface = %name, vif = vifi, "PIM interface active");
+                    let iface = PimIface {
+                        name,
+                        sock,
+                        receiver,
+                        neighbors: NeighborTable::new(),
+                        addr: Ipv4Addr::UNSPECIFIED,
+                        hello_due: true,
+                    };
+                    ifaces.insert(ifindex, iface);
+                }
                 for iface in ifaces.values_mut() {
+                    // Our address on the link may be assigned after the link appeared.
+                    if iface.addr.is_unspecified() {
+                        if let Some(addr) = iface_ipv4(&iface.name) {
+                            info!(iface = %iface.name, %addr, "PIM interface has an address");
+                            iface.addr = addr;
+                            iface.hello_due = true;
+                            rpf.local_addrs = all_local_ipv4();
+                        }
+                    }
+                    if iface.hello_due {
+                        iface.hello_due = send_hello(iface, cfg.hello_interval, gen_id).await.is_err();
+                    }
                     for ev in iface.neighbors.expire(now) {
                         info!(iface = %iface.name, neighbor = %ev.addr(), "PIM neighbor down (holdtime expired)");
                     }
@@ -285,7 +318,10 @@ pub async fn run(
                 let Some(payload) = ipv4_payload(&pkt.data) else { continue };
                 match Message::decode(payload) {
                     Ok(Message::Hello { options }) => {
-                        match iface.neighbors.on_hello(now, pkt.src, &options) {
+                        let event = iface.neighbors.on_hello(now, pkt.src, &options);
+                        // A new neighbour knows none of our Joins (§4.3.1, §4.5.4).
+                        let joins_due = matches!(event, Some(NeighborEvent::Up(_) | NeighborEvent::Restarted(_)));
+                        match event {
                             Some(NeighborEvent::Up(a)) =>
                                 info!(iface = %iface.name, neighbor = %a, "PIM neighbor up"),
                             Some(NeighborEvent::Restarted(a)) =>
@@ -293,6 +329,11 @@ pub async fn run(
                             Some(NeighborEvent::Down(a)) =>
                                 info!(iface = %iface.name, neighbor = %a, "PIM neighbor down (goodbye)"),
                             None => {}
+                        }
+                        if joins_due {
+                            let actions = tree.refresh_joins(&rpf);
+                            let there: Vec<_> = actions.into_iter().filter(|a| a.rpf_ifindex == pkt.ifindex).collect();
+                            send_join_prune_actions(&ifaces, &there).await;
                         }
                     }
                     Ok(Message::JoinPrune { upstream, groups, .. }) => {
@@ -442,9 +483,18 @@ fn reprogram_sg(
     }
 }
 
-/// Send a Hello out every PIM interface, advertising a Holdtime of 3.5 × the Hello
-/// period (the RFC default relation) and our DR priority + a Generation ID.
+/// Send a Hello out every PIM interface.
 async fn send_hello_all(ifaces: &HashMap<u32, PimIface>, hello_interval: Duration, gen_id: u32) {
+    for iface in ifaces.values() {
+        if let Err(e) = send_hello(iface, hello_interval, gen_id).await {
+            debug!(iface = %iface.name, error = %e, "PIM: hello send failed");
+        }
+    }
+}
+
+/// Send a Hello on `iface`, advertising a Holdtime of 3.5 × the Hello period (the RFC
+/// default relation) and our DR priority + a Generation ID.
+async fn send_hello(iface: &PimIface, hello_interval: Duration, gen_id: u32) -> io::Result<()> {
     let holdtime = (hello_interval.as_secs() as u16)
         .saturating_mul(7)
         .checked_div(2)
@@ -457,11 +507,15 @@ async fn send_hello_all(ifaces: &HashMap<u32, PimIface>, hello_interval: Duratio
             HelloOption::GenerationId(gen_id),
         ],
     };
-    for iface in ifaces.values() {
-        if let Err(e) = send_to(&iface.sock, &msg, ALL_PIM_ROUTERS).await {
-            debug!(iface = %iface.name, error = %e, "PIM: hello send failed");
-        }
-    }
+    send_to(&iface.sock, &msg, ALL_PIM_ROUTERS).await
+}
+
+/// The lowest VIF number not in use. One that belonged to a deleted interface is free
+/// again; the kernel has only [`mroute::MAXVIFS`] of them.
+fn free_vif(vif_to_index: &HashMap<u16, u32>) -> u16 {
+    (0..=u16::MAX)
+        .find(|vifi| !vif_to_index.contains_key(vifi))
+        .unwrap_or(u16::MAX)
 }
 
 /// Send a goodbye Hello (Holdtime 0) out every interface on shutdown.
@@ -604,7 +658,7 @@ async fn send_to(sock: &UdpSocket, msg: &Message, dst: Ipv4Addr) -> io::Result<(
 
 /// Spawn a task reading PIM datagrams off `sock`, tagging them with `ifindex` and the
 /// source address, into the central loop.
-fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) {
+fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
@@ -632,7 +686,7 @@ fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) {
                 }
             }
         }
-    });
+    })
 }
 
 /// Spawn a task reading `igmpmsg` upcalls off the mroute socket into `tx`.

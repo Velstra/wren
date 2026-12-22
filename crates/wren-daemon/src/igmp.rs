@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
@@ -45,7 +46,9 @@ use wren_igmp::proxy::{ForwardingEntry, IgmpProxy, ProxyAction};
 use wren_igmp::wire::{encode_float, GroupRecord, Message, Query, RecordType};
 use wren_igmp::{is_link_local_control, ALL_HOSTS, IGMPV3_ALL_ROUTERS, IGMP_PROTO};
 
+use crate::bfd_echo::name_to_index;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::{is_up, Receiver, Waiting};
 
 /// IGMP messages ride with TTL 1 — they never leave the link (§4).
 const IGMP_TTL: i32 = 1;
@@ -113,6 +116,9 @@ struct Iface {
     table: MembershipTable<Ipv4Addr>,
     /// Querier-election state (RFC 3376 §6): whether we currently send queries here.
     querier: QuerierState<Ipv4Addr>,
+    /// The first General Query with our present address is still to be sent.
+    query_due: bool,
+    receiver: Receiver,
     /// True if this interface feeds the RFC 4605 proxy (a downstream interface).
     proxy_downstream: bool,
     /// The SSM `(S,G)` sources we have advertised to PIM per group, so a leave (or
@@ -122,13 +128,29 @@ struct Iface {
     advertised_sources: HashMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
 }
 
+/// The proxy's upstream interface.
+struct Upstream {
+    name: String,
+    ifindex: u32,
+    sock: Arc<UdpSocket>,
+    agg: IgmpProxy,
+}
+
+impl Upstream {
+    /// Whether the interface was deleted, or created again. The socket only sends, so
+    /// nothing else would tell.
+    fn is_lost(&self) -> bool {
+        name_to_index(&self.name) != self.ifindex
+    }
+}
+
 /// A datagram received on one interface, tagged with its arrival interface.
 struct Packet {
     ifindex: u32,
     data: Vec<u8>,
 }
 
-/// Run the IGMP querier/proxy until `shutdown` fires or a fatal socket error.
+/// Run the IGMP querier/proxy until `shutdown` fires.
 pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let timers = TimerConfig {
         robustness: cfg.robustness.max(1),
@@ -143,60 +165,26 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
     // queries its LAN. Downstream interfaces additionally feed the proxy.
     let mut ifaces: HashMap<u32, Iface> = HashMap::new();
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(256);
-
-    let mut member_specs: Vec<(String, bool)> = Vec::new();
+    let mut waiting = Waiting::new("IGMP");
     for name in &cfg.querier_interfaces {
-        member_specs.push((name.clone(), false));
+        waiting.add(name, false);
     }
     for name in &cfg.downstream {
-        member_specs.push((name.clone(), true));
+        waiting.add(name, true);
     }
-
-    for (name, is_downstream) in member_specs {
-        match open_igmp_socket(&name, /* join_reports = */ true) {
-            Ok((ifindex, sock)) => {
-                let sock = Arc::new(sock);
-                spawn_reader(sock.clone(), ifindex, pkt_tx.clone());
-                // Our own source address on the link is what querier election
-                // compares; unknown → unspecified (the minimum), so we keep querying.
-                let own = iface_ipv4(&name).unwrap_or(Ipv4Addr::UNSPECIFIED);
-                ifaces.insert(
-                    ifindex,
-                    Iface {
-                        name: name.clone(),
-                        ifindex,
-                        sock,
-                        advertised_sources: HashMap::new(),
-                        table: MembershipTable::new(timers),
-                        querier: QuerierState::new(own, &timers),
-                        proxy_downstream: is_downstream,
-                    },
-                );
-                info!(iface = %name, addr = %own, downstream = is_downstream, "IGMP querier active");
-            }
-            Err(e) => warn!(iface = %name, error = %e, "IGMP: skipping interface"),
-        }
-    }
-
     // The proxy upstream: a send-only IGMP socket we act as a host on.
-    let mut proxy: Option<(Arc<UdpSocket>, IgmpProxy)> = match &cfg.upstream {
-        Some(up) => match open_igmp_socket(up, /* join_reports = */ false) {
-            Ok((_ifindex, sock)) => {
-                info!(iface = %up, "IGMP proxy upstream active (RFC 4605)");
-                Some((Arc::new(sock), IgmpProxy::new()))
-            }
-            Err(e) => {
-                warn!(iface = %up, error = %e, "IGMP proxy upstream not started");
-                None
-            }
-        },
-        None => None,
-    };
+    let mut upstream_waiting = Waiting::new("IGMP proxy upstream");
+    if let Some(name) = &cfg.upstream {
+        upstream_waiting.add(name, ());
+    }
+    let mut proxy: Option<Upstream> = None;
 
-    if ifaces.is_empty() && proxy.is_none() {
-        warn!("IGMP configured but no usable interface — nothing to do");
+    if waiting.is_empty() && upstream_waiting.is_empty() {
+        warn!("IGMP configured but no interface — nothing to do");
         return Ok(());
     }
+    attach(&mut waiting, &mut ifaces, &timers, &pkt_tx);
+    attach_upstream(&mut upstream_waiting, &mut proxy, &ifaces).await;
 
     // The floating-point query codes. Max Resp Code = Query Response Interval in
     // 1/10 s; QQIC = Query Interval in seconds; the Last-Member (group-specific)
@@ -211,7 +199,9 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
 
     // Send the startup General Query on every interface we are the querier for, then
     // on the periodic tick.
-    send_general_query_all(&ifaces, &qp).await;
+    for iface in ifaces.values_mut() {
+        start_querying(iface, &timers, &qp).await;
+    }
 
     let mut query_tick = tokio::time::interval(cfg.query_interval);
     query_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -226,7 +216,21 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
             }
             _ = housekeep.tick() => {
                 let now = Instant::now();
+                let lost = |iface: &&Iface| iface.receiver.is_lost("IGMP", &iface.name, iface.ifindex);
+                let lost: Vec<u32> = ifaces.values().filter(lost).map(|i| i.ifindex).collect();
+                for mut iface in lost.iter().filter_map(|ifindex| ifaces.remove(ifindex)) {
+                    let groups = iface.table.active_groups();
+                    let events: Vec<_> = groups.into_iter().filter_map(|g| iface.table.drop_group(g)).collect();
+                    handle_events(&mut iface, &events, &mut proxy, &qp, &pim_feed).await;
+                    waiting.add(&iface.name, iface.proxy_downstream);
+                }
+                if let Some(up) = proxy.take_if(|up| up.is_lost()) {
+                    upstream_waiting.add(up.name, ());
+                }
+                attach(&mut waiting, &mut ifaces, &timers, &pkt_tx);
+                attach_upstream(&mut upstream_waiting, &mut proxy, &ifaces).await;
                 for iface in ifaces.values_mut() {
+                    start_querying(iface, &timers, &qp).await;
                     // Resume querying if the elected querier has gone silent.
                     if let Some(ElectionEvent::BecameQuerier) = iface.querier.tick(now) {
                         info!(iface = %iface.name, "IGMP: resuming querier role (other querier gone)");
@@ -260,8 +264,8 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
             r = shutdown.changed() => {
                 if r.is_ok() && *shutdown.borrow() {
                     // Leave every upstream group as a well-behaved host on the way out.
-                    if let Some((sock, proxy)) = proxy.as_mut() {
-                        let groups: Vec<Ipv4Addr> = proxy.joined_groups().copied().collect();
+                    if let Some(Upstream { sock, agg, .. }) = &proxy {
+                        let groups: Vec<Ipv4Addr> = agg.joined_groups().copied().collect();
                         for g in groups {
                             let _ = send_to(sock, &upstream_report(g, false), IGMPV3_ALL_ROUTERS).await;
                         }
@@ -274,12 +278,84 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
     }
 }
 
+/// Start on the interfaces waited for that can be used now.
+fn attach(
+    waiting: &mut Waiting<bool>,
+    ifaces: &mut HashMap<u32, Iface>,
+    timers: &TimerConfig,
+    pkt_tx: &mpsc::Sender<Packet>,
+) {
+    let opened = waiting.poll(|name, _| open_igmp_socket(name, /* join_reports = */ true));
+    for (name, proxy_downstream, (ifindex, sock)) in opened {
+        let sock = Arc::new(sock);
+        let receiver = Receiver::new(spawn_reader(sock.clone(), ifindex, pkt_tx.clone()));
+        // Our own source address on the link is what querier election compares; unknown →
+        // unspecified (the minimum), so we keep querying.
+        let own = iface_ipv4(&name).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        info!(iface = %name, addr = %own, downstream = proxy_downstream, "IGMP querier active");
+        ifaces.insert(
+            ifindex,
+            Iface {
+                name,
+                ifindex,
+                sock,
+                advertised_sources: HashMap::new(),
+                table: MembershipTable::new(*timers),
+                querier: QuerierState::new(own, timers),
+                query_due: true,
+                receiver,
+                proxy_downstream,
+            },
+        );
+    }
+}
+
+/// Start on the proxy's upstream interface once it is up, and join there what the
+/// downstream interfaces want already.
+async fn attach_upstream(
+    waiting: &mut Waiting<()>,
+    proxy: &mut Option<Upstream>,
+    ifaces: &HashMap<u32, Iface>,
+) {
+    let opened = waiting.poll(|name, _| {
+        anyhow::ensure!(is_up(name), "the interface is down");
+        open_igmp_socket(name, /* join_reports = */ false)
+    });
+    for (name, _, (ifindex, sock)) in opened {
+        info!(iface = %name, "IGMP proxy upstream active (RFC 4605)");
+        let up = proxy.insert(Upstream {
+            name,
+            ifindex,
+            sock: Arc::new(sock),
+            agg: IgmpProxy::new(),
+        });
+        for iface in ifaces.values() {
+            sync_upstream(iface, up).await;
+        }
+    }
+}
+
+/// Send the first General Query on `iface` as soon as that works, and again once the
+/// interface has its address: the election starts over with it.
+async fn start_querying(iface: &mut Iface, timers: &TimerConfig, qp: &QueryParams) {
+    if iface.querier.own().is_unspecified() {
+        if let Some(own) = iface_ipv4(&iface.name) {
+            info!(iface = %iface.name, addr = %own, "IGMP querier has an address now");
+            iface.querier = QuerierState::new(own, timers);
+            iface.query_due = true;
+        }
+    }
+    if iface.query_due {
+        iface.query_due = send_general_query(iface, qp).await.is_err();
+    }
+}
+
 /// Turn a batch of membership events into log lines and, for a proxy-downstream
 /// interface, an upstream re-sync (join/leave the aggregated groups).
 async fn handle_events(
     iface: &mut Iface,
     events: &[MembershipEvent<Ipv4Addr>],
-    proxy: &mut Option<(Arc<UdpSocket>, IgmpProxy)>,
+    proxy: &mut Option<Upstream>,
     qp: &QueryParams,
     pim_feed: &Option<mpsc::Sender<MembershipUpdate>>,
 ) {
@@ -396,14 +472,18 @@ async fn handle_events(
         }
     }
 
-    // RFC 4605: aggregate this downstream's membership upstream. Link-local control
-    // groups (224.0.0.0/24) are never proxied.
+    if let Some(up) = proxy {
+        sync_upstream(iface, up).await;
+    }
+}
+
+/// RFC 4605: aggregate this downstream's membership upstream. Link-local control
+/// groups (224.0.0.0/24) are never proxied.
+async fn sync_upstream(iface: &Iface, up: &mut Upstream) {
     if !iface.proxy_downstream {
         return;
     }
-    let Some((up_sock, agg)) = proxy.as_mut() else {
-        return;
-    };
+    let Upstream { sock, agg, .. } = up;
     let wanted = iface
         .table
         .active_groups()
@@ -414,11 +494,11 @@ async fn handle_events(
         match action {
             ProxyAction::JoinUpstream(g) => {
                 info!(group = %g, "IGMP proxy: joining group upstream");
-                let _ = send_to(up_sock, &upstream_report(g, true), IGMPV3_ALL_ROUTERS).await;
+                let _ = send_to(sock, &upstream_report(g, true), IGMPV3_ALL_ROUTERS).await;
             }
             ProxyAction::LeaveUpstream(g) => {
                 info!(group = %g, "IGMP proxy: leaving group upstream");
-                let _ = send_to(up_sock, &upstream_report(g, false), IGMPV3_ALL_ROUTERS).await;
+                let _ = send_to(sock, &upstream_report(g, false), IGMPV3_ALL_ROUTERS).await;
             }
         }
     }
@@ -449,20 +529,24 @@ fn upstream_report(group: Ipv4Addr, join: bool) -> Message {
     }
 }
 
-/// Send a General Query out every interface we are the elected querier for (a
-/// non-querier stays silent, RFC 3376 §6).
+/// Send a General Query out every interface.
 async fn send_general_query_all(ifaces: &HashMap<u32, Iface>, qp: &QueryParams) {
-    let mut query = Query::general(qp.max_resp, qp.qrv, qp.qqic);
-    query.v3 = qp.v3;
-    let msg = Message::Query(query);
     for iface in ifaces.values() {
-        if !iface.querier.is_querier() {
-            continue;
-        }
-        if let Err(e) = send_to(&iface.sock, &msg, ALL_HOSTS).await {
+        if let Err(e) = send_general_query(iface, qp).await {
             debug!(iface = %iface.name, error = %e, "IGMP: general query send failed");
         }
     }
+}
+
+/// Send a General Query on `iface` if we are the elected querier there (a non-querier
+/// stays silent, RFC 3376 §6).
+async fn send_general_query(iface: &Iface, qp: &QueryParams) -> io::Result<()> {
+    if !iface.querier.is_querier() {
+        return Ok(());
+    }
+    let mut query = Query::general(qp.max_resp, qp.qrv, qp.qqic);
+    query.v3 = qp.v3;
+    send_to(&iface.sock, &Message::Query(query), ALL_HOSTS).await
 }
 
 /// Encode `msg` and send it to `dst` on `sock` (the kernel builds the IP header).
@@ -473,7 +557,7 @@ async fn send_to(sock: &UdpSocket, msg: &Message, dst: Ipv4Addr) -> io::Result<(
 
 /// Spawn a task that reads datagrams off `sock` and forwards them tagged with
 /// `ifindex` to the central loop.
-fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) {
+fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
@@ -496,7 +580,7 @@ fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) {
                 }
             }
         }
-    });
+    })
 }
 
 /// A raw IPv4 socket delivers the full datagram including the IP header. Validate
