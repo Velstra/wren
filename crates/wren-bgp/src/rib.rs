@@ -134,6 +134,18 @@ impl BgpRib {
         self.reselect(prefix)
     }
 
+    /// Withdraw every path `peer` offers for `prefix`, whatever its ADD-PATH Path
+    /// Identifier, re-select the best, and return the resulting change, if any.
+    pub fn withdraw_all_ids(&mut self, peer: IpAddr, prefix: Prefix) -> Option<RibEvent> {
+        if let Some(peers) = self.entries.get_mut(&prefix) {
+            peers.retain(|(p, _), _| *p != peer);
+            if peers.is_empty() {
+                self.entries.remove(&prefix);
+            }
+        }
+        self.reselect(prefix)
+    }
+
     /// Drop every path learned from `peer` (a session went down), returning the
     /// changes for each affected prefix.
     pub fn withdraw_peer(&mut self, peer: IpAddr) -> Vec<RibEvent> {
@@ -145,13 +157,7 @@ impl BgpRib {
             .collect();
         let mut events = Vec::new();
         for prefix in affected {
-            if let Some(peers) = self.entries.get_mut(&prefix) {
-                peers.retain(|(p, _), _| *p != peer);
-                if peers.is_empty() {
-                    self.entries.remove(&prefix);
-                }
-            }
-            if let Some(ev) = self.reselect(prefix) {
+            if let Some(ev) = self.withdraw_all_ids(peer, prefix) {
                 events.push(ev);
             }
         }

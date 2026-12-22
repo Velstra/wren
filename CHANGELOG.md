@@ -274,6 +274,27 @@ follows [Semantic Versioning](https://semver.org/).
   so the rest of it was taken for the next header. A peer sending many UPDATEs hit
   this within milliseconds and could loop for good. Received bytes now stay in the
   session's buffer.
+- **BGP: a route that stops being exportable to a peer is withdrawn from it.** wren
+  announced nothing when a route the peer already held could no longer be sent to it,
+  and the peer kept the old version for as long as the session lasted. That
+  concerned a best path that gained NO_EXPORT or NO_ADVERTISE, moved to the peer
+  itself or to an iBGP path that may not be reflected, came to be rejected by the
+  export filter or by the Only-To-Customer rules (RFC 9234), or got a next hop the
+  peer cannot be given. Each session now records what it has announced (RFC 4271
+  §3.2, §9.1.3), for IPv4 and IPv6 unicast, EVPN and VPN-IPv4. Further:
+  - When the best EVPN route moved from one peer to another, neither of the two
+    was told, and after a withdrawal the other peers got the remaining route with an
+    empty next hop.
+  - ADD-PATH peers are told when paths leave because a neighbour was removed or
+    exceeded `max-prefix`, a graceful restart ran out, or RPKI data changed. The
+    Only-To-Customer rules now apply to them too.
+  - A graceful restart that ran out, and an RPKI change, removed only the paths
+    received without an ADD-PATH Path Identifier.
+  - A peer that exceeds `max-prefix` loses its EVPN, FlowSpec, SR Policy and BGP-LS
+    routes as well.
+  - The end of a learned route no longer withdraws a route wren originates for the
+    same prefix.
+  - Withdrawals of many prefixes are split to the 4096-octet message size.
 - **BGP: a session that ended on its own is no longer logged as "command queue
   full".** The warning now means what it says.
 - **RPKI-RTR: a refresh that falls into a half-received PDU no longer breaks the
