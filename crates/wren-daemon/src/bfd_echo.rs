@@ -16,7 +16,7 @@
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 
@@ -120,8 +120,9 @@ impl EchoSock {
 
     /// Receive one IPv4 packet (the network-layer bytes; `SOCK_DGRAM` strips the
     /// Ethernet header). Inbound copies of our own transmissions (`PACKET_OUTGOING`)
-    /// are skipped so only the looped-back packet is returned.
-    pub async fn recv(&self) -> io::Result<Vec<u8>> {
+    /// are skipped so only the looped-back packet is returned, with the index of the
+    /// interface it arrived on.
+    pub async fn recv(&self) -> io::Result<(Vec<u8>, u32)> {
         loop {
             let mut guard = self.fd.readable().await?;
             match guard.try_io(|inner| recvfrom_ip(inner.get_ref().as_raw_fd())) {
@@ -152,7 +153,7 @@ impl EchoSock {
 
 /// `recvfrom` one frame, returning its IPv4 payload — or `None` if it was an outgoing
 /// copy of one of our own transmissions (which packet sockets are also handed).
-fn recvfrom_ip(fd: RawFd) -> io::Result<Option<Vec<u8>>> {
+fn recvfrom_ip(fd: RawFd) -> io::Result<Option<(Vec<u8>, u32)>> {
     let mut buf = vec![0u8; 1500];
     // SAFETY: zeroed sockaddr_ll is a valid receive address buffer.
     let mut sa: libc::sockaddr_ll = unsafe { mem::zeroed() };
@@ -175,7 +176,7 @@ fn recvfrom_ip(fd: RawFd) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     buf.truncate(n as usize);
-    Ok(Some(buf))
+    Ok(Some((buf, sa.sll_ifindex as u32)))
 }
 
 /// `sendto` an IP packet `ip` to `dst` out of `ifindex` with ethertype `proto_be`
@@ -272,14 +273,34 @@ pub fn build_echo_v6(our: Ipv6Addr, discr: u32, seq: u64) -> Vec<u8> {
     pkt
 }
 
-/// Parse a received IPv4 or IPv6 packet as one of our Echo packets, returning the
-/// carried `(discriminator, sequence)` if it is a UDP packet to [`ECHO_PORT`] with our
-/// magic. Handles both families so one receive path serves both Echo sockets.
-pub fn parse_echo(ip: &[u8]) -> Option<(u32, u64)> {
+/// The least TTL / Hop Limit an Echo of ours comes back with: it leaves with 255 and the
+/// neighbour forwards it once. RFC 5881 §5 sets no value for Echo packets; anything lower
+/// has crossed another router and cannot be one that the neighbour returned.
+pub const MIN_RETURNED_TTL: u8 = 254;
+
+/// A received Echo packet, as far as recognising our own needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Echo {
+    /// The IP source and destination address; both are ours in an Echo we sent.
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    /// The TTL / Hop Limit it arrived with.
+    pub ttl: u8,
+    /// The sending session's discriminator.
+    pub discr: u32,
+    /// The sequence number.
+    pub seq: u64,
+}
+
+/// Parse a received IPv4 or IPv6 packet as a Wren Echo packet: a UDP packet to
+/// [`ECHO_PORT`] with our magic. The neighbour's own Echoes look the same, so the caller
+/// still has to tell whether it sent this one. Handles both families so one receive path
+/// serves both Echo sockets.
+pub fn parse_echo(ip: &[u8]) -> Option<Echo> {
     if ip.is_empty() {
         return None;
     }
-    let (udp, next_header) = match ip[0] >> 4 {
+    let (udp, next_header, ttl, src, dst) = match ip[0] >> 4 {
         4 => {
             if ip.len() < 20 {
                 return None;
@@ -288,13 +309,15 @@ pub fn parse_echo(ip: &[u8]) -> Option<(u32, u64)> {
             if ihl < 20 || ip.len() < ihl {
                 return None;
             }
-            (&ip[ihl..], ip[9])
+            let addr = |at: usize| Some(<[u8; 4]>::try_from(&ip[at..at + 4]).ok()?.into());
+            (&ip[ihl..], ip[9], ip[8], addr(12)?, addr(16)?)
         }
         6 => {
             if ip.len() < IPV6_HEADER_LEN {
                 return None;
             }
-            (&ip[IPV6_HEADER_LEN..], ip[6])
+            let addr = |at: usize| Some(<[u8; 16]>::try_from(&ip[at..at + 16]).ok()?.into());
+            (&ip[IPV6_HEADER_LEN..], ip[6], ip[7], addr(8)?, addr(24)?)
         }
         _ => return None,
     };
@@ -313,7 +336,13 @@ pub fn parse_echo(ip: &[u8]) -> Option<(u32, u64)> {
     }
     let discr = u32::from_be_bytes(payload[4..8].try_into().ok()?);
     let seq = u64::from_be_bytes(payload[8..16].try_into().ok()?);
-    Some((discr, seq))
+    Some(Echo {
+        src,
+        dst,
+        ttl,
+        discr,
+        seq,
+    })
 }
 
 /// The internet checksum (RFC 1071) over `data`.
@@ -709,14 +738,15 @@ mod tests {
 
     #[test]
     fn echo_roundtrips_through_build_and_parse() {
-        let pkt = build_echo(
-            Ipv4Addr::new(10, 9, 0, 1),
-            0xdead_beef,
-            0x0102_0304_0506_0708,
+        let our = Ipv4Addr::new(10, 9, 0, 1);
+        let pkt = build_echo(our, 0xdead_beef, 0x0102_0304_0506_0708);
+        let echo = parse_echo(&pkt).expect("our own packet must parse");
+        assert_eq!(echo.discr, 0xdead_beef);
+        assert_eq!(echo.seq, 0x0102_0304_0506_0708);
+        assert_eq!(
+            (echo.src, echo.dst, echo.ttl),
+            (our.into(), our.into(), 255)
         );
-        let (discr, seq) = parse_echo(&pkt).expect("our own packet must parse");
-        assert_eq!(discr, 0xdead_beef);
-        assert_eq!(seq, 0x0102_0304_0506_0708);
     }
 
     #[test]
@@ -725,9 +755,13 @@ mod tests {
         let pkt = build_echo_v6(our, 0xcafe_babe, 0x1122_3344_5566_7788);
         assert_eq!(pkt[0] >> 4, 6); // IPv6 version nibble
         assert_eq!(pkt[6], 17); // next header: UDP
-        let (discr, seq) = parse_echo(&pkt).expect("our own v6 packet must parse");
-        assert_eq!(discr, 0xcafe_babe);
-        assert_eq!(seq, 0x1122_3344_5566_7788);
+        let echo = parse_echo(&pkt).expect("our own v6 packet must parse");
+        assert_eq!(echo.discr, 0xcafe_babe);
+        assert_eq!(echo.seq, 0x1122_3344_5566_7788);
+        assert_eq!(
+            (echo.src, echo.dst, echo.ttl),
+            (our.into(), our.into(), 255)
+        );
     }
 
     #[test]
