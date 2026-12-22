@@ -38,6 +38,18 @@ A burst of changes is answered once, 50 ms after its last change and at most 250
 
 A route the kernel refuses is logged as `route installation pending`, at most once a minute per route and for ten routes per comparison; `pending route installed` marks its return. [Link, address and hand-deletion test](https://github.com/Velstra/wren/blob/main/scripts/fib-reinstall-smoke.sh)
 
+### Routes the kernel does not take {#pending-routes}
+
+A gateway can be unreachable for good reasons: no cable, no DHCP address yet, a tunnel that comes up later. Wren starts anyway, installs the routes that are possible, and adds the others as soon as Linux accepts them. An error in the configuration file still prevents the start, as does a kernel table Wren cannot read or may not change.
+
+| Where | A route that is missing |
+| --- | --- |
+| `wren show routes` | line ends with `pending` |
+| `wren show reload` | `failed-route <table> <prefix> <protocol>` |
+| Log | `route installation pending` |
+
+`show reload` reports `state pending` while a static route is affected and `state degraded` while only learned ones are. A service manager sees a running daemon in either case, so check these states if something depends on a particular route. A reload waits for its static routes: while one is pending, `wren reload` fails after 30 s, and changed protocol settings take effect only once the route is installed. [Startup test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh)
+
 ## Compare competing sources {#best-path-selection}
 
 Within a table and prefix, higher administrative preference wins, followed by lower metric. Defaults include Connected 240, Static 200, OSPF 150, IS-IS 145, RIP 120, Babel 115, BGP 100, and Kernel 10. A BGP path first competes with other BGP paths inside the protocol. A configured static administrative `distance` uses the opposite scale: a larger distance makes it a weaker candidate.

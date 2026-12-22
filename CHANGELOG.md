@@ -264,6 +264,16 @@ follows [Semantic Versioning](https://semver.org/).
   until the carrier returned it restored no route on any link, and reloads
   stayed pending. The mark is now ignored, as it already was for multipath
   routes.
+- **An unreachable gateway no longer keeps wren from starting.** If the kernel
+  refused a single static route at startup, because the uplink had no cable or
+  no address yet or an interface did not exist, the daemon exited, and with it
+  every protocol. It now starts, installs what is possible, and adds the rest
+  about 0.1 s after the kernel accepts it. Until then `show routes` marks the
+  route `pending`, and `show reload` reports `state pending` with a
+  `failed-route` line. Routes that change while wren reads them, as they do
+  during boot, no longer end the start either. Errors in the configuration, a
+  kernel table that stays unreadable and a missing `CAP_NET_ADMIN` still do.
+  `scripts/startup-unreachable-smoke.sh` checks this.
 - **IPv6 multipath routes are no longer logged as refused although the kernel
   took them.** Linux changes two flags in the request while it adds the paths,
   and wren rejected the acknowledgement because it no longer matched what was

@@ -1287,6 +1287,26 @@ impl KernelFib {
         checked_ack(messages[0], msg)
     }
 
+    /// Whether this process may change the kernel's routes at all (`CAP_NET_ADMIN` in
+    /// its network namespace). Linux checks that before it looks at the request, so an
+    /// incomplete one shows it without changing anything.
+    pub fn may_write(&mut self) -> Result<bool, FibError> {
+        // An address family and nothing else: less is not even dispatched.
+        let mut request = vec![0u8; NLMSGHDR_LEN + 4];
+        request[0..4].copy_from_slice(&(NLMSGHDR_LEN as u32 + 4).to_ne_bytes());
+        request[NLMSGHDR_LEN] = libc::AF_INET as u8;
+        request[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
+        request[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+        request[8..12].copy_from_slice(&self.next_seq().to_ne_bytes());
+        let mut budget = ExchangeBudget::new();
+        match self.request_once(&request, &mut budget, &InterfaceBindings::default()) {
+            Err(error) if error.errno == Some(libc::EPERM) => Ok(false),
+            Err(error) if error.errno == Some(libc::EINVAL) => Ok(true),
+            Err(error) => Err(error.fib),
+            Ok(()) => Err(FibError("an incomplete route request was accepted".into())),
+        }
+    }
+
     fn next_seq(&mut self) -> u32 {
         let sequence = self.seq;
         self.seq = self.seq.wrapping_add(1);
@@ -2647,6 +2667,12 @@ mod tests {
             Some("2001:db8::2".parse().unwrap()),
             "the IPv6 gateway survives the kernel round trip"
         );
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN; run under unshare -Urn"]
+    fn the_right_to_write_routes_is_recognised() {
+        assert!(KernelFib::new().unwrap().may_write().unwrap());
     }
 
     /// Linux adds an IPv6 multipath route path by path and changes the request while

@@ -96,6 +96,40 @@ impl ReloadStatus {
         }
     }
 
+    /// This generation after a pass. One that completed with only learned routes
+    /// refused is `degraded`, which ends the reload; a refused static route is the
+    /// generation's own configuration missing from the kernel and keeps it `pending`
+    /// (retried, as an unknown pass is). Either way the status names the refused
+    /// routes.
+    fn after(&self, failed: &BTreeSet<(u32, Prefix)>, pass: &Pass) -> Self {
+        let (state, detail, failed_routes): (_, Option<&str>, _) = match pass {
+            Pass::Converged => ("converged", None, Vec::new()),
+            Pass::Unknown => (
+                "pending",
+                Some("forwarding-plane reconciliation incomplete; retry scheduled"),
+                Vec::new(),
+            ),
+            Pass::Refused(routes) if routes.iter().any(|r| r.protocol == Protocol::Static) => (
+                "pending",
+                Some("the kernel refused a configured route; retry scheduled"),
+                routes.clone(),
+            ),
+            Pass::Refused(routes) => (
+                "degraded",
+                Some("the kernel refused learned routes; retry scheduled"),
+                routes.clone(),
+            ),
+        };
+        Self {
+            generation: self.generation,
+            state,
+            pending_prefixes: failed.len(),
+            detail: detail.map(Into::into),
+            failed_routes,
+            in_flight: false,
+        }
+    }
+
     /// Whether this generation's reconciliation has finished: `converged`, or
     /// `degraded` — every configured route is in the kernel and only learned
     /// routes were refused (they stay queued for retry and are named in the
@@ -145,45 +179,107 @@ pub struct RouterReload {
     pub vrf_exports: HashMap<u32, Filter>,
 }
 
+/// What startup left behind for the router loop to continue with.
+#[derive(Debug, Default)]
+pub struct StartupRoutes {
+    /// The routes in the kernel.
+    exported: ExportedRoutes,
+    /// Those the kernel did not take, or not completely.
+    failed: BTreeSet<(u32, Prefix)>,
+    pass: Pass,
+    log: PassLog,
+}
+
+impl StartupRoutes {
+    pub fn installed(&self) -> usize {
+        self.exported.len()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.failed.len()
+    }
+
+    /// The status of the configuration the daemon started with.
+    pub fn status(&self) -> ReloadStatus {
+        ReloadStatus::startup().after(&self.failed, &self.pass)
+    }
+}
+
 /// Seed admitted statics into the RIB, then program only its final best paths.
-/// Export decisions never remove candidates from the RIB. The returned cache is
-/// evidence of successful writes, not a reconstruction from configured routes.
-/// Startup callers must propagate errors before exposing a healthy daemon.
+/// Export decisions never remove candidates from the RIB. The result is evidence of
+/// successful writes, not a reconstruction from configured routes.
+///
+/// A route the kernel refuses is no error: its gateway may become reachable, or its
+/// interface appear, long after the daemon started. An unknown forwarding plane is
+/// one, and callers must propagate it before exposing a healthy daemon.
 pub async fn seed_startup_routes(
     rib: &mut Rib,
     fib: &FibHandle,
     statics: &[Route],
     vrf_exports: &HashMap<u32, Filter>,
     fib_export: Option<&Filter>,
-) -> anyhow::Result<ExportedRoutes> {
+) -> anyhow::Result<StartupRoutes> {
     for route in statics {
         rib.update(route.clone());
     }
-    let mut exported = ExportedRoutes::new();
-    for best in rib.iter_best() {
-        let Some(route) = export_route(best, vrf_exports.get(&best.table)) else {
-            continue;
-        };
-        let Some(route) = export_route(&route, fib_export) else {
-            continue;
-        };
-        fib.apply(FibChange::Install(route.clone()))
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?;
-        exported.insert((route.table, route.prefix), route);
-    }
+    let mut startup = StartupRoutes::default();
+    let StartupRoutes {
+        exported,
+        failed,
+        pass,
+        log,
+    } = &mut startup;
+    *pass = reconcile_desired_checked(
+        rib,
+        fib,
+        vrf_exports,
+        fib_export,
+        exported,
+        &mut Vec::new(),
+        failed,
+        &BTreeSet::new(),
+        &mut true,
+        log,
+    )
+    .await;
     let observed = fib
         .owned_routes()
         .await
         .map_err(|error| anyhow::anyhow!(error))?;
+    // A route that has vanished since the pass is no reason to fail: the kernel has
+    // announced its removal, and the router answers that with another pass.
     anyhow::ensure!(
-        observed.len() == exported.len()
-            && exported
-                .values()
-                .all(|want| observed.iter().any(|have| same_forwarding(want, have))),
+        *pass != Pass::Unknown
+            && observed.iter().all(|have| {
+                exported
+                    .get(&(have.table, have.prefix))
+                    .is_some_and(|want| same_forwarding(want, have))
+            }),
         "startup forwarding-plane readback does not match exported routes"
     );
-    Ok(exported)
+    Ok(startup)
+}
+
+/// The first pause of [`retry_startup`]; each further one is twice as long.
+const STARTUP_RETRY: Duration = Duration::from_millis(100);
+const STARTUP_ATTEMPTS: usize = 5;
+
+/// Run a step of startup that needs to know the kernel's routes, again if necessary.
+/// They cannot be read while they change, and at boot they often do. An error that
+/// lasts longer than about 1.5 s is final.
+pub async fn retry_startup<T>(
+    mut step: impl AsyncFnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut pause = STARTUP_RETRY;
+    for _ in 1..STARTUP_ATTEMPTS {
+        match step().await {
+            Ok(done) => return Ok(done),
+            Err(error) => warn!("startup step failed, trying again: {error:#}"),
+        }
+        tokio::time::sleep(pause).await;
+        pause *= 2;
+    }
+    step().await
 }
 
 /// Connected routes belong to the kernel, and a RIB-only route (an imported
@@ -388,7 +484,7 @@ pub async fn run(
     mut queries: mpsc::Receiver<QueryRequest>,
     mut subscribes: mpsc::Receiver<RouteSubscribe>,
     statics: &[Route],
-    mut exported: ExportedRoutes,
+    startup: StartupRoutes,
     mut reloads: mpsc::Receiver<RouterReload>,
     status: watch::Sender<ReloadStatus>,
     vrf_exports: &HashMap<u32, Filter>,
@@ -399,7 +495,15 @@ pub async fn run(
     let mut fib_export = fib_export.cloned();
     let mut vrf_exports = vrf_exports.clone();
     let mut generation = 0;
-    let mut managed: BTreeSet<(u32, Prefix)> = exported.keys().copied().collect();
+    // `failed`: prefixes the kernel does not have as wanted, retried by every pass
+    // until it does (review finding M8). Startup may leave some.
+    let StartupRoutes {
+        mut exported,
+        mut failed,
+        mut log,
+        ..
+    } = startup;
+    let mut managed: BTreeSet<(u32, Prefix)> = exported.keys().chain(&failed).copied().collect();
     // The static routes the running configuration defines, keyed by (vrf, prefix) —
     // the pre-export baseline a SIGHUP reload diffs against. Keep it separate from
     // the exact successful startup writes passed in `exported`: an export-denied
@@ -409,9 +513,6 @@ pub async fn run(
         let key = (route.table, route.prefix);
         current_statics.insert(key, route.clone());
     }
-    // Prefixes whose last FIB write (install or remove) errored — retried on the
-    // periodic reconcile tick below until they succeed (review finding M8).
-    let mut failed: BTreeSet<(u32, Prefix)> = BTreeSet::new();
     // Open route-export subscriptions (`wren monitor routes`); each receives live
     // RouteEvents. Closed ones are pruned lazily on the next fan-out.
     let mut subscribers: Vec<Subscriber<RouteEvent>> = Vec::new();
@@ -422,7 +523,6 @@ pub async fn run(
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconcile.tick().await;
     let mut trigger = Trigger::new(Instant::now());
-    let mut log = PassLog::default();
     // The redistribution targets registered so far. Routes seeded into the RIB before
     // the loop runs (the static routes, installed directly in `main`) never pass
     // through the fan-out, so every target starts with the current best routes.
@@ -476,7 +576,15 @@ pub async fn run(
                 None => break, // every protocol sender dropped — shut the router down
             },
             Some(req) = queries.recv() => {
-                let _ = req.respond.send(answer_query(rib, vrfs, &req.query));
+                let _ = req.respond.send(answer_query(rib, vrfs, &req.query, |route| {
+                    let key = (route.table, route.prefix);
+                    if !failed.contains(&key) {
+                        return None;
+                    }
+                    let want = export_route(route, vrf_exports.get(&route.table))
+                        .and_then(|route| export_route(&route, fib_export.as_ref()))?;
+                    missing_from_kernel(&want, exported.get(&key))
+                }));
             }
             Ok(()) = redist.changed() => {
                 let next = redist.borrow_and_update().clone();
@@ -573,7 +681,7 @@ async fn next_pass(tick: &mut tokio::time::Interval, due: Option<Instant>) {
 /// What went wrong in a pass, and what is logged about it. Passes run as often as the
 /// kernel changes, and a route it refuses is refused by each of them, so the log is
 /// kept in proportion.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PassLog {
     /// The routes whose writes failed in this pass.
     errors: BTreeSet<(u32, Prefix)>,
@@ -644,9 +752,10 @@ impl PassLog {
 }
 
 /// What one reconciliation pass established about the forwarding plane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Pass {
     /// Every selected prefix is in its desired state.
+    #[default]
     Converged,
     /// The pass completed — every write was followed by a readback — and the
     /// kernel did not take these routes. They stay in the failed set.
@@ -671,43 +780,17 @@ fn begin_attempt(status: &watch::Sender<ReloadStatus>, generation: u64) {
     });
 }
 
-/// Publish what a pass established. A pass that completed with only learned
-/// routes refused is `degraded`, which ends the reload; a refused static
-/// route is the generation's own configuration missing from the kernel and
-/// keeps it `pending` (retried on the reconcile tick, as an unknown pass is).
-/// Either way the receipt names the refused routes.
+/// Publish what a pass established (see [`ReloadStatus::after`]).
 fn publish_completion(
     status: &watch::Sender<ReloadStatus>,
     generation: u64,
     failed: &BTreeSet<(u32, Prefix)>,
     pass: &Pass,
 ) {
-    let (state, detail, failed_routes): (_, Option<&str>, _) = match pass {
-        Pass::Converged => ("converged", None, Vec::new()),
-        Pass::Unknown => (
-            "pending",
-            Some("forwarding-plane reconciliation incomplete; retry scheduled"),
-            Vec::new(),
-        ),
-        Pass::Refused(routes) if routes.iter().any(|r| r.protocol == Protocol::Static) => (
-            "pending",
-            Some("the kernel refused a configured route; retry scheduled"),
-            routes.clone(),
-        ),
-        Pass::Refused(routes) => (
-            "degraded",
-            Some("the kernel refused learned routes; retry scheduled"),
-            routes.clone(),
-        ),
-    };
     status.send_modify(|current| {
         // An older in-flight generation must not overwrite a newer admission.
         if current.generation == generation && current.state != "rejected" {
-            current.in_flight = false;
-            current.state = state;
-            current.pending_prefixes = failed.len();
-            current.detail = detail.map(Into::into);
-            current.failed_routes = failed_routes;
+            *current = current.after(failed, pass);
         }
     });
 }
@@ -716,6 +799,13 @@ fn publish_completion(
 /// compare RIB-only source/distance fields which the kernel cannot represent.
 fn same_forwarding(want: &Route, have: &Route) -> bool {
     wren_netlink::same_kernel_route(want, have)
+}
+
+/// What to say about a route the last pass could not install as wanted, given what the
+/// kernel has for its prefix.
+fn missing_from_kernel(want: &Route, have: Option<&Route>) -> Option<String> {
+    let installed = have.is_some_and(|have| same_forwarding(want, have));
+    (!installed).then(|| "pending".into())
 }
 
 fn inventory_index(observed: &[Route]) -> BTreeMap<(u32, Prefix), Vec<&Route>> {
@@ -1191,9 +1281,15 @@ fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Option<Redistrib
 }
 
 /// Render the answer to a [`Query`] as the text the control client prints.
-fn answer_query(rib: &Rib, vrfs: &[VrfInfo], query: &Query) -> String {
+/// `missing` says what of a route the kernel lacks (see [`missing_from_kernel`]).
+fn answer_query(
+    rib: &Rib,
+    vrfs: &[VrfInfo],
+    query: &Query,
+    missing: impl Fn(&Route) -> Option<String>,
+) -> String {
     match query {
-        Query::Routes { protocol } => render_routes(rib, *protocol),
+        Query::Routes { protocol } => render_routes(rib, *protocol, missing),
         Query::Metrics => render_router_metrics(rib),
         Query::Vrfs => render_vrfs(rib, vrfs),
     }
@@ -1261,8 +1357,13 @@ pub fn render_router_metrics(rib: &Rib) -> String {
 }
 
 /// Format the RIB's best routes one per line, à la `ip route`, optionally filtered
-/// to a single protocol. Empty output becomes a friendly "no routes" line.
-pub fn render_routes(rib: &Rib, protocol: Option<Protocol>) -> String {
+/// to a single protocol. Empty output becomes a friendly "no routes" line. A route the
+/// kernel lacks ends with what `missing` says about it.
+pub fn render_routes(
+    rib: &Rib,
+    protocol: Option<Protocol>,
+    missing: impl Fn(&Route) -> Option<String>,
+) -> String {
     let mut out = String::new();
     for route in rib.iter_best() {
         if protocol.is_some_and(|p| route.protocol != p) {
@@ -1292,6 +1393,9 @@ pub fn render_routes(rib: &Rib, protocol: Option<Protocol>) -> String {
         // Selected but deliberately kept out of the forwarding plane.
         if route.rib_only {
             out.push_str(" rib-only");
+        }
+        if let Some(missing) = missing(route) {
+            let _ = write!(out, " {missing}");
         }
         out.push('\n');
     }
@@ -1732,16 +1836,17 @@ mod tests {
             0,
         ));
 
-        let all = render_routes(&rib, None);
+        let all = render_routes(&rib, None, |_| None);
         assert!(all.contains("10.0.0.0/24 via 192.0.2.1 dev eth0 proto ospf metric 20"));
         assert!(all.contains("0.0.0.0/0 via 192.0.2.254 proto static metric 0"));
 
-        let only_ospf = render_routes(&rib, Some(Protocol::Ospf));
+        let only_ospf = render_routes(&rib, Some(Protocol::Ospf), |_| None);
         assert!(only_ospf.contains("proto ospf"));
         assert!(!only_ospf.contains("proto static"));
 
         // No matching routes yields the friendly per-protocol message.
-        assert_eq!(render_routes(&rib, Some(Protocol::Bgp)), "no bgp routes\n");
+        let only_bgp = render_routes(&rib, Some(Protocol::Bgp), |_| None);
+        assert_eq!(only_bgp, "no bgp routes\n");
     }
 
     #[tokio::test]
@@ -1809,7 +1914,8 @@ mod tests {
                 global.as_ref(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .exported;
             assert_eq!(rib.iter_best().cloned().collect::<Vec<_>>(), vec![route]);
             assert!(exported.is_empty());
             assert!(fib.owned_routes().await.unwrap().is_empty());
@@ -1862,7 +1968,8 @@ mod tests {
             Some(&global),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .exported;
         let mut expected = route.clone();
         expected.metric = 37;
         expected.nexthops = vec![NextHop::via("192.0.2.2".parse().unwrap())];
@@ -1933,7 +2040,8 @@ mod tests {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .exported;
         assert_eq!(*attempts.lock().unwrap(), vec![last.clone()]);
         assert_eq!(
             exported.values().cloned().collect::<Vec<_>>(),
@@ -1944,27 +2052,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_install_failure_is_fatal_not_a_successful_export_cache() {
-        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let fib = crate::fib::spawn(Box::new(StartupInstallFib {
+    async fn startup_reports_a_refused_route_as_pending_and_installs_the_others() {
+        let refused = static_route("198.51.100.0/24");
+        let accepted = static_route("203.0.113.0/24");
+        let fib = crate::fib::spawn(Box::new(RefusingFib {
             inner: MemoryFib::default(),
-            attempts: attempts.clone(),
-            fail: true,
+            refuse: vec![refused.prefix],
         }));
         let mut rib = Rib::new();
-        let route = static_route("198.51.100.0/24");
-        let error = seed_startup_routes(
-            &mut rib,
-            &fib,
-            std::slice::from_ref(&route),
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("injected startup install failure"));
-        assert_eq!(*attempts.lock().unwrap(), vec![route]);
-        assert!(fib.owned_routes().await.unwrap().is_empty());
+        let statics = [refused.clone(), accepted.clone()];
+        let startup = seed_startup_routes(&mut rib, &fib, &statics, &HashMap::new(), None)
+            .await
+            .unwrap();
+        assert_eq!((startup.installed(), startup.pending()), (1, 1));
+        assert_eq!(fib.owned_routes().await.unwrap(), vec![accepted]);
+        assert_eq!(rib.iter_best().count(), 2);
+        let status = startup.status();
+        assert_eq!((status.generation, status.state), (0, "pending"));
+        assert!(!status.in_flight, "a reload must be admitted meanwhile");
+        assert_eq!(status.failed_routes.len(), 1);
+        assert_eq!(status.failed_routes[0].prefix, refused.prefix);
+    }
+
+    #[tokio::test]
+    async fn startup_reads_the_kernel_again_if_it_changed_meanwhile() {
+        for (interrupted_dumps, starts) in [(3, true), (usize::MAX, false)] {
+            let kernel = SharedKernel::default();
+            kernel.with(|kernel| kernel.interrupted_dumps = interrupted_dumps);
+            let fib = crate::fib::spawn(Box::new(kernel));
+            let statics = [static_route("198.51.100.0/24")];
+            let (mut rib, exports) = (Rib::new(), HashMap::new());
+            let seed = async || seed_startup_routes(&mut rib, &fib, &statics, &exports, None).await;
+            let startup = retry_startup(seed).await;
+            assert_eq!(startup.is_ok(), starts);
+            if let Ok(startup) = startup {
+                assert_eq!((startup.installed(), startup.pending()), (1, 0));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_continue_on_an_unknown_forwarding_plane() {
+        let kernel = SharedKernel::default();
+        kernel.with(|kernel| kernel.interrupted_dumps = 1);
+        let fib = crate::fib::spawn(Box::new(kernel));
+        let statics = [static_route("198.51.100.0/24")];
+        seed_startup_routes(&mut Rib::new(), &fib, &statics, &HashMap::new(), None)
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
@@ -2319,7 +2454,7 @@ mod tests {
         assert!(best.rib_only);
         assert!(h.installed("10.9.0.0/24").await.is_none());
         // `show routes` marks it.
-        assert!(render_routes(&h.rib, None)
+        assert!(render_routes(&h.rib, None, |_| None)
             .contains("10.9.0.0/24 via 192.0.2.1 proto bgp metric 1 rib-only"));
     }
 
@@ -2381,7 +2516,7 @@ mod tests {
                 qrx,
                 srx,
                 &[],
-                ExportedRoutes::new(),
+                StartupRoutes::default(),
                 rrx,
                 status,
                 &HashMap::new(),
@@ -3164,7 +3299,7 @@ mod tests {
                 queries_rx,
                 subscribe_rx,
                 &[],
-                ExportedRoutes::new(),
+                StartupRoutes::default(),
                 reload_rx,
                 status.clone(),
                 &HashMap::new(),
@@ -3327,7 +3462,7 @@ mod tests {
             queries_rx,
             subscribe_rx,
             &[],
-            ExportedRoutes::new(),
+            StartupRoutes::default(),
             reload_rx,
             status.clone(),
             &vrf_exports,
@@ -3566,7 +3701,7 @@ mod tests {
                 qrx,
                 srx,
                 &[],
-                ExportedRoutes::new(),
+                StartupRoutes::default(),
                 rrx,
                 status,
                 &HashMap::new(),
@@ -3737,7 +3872,7 @@ mod tests {
                 qrx,
                 srx,
                 &[],
-                ExportedRoutes::new(),
+                StartupRoutes::default(),
                 rrx,
                 status,
                 &HashMap::new(),
@@ -3946,25 +4081,48 @@ mod tests {
         ]
     }
 
-    /// Run the real router loop with `installed_routes` in RIB and kernel, and
-    /// `driver` playing the kernel's part.
-    async fn with_kernel_events<F, D>(driver: D)
+    /// The ends of a running router loop that a test drives.
+    struct Driver {
+        kernel: SharedKernel,
+        events: mpsc::Sender<Vec<KernelEvent>>,
+        queries: mpsc::Sender<QueryRequest>,
+        status: watch::Receiver<ReloadStatus>,
+    }
+
+    impl Driver {
+        async fn show_routes(&self) -> String {
+            let (respond, answer) = tokio::sync::oneshot::channel();
+            let query = Query::Routes { protocol: None };
+            self.queries
+                .send(QueryRequest { query, respond })
+                .await
+                .unwrap();
+            answer.await.unwrap()
+        }
+
+        async fn reaches(&mut self, state: &str) -> bool {
+            let wait = self.status.wait_for(|status| status.state == state);
+            tokio::time::timeout(PROMPT, wait).await.is_ok()
+        }
+    }
+
+    /// Start with `routes` configured and run the real router loop, with `driver`
+    /// playing the kernel's part.
+    async fn with_router<F, D>(kernel: SharedKernel, routes: &[Route], driver: D)
     where
         F: std::future::Future<Output = ()>,
-        D: FnOnce(SharedKernel, mpsc::Sender<Vec<KernelEvent>>) -> F,
+        D: FnOnce(Driver) -> F,
     {
-        let kernel = SharedKernel::default();
         let fib = crate::fib::spawn(Box::new(kernel.clone()));
         let mut rib = Rib::new();
-        let routes = installed_routes();
-        let exported = seed_startup_routes(&mut rib, &fib, &routes, &HashMap::new(), None)
+        let startup = seed_startup_routes(&mut rib, &fib, routes, &HashMap::new(), None)
             .await
             .unwrap();
         let (updates, updates_rx) = mpsc::channel(4);
-        let (_queries, queries_rx) = mpsc::channel(4);
+        let (queries, queries_rx) = mpsc::channel(4);
         let (_subscribe, subscribe_rx) = mpsc::channel(4);
         let (_reloads, reload_rx) = mpsc::channel(4);
-        let (status, _progress) = watch::channel(ReloadStatus::startup());
+        let (status, progress) = watch::channel(startup.status());
         let (events, events_rx) = mpsc::channel(4);
         let (imports, vrf_exports) = (ImportFilters::new(), HashMap::new());
         let router = run(
@@ -3978,17 +4136,54 @@ mod tests {
             queries_rx,
             subscribe_rx,
             &[],
-            exported,
+            startup,
             reload_rx,
             status,
             &vrf_exports,
             events_rx,
         );
         let driver = async {
-            driver(kernel, events).await;
+            driver(Driver {
+                kernel,
+                events,
+                queries,
+                status: progress,
+            })
+            .await;
             drop(updates);
         };
         tokio::join!(router, driver);
+    }
+
+    /// [`with_router`] with `installed_routes` in RIB and kernel.
+    async fn with_kernel_events<F, D>(driver: D)
+    where
+        F: std::future::Future<Output = ()>,
+        D: FnOnce(SharedKernel, mpsc::Sender<Vec<KernelEvent>>) -> F,
+    {
+        with_router(SharedKernel::default(), &installed_routes(), |ends| {
+            driver(ends.kernel, ends.events)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn routes_missing_since_startup_are_shown_and_installed_with_the_link() {
+        let kernel = SharedKernel::default();
+        kernel.with(|kernel| kernel.link_down = true);
+        with_router(kernel, &installed_routes(), |mut ends| async move {
+            let shown = ends.show_routes().await;
+            assert_eq!(shown.lines().count(), installed_routes().len());
+            assert!(shown.lines().all(|line| line.ends_with(" pending")));
+            assert_eq!(ends.status.borrow().state, "pending");
+
+            ends.kernel.with(|kernel| kernel.link_down = false);
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert!(ends.kernel.holds(&installed_routes(), PROMPT).await);
+            assert!(ends.reaches("converged").await);
+            assert!(!ends.show_routes().await.contains("pending"));
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -324,11 +324,15 @@ async fn main() -> Result<()> {
     } else {
         args.backend
     };
-    let fib_backend: Box<dyn Fib + Send> = match backend {
+    // A missing privilege never resolves itself, unlike an unreachable gateway.
+    let (fib_backend, may_write): (Box<dyn Fib + Send>, bool) = match backend {
         Backend::Kernel => {
-            Box::new(KernelFib::new().map_err(|e| anyhow::anyhow!("opening kernel FIB: {e}"))?)
+            let opening = |e| anyhow::anyhow!("opening kernel FIB: {e}");
+            let mut kernel = KernelFib::new().map_err(opening)?;
+            let may_write = kernel.may_write().map_err(opening)?;
+            (Box::new(kernel), may_write)
         }
-        Backend::Memory => Box::new(MemoryFib::default()),
+        Backend::Memory => (Box::new(MemoryFib::default()), true),
     };
     // Move the forwarding plane onto its own OS thread (review C7): its blocking
     // netlink syscalls then never run on — and never stall — the async runtime.
@@ -363,7 +367,7 @@ async fn main() -> Result<()> {
     // Prefix-only preservation can retain an old metric/protocol sibling or
     // an export-denied route. Unchanged owned routes briefly withdraw across
     // restart; foreign/connected routes are never part of this cleanup.
-    let removed = router::reconcile_startup(&fib)
+    let removed = router::retry_startup(async || router::reconcile_startup(&fib).await)
         .await
         .context("reconciling forwarding state before startup")?;
     if removed > 0 {
@@ -382,24 +386,27 @@ async fn main() -> Result<()> {
     // Resolve all RIB best paths before writing the FIB. Export boundaries apply
     // VRF then global policy; retain actual successful post-export writes for the
     // router's snapshots/repair instead of claiming every configured route exists.
+    // A route the kernel cannot take yet (no address, no interface) does not keep the
+    // daemon from starting: the router goes on trying and reports it until then.
     let mut rib = Rib::new();
     // The static routes actually admitted into the RIB (after each VRF import
     // route-map): the baseline the router diffs a SIGHUP reload against.
     let seeded_statics = statics;
-    let startup_exported = router::seed_startup_routes(
-        &mut rib,
-        &fib,
-        &seeded_statics,
-        &vrf_exports,
-        fib_export.as_ref(),
-    )
+    let startup = router::retry_startup(async || {
+        let export = fib_export.as_ref();
+        router::seed_startup_routes(&mut rib, &fib, &seeded_statics, &vrf_exports, export).await
+    })
     .await
     .context("programming startup routes")?;
-    let installed = startup_exported.len();
+    anyhow::ensure!(
+        may_write || startup.pending() == 0,
+        "programming startup routes: operation not permitted (CAP_NET_ADMIN is needed)"
+    );
+    let (installed, pending) = (startup.installed(), startup.pending());
     for r in rib.iter_best() {
         info!(prefix = %r.prefix, table = r.table, protocol = r.protocol.name(), metric = r.metric, "best route");
     }
-    info!(prefixes = installed, backend = ?backend, "static routes programmed");
+    info!(prefixes = installed, pending, backend = ?backend, "static routes programmed");
 
     // The router receives updates from every protocol engine. Keep a sender in
     // hand so the channel never closes just because no protocol is enabled — the
@@ -427,8 +434,7 @@ async fn main() -> Result<()> {
     let (reload_tx, reload_rx) = mpsc::channel::<router::RouterReload>(1);
     let (reload_requests_tx, mut reload_requests_rx) =
         mpsc::channel::<tokio::sync::oneshot::Sender<router::ReloadStatus>>(1);
-    let (reload_status, mut reload_progress) =
-        tokio::sync::watch::channel(router::ReloadStatus::startup());
+    let (reload_status, mut reload_progress) = tokio::sync::watch::channel(startup.status());
     // SIGHUP BGP neighbour hot-reload → the BGP task. On SIGHUP the reload task diffs the
     // re-read neighbour set against the running one and sends the add/remove delta here;
     // the BGP engine starts the added peers and tears the removed ones down, leaving
@@ -1548,7 +1554,7 @@ async fn main() -> Result<()> {
         queries_rx,
         subscribe_rx,
         &seeded_statics,
-        startup_exported,
+        startup,
         reload_rx,
         reload_status.clone(),
         &vrf_exports,
@@ -4672,7 +4678,7 @@ default = "reject"
                 qrx,
                 srx,
                 &[],
-                router::ExportedRoutes::new(),
+                router::StartupRoutes::default(),
                 rrx,
                 status,
                 &std::collections::HashMap::new(),
