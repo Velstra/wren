@@ -727,7 +727,7 @@ async fn the_use_flag_follows_the_database_and_can_take_a_link_down() {
 }
 
 #[tokio::test]
-async fn an_ect_change_in_use_is_latched_until_the_use_flags_clear() {
+async fn an_ect_change_in_use_is_latched_until_it_is_undone() {
     // We do not use 4051; the neighbour does (its Hello Use-Flag is set).
     let mut r = alone(bridge(ME, 1, false));
     r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, true))))
@@ -738,9 +738,6 @@ async fn an_ect_change_in_use_is_latched_until_the_use_flags_clear() {
         .await;
     assert!(!r.ports[0].spb_up());
     assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, Some(4051));
-    // ... and back: the Base VIDs match again, but the link stays down.
-    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, true))))
-        .await;
     assert!(matches!(
         r.ports[0].nbr.as_ref().unwrap().oper,
         Err(wren_spb::region::OperDown::AlteredInUse { vid: 4051 })
@@ -749,12 +746,54 @@ async fn an_ect_change_in_use_is_latched_until_the_use_flags_clear() {
     assert!(r
         .answer(SpbQuery::Adjacency)
         .contains("spb-oper down \"Base VID 4051 changed in use"));
-    // Once its Use-Flag is clear too, the latch is released.
-    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, false))))
+    // ... and back, still in use (a restarted neighbour comes back the same
+    // way, Down to Up on one Hello): the alteration is undone, the latch is
+    // released and the link is in SPB use again.
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, true))))
         .await;
     assert!(r.ports[0].spb_up());
     assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, None);
     assert_eq!(advertised_metric(&r, PEER), Some(10));
+}
+
+#[tokio::test]
+async fn an_ect_change_with_every_use_flag_clear_is_released_too() {
+    let mut r = alone(bridge(ME, 1, false));
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, true))))
+        .await;
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, true))))
+        .await;
+    assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, Some(4051));
+    // It stays on ECT 2 but stops using 4051: both Use-Flags are clear, the
+    // VID is matched (§28.2 d, §28.9) and the latch goes.
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, false))))
+        .await;
+    assert!(r.ports[0].spb_up());
+    assert_eq!(r.ports[0].nbr.as_ref().unwrap().latched, None);
+}
+
+#[tokio::test]
+async fn moving_an_unused_vid_and_adding_a_service_at_once_is_no_alteration() {
+    // Neither end uses 4051.
+    let mut r = alone(bridge(ME, 1, false));
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 1, false))))
+        .await;
+    assert!(r.ports[0].spb_up());
+    // One Hello moves it to ECT 2 (allowed while unused, §28.9) and sets its
+    // Use-Flag for a new service: judged by the flags it had before, this is
+    // no §28.2 f alteration. The Base VIDs differ with a Use-Flag set now, so
+    // the link is down by §28.2 d, and comes back once they agree.
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, true))))
+        .await;
+    let nbr = r.ports[0].nbr.as_ref().unwrap();
+    assert_eq!(nbr.latched, None);
+    assert!(matches!(
+        nbr.oper,
+        Err(wren_spb::region::OperDown::BaseVid { vid: 4051, .. })
+    ));
+    r.handle_frame(two_way_hello(&alone(bridge(PEER.0, 2, false))))
+        .await;
+    assert!(r.ports[0].spb_up());
 }
 
 #[tokio::test]

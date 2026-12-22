@@ -11,16 +11,23 @@
 //! 1. **MCID** (§28.2 c): the neighbour's MCID or Aux MCID equals ours or our
 //!    Aux MCID. Otherwise the link is a region boundary, and nothing else is
 //!    looked at ([`mcid_matches`]).
-//! 2. **Base VIDs** (§28.2 d, §28.9): for every Base VID either end lists,
+//! 2. **No change in use** (§28.2 e, f): a neighbour that altered the
+//!    ECT-ALGORITHM or mode of a Base VID while a Use-Flag for it was set
+//!    keeps the link down ([`altered_in_use`]). §28.2 f names no way back.
+//!    The latch here is released ([`latch_released`]) when the neighbour
+//!    lists that VID with our ECT-ALGORITHM and mode again (the alteration
+//!    is undone, and the link can advance as §28.2 b-d describe for any
+//!    link), when both Use-Flags of the VID are clear, or when the adjacency
+//!    goes down. The NOTE to §28.2 f gives the latch's purpose, isolating an
+//!    aberrant bridge; one that has undone its change no longer is.
+//!    Released this way, the latch takes a link down only where step 3
+//!    would too; what it adds is the reason, an alteration in use, which
+//!    §28.2 e calls a serious error, in place of a plain mismatch.
+//! 3. **Base VIDs** (§28.2 d, §28.9): for every Base VID either end lists,
 //!    if either end's Hello Use-Flag for it is set, both list it with the same
 //!    ECT-ALGORITHM and mode. With both Use-Flags clear the VID is matched
 //!    whatever it says, so an unused VID can be moved to another algorithm
 //!    bridge by bridge ([`check_base_vids`]).
-//! 3. **No change in use** (§28.2 e, f): a neighbour that altered the
-//!    ECT-ALGORITHM or mode of a Base VID while a Use-Flag for it was set
-//!    keeps the link down ([`altered_in_use`]). The standard gives no way
-//!    back; here the latch holds until both Use-Flags of that VID are clear,
-//!    or the adjacency restarts.
 //!
 //! The Hello Use-Flag of a Base VID is the logical OR of the U bits that every
 //! bridge of the region advertises for it in its SPB Instance sub-TLV,
@@ -181,8 +188,10 @@ pub fn check_base_vids(ours: &[BvidTuple], theirs: &[BvidTuple]) -> Result<(), O
 
 /// §28.2 f: the first Base VID the neighbour lists both `before` and `after`
 /// with another ECT-ALGORITHM or mode while a Use-Flag for it — ours in
-/// `ours`, or the neighbour's in either Hello — was set. A VID that appears or
-/// disappears is not an alteration.
+/// `ours`, or the neighbour's in its `before` Hello — was set. The flags are
+/// those in force when the change was made (§28.2 e): a Use-Flag that first
+/// appears in the `after` Hello, with the change, does not count. A VID that
+/// appears or disappears is not an alteration.
 pub fn altered_in_use(
     ours: &[BvidTuple],
     before: &[BvidTuple],
@@ -192,16 +201,23 @@ pub fn altered_in_use(
     before.iter().find_map(|(vid, b)| {
         let a = after.get(vid)?;
         let o = ours.get(vid).map(Vec::as_slice).unwrap_or_default();
-        let in_use = any_use(o) || any_use(b) || any_use(a);
+        let in_use = any_use(o) || any_use(b);
         (in_use && assignment(a) != assignment(b)).then_some(*vid)
     })
 }
 
-/// Whether the latch of [`altered_in_use`] on `vid` may be released: both
-/// ends' Use-Flags for it are clear now.
+/// Whether the latch of [`altered_in_use`] on `vid` may be released: the
+/// neighbour lists `vid` with exactly our ECT-ALGORITHM and mode again, or
+/// both ends' Use-Flags for it are clear now. (The runner also drops the
+/// latch when the adjacency goes down.)
 pub fn latch_released(vid: u16, ours: &[BvidTuple], theirs: &[BvidTuple]) -> bool {
-    let flagged = |t: &[BvidTuple]| t.iter().any(|t| t.base_vid == vid && t.use_flag);
-    !flagged(ours) && !flagged(theirs)
+    let (o, t) = (by_vid(ours), by_vid(theirs));
+    let (o, t) = (
+        o.get(&vid).map(Vec::as_slice).unwrap_or_default(),
+        t.get(&vid).map(Vec::as_slice).unwrap_or_default(),
+    );
+    let undone = !o.is_empty() && assignment(o) == assignment(t);
+    undone || !(any_use(o) || any_use(t))
 }
 
 /// The local end of the comparison.
@@ -229,11 +245,10 @@ pub fn oper_state(local: &Local<'_>, nbr: &HelloSpb, latched: Option<u16>) -> Re
             });
         }
     }
-    check_base_vids(local.tuples, &nbr.tuples)?;
-    match latched {
-        Some(vid) => Err(OperDown::AlteredInUse { vid }),
-        None => Ok(()),
+    if let Some(vid) = latched {
+        return Err(OperDown::AlteredInUse { vid });
     }
+    check_base_vids(local.tuples, &nbr.tuples)
 }
 
 /// The (Base VID, ECT-ALGORITHM) pairs some bridge in `db` marks as in use:

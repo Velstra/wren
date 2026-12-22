@@ -37,7 +37,8 @@ pub(super) struct Nbr {
     /// What the neighbour's last Hello said about its region.
     pub(super) spb: HelloSpb,
     /// A Base VID the neighbour altered while in use (802.1Q §28.2 f), until
-    /// released.
+    /// the neighbour undoes it, the VID is unused on both ends, or the
+    /// adjacency goes down ([`region::latch_released`]).
     pub(super) latched: Option<u16>,
     /// Whether the link is "SPB Operationally up" (802.1Q §28.2); starts down
     /// (§28.2 b) and is decided on every Hello and every change of ours.
@@ -358,7 +359,8 @@ impl Runner {
         nbr.holding = h.holding_time;
         nbr.ext_id = Some(their_ext);
         // 802.1Q §28.2 e, f: on a link in SPB use, the neighbour must not
-        // change a Base VID's ECT-ALGORITHM or mode while it is in use.
+        // change a Base VID's ECT-ALGORITHM or mode while it is in use; "in
+        // use" by our Use-Flags and those of its previous Hello.
         if nbr.spb_up() && nbr.latched.is_none() {
             nbr.latched = region::altered_in_use(&self.tuples, &nbr.spb.tuples, &spb.tuples);
         }
@@ -381,7 +383,8 @@ impl Runner {
 
     /// Decide again whether port `idx`'s link is SPB operationally up, from
     /// the neighbour's last Hello and our current MCID and tuples. Releases a
-    /// §28.2 f latch whose Use-Flags are both clear now. Whether it changed.
+    /// §28.2 f latch the neighbour has undone, or whose Use-Flags are both
+    /// clear now. Whether it changed.
     pub(super) fn update_oper(&mut self, idx: usize) -> bool {
         let local = region::Local {
             mcid: &self.mcid,

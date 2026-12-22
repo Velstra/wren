@@ -205,14 +205,26 @@ fn altering_ect_or_mode_in_use_is_detected() {
         ),
         Some(4051)
     );
-    // The neighbour's Use-Flag, before or after, does too.
+    // The neighbour's Use-Flag in its previous Hello does too.
+    let before_use = [t(100, 1, false, true), t(4051, 1, true, true)];
+    assert_eq!(
+        altered_in_use(
+            &ours,
+            &before_use,
+            &[t(100, 1, false, true), t(4051, 2, true, false)]
+        ),
+        Some(4051)
+    );
+    // A Use-Flag that first appears in the same Hello as the change does
+    // not: the VID was unused when it was moved (§28.9), and a service was
+    // added on its new ECT at the same time.
     assert_eq!(
         altered_in_use(
             &ours,
             &before,
             &[t(100, 1, false, true), t(4051, 2, true, true)]
         ),
-        Some(4051)
+        None
     );
     // A Use-Flag change alone is not an alteration.
     assert_eq!(
@@ -239,7 +251,7 @@ fn altering_ect_or_mode_in_use_is_detected() {
 }
 
 #[test]
-fn a_latched_alteration_keeps_the_link_down_until_both_flags_clear() {
+fn a_latched_alteration_keeps_the_link_down_until_undone_or_unused() {
     let a = region("a");
     let ours = [t(100, 1, false, true)];
     let local = Local {
@@ -248,17 +260,27 @@ fn a_latched_alteration_keeps_the_link_down_until_both_flags_clear() {
         tuples: &ours,
         check_mcid: true,
     };
-    // The neighbour changed back: the Base VIDs match again, the latch holds.
-    let nbr = hello(Some((a, a)), vec![t(100, 1, false, true)]);
+    // While latched the link is down whatever the Hello says.
+    let nbr = hello(Some((a, a)), vec![t(100, 2, false, true)]);
     let e = oper_state(&local, &nbr, Some(100)).unwrap_err();
     assert_eq!(e, OperDown::AlteredInUse { vid: 100 });
     assert!(e.to_string().starts_with("Base VID 100 changed in use"));
+    // Still altered, a Use-Flag still set: the latch holds.
     assert!(!latch_released(100, &ours, &nbr.tuples));
     assert!(!latch_released(
         100,
         &[t(100, 1, false, false)],
         &nbr.tuples
     ));
+    // The neighbour changed back to our ECT and mode: released, even with
+    // the Use-Flags still set.
+    assert!(latch_released(100, &ours, &[t(100, 1, false, true)]));
+    assert!(latch_released(100, &ours, &[t(100, 1, false, false)]));
+    // Back to our ECT but the other mode is not ours.
+    assert!(!latch_released(100, &ours, &[t(100, 1, true, true)]));
+    // The neighbour dropped the VID while ours is in use: not undone.
+    assert!(!latch_released(100, &ours, &[t(200, 1, false, true)]));
+    // Every Use-Flag clear: released (§28.9 lets an unused VID move).
     assert!(latch_released(
         100,
         &[t(100, 1, false, false)],
