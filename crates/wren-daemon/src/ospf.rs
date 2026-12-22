@@ -1798,7 +1798,7 @@ impl Ospf {
             };
             let key = lsa.key();
             lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-            self.external_lsdb.install(lsa.clone());
+            let lsa = self.external_lsdb.originate(lsa);
             want.insert(key);
             to_flood.push(lsa);
         }
@@ -1808,7 +1808,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, *key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 to_flood.push(lsa);
             }
         }
@@ -1874,7 +1874,7 @@ impl Ospf {
                 };
                 let key = lsa.key();
                 lsa.header.ls_seq = self.next_seq(area, key);
-                self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
+                let lsa = self.areas.get_mut(&area).unwrap().lsdb.originate(lsa);
                 want.insert(key);
                 to_flood.push(lsa);
             }
@@ -1884,7 +1884,7 @@ impl Ospf {
                 if let Some(mut lsa) = self.areas[&area].lsdb.get(key).cloned() {
                     lsa.header.ls_age = MAX_AGE;
                     lsa.header.ls_seq = self.next_seq(area, *key);
-                    self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
+                    let lsa = self.areas.get_mut(&area).unwrap().lsdb.originate(lsa);
                     to_flood.push(lsa);
                 }
             }
@@ -2012,8 +2012,7 @@ impl Ospf {
     fn install_originated(&mut self, area: Ipv4Addr, mut lsa: Lsa) -> Lsa {
         let key = lsa.key();
         lsa.header.ls_seq = self.next_seq(area, key);
-        self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
-        lsa
+        self.areas.get_mut(&area).unwrap().lsdb.originate(lsa)
     }
 
     /// Advance every LSDB's age by `secs` (RFC 2328 §14) and remove any LSA that
@@ -2224,7 +2223,7 @@ impl Ospf {
                 };
                 let key = lsa.key();
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 want.insert(key);
                 to_flood.push(lsa);
             }
@@ -2235,7 +2234,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, *key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 to_flood.push(lsa);
             }
         }
@@ -3039,10 +3038,17 @@ fn candidates(iface: &Iface) -> Vec<Candidate> {
 }
 
 /// Send `bytes` to `dst` (port-less raw IP), warning on error.
+#[cfg(not(test))]
 async fn send(sock: &UdpSocket, dst: Ipv4Addr, bytes: &[u8]) {
     if let Err(e) = sock.send_to(bytes, (dst, 0)).await {
         warn!(%dst, error = %e, "sending OSPF packet");
     }
+}
+
+/// In the tests the packets are kept for them to deliver.
+#[cfg(test)]
+async fn send(_: &UdpSocket, _: Ipv4Addr, bytes: &[u8]) {
+    exchange_tests::SENT.with_borrow_mut(|sent| sent.push(bytes.to_vec()));
 }
 
 /// [`send`] each of `packets` to `dst`.
@@ -3248,6 +3254,12 @@ fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Op
     Some(retired)
 }
 
+// Shared with the OSPFv3 runner on purpose: the same tests against its own types.
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "ospf_exchange_tests.rs"]
+mod exchange_tests;
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3395,7 +3407,7 @@ mod tests {
         assert_eq!(strip_ip_header(&[0x45; 10]), None);
     }
 
-    fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
+    pub(super) fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
         Lsa {
             header: LsaHeader {
                 ls_age: 0,
@@ -3405,7 +3417,7 @@ mod tests {
                 advertising_router: Ipv4Addr::from(adv),
                 ls_seq: seq,
                 ls_checksum: 0,
-                length: wren_ospf::lsa::LSA_HEADER_LEN as u16,
+                length: 0,
             },
             body: LsaBody::Router(wren_ospf::lsa::RouterLsa {
                 flags: 0,
@@ -3445,13 +3457,13 @@ mod tests {
     }
 
     /// The slave (lower Router ID) and the master of the database exchanges below.
-    const LOW: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
-    const HIGH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+    pub(super) const LOW: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    pub(super) const HIGH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
     /// A speaker with `lsas` LSAs and one neighbour, `peer`, in ExStart, on an
     /// interface with MTU `mtu`. What it sends goes nowhere; the tests carry the
     /// Database Descriptions over themselves.
-    async fn speaker(router_id: Ipv4Addr, peer: Ipv4Addr, mtu: u16, lsas: u32) -> Ospf {
+    pub(super) async fn speaker(router_id: Ipv4Addr, peer: Ipv4Addr, mtu: u16, lsas: u32) -> Ospf {
         let cfg = OspfConfig {
             router_id,
             iface_type: InterfaceType::PointToPoint,
@@ -3519,15 +3531,30 @@ mod tests {
         }
     }
 
-    fn neighbor(speaker: &Ospf) -> &OspfNeighbor {
+    /// A route to redistribute.
+    pub(super) fn external_route() -> wren_core::Route {
+        wren_core::Route::new(
+            "198.51.100.0/24".parse().unwrap(),
+            wren_core::Protocol::Static,
+            vec![wren_core::NextHop::via("192.0.2.1".parse().unwrap())],
+            0,
+        )
+    }
+
+    /// The databases of a speaker with one interface.
+    pub(super) fn lsdbs(speaker: &Ospf) -> [&Lsdb; 2] {
+        [&speaker.areas[&BACKBONE].lsdb, &speaker.external_lsdb]
+    }
+
+    pub(super) fn neighbor(speaker: &Ospf) -> &OspfNeighbor {
         speaker.ifaces[0].neighbors.values().next().unwrap()
     }
 
-    fn last_dd(speaker: &Ospf) -> DatabaseDescription {
+    pub(super) fn last_dd(speaker: &Ospf) -> DatabaseDescription {
         neighbor(speaker).last_dd.clone().unwrap()
     }
 
-    fn init_dd(interface_mtu: u16, dd_sequence: u32) -> DatabaseDescription {
+    pub(super) fn init_dd(interface_mtu: u16, dd_sequence: u32) -> DatabaseDescription {
         DatabaseDescription {
             interface_mtu,
             options: OPT_E,

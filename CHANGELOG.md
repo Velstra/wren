@@ -294,6 +294,10 @@ follows [Semantic Versioning](https://semver.org/).
   links.** Wren compared its Router ID with the neighbour's interface address. If
   Router IDs and addresses did not sort alike, both routers could take themselves
   for the slave and restarted the exchange thousands of times per second.
+ **OSPFv2 and OSPFv3 store a flushed or re-originated LSA with its new checksum.**
+  The database kept the checksum of the instance before, so Database Descriptions
+  named another instance than the one wren then sent. A neighbour could request
+  such an LSA again and again and restart the adjacency each time.
 
 ## [0.6.0] — 2026-12-17
 

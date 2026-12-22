@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
@@ -1520,7 +1520,7 @@ impl Ospf {
             };
             let key = lsa.key();
             lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-            self.external_lsdb.install(lsa.clone());
+            let lsa = self.external_lsdb.originate(lsa);
             want.insert(key);
             changed.push(lsa);
             info!(prefix = %prefix, metric, "OSPFv3 redistributing external route");
@@ -1531,7 +1531,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(&key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 changed.push(lsa);
             }
         }
@@ -1583,8 +1583,7 @@ impl Ospf {
     fn install_area(&mut self, area: Ipv4Addr, mut lsa: Lsa) -> Lsa {
         let key = lsa.key();
         lsa.header.ls_seq = self.next_seq(area, key);
-        self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
-        lsa
+        self.areas.get_mut(&area).unwrap().lsdb.originate(lsa)
     }
 
     /// Re-originate all of this router's LSAs into every area and onto every link
@@ -1597,7 +1596,7 @@ impl Ospf {
             let mut lsa = self.build_link_lsa(idx);
             let key = lsa.key();
             lsa.header.ls_seq = self.next_seq(LINK_SCOPE, key);
-            self.ifaces[idx].link_lsdb.install(lsa.clone());
+            let lsa = self.ifaces[idx].link_lsdb.originate(lsa);
             self.flood_link_lsa(idx, &lsa).await;
         }
 
@@ -2413,11 +2412,18 @@ fn to_v3_prefix(prefix: Prefix) -> Option<V3Prefix> {
 
 /// Send `bytes` to `dst` out `ifindex` (link-local needs the scope), warning on
 /// error.
+#[cfg(not(test))]
 async fn send(sock: &UdpSocket, dst: Ipv6Addr, ifindex: u32, bytes: &[u8]) {
-    let target = SocketAddrV6::new(dst, 0, 0, ifindex);
+    let target = std::net::SocketAddrV6::new(dst, 0, 0, ifindex);
     if let Err(e) = sock.send_to(bytes, SocketAddr::V6(target)).await {
         warn!(%dst, error = %e, "sending OSPFv3 packet");
     }
+}
+
+/// In the tests the packets are kept for them to deliver.
+#[cfg(test)]
+async fn send(_: &UdpSocket, _: Ipv6Addr, _: u32, bytes: &[u8]) {
+    exchange_tests::SENT.with_borrow_mut(|sent| sent.push(bytes.to_vec()));
 }
 
 /// [`send`] each of `packets` to `dst`.
@@ -2652,6 +2658,12 @@ fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Op
     Some(retired)
 }
 
+// Shared with the OSPFv2 runner on purpose: the same tests against its own types.
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "ospf_exchange_tests.rs"]
+mod exchange_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2752,7 +2764,7 @@ mod tests {
         assert_eq!(lsas[1], foreign);
     }
 
-    fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
+    pub(super) fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
         Lsa {
             header: LsaHeader {
                 ls_age: 0,
@@ -2810,13 +2822,13 @@ mod tests {
     }
 
     /// The slave (lower Router ID) and the master of the database exchanges below.
-    const LOW: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
-    const HIGH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+    pub(super) const LOW: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    pub(super) const HIGH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
     /// A speaker with `lsas` LSAs and one neighbour, `peer`, in ExStart, on an
     /// interface with MTU `mtu`. What it sends goes nowhere; the tests carry the
     /// Database Descriptions over themselves.
-    async fn speaker(router_id: Ipv4Addr, peer: Ipv4Addr, mtu: u16, lsas: u32) -> Ospf {
+    pub(super) async fn speaker(router_id: Ipv4Addr, peer: Ipv4Addr, mtu: u16, lsas: u32) -> Ospf {
         let cfg = Ospf3Config {
             router_id,
             iface_type: InterfaceType::PointToPoint,
@@ -2877,15 +2889,29 @@ mod tests {
         }
     }
 
-    fn neighbor(speaker: &Ospf) -> &Ospf3Neighbor {
+    /// A route to redistribute.
+    pub(super) fn external_route() -> wren_core::Route {
+        v6_static("2001:db8:11::/64")
+    }
+
+    /// The databases of a speaker with one interface.
+    pub(super) fn lsdbs(speaker: &Ospf) -> [&Lsdb; 3] {
+        [
+            &speaker.ifaces[0].link_lsdb,
+            &speaker.areas[&BACKBONE].lsdb,
+            &speaker.external_lsdb,
+        ]
+    }
+
+    pub(super) fn neighbor(speaker: &Ospf) -> &Ospf3Neighbor {
         speaker.ifaces[0].neighbors.values().next().unwrap()
     }
 
-    fn last_dd(speaker: &Ospf) -> DatabaseDescription {
+    pub(super) fn last_dd(speaker: &Ospf) -> DatabaseDescription {
         neighbor(speaker).last_dd.clone().unwrap()
     }
 
-    fn init_dd(interface_mtu: u16, dd_sequence: u32) -> DatabaseDescription {
+    pub(super) fn init_dd(interface_mtu: u16, dd_sequence: u32) -> DatabaseDescription {
         DatabaseDescription {
             interface_mtu,
             options: SELF_OPTIONS,
