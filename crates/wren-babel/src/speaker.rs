@@ -17,7 +17,7 @@ use wren_core::Prefix;
 use crate::hold::Holds;
 use crate::limits::{Limit, Limits};
 use crate::neighbor::{cs_to_ms, NeighbourId, NeighbourTable};
-use crate::table::{seqno_newer, Learned, Offer, RouteTable, RouterId, Selected};
+use crate::table::{seqno_newer, Learned, Offer, RouteTable, RouterId, Selected, RETRACTED_MS};
 use crate::tlv::{router_id_from_prefix, Tlv, HELLO_FLAG_UNICAST, UPDATE_FLAG_ROUTER_ID};
 use crate::writer::{Context, PacketWriter};
 use crate::{DecodeError, Packet, DEFAULT_HELLO_INTERVAL, METRIC_INFINITY};
@@ -459,7 +459,7 @@ impl Speaker {
         if offer.router_id == self.router_id {
             // Our own route, on its way back. It never leads anywhere else, and the
             // neighbour's earlier route to somewhere else is gone.
-            if self.table.disregard(prefix, from) {
+            if self.table.disregard(prefix, from, now) {
                 self.reselect(prefix, now);
             }
             return;
@@ -485,7 +485,7 @@ impl Speaker {
     }
 
     fn on_retraction(&mut self, prefix: Prefix, from: NeighbourId, now: u64) {
-        if self.table.retract(prefix, from) {
+        if self.table.retract(prefix, from, now) {
             self.reselect(prefix, now);
         }
     }
@@ -807,7 +807,7 @@ impl Speaker {
             return false;
         }
         let due = now + BATCH_MS;
-        let until = now + cs_to_ms(UPDATE_INTERVAL_CS) * 7 / 2;
+        let until = now + RETRACTED_MS;
         self.holds.start(prefix, waiting, due, until);
         self.flush_by(due);
         self.outputs.push(Output::Unreachable(prefix));
@@ -833,7 +833,7 @@ impl Speaker {
         };
         match (known, current) {
             (Some(k), None) => {
-                let until = now + cs_to_ms(UPDATE_INTERVAL_CS) * 7 / 2;
+                let until = now + RETRACTED_MS;
                 self.retracted.entry(prefix).or_insert(Retracted {
                     router_id: k.router_id,
                     until,

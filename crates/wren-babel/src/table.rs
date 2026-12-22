@@ -28,6 +28,13 @@ pub type RouterId = [u8; 8];
 /// milliseconds (Appendix B, "Source GC time").
 pub const SOURCE_GC_MS: u64 = 180_000;
 
+/// How long a retracted route is remembered, ours and those of our neighbours, in
+/// milliseconds: 3.5 times our update interval (§3.5.4).
+///
+/// The same for all, whatever interval was announced. If the entry of a neighbour's
+/// lost route went before our own retraction of it, its limit would not bound those.
+pub const RETRACTED_MS: u64 = 56_000;
+
 /// Whether sequence number `a` is strictly more recent than `b`, compared modulo
 /// 2¹⁶ (§3.2.1): `a` is newer when `(a - b) mod 65536` lies in `1..=32767`.
 pub fn seqno_newer(a: u16, b: u16) -> bool {
@@ -176,16 +183,28 @@ pub struct Expired {
     pub refresh: Vec<(Prefix, NeighbourId)>,
 }
 
-fn remove_offered(
-    offered: &mut BTreeMap<NeighbourId, BTreeSet<Prefix>>,
-    prefix: Prefix,
-    neighbour: NeighbourId,
-) {
-    if let Some(prefixes) = offered.get_mut(&neighbour) {
-        prefixes.remove(&prefix);
-        if prefixes.is_empty() {
-            offered.remove(&neighbour);
-        }
+/// The prefixes one neighbour has an entry for.
+#[derive(Default)]
+struct Entries {
+    /// Those with a route.
+    offered: BTreeSet<Prefix>,
+    /// Those whose route was retracted or has expired.
+    lost: BTreeSet<Prefix>,
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        self.offered.len() + self.lost.len()
+    }
+
+    fn offer(&mut self, prefix: Prefix) {
+        self.lost.remove(&prefix);
+        self.offered.insert(prefix);
+    }
+
+    fn lose(&mut self, prefix: Prefix) {
+        self.offered.remove(&prefix);
+        self.lost.insert(prefix);
     }
 }
 
@@ -196,8 +215,8 @@ pub struct RouteTable {
     /// The feasibility distances.
     pub sources: SourceTable,
     routes: BTreeMap<(Prefix, NeighbourId), RouteEntry>,
-    /// The prefixes of the entries in `routes` that are not retracted, by neighbour.
-    offered: BTreeMap<NeighbourId, BTreeSet<Prefix>>,
+    /// The keys of `routes`, by neighbour.
+    entries: BTreeMap<NeighbourId, Entries>,
     selected: BTreeMap<Prefix, Selected>,
     limits: Limits,
 }
@@ -211,11 +230,11 @@ impl RouteTable {
         }
     }
 
-    /// The limit that keeps another route of `neighbour` out, if one does. A retracted
-    /// route counts towards the total until it is flushed.
+    /// The limit that keeps another route of `neighbour` out, if one does. Retracted
+    /// routes count until they are flushed.
     fn limit_reached(&self, neighbour: NeighbourId) -> Option<Limit> {
-        let offered = self.offered.get(&neighbour).map_or(0, BTreeSet::len);
-        if offered >= self.limits.routes_per_neighbour {
+        let entries = self.entries.get(&neighbour).map_or(0, Entries::len);
+        if entries >= self.limits.routes_per_neighbour {
             Some(Limit::RoutesPerNeighbour)
         } else if self.routes.len() >= self.limits.routes {
             Some(Limit::Routes)
@@ -252,7 +271,7 @@ impl RouteTable {
                 refresh_asked: false,
             };
             self.routes.insert((prefix, neighbour), entry);
-            self.offered.entry(neighbour).or_default().insert(prefix);
+            self.entries.entry(neighbour).or_default().offer(prefix);
         }
         if feasible {
             Learned::Feasible
@@ -262,18 +281,24 @@ impl RouteTable {
     }
 
     /// Process a retraction of `prefix` by `neighbour`. The entry stays, with an
-    /// infinite metric, until its timer runs out. `false` if there was no route.
-    pub fn retract(&mut self, prefix: Prefix, neighbour: NeighbourId) -> bool {
-        self.make_infinite(prefix, neighbour, true)
+    /// infinite metric, for [`RETRACTED_MS`]. `false` if there was no route.
+    pub fn retract(&mut self, prefix: Prefix, neighbour: NeighbourId, now: u64) -> bool {
+        self.make_infinite(prefix, neighbour, true, now)
     }
 
     /// Do not use the route of `neighbour` to `prefix` any more: it leads back to us.
     /// Other than after a retraction, the neighbour has one. `false` if we had none.
-    pub fn disregard(&mut self, prefix: Prefix, neighbour: NeighbourId) -> bool {
-        self.make_infinite(prefix, neighbour, false)
+    pub fn disregard(&mut self, prefix: Prefix, neighbour: NeighbourId, now: u64) -> bool {
+        self.make_infinite(prefix, neighbour, false, now)
     }
 
-    fn make_infinite(&mut self, prefix: Prefix, neighbour: NeighbourId, retracted: bool) -> bool {
+    fn make_infinite(
+        &mut self,
+        prefix: Prefix,
+        neighbour: NeighbourId,
+        retracted: bool,
+        now: u64,
+    ) -> bool {
         let Some(r) = self.routes.get_mut(&(prefix, neighbour)) else {
             return false;
         };
@@ -282,7 +307,8 @@ impl RouteTable {
             return false;
         }
         r.offer.metric = METRIC_INFINITY;
-        remove_offered(&mut self.offered, prefix, neighbour);
+        r.expires = now + RETRACTED_MS;
+        self.entries.entry(neighbour).or_default().lose(prefix);
         true
     }
 
@@ -290,6 +316,11 @@ impl RouteTable {
     pub fn has_retracted(&self, prefix: Prefix, neighbour: NeighbourId) -> bool {
         let entry = self.routes.get(&(prefix, neighbour));
         entry.is_some_and(|r| r.retracted)
+    }
+
+    #[cfg(test)]
+    pub fn entry_count(&self) -> usize {
+        self.routes.len()
     }
 
     /// What `neighbour` last offered for `prefix`. Its metric is infinite if it has
@@ -300,15 +331,17 @@ impl RouteTable {
 
     /// The prefixes `neighbour` offers a route to, retracted ones not included.
     pub fn prefixes_of(&self, neighbour: NeighbourId) -> Vec<Prefix> {
-        let offered = self.offered.get(&neighbour);
-        offered.into_iter().flatten().copied().collect()
+        let entries = self.entries.get(&neighbour);
+        entries.map_or(Vec::new(), |e| e.offered.iter().copied().collect())
     }
 
     /// Drop every route through `neighbour`, returning the prefixes affected.
     pub fn drop_neighbour(&mut self, neighbour: NeighbourId) -> Vec<Prefix> {
-        self.routes.retain(|(_, n), _| *n != neighbour);
-        let affected = self.offered.remove(&neighbour);
-        affected.into_iter().flatten().collect()
+        let Entries { offered, lost } = self.entries.remove(&neighbour).unwrap_or_default();
+        for prefix in offered.iter().chain(&lost) {
+            self.routes.remove(&(*prefix, neighbour));
+        }
+        offered.into_iter().collect()
     }
 
     /// Run the expiry timers (§3.5.3): a route that was not repeated in time is
@@ -316,16 +349,18 @@ impl RouteTable {
     pub fn expire(&mut self, now: u64) -> Expired {
         let mut out = Expired::default();
         let selected = &self.selected;
-        let offered = &mut self.offered;
+        let entries = &mut self.entries;
         self.routes.retain(|(prefix, neighbour), r| {
             let hold = r.offer.hold;
             if r.expires <= now {
+                let of_neighbour = entries.entry(*neighbour).or_default();
                 if r.offer.metric == METRIC_INFINITY {
+                    of_neighbour.lost.remove(prefix);
                     return false;
                 }
                 r.offer.metric = METRIC_INFINITY;
-                r.expires = now + hold;
-                remove_offered(offered, *prefix, *neighbour);
+                r.expires = now + RETRACTED_MS;
+                of_neighbour.lose(*prefix);
                 out.changed.push(*prefix);
                 return true;
             }
@@ -338,6 +373,7 @@ impl RouteTable {
             }
             true
         });
+        self.entries.retain(|_, e| e.len() > 0);
         self.sources.expire(now);
         out
     }
@@ -563,10 +599,10 @@ mod tests {
         };
         t.learn(dst(), nb(1), other, 0);
         assert_eq!(t.best(dst(), |_| 96).unwrap().router_id, [2; 8]);
-        assert!(t.retract(dst(), nb(1)));
+        assert!(t.retract(dst(), nb(1), 0));
         assert_eq!(t.best(dst(), |_| 96), None);
-        assert!(!t.retract(dst(), nb(1)), "already retracted");
-        assert!(!t.retract(dst(), nb(2)), "never offered");
+        assert!(!t.retract(dst(), nb(1), 0), "already retracted");
+        assert!(!t.retract(dst(), nb(2), 0), "never offered");
     }
 
     #[test]
@@ -608,7 +644,7 @@ mod tests {
         learn(&mut t, nb(2), 1, 90);
         assert_eq!(t.forward_to(dst(), nb(3), |_| 96), Some(nb(2)));
         assert_eq!(t.forward_to(dst(), nb(2), |_| 96), Some(nb(1)));
-        t.retract(dst(), nb(1));
+        t.retract(dst(), nb(1), 0);
         assert_eq!(t.forward_to(dst(), nb(2), |_| 96), None);
     }
 }

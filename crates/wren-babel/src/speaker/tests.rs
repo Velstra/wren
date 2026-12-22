@@ -1,6 +1,8 @@
 //! The protocol against recorded packets of other implementations, and speakers
 //! against each other over simulated links.
 
+mod bounds;
+
 use super::*;
 
 fn p(s: &str) -> Prefix {

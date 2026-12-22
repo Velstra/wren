@@ -69,6 +69,11 @@ impl Holds {
         self.holds.contains_key(&prefix)
     }
 
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.holds.len()
+    }
+
     /// When the next request is due.
     pub fn next_due(&self) -> Option<u64> {
         let asking = self.holds.values().filter(|h| h.tries > 0);

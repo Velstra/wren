@@ -1,0 +1,99 @@
+//! What one host on a link can make us store, send and compute. Without authentication
+//! it may play any number of neighbours, so each test sends the worst input there is
+//! for one table or timer and measures what comes of it.
+
+use super::*;
+
+/// The `i`-th of many prefixes.
+fn nth(i: usize) -> Prefix {
+    let addr = Ipv6Addr::new(0x2001, 0xdb8, (i >> 16) as u16, i as u16, 0, 0, 0, 0);
+    Prefix::new(addr.into(), 64).unwrap()
+}
+
+/// Updates for the prefixes `range`, in packets of a size that fits a link.
+fn updates(
+    range: std::ops::Range<usize>,
+    id: RouterId,
+    interval: u16,
+    metric: u16,
+) -> Vec<Vec<Tlv>> {
+    let update = |i| Tlv::Update {
+        flags: 0,
+        interval,
+        seqno: 1,
+        metric,
+        prefix: nth(i),
+        v4_via_v6: false,
+    };
+    let all: Vec<usize> = range.collect();
+    all.chunks(50)
+        .map(|c| {
+            let body = c.iter().map(|i| update(*i));
+            std::iter::once(Tlv::RouterId(id)).chain(body).collect()
+        })
+        .collect()
+}
+
+impl Bench {
+    fn recv_all(&mut self, peer: u16, packets: Vec<Vec<Tlv>>) {
+        for body in packets {
+            self.recv_from(IFACE, peer, body);
+        }
+    }
+}
+
+const RETRACT_ALL: Tlv = Tlv::RetractAll {
+    interval: 1600,
+    seqno: 1,
+};
+
+/// A retracted route takes up room for as long as it is remembered, so it counts. One
+/// neighbour that announces and retracts ever new prefixes gets no further than its own
+/// limit, whatever interval it announces, and leaves the others theirs.
+#[test]
+fn retracted_routes_count_towards_the_limit_of_their_neighbour() {
+    for interval in [1, 1600, u16::MAX] {
+        let mut b = Bench::with_limits(Limits {
+            routes: 4000,
+            routes_per_neighbour: 1000,
+            ..Limits::default()
+        });
+        b.link_up(IFACE, 3);
+        for round in 0..6 {
+            let new = round * 1000..(round + 1) * 1000;
+            b.recv_all(PEER, updates(new.clone(), rid(9), interval, 0));
+            b.recv(vec![RETRACT_ALL]);
+            // Announcing a retracted route again is not a way around it.
+            b.recv_all(PEER, updates(new, rid(9), interval, 0));
+            assert!(b.s.table.entry_count() <= 1000, "{}", b.s.table.entry_count());
+        }
+        b.recv_all(3, updates(50_000..51_000, rid(8), 1600, 0));
+        assert_eq!(b.s.table.prefixes_of(neighbour(3)).len(), 1000);
+
+        // It gets its room back soon, even if it had asked for half an hour.
+        b.recv(vec![RETRACT_ALL]);
+        b.recv_all(3, updates(50_000..51_000, rid(8), 1600, 0));
+        b.run(50_000);
+        b.recv_all(3, updates(50_000..51_000, rid(8), 1600, 0));
+        b.run(8_000);
+        assert_eq!(b.s.table.entry_count(), 1000, "interval {interval}");
+    }
+}
+
+/// What we remember of lost prefixes is bounded by the same limit: a new route finds no
+/// room before the retraction of the one it replaces is through.
+#[test]
+fn short_lived_routes_do_not_pile_up_as_retractions() {
+    let mut b = Bench::with_limits(Limits {
+        routes_per_neighbour: 200,
+        ..Limits::default()
+    });
+    let mut most = 0;
+    for second in 0..120 {
+        let new = second * 200..(second + 1) * 200;
+        b.recv_all(PEER, updates(new, rid(9), 1, 0));
+        b.run(1000);
+        most = most.max(b.s.retracted.len() + b.s.holds.len());
+    }
+    assert!((200..=800).contains(&most), "{most}");
+}
