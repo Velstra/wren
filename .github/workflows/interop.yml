@@ -1,0 +1,118 @@
+name: Interop
+
+# The interoperability matrix of scripts/interop-matrix.sh: Wren against FRR and
+# BIRD, each cell in its own rootless namespaces, judged by routes in the kernel
+# and by packets that arrive. docs/src/interop.md says what each case checks.
+#
+# Nightly and on demand, not per pull request: the cells wait for the timers of
+# the routing protocols, and the pinned peers have to be fetched first. A pull
+# request that changes the matrix itself runs it, so that a broken case or a
+# broken workflow is noticed before the merge.
+#
+# The matrix runs twice, once per BIRD major version. FRR is in the first run
+# only. The evidence is uploaded whatever the outcome.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/interop.yml
+      - scripts/interop-matrix.sh
+      - scripts/interop/**
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: Cases, comma-separated (empty for all)
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  matrix:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: FRR and BIRD 3
+            id: frr-bird3
+            peers: frr,bird
+            bird: bird3
+          - name: BIRD 2
+            id: bird2
+            peers: bird
+            bird: bird2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The BFD cases drop the peer's packets with nft.
+      - name: Install nft
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nftables
+
+      # rust-toolchain.toml names the toolchain; rustup is on the image.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build wren
+        run: cargo build --locked -p wren-daemon
+
+      # The peers come from the nixpkgs revision pinned in scripts/interop/lib.sh.
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      # The namespaces are unprivileged, and the kernel loads no module for them:
+      # everything a case creates has to be loaded here. vrf is in a package of
+      # its own on this image (see ci.yml).
+      - name: Allow user namespaces and load the modules
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          if ! sudo modprobe vrf 2>/dev/null; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe vrf
+          fi
+          sudo modprobe -a veth dummy bridge vxlan nf_tables
+          unshare -Urn bash -c '
+            ip link add t0 type vrf table 100 && ip link add t1 type dummy &&
+            ip link add t2 type bridge && ip link add t3 type veth peer name t4 &&
+            ip link add t5 type vxlan id 1 dstport 4789 && nft add table inet t
+          ' || { echo "::error::a device type of the matrix cannot be made in a user namespace"; exit 1; }
+
+      # Most of a cell's time is spent waiting, so more cells than cores run at
+      # once. A cell that could not run (exit status 2) fails the job as well.
+      - name: Run the matrix
+        env:
+          CASES: ${{ inputs.cases }}
+          PEERS: ${{ matrix.peers }}
+          WREN_INTEROP_BIRD_ATTR: ${{ matrix.bird }}
+          WREN_INTEROP_OUT: ${{ github.workspace }}/interop-evidence
+        run: |
+          args=(--peer "$PEERS" --jobs 16)
+          if [[ -n "$CASES" ]]; then args+=(--case "$CASES"); fi
+          bash scripts/interop-matrix.sh "${args[@]}"
+
+      - name: Show the matrix
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -f interop-evidence/matrix.md ]]; then cat interop-evidence/matrix.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: interop-evidence-${{ matrix.id }}
+          path: interop-evidence/
+          if-no-files-found: error
+          retention-days: 30
