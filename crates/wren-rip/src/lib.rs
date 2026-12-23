@@ -354,6 +354,13 @@ struct RipRoute {
     redistributed: bool,
 }
 
+impl RipRoute {
+    /// Whether this is a neighbour's route in use, which the RIB has from us.
+    fn is_learned(&self) -> bool {
+        !self.connected && !self.redistributed && self.metric < METRIC_INFINITY
+    }
+}
+
 /// RIP's distance-vector routing table.
 ///
 /// All of the protocol's decision logic lives here and is **pure**: time is
@@ -491,7 +498,8 @@ impl RipTable {
     /// interface's own subnet) so RIP advertises it to neighbours. It is held at
     /// the interface cost (metric 1), never expires, and is immune to being
     /// replaced by a learned route. Re-injecting the same prefix refreshes it.
-    pub fn add_connected(&mut self, prefix: Prefix, ifindex: u32) {
+    /// Returns the RIB event if that replaces a route learned from a neighbour.
+    pub fn add_connected(&mut self, prefix: Prefix, ifindex: u32) -> Option<RipEvent> {
         // "via me": an unspecified next hop of the prefix's own family. It is only
         // a sentinel — connected routes are always advertised with next-hop self
         // and are immune in `process_route`, so its exact value never matters.
@@ -500,7 +508,7 @@ impl RipTable {
         } else {
             IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
         };
-        self.routes.insert(
+        let old = self.routes.insert(
             prefix,
             RipRoute {
                 metric: 1,
@@ -513,6 +521,20 @@ impl RipTable {
                 redistributed: false,
             },
         );
+        old.filter(RipRoute::is_learned)
+            .map(|_| RipEvent::Lost(prefix))
+    }
+
+    /// Withdraw a network added with [`add_connected`](Self::add_connected), because our
+    /// interface left it: poison it, as [`withdraw_redistributed`](Self::withdraw_redistributed)
+    /// does. A neighbour's route to it is accepted from now on.
+    pub fn withdraw_connected(&mut self, prefix: &Prefix, now: u64) {
+        if let Some(r) = self.routes.get_mut(prefix).filter(|r| r.connected) {
+            r.connected = false;
+            r.metric = METRIC_INFINITY;
+            r.delete_at = Some(now + GARBAGE_SECS);
+            r.changed = true;
+        }
     }
 
     /// Inject a route redistributed from another protocol (via the RIB) so RIP
@@ -598,12 +620,19 @@ impl RipTable {
     /// timeout. Connected and redistributed routes (which are "ours", not learned from
     /// a neighbour) are left untouched. Returns the RIB events for the changes.
     pub fn expire_via(&mut self, peer: IpAddr, now: u64) -> Vec<RipEvent> {
+        self.expire_where(now, |r| r.next_hop == peer)
+    }
+
+    /// Expire every route learned on interface `ifindex`, like
+    /// [`expire_via`](Self::expire_via), because the interface is gone.
+    pub fn expire_interface(&mut self, ifindex: u32, now: u64) -> Vec<RipEvent> {
+        self.expire_where(now, |r| r.ifindex == ifindex)
+    }
+
+    fn expire_where(&mut self, now: u64, which: impl Fn(&RipRoute) -> bool) -> Vec<RipEvent> {
         let mut events = Vec::new();
         for (prefix, r) in self.routes.iter_mut() {
-            if r.connected || r.redistributed || r.next_hop != peer {
-                continue;
-            }
-            if r.metric < METRIC_INFINITY {
+            if r.is_learned() && which(r) {
                 r.metric = METRIC_INFINITY;
                 r.delete_at = Some(now + GARBAGE_SECS);
                 r.changed = true;
@@ -881,6 +910,50 @@ mod tests {
         assert_eq!(metric_of(&t.advertise(3), [10, 3, 0, 0]), Some(1));
         // Idempotent: a second call finds nothing still reachable via A.
         assert!(t.expire_via(IpAddr::V4(a), 101).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_interface_takes_its_routes_along() {
+        let mut t = RipTable::new();
+        let gw = Ipv4Addr::new(192, 0, 2, 1);
+        t.process(&net([10, 1, 0, 0], 16, 1), gw, 2, 0);
+        t.process(&net([10, 2, 0, 0], 16, 1), gw, 3, 0);
+        let own: Prefix = "192.0.2.0/24".parse().unwrap();
+        assert_eq!(t.add_connected(own, 2), None);
+        t.clear_changed();
+
+        let lost = t.expire_interface(2, 5);
+        assert_eq!(lost, vec![RipEvent::Lost("10.1.0.0/16".parse().unwrap())]);
+        t.withdraw_connected(&own, 5);
+        let adverts = t.triggered(3);
+        assert_eq!(metric_of(&adverts, [10, 1, 0, 0]), Some(16));
+        assert_eq!(metric_of(&adverts, [192, 0, 2, 0]), Some(16));
+        assert_eq!(adverts.len(), 2);
+        // A neighbour's route to the network we left is as good as any other.
+        assert!(matches!(
+            t.process(&net([192, 0, 2, 0], 24, 1), gw, 3, 6),
+            Some(RipEvent::Learned(_))
+        ));
+        t.tick(5 + GARBAGE_SECS);
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn a_new_connected_network_replaces_the_learned_route() {
+        let mut t = RipTable::new();
+        let p: Prefix = "10.1.0.0/16".parse().unwrap();
+        t.process(
+            &net([10, 1, 0, 0], 16, 1),
+            Ipv4Addr::new(192, 0, 2, 1),
+            2,
+            0,
+        );
+        assert_eq!(t.add_connected(p, 3), Some(RipEvent::Lost(p)));
+        assert_eq!(t.add_connected(p, 4), None);
+        // What was never added is not withdrawn.
+        t.clear_changed();
+        t.withdraw_connected(&"10.9.0.0/16".parse().unwrap(), 1);
+        assert!(!t.has_changes());
     }
 
     #[test]

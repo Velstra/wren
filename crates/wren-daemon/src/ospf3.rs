@@ -617,13 +617,11 @@ pub async fn run(
         Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id), u64::MAX),
         Auth::None => SeqStore::default(),
     };
+    let addrs = connected::IfaceAddrs::read().unwrap_or_default();
     let local = LocalAddrs::read(ifaces.iter().map(|i| {
         (
             i.name.clone(),
-            connected::addresses(&i.name)
-                .into_iter()
-                .map(|a| a.addr)
-                .collect(),
+            addrs.of(&i.name).iter().map(|a| a.addr).collect(),
         )
     }));
     let mut ospf = Ospf {
@@ -3009,7 +3007,7 @@ fn iface_ipv6(ifname: &str) -> (Option<Ipv6Addr>, Vec<(Ipv6Addr, u8)>) {
             IpAddr::V4(_) => None,
         }
     }
-    let addrs = connected::addresses(ifname);
+    let addrs = connected::addresses(ifname).unwrap_or_default();
     let link_local = addrs
         .iter()
         .find(|a| a.is_link_local())

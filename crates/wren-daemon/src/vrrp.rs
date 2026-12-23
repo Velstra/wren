@@ -32,6 +32,7 @@ use wren_vrrp::packet::{MCAST_V4, MCAST_V6};
 use wren_vrrp::{Action, Advertisement, Vrrp, VrrpConfig};
 
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::Waiting;
 
 /// IANA protocol number for VRRP.
 const VRRP_PROTO: i32 = 112;
@@ -676,7 +677,92 @@ impl Drop for Instance {
     }
 }
 
-/// Run every configured virtual router until cancelled. `queries` answers
+/// Set up the virtual router `cfg` on its open socket and start its election, if its
+/// interfaces are ready for one. `idx` is its place among the instances.
+async fn start_instance(
+    idx: usize,
+    cfg: InstanceConfig,
+    ifindex: u32,
+    sock: UdpSocket,
+    adv_tx: &mpsc::Sender<AdvIn>,
+) -> Instance {
+    let ipv6 = is_ipv6(&cfg);
+    let sock = Arc::new(sock);
+    let primary = iface_primary(&cfg.interface, ipv6, &cfg.addresses).unwrap_or(if ipv6 {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    });
+    let fsm = Vrrp::new(VrrpConfig {
+        vrid: cfg.vrid,
+        priority: cfg.priority,
+        advert_int_cs: cfg.advert_int_cs,
+        preempt: cfg.preempt,
+        local_primary: primary,
+        addresses: cfg.addresses.clone(),
+    });
+
+    // A reader task validates advertisements into the shared channel.
+    let rsock = sock.clone();
+    let tx = adv_tx.clone();
+    let vrid = cfg.vrid;
+    let addresses = cfg.addresses.clone();
+    let reader =
+        tokio::spawn(
+            async move { read_loop(idx, ifindex, rsock, vrid, addresses, ipv6, tx).await },
+        );
+
+    // Resolve the served link separately. If it is absent, stay inactive;
+    // putting a tenant VIP on the sync link is never a valid fallback.
+    let addr_ifname = cfg.address_interface;
+    let addr_ifindex = iface_index(&addr_ifname).unwrap_or(0);
+    let addr_mac = read_mac(&addr_ifname).unwrap_or([0; 6]);
+    let mut inst = Instance {
+        fsm,
+        ifname: cfg.interface,
+        ifindex,
+        addr_ifname,
+        addr_ifindex,
+        addr_mac,
+        primary,
+        prefix_len: cfg.prefix_len,
+        addresses: cfg.addresses,
+        ipv6,
+        sock,
+        reader,
+        base_priority: cfg.priority,
+        track_interfaces: cfg.track_interfaces,
+        priority_decrement: cfg.priority_decrement,
+        tracked_down: false,
+        adver_deadline: None,
+        master_down_deadline: None,
+        announcements: AnnouncementTimer::default(),
+    };
+    info!(
+        vrid = inst.fsm.vrid(),
+        interface = %inst.ifname,
+        priority = inst.fsm.priority(),
+        family = if ipv6 { "ipv6" } else { "ipv4" },
+        "VRRP virtual router starting",
+    );
+    if !primary.is_unspecified()
+        && addr_ifindex != 0
+        && iface_running(&inst.ifname)
+        && iface_running(&inst.addr_ifname)
+    {
+        let actions = inst.fsm.on_startup();
+        apply_actions(&mut inst, actions).await;
+    }
+    inst
+}
+
+/// Whether the virtual router serves IPv6 addresses; all of its addresses are of one family.
+fn is_ipv6(cfg: &InstanceConfig) -> bool {
+    cfg.addresses.first().is_some_and(|a| a.is_ipv6())
+}
+
+/// Run every configured virtual router until cancelled. One whose interface does not exist
+/// yet starts when it appears, and does not keep the others from running. `queries` answers
 /// `show vrrp`.
 pub async fn run(
     configs: Vec<InstanceConfig>,
@@ -685,78 +771,9 @@ pub async fn run(
 ) -> Result<()> {
     let (adv_tx, mut adv_rx) = mpsc::channel::<AdvIn>(256);
     let mut instances: Vec<Instance> = Vec::new();
-
-    for (idx, cfg) in configs.into_iter().enumerate() {
-        let ipv6 = cfg.addresses.first().is_some_and(|a| a.is_ipv6());
-        let (ifindex, std_sock) = open_vrrp_socket(&cfg.interface, ipv6)
-            .with_context(|| format!("opening VRRP socket on {:?}", cfg.interface))?;
-        let sock = Arc::new(UdpSocket::from_std(std_sock).context("registering VRRP socket")?);
-        let primary = iface_primary(&cfg.interface, ipv6, &cfg.addresses).unwrap_or(if ipv6 {
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        });
-        let fsm = Vrrp::new(VrrpConfig {
-            vrid: cfg.vrid,
-            priority: cfg.priority,
-            advert_int_cs: cfg.advert_int_cs,
-            preempt: cfg.preempt,
-            local_primary: primary,
-            addresses: cfg.addresses.clone(),
-        });
-
-        // A reader task validates advertisements into the shared channel.
-        let rsock = sock.clone();
-        let tx = adv_tx.clone();
-        let vrid = cfg.vrid;
-        let addresses = cfg.addresses.clone();
-        let reader =
-            tokio::spawn(
-                async move { read_loop(idx, ifindex, rsock, vrid, addresses, ipv6, tx).await },
-            );
-
-        // Resolve the served link separately. If it is absent, stay inactive;
-        // putting a tenant VIP on the sync link is never a valid fallback.
-        let addr_ifname = cfg.address_interface.clone();
-        let addr_ifindex = iface_index(&addr_ifname).unwrap_or(0);
-        let addr_mac = read_mac(&addr_ifname).unwrap_or([0; 6]);
-        let mut inst = Instance {
-            fsm,
-            ifname: cfg.interface.clone(),
-            ifindex,
-            addr_ifname,
-            addr_ifindex,
-            addr_mac,
-            primary,
-            prefix_len: cfg.prefix_len,
-            addresses: cfg.addresses,
-            ipv6,
-            sock,
-            reader,
-            base_priority: cfg.priority,
-            track_interfaces: cfg.track_interfaces,
-            priority_decrement: cfg.priority_decrement,
-            tracked_down: false,
-            adver_deadline: None,
-            master_down_deadline: None,
-            announcements: AnnouncementTimer::default(),
-        };
-        info!(
-            vrid = inst.fsm.vrid(),
-            interface = %inst.ifname,
-            priority = inst.fsm.priority(),
-            family = if ipv6 { "ipv6" } else { "ipv4" },
-            "VRRP virtual router starting",
-        );
-        if !primary.is_unspecified()
-            && addr_ifindex != 0
-            && iface_running(&inst.ifname)
-            && iface_running(&inst.addr_ifname)
-        {
-            let actions = inst.fsm.on_startup();
-            apply_actions(&mut inst, actions).await;
-        }
-        instances.push(inst);
+    let mut waiting = Waiting::new("VRRP");
+    for cfg in configs {
+        waiting.add(cfg.interface.clone(), cfg);
     }
     // Link loss must not add a whole second to a sub-second VRRP election.
     let mut track_poll = tokio::time::interval(Duration::from_millis(100));
@@ -781,7 +798,15 @@ pub async fn run(
                 }
                 return Ok(());
             }
+            // The first tick is immediate and starts what can be started.
             _ = track_poll.tick() => {
+                for (_, cfg, (ifindex, sock)) in waiting.poll(|name, cfg| {
+                    let (ifindex, sock) = open_vrrp_socket(name, is_ipv6(cfg))?;
+                    Ok((ifindex, UdpSocket::from_std(sock)?))
+                }) {
+                    let idx = instances.len();
+                    instances.push(start_instance(idx, cfg, ifindex, sock, &adv_tx).await);
+                }
                 for (idx, inst) in instances.iter_mut().enumerate() {
                     poll_primary(inst, idx, &adv_tx).await;
                     poll_tracking(inst).await;
@@ -817,7 +842,7 @@ pub async fn run(
                 }
             }
             Some(req) = queries.recv() => {
-                let _ = req.respond.send(render_instances(&instances));
+                let _ = req.respond.send(render_instances(&instances, waiting.items()));
             }
         }
     }
@@ -1459,41 +1484,54 @@ fn cs_to_dur(cs: u16) -> Duration {
     Duration::from_millis(cs as u64 * 10)
 }
 
-/// Render `show vrrp` as an aligned table.
-fn render_instances(instances: &[Instance]) -> String {
-    use std::fmt::Write as _;
-    if instances.is_empty() {
+/// Render `show vrrp` as an aligned table. The virtual routers in `waiting` have no
+/// interface yet.
+fn render_instances<'a>(
+    instances: &[Instance],
+    waiting: impl Iterator<Item = &'a InstanceConfig>,
+) -> String {
+    let mut rows: Vec<String> = instances
+        .iter()
+        .map(|inst| {
+            let master = inst.fsm.master_addr().map(|a| a.to_string());
+            render_row(
+                inst.fsm.vrid(),
+                &inst.ifname,
+                inst.fsm.state(),
+                inst.fsm.priority(),
+                master.as_deref().unwrap_or("-"),
+                &inst.addresses,
+            )
+        })
+        .collect();
+    rows.extend(waiting.map(|c| {
+        let state = wren_vrrp::State::Initialize;
+        render_row(c.vrid, &c.interface, state, c.priority, "-", &c.addresses)
+    }));
+    if rows.is_empty() {
         return "no vrrp instances\n".to_string();
     }
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{:<5} {:<10} {:<11} {:>8}  {:<22} virtual-ips",
+    let header = format!(
+        "{:<5} {:<10} {:<11} {:>8}  {:<22} virtual-ips\n",
         "vrid", "interface", "state", "priority", "master"
     );
-    for inst in instances {
-        let master = match inst.fsm.master_addr() {
-            Some(a) => a.to_string(),
-            None => "-".to_string(),
-        };
-        let vips = inst
-            .addresses
-            .iter()
-            .map(|a| a.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(
-            out,
-            "{:<5} {:<10} {:<11} {:>8}  {:<22} {}",
-            inst.fsm.vrid(),
-            inst.ifname,
-            inst.fsm.state().name(),
-            inst.fsm.priority(),
-            master,
-            vips,
-        );
-    }
-    out
+    header + &rows.concat()
+}
+
+fn render_row(
+    vrid: u8,
+    ifname: &str,
+    state: wren_vrrp::State,
+    priority: u8,
+    master: &str,
+    addresses: &[IpAddr],
+) -> String {
+    let vips: Vec<String> = addresses.iter().map(|a| a.to_string()).collect();
+    format!(
+        "{vrid:<5} {ifname:<10} {:<11} {priority:>8}  {master:<22} {}\n",
+        state.name(),
+        vips.join(", "),
+    )
 }
 
 /// Read, validate and forward advertisements for one instance to the central loop.
@@ -2764,6 +2802,47 @@ mod tests {
         assert_eq!(ipv4_payload(&[0x60]), None);
         // Truncated below the claimed header length.
         assert_eq!(ipv4_payload(&[0x46, 0, 0]), None);
+    }
+
+    /// Opens no socket, so it needs no privileges.
+    #[tokio::test]
+    async fn a_missing_interface_does_not_stop_the_engine() {
+        let missing = super::InstanceConfig {
+            interface: "no-such-if".into(),
+            vrid: 51,
+            priority: 200,
+            advert_int_cs: 100,
+            preempt: true,
+            addresses: vec!["192.0.2.254".parse().unwrap()],
+            address_interface: "no-such-if".into(),
+            prefix_len: 24,
+            track_interfaces: Vec::new(),
+            priority_decrement: 0,
+        };
+        let (queries, requests) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let engine = tokio::spawn(super::run(vec![missing], requests, stopped));
+
+        let (respond, reply) = tokio::sync::oneshot::channel();
+        let query = VrrpQuery::Instances;
+        queries
+            .send(super::VrrpQueryRequest { query, respond })
+            .await
+            .unwrap();
+        let shown = reply.await.expect("the engine runs");
+        let row = shown.lines().nth(1).unwrap_or_default().to_lowercase();
+        assert!(row.starts_with("51"), "{shown}");
+        assert!(
+            row.contains("no-such-if") && row.contains("initialize"),
+            "{shown}"
+        );
+        assert!(
+            row.contains("200") && row.contains("192.0.2.254"),
+            "{shown}"
+        );
+
+        stop.send(true).unwrap();
+        engine.await.unwrap().unwrap();
     }
 
     #[test]

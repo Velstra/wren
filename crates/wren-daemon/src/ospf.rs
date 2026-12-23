@@ -3762,6 +3762,7 @@ fn join_group(fd: i32, group: Ipv4Addr, ifindex: u32) -> Result<()> {
 /// The IPv4 addresses of `ifname`, the primary first.
 fn ipv4_addrs(ifname: &str) -> Vec<(Ipv4Addr, connected::IfaceAddr)> {
     connected::addresses(ifname)
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|a| match a.addr {
             IpAddr::V4(addr) => Some((addr, a)),

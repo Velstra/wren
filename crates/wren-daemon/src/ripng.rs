@@ -20,16 +20,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
-use wren_core::{NextHop, Protocol, Route};
+use wren_core::Protocol;
 use wren_rip::{ng, Advert, Command, RipEvent, RipTable, METRIC_INFINITY, UPDATE_SECS};
 
 use crate::connected;
-use crate::rip::{add_connected, render_rip_routes, RipQuery, RipQueryRequest};
+use crate::rip::{render_rip_routes, Greeted, OwnNetworks, RipQuery, RipQueryRequest};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::{with_link_local, Receiver, Waiting};
 
 /// Advance timers / flush triggered updates this often (seconds).
 const HOUSEKEEPING_SECS: u64 = 1;
@@ -41,6 +43,8 @@ struct Iface {
     name: String,
     ifindex: u32,
     sock: Arc<UdpSocket>,
+    receiver: Receiver,
+    greeted: Greeted,
 }
 
 /// A datagram received on one interface.
@@ -65,73 +69,32 @@ pub async fn run(
     mut queries: mpsc::Receiver<RipQueryRequest>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut ifaces = Vec::with_capacity(interfaces.len());
-    for name in &interfaces {
-        // A loopback has no neighbours; its addresses are advertised all the same.
-        if connected::is_loopback(name) {
-            continue;
-        }
-        let (ifindex, std_sock) =
-            open_ripng_socket(name).with_context(|| format!("opening RIPng socket on {name:?}"))?;
-        let sock =
-            Arc::new(UdpSocket::from_std(std_sock).context("registering RIPng socket with tokio")?);
-        info!(interface = %name, ifindex, "RIPng listening on [ff02::9]:521");
-        ifaces.push(Iface {
-            name: name.clone(),
-            ifindex,
-            sock,
-        });
-    }
-    if ifaces.is_empty() {
+    // Also if there are none at all.
+    if interfaces.iter().all(|name| connected::is_loopback(name)) {
         warn!("RIPng is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
+    let mut waiting = Waiting::new("RIPng");
+    for name in interfaces {
+        waiting.add(name, ());
+    }
+    let mut ifaces: Vec<Iface> = Vec::new();
+    // They have no neighbours; their addresses are advertised all the same.
+    let mut loopbacks: Vec<String> = Vec::new();
 
+    // One receiver task per interface funnels datagrams into a single channel so
+    // the central task below is the sole owner of the RipTable.
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(256);
-    for iface in &ifaces {
-        spawn_receiver(iface.sock.clone(), iface.ifindex, pkt_tx.clone());
-    }
-    drop(pkt_tx);
-
-    // Solicit each neighbour's whole table at startup (RFC 2080 §2.4.1).
-    let request = ng::Message::request_full_table().encode();
-    for iface in &ifaces {
-        if let Err(e) = iface
-            .sock
-            .send_to(&request, (ng::ALL_RIP_ROUTERS, ng::PORT))
-            .await
-        {
-            warn!(interface = %iface.name, error = %e, "sending startup RIPng request");
-        }
-    }
 
     let mut table = RipTable::new();
-
-    // Redistribute our directly-connected IPv6 networks (see crate::rip for the
-    // IPv4 equivalent and the kernel-ownership rationale).
-    let mut own = HashSet::new();
-    for net in connected::discover(&interfaces) {
-        if net.prefix.is_ipv4() {
-            continue; // IPv4 connected networks belong to RIP
-        }
-        let ifindex = ifaces.iter().find(|i| i.name == net.ifname);
-        add_connected(&mut table, net.prefix, ifindex.map(|i| i.ifindex), &mut own);
-        info!(prefix = %net.prefix, interface = %net.ifname, "RIPng advertising connected network");
-        let route = Route::new(
-            net.prefix,
-            Protocol::Connected,
-            vec![NextHop::dev(net.ifname)],
-            0,
-        );
-        let _ = updates.send(RouteUpdate::Announce(route)).await;
-    }
+    let mut own = OwnNetworks::new(false, wren_core::RT_TABLE_MAIN);
 
     let start = Instant::now();
     let mut periodic = tokio::time::interval(Duration::from_secs(UPDATE_SECS));
     periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
     periodic.tick().await;
+    // The first tick, which is immediate, starts on the interfaces that are there.
     let mut housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
-    housekeeping.tick().await;
 
     loop {
         tokio::select! {
@@ -143,11 +106,7 @@ pub async fn run(
                 send_full_update(&table, &ifaces, true).await;
                 return Ok(());
             }
-            received = pkt_rx.recv() => {
-                let Some(pkt) = received else {
-                    warn!("all RIPng receivers stopped");
-                    break;
-                };
+            Some(pkt) = pkt_rx.recv() => {
                 let now = start.elapsed().as_secs();
                 handle_packet(&mut table, &ifaces, &pkt, now, &updates).await;
                 flush_triggered(&mut table, &ifaces).await;
@@ -162,8 +121,42 @@ pub async fn run(
             }
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
-                for ev in table.tick(now) {
+                let mut events = table.tick(now);
+                let (kept, lost): (Vec<_>, Vec<_>) = ifaces
+                    .into_iter()
+                    .partition(|i| !i.receiver.is_lost("RIPng", &i.name, i.ifindex));
+                ifaces = kept;
+                for iface in lost {
+                    events.extend(table.expire_interface(iface.ifindex, now));
+                    waiting.add(iface.name, ());
+                }
+                for (name, (), opened) in waiting.poll(|name, ()| {
+                    if connected::is_loopback(name) {
+                        return Ok(None);
+                    }
+                    let (ifindex, sock) = open_ripng_socket(name)?;
+                    Ok(Some((ifindex, Arc::new(UdpSocket::from_std(sock)?))))
+                }) {
+                    let Some((ifindex, sock)) = opened else {
+                        loopbacks.push(name);
+                        continue;
+                    };
+                    info!(interface = %name, ifindex, "RIPng listening on [ff02::9]:521");
+                    let receiver = Receiver::new(spawn_receiver(sock.clone(), ifindex, pkt_tx.clone()));
+                    ifaces.push(Iface { name, ifindex, sock, receiver, greeted: Greeted::No });
+                }
+                let mut open: Vec<_> = ifaces.iter().map(|i| (i.name.clone(), i.ifindex)).collect();
+                open.extend(loopbacks.iter().map(|name| (name.clone(), 0)));
+                events.extend(own.refresh(&open, &mut table, now, &updates).await);
+                for ev in events {
                     forward_event(ev, &updates).await;
+                }
+                let addressed = match ifaces.iter().any(|i| i.greeted != Greeted::Addressed) {
+                    true => with_link_local(),
+                    false => HashSet::new(),
+                };
+                for iface in &mut ifaces {
+                    greet(iface, &table, addressed.contains(&iface.name)).await;
                 }
                 flush_triggered(&mut table, &ifaces).await;
             }
@@ -182,7 +175,27 @@ pub async fn run(
             }
         }
     }
-    Ok(())
+}
+
+/// Open the exchange on a new interface: ask the neighbours for their whole tables
+/// (RFC 2080 §2.4.1) and send them ours, once as soon as we can send at all, and once more when
+/// we can do so from our address on the link (`addressed`).
+async fn greet(iface: &mut Iface, table: &RipTable, addressed: bool) {
+    if iface.greeted == Greeted::Addressed || (iface.greeted == Greeted::Yes && !addressed) {
+        return;
+    }
+    let request = ng::Message::request_full_table().encode();
+    let group = SocketAddr::from((ng::ALL_RIP_ROUTERS, ng::PORT));
+    if let Err(e) = iface.sock.send_to(&request, group).await {
+        debug!(interface = %iface.name, error = %e, "sending RIPng request; trying again");
+        return;
+    }
+    send_response(&iface.sock, group, &table.adverts(iface.ifindex)).await;
+    iface.greeted = if addressed {
+        Greeted::Addressed
+    } else {
+        Greeted::Yes
+    };
 }
 
 /// Fold a redistribution change from the central router into the RIPng table: an
@@ -202,7 +215,11 @@ fn apply_redistribution(table: &mut RipTable, r: Redistribution, metric: u32, no
     }
 }
 
-fn spawn_receiver(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Packet>) {
+fn spawn_receiver(
+    sock: Arc<UdpSocket>,
+    ifindex: u32,
+    pkt_tx: mpsc::Sender<Packet>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
@@ -224,7 +241,7 @@ fn spawn_receiver(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Packe
                 }
             }
         }
-    });
+    })
 }
 
 async fn handle_packet(

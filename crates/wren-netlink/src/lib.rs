@@ -217,15 +217,24 @@ fn push_attr(buf: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
     }
 }
 
-/// Resolve an interface name to its index, or `None` if it doesn't exist.
-fn if_index(name: &str) -> Option<u32> {
-    let c = CString::new(name).ok()?;
+/// The index of the interface `name`, or `None` if it doesn't exist. An error says nothing
+/// about the interface: the lookup needs a socket, and there may be no descriptor for it.
+pub fn interface_index(name: &str) -> io::Result<Option<u32>> {
+    let Ok(c) = CString::new(name) else {
+        return Ok(None);
+    };
     // SAFETY: `c` is a valid NUL-terminated string for the duration of the call.
-    let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
-    if idx == 0 {
-        None
-    } else {
-        Some(idx)
+    let index = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    index_or_error(index, io::Error::last_os_error)
+}
+
+fn index_or_error(index: u32, error: impl FnOnce() -> io::Error) -> io::Result<Option<u32>> {
+    if index != 0 {
+        return Ok(Some(index));
+    }
+    match error() {
+        e if matches!(e.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) => Ok(None),
+        e => Err(e),
     }
 }
 
@@ -288,8 +297,9 @@ fn address_op(
     prefix_len: u8,
     address_flags: u8,
 ) -> Result<(), FibError> {
-    let ifindex =
-        if_index(ifname).ok_or_else(|| FibError::new(format!("unknown interface {ifname:?}")))?;
+    let ifindex = interface_index(ifname)
+        .map_err(|error| lookup_failed(ifname, &error))?
+        .ok_or_else(|| FibError::new(format!("unknown interface {ifname:?}")))?;
     let octets = addr_octets(&addr);
     // struct ifaddrmsg { family, prefixlen, flags, scope, index }
     let mut payload = Vec::with_capacity(8 + 2 * (4 + octets.len()));
@@ -359,10 +369,15 @@ fn build_multipath(
 #[derive(Default)]
 struct InterfaceBindings(std::collections::BTreeMap<String, u32>);
 
+/// The request is not to blame, nor the interface: nothing is known about it.
+fn lookup_failed(name: &str, error: &io::Error) -> FibError {
+    FibError::new(format!("looking up interface {name:?}: {error}"))
+}
+
 impl InterfaceBindings {
     fn resolve(
         hops: &[NextHop],
-        lookup: &mut impl FnMut(&str) -> Option<u32>,
+        lookup: &mut impl FnMut(&str) -> io::Result<Option<u32>>,
     ) -> Result<Self, FibError> {
         let mut bindings = Self::default();
         for hop in hops {
@@ -374,6 +389,7 @@ impl InterfaceBindings {
             if let Some(name) = hop.iface.as_deref() {
                 if !bindings.0.contains_key(name) {
                     let index = lookup(name)
+                        .map_err(|error| lookup_failed(name, &error))?
                         .filter(|index| *index > 0 && *index <= i32::MAX as u32)
                         .ok_or_else(|| {
                             FibError::new(format!("route interface {name:?} is absent or invalid"))
@@ -395,10 +411,14 @@ impl InterfaceBindings {
         .transpose()
     }
 
-    fn validate(&self, lookup: &mut impl FnMut(&str) -> Option<u32>) -> Result<(), FibError> {
+    fn validate(
+        &self,
+        lookup: &mut impl FnMut(&str) -> io::Result<Option<u32>>,
+    ) -> Result<(), FibError> {
         for (name, expected) in &self.0 {
-            if lookup(name) != Some(*expected) {
-                return Err(FibError::new(format!("route interface {name:?} disappeared or changed identity; refusing stale request")));
+            if lookup(name).map_err(|error| lookup_failed(name, &error))? != Some(*expected) {
+                return Err(FibError::new(format!("route interface {name:?} disappeared or changed identity; refusing stale request"))
+                    .of_kind(FibErrorKind::Unreachable));
             }
         }
         Ok(())
@@ -426,7 +446,7 @@ fn build_route_msg(
 ) -> Result<EncodedRouteRequest, FibError> {
     let interfaces = InterfaceBindings::resolve(
         route.map_or(&[], |route| route.nexthops.as_slice()),
-        &mut if_index,
+        &mut interface_index,
     )?;
     encode_route_msg(nlmsg_type, flags, seq, prefix, table, route, interfaces)
 }
@@ -610,11 +630,8 @@ fn invalid(message: impl Into<String>) -> NetlinkFailure {
 }
 
 /// A route that names an interface which is not (or no longer) the one it was meant for.
-fn unusable(error: FibError) -> NetlinkFailure {
-    NetlinkFailure {
-        fib: error.of_kind(FibErrorKind::Unreachable),
-        errno: None,
-    }
+fn unanswered(fib: FibError) -> NetlinkFailure {
+    NetlinkFailure { fib, errno: None }
 }
 
 fn syscall_error(context: &str, error: io::Error) -> NetlinkFailure {
@@ -1212,7 +1229,7 @@ impl KernelFib {
                 // EAGAIN retries, not merely once per logical ACK exchange. There
                 // is still no atomic compare-and-send against kernel link changes.
                 interfaces
-                    .validate(&mut if_index)
+                    .validate(&mut interface_index)
                     .map_err(|fib| NetlinkFailure { fib, errno: None })
             },
             || {
@@ -1291,7 +1308,9 @@ impl KernelFib {
         let mut budget = ExchangeBudget::new();
         let mut attempt = 0u32;
         loop {
-            interfaces.validate(&mut if_index).map_err(unusable)?;
+            interfaces
+                .validate(&mut interface_index)
+                .map_err(unanswered)?;
             if let Some(expected) = expected {
                 // Linux IPv4 treats RTA_PRIORITY=0 as a wildcard even when
                 // the attribute is explicitly present. Check actual existence
@@ -1302,7 +1321,9 @@ impl KernelFib {
                 let observed = self.dump_owned_budget(&mut budget)?;
                 // Even an apparent absence cannot be trusted as successful
                 // deletion if the selector's interface changed during the dump.
-                interfaces.validate(&mut if_index).map_err(unusable)?;
+                interfaces
+                    .validate(&mut interface_index)
+                    .map_err(unanswered)?;
                 if !observed
                     .iter()
                     .any(|route| same_kernel_route(expected, route))
@@ -1470,7 +1491,8 @@ impl Fib for KernelFib {
     }
 
     /// Linux checks the next hops before it looks for a route to collide with, so a
-    /// request to create one that exists already tells whether they are usable.
+    /// request to create one that exists already tells whether they are usable. If there
+    /// is none, a usable next hop is installed by asking.
     fn accepts(&mut self, route: &Route) -> Result<(), FibError> {
         let seq = self.next_seq();
         let (prefix, table) = (&route.prefix, route.table);
@@ -1524,7 +1546,7 @@ mod tests {
     }
 
     fn build_multipath(family: u8, hops: &[NextHop]) -> Vec<u8> {
-        let interfaces = InterfaceBindings::resolve(hops, &mut if_index).unwrap();
+        let interfaces = InterfaceBindings::resolve(hops, &mut interface_index).unwrap();
         super::build_multipath(family, hops, &interfaces).unwrap()
     }
 
@@ -1592,7 +1614,7 @@ mod tests {
         let bindings = InterfaceBindings::resolve(&hops, &mut |name| {
             assert_eq!(name, "same");
             calls += 1;
-            Some(42 + calls - 1)
+            Ok(Some(42 + calls - 1))
         })
         .unwrap();
         assert_eq!(calls, 1);
@@ -1610,7 +1632,7 @@ mod tests {
                     || {
                         checks += 1;
                         bindings
-                            .validate(&mut |_| if checks == 1 { Some(42) } else { changed })
+                            .validate(&mut |_| Ok(if checks == 1 { Some(42) } else { changed }))
                             .map_err(|fib| NetlinkFailure { fib, errno: None })
                     },
                     || {
@@ -1634,7 +1656,7 @@ mod tests {
                 libc::POLLOUT,
                 || {
                     bindings
-                        .validate(&mut |_| Some(42))
+                        .validate(&mut |_| Ok(Some(42)))
                         .map_err(|fib| NetlinkFailure { fib, errno: None })
                 },
                 || {
@@ -1654,8 +1676,30 @@ mod tests {
         assert_eq!(sent, 20);
         assert_eq!(sends, 2);
         for invalid in [None, Some(0), Some(u32::MAX)] {
-            assert!(InterfaceBindings::resolve(&hops, &mut |_| invalid).is_err());
+            assert!(InterfaceBindings::resolve(&hops, &mut |_| Ok(invalid)).is_err());
         }
+    }
+
+    #[test]
+    fn only_a_missing_interface_makes_a_route_unreachable() {
+        assert_eq!(interface_index("no-such-if").unwrap(), None);
+        assert_eq!(interface_index("a\0b").unwrap(), None);
+        assert!(interface_index("lo").unwrap().is_some());
+
+        let os = |errno| move || io::Error::from_raw_os_error(errno);
+        assert_eq!(index_or_error(0, os(libc::ENODEV)).unwrap(), None);
+        assert!(index_or_error(0, os(libc::EMFILE)).is_err());
+
+        let hops = [NextHop::dev("wan0")];
+        let kind = |errno| {
+            let mut lookup = |_: &str| index_or_error(0, os(errno));
+            InterfaceBindings::resolve(&hops, &mut lookup)
+                .map(drop)
+                .unwrap_err()
+                .kind
+        };
+        assert_eq!(kind(libc::ENODEV), FibErrorKind::Unreachable);
+        assert_eq!(kind(libc::EMFILE), FibErrorKind::Failed);
     }
 
     fn reply(kind: u16, flags: u16, payload: &[u8]) -> Vec<u8> {

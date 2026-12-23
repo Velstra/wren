@@ -36,6 +36,7 @@ const MRT_BASE: libc::c_int = 200;
 const MRT_INIT: libc::c_int = MRT_BASE; // 200 — become the multicast router
 const MRT_DONE: libc::c_int = MRT_BASE + 1; // 201 — stop being the router
 const MRT_ADD_VIF: libc::c_int = MRT_BASE + 2; // 202 — add a virtual interface
+const MRT_DEL_VIF: libc::c_int = MRT_BASE + 3; // 203 — remove a virtual interface
 const MRT_ADD_MFC: libc::c_int = MRT_BASE + 4; // 204 — add a forwarding entry
 const MRT_DEL_MFC: libc::c_int = MRT_BASE + 5; // 205 — delete a forwarding entry
 
@@ -179,6 +180,15 @@ impl MrouteSocket {
         };
         setsockopt_struct(self.sock.as_raw_fd(), MRT_ADD_VIF, &vc)
             .with_context(|| format!("MRT_ADD_VIF vif={vifi} ifindex={ifindex}"))
+    }
+
+    /// Remove the virtual interface `vifi`.
+    pub fn del_vif(&self, vifi: u16) -> Result<()> {
+        // SAFETY: Vifctl is plain POD; the kernel only reads the VIF number here.
+        let mut vc: Vifctl = unsafe { mem::zeroed() };
+        vc.vifc_vifi = vifi;
+        setsockopt_struct(self.sock.as_raw_fd(), MRT_DEL_VIF, &vc)
+            .with_context(|| format!("MRT_DEL_VIF vif={vifi}"))
     }
 
     /// Install (or replace) the forwarding entry for `(source, group)`: `parent` is

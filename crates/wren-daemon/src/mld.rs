@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
@@ -48,6 +49,7 @@ use wren_igmp::{
 
 use crate::igmp::QuerierConfig;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::{index_or, is_up, Receiver, Waiting};
 
 /// MLD messages ride with hop limit 1 — they never leave the link (§5).
 const MLD_HOPS: i32 = 1;
@@ -77,7 +79,26 @@ struct Iface {
     table: MembershipTable<Ipv6Addr>,
     /// Querier-election state (RFC 3810 §7): whether we currently send queries here.
     querier: QuerierState<Ipv6Addr>,
+    /// The first General Query with our present address is still to be sent.
+    query_due: bool,
+    receiver: Receiver,
     proxy_downstream: bool,
+}
+
+/// The proxy's upstream interface.
+struct Upstream {
+    name: String,
+    ifindex: u32,
+    sock: Arc<UdpSocket>,
+    agg: MldProxy,
+}
+
+impl Upstream {
+    /// Whether the interface was deleted, or created again. The socket only sends, so
+    /// nothing else would tell.
+    fn is_lost(&self) -> bool {
+        index_or(&self.name, self.ifindex) != self.ifindex
+    }
 }
 
 /// A datagram received on one interface, tagged with its arrival interface and the
@@ -88,7 +109,7 @@ struct Packet {
     data: Vec<u8>,
 }
 
-/// Run the MLD querier/proxy until `shutdown` fires or a fatal socket error. Shares
+/// Run the MLD querier/proxy until `shutdown` fires. Shares
 /// [`QuerierConfig`] with IGMP — the same interface roles, over IPv6.
 pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let timers = TimerConfig {
@@ -101,58 +122,26 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
 
     let mut ifaces: HashMap<u32, Iface> = HashMap::new();
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(256);
-
-    let mut member_specs: Vec<(String, bool)> = Vec::new();
+    let mut waiting = Waiting::new("MLD");
     for name in &cfg.querier_interfaces {
-        member_specs.push((name.clone(), false));
+        waiting.add(name, false);
     }
     for name in &cfg.downstream {
-        member_specs.push((name.clone(), true));
+        waiting.add(name, true);
     }
-
-    for (name, is_downstream) in member_specs {
-        match open_mld_socket(&name, /* join_reports = */ true) {
-            Ok((ifindex, sock)) => {
-                let sock = Arc::new(sock);
-                spawn_reader(sock.clone(), ifindex, pkt_tx.clone());
-                // Election compares our link-local source on the link; unknown → the
-                // unspecified address (the minimum), so we keep querying.
-                let own = iface_linklocal_v6(&name).unwrap_or(Ipv6Addr::UNSPECIFIED);
-                ifaces.insert(
-                    ifindex,
-                    Iface {
-                        name: name.clone(),
-                        ifindex,
-                        sock,
-                        table: MembershipTable::new(timers),
-                        querier: QuerierState::new(own, &timers),
-                        proxy_downstream: is_downstream,
-                    },
-                );
-                info!(iface = %name, addr = %own, downstream = is_downstream, "MLD querier active");
-            }
-            Err(e) => warn!(iface = %name, error = %e, "MLD: skipping interface"),
-        }
+    // The proxy upstream: a send-only MLD socket we act as a host on.
+    let mut upstream_waiting = Waiting::new("MLD proxy upstream");
+    if let Some(name) = &cfg.upstream {
+        upstream_waiting.add(name, ());
     }
+    let mut proxy: Option<Upstream> = None;
 
-    let mut proxy: Option<(Arc<UdpSocket>, MldProxy)> = match &cfg.upstream {
-        Some(up) => match open_mld_socket(up, /* join_reports = */ false) {
-            Ok((_ifindex, sock)) => {
-                info!(iface = %up, "MLD proxy upstream active (RFC 4605)");
-                Some((Arc::new(sock), MldProxy::new()))
-            }
-            Err(e) => {
-                warn!(iface = %up, error = %e, "MLD proxy upstream not started");
-                None
-            }
-        },
-        None => None,
-    };
-
-    if ifaces.is_empty() && proxy.is_none() {
-        warn!("MLD configured but no usable interface — nothing to do");
+    if waiting.is_empty() && upstream_waiting.is_empty() {
+        warn!("MLD configured but no interface — nothing to do");
         return Ok(());
     }
+    attach(&mut waiting, &mut ifaces, &timers, &pkt_tx);
+    attach_upstream(&mut upstream_waiting, &mut proxy, &ifaces).await;
 
     // The query codes. Max Resp Code = Query Response Interval in ms (16-bit float);
     // QQIC = Query Interval in seconds (8-bit float); the Last-Member (group-specific)
@@ -164,7 +153,9 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
         qqic: encode_float(cfg.query_interval.as_secs() as u32),
     };
 
-    send_general_query_all(&ifaces, &qp).await;
+    // Send the startup General Query on every interface we are the querier for, then
+    // on the periodic tick.
+    start_querying(&mut ifaces, &timers, &qp).await;
 
     let mut query_tick = tokio::time::interval(cfg.query_interval);
     query_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -179,6 +170,20 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
             }
             _ = housekeep.tick() => {
                 let now = Instant::now();
+                let lost = |iface: &&Iface| iface.receiver.is_lost("MLD", &iface.name, iface.ifindex);
+                let lost: Vec<u32> = ifaces.values().filter(lost).map(|i| i.ifindex).collect();
+                for mut iface in lost.iter().filter_map(|ifindex| ifaces.remove(ifindex)) {
+                    let groups = iface.table.active_groups();
+                    let events: Vec<_> = groups.into_iter().filter_map(|g| iface.table.drop_group(g)).collect();
+                    handle_events(&mut iface, &events, &mut proxy, &qp).await;
+                    waiting.add(&iface.name, iface.proxy_downstream);
+                }
+                if let Some(up) = proxy.take_if(|up| up.is_lost()) {
+                    upstream_waiting.add(up.name, ());
+                }
+                attach(&mut waiting, &mut ifaces, &timers, &pkt_tx);
+                attach_upstream(&mut upstream_waiting, &mut proxy, &ifaces).await;
+                start_querying(&mut ifaces, &timers, &qp).await;
                 for iface in ifaces.values_mut() {
                     if let Some(ElectionEvent::BecameQuerier) = iface.querier.tick(now) {
                         info!(iface = %iface.name, "MLD: resuming querier role (other querier gone)");
@@ -208,8 +213,8 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
             }
             r = shutdown.changed() => {
                 if r.is_ok() && *shutdown.borrow() {
-                    if let Some((sock, proxy)) = proxy.as_mut() {
-                        let groups: Vec<Ipv6Addr> = proxy.joined_groups().copied().collect();
+                    if let Some(Upstream { sock, agg, .. }) = &proxy {
+                        let groups: Vec<Ipv6Addr> = agg.joined_groups().copied().collect();
                         for g in groups {
                             let _ = send_to(sock, &upstream_report(g, false), MLDV2_ALL_ROUTERS).await;
                         }
@@ -222,12 +227,94 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
     }
 }
 
+/// Start on the interfaces waited for that can be used now.
+fn attach(
+    waiting: &mut Waiting<bool>,
+    ifaces: &mut HashMap<u32, Iface>,
+    timers: &TimerConfig,
+    pkt_tx: &mpsc::Sender<Packet>,
+) {
+    let opened = waiting.poll(|name, _| open_mld_socket(name, /* join_reports = */ true));
+    if opened.is_empty() {
+        return;
+    }
+    let addrs = iface_linklocal_v6s();
+    for (name, proxy_downstream, (ifindex, sock)) in opened {
+        let sock = Arc::new(sock);
+        let receiver = Receiver::new(spawn_reader(sock.clone(), ifindex, pkt_tx.clone()));
+        // Election compares our link-local source on the link; unknown → the unspecified
+        // address (the minimum), so we keep querying.
+        let own = addrs.get(&name).copied().unwrap_or(Ipv6Addr::UNSPECIFIED);
+        info!(iface = %name, addr = %own, downstream = proxy_downstream, "MLD querier active");
+        ifaces.insert(
+            ifindex,
+            Iface {
+                name,
+                ifindex,
+                sock,
+                table: MembershipTable::new(*timers),
+                querier: QuerierState::new(own, timers),
+                query_due: true,
+                receiver,
+                proxy_downstream,
+            },
+        );
+    }
+}
+
+/// Start on the proxy's upstream interface once it is up, and join there what the
+/// downstream interfaces want already.
+async fn attach_upstream(
+    waiting: &mut Waiting<()>,
+    proxy: &mut Option<Upstream>,
+    ifaces: &HashMap<u32, Iface>,
+) {
+    let opened = waiting.poll(|name, _| {
+        anyhow::ensure!(is_up(name), "the interface is down");
+        open_mld_socket(name, /* join_reports = */ false)
+    });
+    for (name, _, (ifindex, sock)) in opened {
+        info!(iface = %name, "MLD proxy upstream active (RFC 4605)");
+        let up = proxy.insert(Upstream {
+            name,
+            ifindex,
+            sock: Arc::new(sock),
+            agg: MldProxy::new(),
+        });
+        for iface in ifaces.values() {
+            sync_upstream(iface, up).await;
+        }
+    }
+}
+
+/// Send the first General Query on every interface as soon as that works, and again once
+/// the interface has its address: the election starts over with it.
+async fn start_querying(ifaces: &mut HashMap<u32, Iface>, timers: &TimerConfig, qp: &QueryParams) {
+    // Not read for every interface: there can be many.
+    let addrs = match ifaces.values().any(|i| i.querier.own().is_unspecified()) {
+        true => iface_linklocal_v6s(),
+        false => HashMap::new(),
+    };
+    for iface in ifaces.values_mut() {
+        if iface.querier.own().is_unspecified() {
+            if let Some(&own) = addrs.get(&iface.name) {
+                info!(iface = %iface.name, addr = %own, "MLD querier has an address now");
+                iface.querier = QuerierState::new(own, timers);
+                iface.query_due = true;
+            }
+        }
+        if iface.query_due {
+            iface.query_due = send_general_query(iface, qp).await.is_err();
+        }
+    }
+}
+
 /// Turn a batch of membership events into log lines and, for a proxy-downstream
 /// interface, an upstream re-sync (join/leave the aggregated IPv6 groups).
 async fn handle_events(
     iface: &mut Iface,
     events: &[MembershipEvent<Ipv6Addr>],
-    proxy: &mut Option<(Arc<UdpSocket>, MldProxy)>,
+    proxy: &mut Option<Upstream>,
     qp: &QueryParams,
 ) {
     if events.is_empty() {
@@ -255,12 +342,17 @@ async fn handle_events(
         }
     }
 
+    if let Some(up) = proxy {
+        sync_upstream(iface, up).await;
+    }
+}
+
+/// RFC 4605: aggregate this downstream's membership upstream.
+async fn sync_upstream(iface: &Iface, up: &mut Upstream) {
     if !iface.proxy_downstream {
         return;
     }
-    let Some((up_sock, agg)) = proxy.as_mut() else {
-        return;
-    };
+    let Upstream { sock, agg, .. } = up;
     // Link-scoped groups are already filtered by the membership table's is_control.
     let wanted = iface
         .table
@@ -272,11 +364,11 @@ async fn handle_events(
         match action {
             ProxyAction::JoinUpstream(g) => {
                 info!(group = %g, "MLD proxy: joining group upstream");
-                let _ = send_to(up_sock, &upstream_report(g, true), MLDV2_ALL_ROUTERS).await;
+                let _ = send_to(sock, &upstream_report(g, true), MLDV2_ALL_ROUTERS).await;
             }
             ProxyAction::LeaveUpstream(g) => {
                 info!(group = %g, "MLD proxy: leaving group upstream");
-                let _ = send_to(up_sock, &upstream_report(g, false), MLDV2_ALL_ROUTERS).await;
+                let _ = send_to(sock, &upstream_report(g, false), MLDV2_ALL_ROUTERS).await;
             }
         }
     }
@@ -305,18 +397,23 @@ fn upstream_report(group: Ipv6Addr, join: bool) -> Message {
     }
 }
 
-/// Send a General Query out every interface we are the elected querier for (a
-/// non-querier stays silent, RFC 3810 §7).
+/// Send a General Query out every interface.
 async fn send_general_query_all(ifaces: &HashMap<u32, Iface>, qp: &QueryParams) {
-    let msg = Message::Query(MldQuery::general(qp.max_resp, qp.qrv, qp.qqic));
     for iface in ifaces.values() {
-        if !iface.querier.is_querier() {
-            continue;
-        }
-        if let Err(e) = send_to(&iface.sock, &msg, ALL_NODES_V6).await {
+        if let Err(e) = send_general_query(iface, qp).await {
             debug!(iface = %iface.name, error = %e, "MLD: general query send failed");
         }
     }
+}
+
+/// Send a General Query on `iface` if we are the elected querier there (a non-querier
+/// stays silent, RFC 3810 §7).
+async fn send_general_query(iface: &Iface, qp: &QueryParams) -> io::Result<()> {
+    if !iface.querier.is_querier() {
+        return Ok(());
+    }
+    let query = MldQuery::general(qp.max_resp, qp.qrv, qp.qqic);
+    send_to(&iface.sock, &Message::Query(query), ALL_NODES_V6).await
 }
 
 /// Encode `msg` and send it to `dst` (the kernel builds the IPv6 header and fills
@@ -329,7 +426,7 @@ async fn send_to(sock: &UdpSocket, msg: &Message, dst: Ipv6Addr) -> io::Result<(
 /// Spawn a task reading datagrams off `sock`, tagging them with `ifindex` and the
 /// IPv6 source address (a raw ICMPv6 socket delivers the payload without the IPv6
 /// header, so the source comes from `recv_from`).
-fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) {
+fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
@@ -357,18 +454,18 @@ fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) {
                 }
             }
         }
-    });
+    })
 }
 
-/// The interface's link-local (`fe80::/10`) IPv6 address — the source querier
-/// election compares — via `getifaddrs`. `None` if none is assigned yet.
-fn iface_linklocal_v6(ifname: &str) -> Option<Ipv6Addr> {
+/// The first link-local (`fe80::/10`) IPv6 address of every interface that has one (the
+/// source querier election compares), via `getifaddrs`.
+fn iface_linklocal_v6s() -> HashMap<String, Ipv6Addr> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs allocates a linked list into `head`, freed below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
+        return HashMap::new();
     }
-    let mut result = None;
+    let mut found = HashMap::new();
     let mut cur = head;
     while !cur.is_null() {
         // SAFETY: `cur` is a non-null node in the kernel-provided list.
@@ -377,14 +474,15 @@ fn iface_linklocal_v6(ifname: &str) -> Option<Ipv6Addr> {
             // SAFETY: ifa_name is a valid C string; ifa_addr points at a sockaddr.
             let name = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) };
             let fam = unsafe { (*node.ifa_addr).sa_family } as i32;
-            if name.to_bytes() == ifname.as_bytes() && fam == libc::AF_INET6 {
+            if fam == libc::AF_INET6 {
                 // SAFETY: an AF_INET6 sockaddr is a sockaddr_in6.
                 let sin6 = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in6) };
                 let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                 let o = ip.octets();
                 if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
-                    result = Some(ip);
-                    break;
+                    found
+                        .entry(name.to_string_lossy().into_owned())
+                        .or_insert(ip);
                 }
             }
         }
@@ -392,7 +490,7 @@ fn iface_linklocal_v6(ifname: &str) -> Option<Ipv6Addr> {
     }
     // SAFETY: freeing the list getifaddrs allocated.
     unsafe { libc::freeifaddrs(head) };
-    result
+    found
 }
 
 /// Open a raw `IPPROTO_ICMPV6` socket bound to `ifname`, hop limit 1, filtered to MLD

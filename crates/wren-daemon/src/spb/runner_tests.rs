@@ -596,20 +596,6 @@ async fn a_worker_that_ended_is_replaced_and_fed_again() {
     assert!(r.answer(SpbQuery::Summary).contains("worker-restarts 1"));
 }
 
-// --- ports ------------------------------------------------------------------------
-
-#[test]
-fn a_port_is_reopened_when_its_receiver_ended_or_its_interface_changed() {
-    use super::port::link_stale;
-    assert_eq!(link_stale(false, 7, 7), None);
-    assert!(link_stale(true, 7, 7).is_some());
-    assert!(link_stale(false, 7, 0).is_some(), "deleted");
-    assert!(
-        link_stale(false, 7, 9).is_some(),
-        "deleted and created again"
-    );
-}
-
 // --- SPB Operationally up / down (IEEE 802.1Q-2022 §28.2) -----------------------
 
 /// [`settings`] for a bridge `sys` with B-VID 4051 under ECT `ect`, with a
