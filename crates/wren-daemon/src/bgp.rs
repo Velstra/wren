@@ -5617,25 +5617,13 @@ fn apply_gtsm(stream: &TcpStream, hops: u8) {
 
 /// How long a session write may wait for the peer to drain its socket: the hold time
 /// (RFC 4271 §4.2), so a peer that has not read for as long as it may stay silent is
-/// treated as gone, or [`WRITE_DEADLINE_NO_HOLD`] when the hold time is 0.
+/// treated as gone, or [`WRITE_DEADLINE_NO_HOLD`] when the hold time is 0. There is no
+/// `TCP_USER_TIMEOUT` besides: with a small receive window the kernel also aborts the
+/// connection to a peer that reads slowly but steadily.
 fn write_deadline(hold: u16) -> Duration {
     match hold {
         0 => WRITE_DEADLINE_NO_HOLD,
         secs => Duration::from_secs(secs.into()),
-    }
-}
-
-/// Have the kernel abort the connection when sent data stays unacknowledged — or
-/// stuck behind a zero receive window — for longer than [`write_deadline`]`(hold)`
-/// (`TCP_USER_TIMEOUT`, RFC 5482). It backs the session's own write deadline at the
-/// transport, including for data already handed to the kernel. A failure is logged
-/// but not fatal: the write deadline still applies.
-fn apply_user_timeout(stream: &TcpStream, hold: u16) {
-    use std::os::fd::AsRawFd;
-    let ms = i32::try_from(write_deadline(hold).as_millis()).unwrap_or(i32::MAX);
-    let fd = stream.as_raw_fd();
-    if let Err(e) = setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, ms) {
-        debug!(error = %e, "could not set TCP_USER_TIMEOUT {ms} ms");
     }
 }
 
@@ -5699,8 +5687,6 @@ async fn drive_session(
     // The Hold Time to propose in our OPEN: this neighbour's `hold-time` override if set,
     // else the global default.
     let local_hold = peer.hold_time.unwrap_or(local.hold_time);
-    // Bound stuck transmissions by it until the OPEN exchange settles the real one.
-    apply_user_timeout(&stream, local_hold);
     let (rd, wr) = stream.into_split();
     let mut rd = MessageReader::new(rd);
 
@@ -5904,7 +5890,6 @@ async fn drive_session(
                             sess.peer_gr = PeerGr::from_open(o);
                             sess.neg_hold = sess.local_hold.min(o.hold_time);
                             sess.keepalive_int = (sess.neg_hold / 3).max(1);
-                            apply_user_timeout(sess.out.get_ref().as_ref(), sess.neg_hold);
                             Step::Event(Event::OpenReceived)
                         }
                     }
@@ -8764,35 +8749,6 @@ mod tests {
         assert_eq!(write_deadline(3), Duration::from_secs(3));
         // Hold time 0 disables keepalives, not the bound on a stuck write.
         assert_eq!(write_deadline(0), WRITE_DEADLINE_NO_HOLD);
-    }
-
-    #[tokio::test]
-    async fn bgp_sockets_get_a_tcp_user_timeout_of_the_hold_time() {
-        use std::os::fd::AsRawFd;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let user_timeout = |stream: &TcpStream| {
-            let mut v: i32 = 0;
-            let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-            // SAFETY: `v`/`len` are a valid i32 out-buffer and its length.
-            let rc = unsafe {
-                libc::getsockopt(
-                    stream.as_raw_fd(),
-                    libc::IPPROTO_TCP,
-                    libc::TCP_USER_TIMEOUT,
-                    std::ptr::addr_of_mut!(v) as *mut libc::c_void,
-                    &mut len,
-                )
-            };
-            assert_eq!(rc, 0);
-            v
-        };
-        apply_user_timeout(&stream, 3);
-        assert_eq!(user_timeout(&stream), 3_000);
-        apply_user_timeout(&stream, 0);
-        assert_eq!(user_timeout(&stream), 240_000);
     }
 
     #[test]
