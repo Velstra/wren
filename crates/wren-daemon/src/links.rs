@@ -22,7 +22,9 @@
 //!   loss of carrier (set down and up again) goes unnoticed if both were dropped.
 //! * [`Changes::changed`] reports links only. An engine that depends on addresses reads
 //!   them on its housekeeping tick, so it follows them within a second.
-//! * **No engine waits for the kernel to list addresses**: [`addresses`] has them.
+//! * **No engine waits for the kernel to list addresses**: [`addresses`] has them. Only if
+//!   the kernel was too busy to list them within a second at the start, they are read
+//!   separately until it has.
 //!
 //! Where nothing listens to the kernel (the in-memory backend, or a failed subscription)
 //! every link counts as up, deleted interfaces are found by polling, and the addresses have
@@ -49,18 +51,21 @@ static LINKS: LazyLock<watch::Sender<LinkStates>> =
 type Changed = Vec<(u32, Option<Link>)>;
 
 /// Publish what the kernel says about the links that changed, and all addresses of each
-/// interface where any changed.
-pub(crate) fn publish(links: Changed, addresses: Vec<(u32, Vec<Address>)>) {
+/// interface where any changed, or `None` if they were not listed yet.
+pub(crate) fn publish(links: Changed, addresses: Option<Vec<(u32, Vec<Address>)>>) {
     LINKS.send_if_modified(|states| {
         // Nobody has to be woken for the addresses.
         let wake = !links.is_empty();
         states.update(links, Instant::now());
-        states.update_addresses(addresses);
+        if let Some(addresses) = addresses {
+            states.update_addresses(addresses);
+        }
         wake
     });
 }
 
-/// The addresses of all interfaces, or `None` if nothing listens to the kernel.
+/// The addresses of all interfaces, or `None` if nothing listens to the kernel, or it has not
+/// listed them yet.
 pub(crate) fn addresses() -> Option<Vec<InterfaceAddress>> {
     LINKS.borrow().addresses()
 }

@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use wren_core::{NextHop, Prefix, Route};
-use wren_netlink::{same_kernel_route, KernelEvent, KernelMonitor, RouteChange};
+use wren_netlink::{same_kernel_route, KernelEvent, KernelMonitor, RouteChange, FIRST_LISTING};
 
 use crate::links;
 use crate::router::{ExportedRoutes, FIB_RECONCILE_INTERVAL};
@@ -89,6 +89,12 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
 /// Subscribe, and publish the links and addresses for the engines.
 fn subscribe() -> anyhow::Result<AsyncFd<KernelMonitor>> {
     let mut monitor = KernelMonitor::open().map_err(|error| anyhow::anyhow!(error))?;
+    if !monitor.knows_all_links() && !monitor.listings_fail() {
+        info!(
+            "the kernel has not listed all links and addresses after {} s; starting with those known and going on in the background",
+            FIRST_LISTING.as_secs()
+        );
+    }
     links::publish(monitor.take_links(), monitor.take_addresses());
     // SAFETY: KernelMonitor exclusively owns the open descriptor and keeps it
     // unchanged until AsyncFd deregisters it and drops the owner.
@@ -108,7 +114,7 @@ async fn forward(
         let next_listing = monitor.get_ref().next_listing();
         if monitor.get_ref().knows_all_links() {
             reported = false;
-        } else if next_listing.is_some() && !reported {
+        } else if monitor.get_ref().listings_fail() && !reported {
             warn!("links change too often for a complete list of them; trying again later, and following their changes meanwhile");
             reported = true;
         }

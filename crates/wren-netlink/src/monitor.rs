@@ -9,11 +9,12 @@
 //! a replacement for reading it back, so anything lost or unreadable is reported as
 //! a wider hint instead of being dropped.
 //!
-//! It also keeps a table of all links and addresses, complete from the start, for those who
-//! have to act on them: see [`KernelMonitor::take_links`] and
-//! [`KernelMonitor::take_addresses`].
+//! It also keeps a table of all links and addresses for those who have to act on them: see
+//! [`KernelMonitor::take_links`] and [`KernelMonitor::take_addresses`]. It is complete from
+//! the start, unless the kernel is too busy to list them within [`FIRST_LISTING`].
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -58,8 +59,12 @@ const DATAGRAM: usize = 64 * 1024;
 /// Datagrams handled per [`KernelMonitor::read`], so a flood cannot hold its caller.
 const MAX_DATAGRAMS: usize = 256;
 /// Listings of the links and addresses that may fail one after the other before there is a
-/// pause. On a host that creates and deletes links all the time each one may.
+/// pause. On a host that creates and deletes links all the time each one may. Also how many
+/// disturbed ones in a row have to lack something for it to be gone.
 const LISTINGS: u32 = 3;
+/// How long [`KernelMonitor::open`] waits for the first listing. Usually it takes a few
+/// milliseconds, but each link another program changes meanwhile holds it up.
+pub const FIRST_LISTING: Duration = Duration::from_secs(1);
 /// The longest pause between two listings.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 
@@ -152,6 +157,8 @@ struct LinkTable {
     known: HashMap<i32, LinkState>,
     /// Links that a notification or the listing told about since that listing began.
     confirmed: HashSet<i32>,
+    /// How many disturbed listings in a row lacked a link.
+    missing: HashMap<i32, u32>,
     /// Links that went down since the last report.
     dropped: HashSet<i32>,
     /// The sequence number of the last dump requested.
@@ -162,6 +169,8 @@ struct LinkTable {
     due: Option<Instant>,
     /// How many failed since the last complete one.
     failures: u32,
+    /// Whether one was complete ever, or several together are as good as that.
+    listed: bool,
     /// Whether something changed during the listing, so that some may be missing.
     interrupted: bool,
     /// Why the kernel refuses to list them.
@@ -197,6 +206,7 @@ impl LinkTable {
     fn confirm(&mut self, index: i32) {
         if !self.complete {
             self.confirmed.insert(index);
+            self.missing.remove(&index);
         }
     }
 
@@ -230,6 +240,11 @@ impl LinkTable {
         self.due = Some(Instant::now() + pause_after(self.failures));
     }
 
+    /// When there is something to request.
+    fn next_request(&self) -> Option<Instant> {
+        self.due.or_else(|| self.addresses_next.then(Instant::now))
+    }
+
     /// A dump ended, with the error `errno` if it is not 0.
     fn dump_ended(&mut self, sequence: u32, errno: i32) {
         if self.complete || sequence != self.sequence {
@@ -240,7 +255,15 @@ impl LinkTable {
         } else if !self.lists_addresses {
             self.addresses_next = true;
         } else if self.interrupted {
+            // It may lack some that are there, but hardly the same ones each time.
+            self.addresses.listing_disturbed();
+            let known = self.known.keys().copied();
+            for index in missing_again(&mut self.missing, known, &self.confirmed) {
+                self.known.remove(&index);
+                self.changed.insert(index);
+            }
             self.listing_failed();
+            self.listed |= self.failures >= LISTINGS;
         } else {
             self.addresses.listing_ends();
             // What it did not contain is gone.
@@ -248,7 +271,9 @@ impl LinkTable {
             let gone = self.known.keys().filter(|index| !confirmed.contains(index));
             self.changed.extend(gone);
             self.known.retain(|index, _| confirmed.contains(index));
+            self.missing.clear();
             self.complete = true;
+            self.listed = true;
             self.failures = 0;
         }
     }
@@ -265,6 +290,26 @@ impl LinkTable {
             self.refused = Some(errno);
         }
     }
+}
+
+/// A disturbed listing did not contain what is `known` but not `confirmed`: count that in
+/// `missing`, and return what so many in a row lacked that it is gone.
+pub(crate) fn missing_again<K: Copy + Eq + Hash>(
+    missing: &mut HashMap<K, u32>,
+    known: impl Iterator<Item = K>,
+    confirmed: &HashSet<K>,
+) -> Vec<K> {
+    let before = mem::take(missing);
+    let mut gone = Vec::new();
+    for key in known.filter(|key| !confirmed.contains(key)) {
+        let times = before.get(&key).map_or(1, |times| times + 1);
+        if times < LISTINGS {
+            missing.insert(key, times);
+        } else {
+            gone.push(key);
+        }
+    }
+    gone
 }
 
 /// How long to wait with the next listing after `failures` in a row.
@@ -286,8 +331,14 @@ pub struct KernelMonitor {
 }
 
 impl KernelMonitor {
-    /// Subscribe. Changes from this moment on are queued in the socket.
+    /// Subscribe. Changes from this moment on are queued in the socket. If the links and
+    /// addresses can't be listed within [`FIRST_LISTING`], the rest of them follows with the
+    /// changes.
     pub fn open() -> Result<Self, FibError> {
+        Self::open_within(FIRST_LISTING)
+    }
+
+    fn open_within(first_listing: Duration) -> Result<Self, FibError> {
         let failed = |what: &str| FibError::new(format!("{what}: {}", io::Error::last_os_error()));
         // SAFETY: a plain socket(2) call; the returned fd is checked.
         let fd = unsafe {
@@ -340,9 +391,10 @@ impl KernelMonitor {
         };
         // The answer is there at once. If not, it is read along with the changes.
         let failed = |error| FibError::new(format!("listing the links and addresses: {error}"));
+        let limit = Instant::now() + first_listing;
         monitor.links.due = Some(Instant::now());
-        while !monitor.links.complete && monitor.links.failures < LISTINGS {
-            match monitor.read() {
+        while !monitor.links.listed && Instant::now() < limit {
+            match monitor.read_until(Some(limit)) {
                 Ok(events) => monitor.early.extend(events),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(failed(error)),
@@ -372,10 +424,12 @@ impl KernelMonitor {
     }
 
     /// The interfaces whose addresses changed since the last call, by index, each with all
-    /// it has: those that were there first come first. At first all there are. After
-    /// changes were lost, they may be late like the links.
-    pub fn take_addresses(&mut self) -> Vec<(u32, Vec<Address>)> {
-        self.links.addresses.take_changed()
+    /// it has: those that were there first come first. At first all there are, and `None` as
+    /// long as they were not listed: some that are known by then are not all. After changes
+    /// were lost, they may be late like the links.
+    pub fn take_addresses(&mut self) -> Option<Vec<(u32, Vec<Address>)>> {
+        let listed = self.links.listed;
+        listed.then(|| self.links.addresses.take_changed())
     }
 
     /// Whether links and addresses were listed completely since changes were last lost.
@@ -383,10 +437,16 @@ impl KernelMonitor {
         self.links.complete && self.links.due.is_none()
     }
 
+    /// Whether several listings in a row failed since then, because something changed during
+    /// each.
+    pub fn listings_fail(&self) -> bool {
+        self.links.failures >= LISTINGS
+    }
+
     /// When to call [`Self::read`] even if there is nothing to read: it lists the links
-    /// again then, after they changed too often to be listed.
+    /// again then, after they changed too often to be listed, or goes on with a listing.
     pub fn next_listing(&self) -> Option<Instant> {
-        self.links.due
+        self.links.next_request()
     }
 
     /// The changes seen by [`Self::open`] already. Nothing else announces that there are any.
@@ -430,8 +490,16 @@ impl KernelMonitor {
     /// Take the queued changes. `WouldBlock` means there are none; any other error
     /// means the subscription is unusable and has to be opened again.
     pub fn read(&mut self) -> io::Result<Vec<KernelEvent>> {
+        self.read_until(None)
+    }
+
+    /// [`Self::read`], but what is still queued at `limit` stays there.
+    fn read_until(&mut self, limit: Option<Instant>) -> io::Result<Vec<KernelEvent>> {
         let mut events = Vec::new();
         for received in 0..MAX_DATAGRAMS {
+            if limit.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
             match self.receive() {
                 Ok(Some(length)) => {
                     let datagram = &self.buffer[..length];
@@ -763,6 +831,14 @@ mod tests {
         }
     }
 
+    /// A message about the address `ip`/24 of the interface `index`.
+    fn address(kind: u16, index: u32, ip: [u8; 4]) -> Vec<u8> {
+        let mut body = vec![libc::AF_INET as u8, 24, 0, 0];
+        body.extend_from_slice(&index.to_ne_bytes());
+        push_attr(&mut body, crate::IFA_LOCAL, &ip);
+        message(kind, &body)
+    }
+
     /// Both dumps of a listing end, that of the links and that of the addresses.
     fn end(links: &mut LinkTable) {
         for _ in 0..2 {
@@ -799,12 +875,16 @@ mod tests {
         decoded(&up(8, "wan1"), &mut links);
         let begin = Instant::now();
         for failures in 1..=LISTINGS {
+            assert!(!links.listed);
             links.list_again();
-            interrupted(&[up(9, "wan2")], &mut links);
+            let others = [up(7, "wan0"), up(8, "wan1")];
+            let others = &others[..if failures == 2 { 2 } else { 0 }];
+            interrupted(&[others, &[up(9, "wan2")]].concat(), &mut links);
             assert!(!links.complete);
             let paused = links.due.unwrap() >= begin + Duration::from_secs(1);
             assert_eq!(paused, failures == LISTINGS);
         }
+        assert!(links.listed, "together they are as good as a complete one");
         // What is known stays in use: from before, from the listings, and what follows.
         decoded(&link(0, 8, libc::IFF_UP, "wan1", &[]), &mut links);
         let mut known: Vec<i32> = links.known.keys().copied().collect();
@@ -818,6 +898,51 @@ mod tests {
         assert!(links.complete && links.due.is_none() && links.failures == 0);
         assert_eq!(links.known.keys().collect::<Vec<_>>(), [&7]);
         assert!(links.changed.contains(&8) && links.changed.contains(&9));
+    }
+
+    #[test]
+    fn what_several_disturbed_listings_in_a_row_lack_is_gone() {
+        let up = |index, name| link(0, index, UP, name, &[]);
+        let address = |last| address(RTM_NEWADDR, 7, [192, 0, 2, last]);
+        let mut links = LinkTable::default();
+        let all = [up(7, "wan0"), up(8, "wan1"), address(1), address(2)];
+        links.list_again();
+        listed(&all, &mut links);
+        links.changed.clear();
+        links.addresses.take_changed();
+        // Their removal was lost, and links change all the time.
+        let left = [up(7, "wan0"), address(1)];
+        for times in 1..=LISTINGS {
+            assert!(links.known.contains_key(&8) && links.changed.is_empty());
+            assert_eq!(links.addresses.take_changed(), [], "{times}");
+            links.list_again();
+            interrupted(&left, &mut links);
+        }
+        assert_eq!(links.known.keys().collect::<Vec<_>>(), [&7]);
+        assert_eq!(links.changed, HashSet::from([8]));
+        let changed = links.addresses.take_changed();
+        let [(7, of_wan0)] = changed.as_slice() else {
+            panic!("{changed:?}");
+        };
+        assert_eq!(of_wan0.len(), 1);
+        assert_eq!(of_wan0[0].addr.to_string(), "192.0.2.1");
+    }
+
+    #[test]
+    fn a_link_is_not_gone_if_anything_told_about_it_meanwhile() {
+        let up = |index, name| link(0, index, UP, name, &[]);
+        let mut links = LinkTable::default();
+        links.list_again();
+        listed(&[up(7, "wan0"), up(8, "wan1")], &mut links);
+        for round in 0..2 * LISTINGS {
+            links.list_again();
+            interrupted(&[up(8, "wan1")], &mut links);
+            // After the listing, in the pause before the next.
+            if round % 2 == 1 {
+                decoded(&up(7, "wan0"), &mut links);
+            }
+        }
+        assert!(links.known.contains_key(&7));
     }
 
     #[test]
@@ -879,11 +1004,45 @@ mod tests {
         let lo = links.find(|link| link.name == "lo").unwrap();
         assert_eq!(Some(lo.index), crate::interface_index("lo").unwrap());
         assert_eq!(monitor.take_links(), [], "nothing changed");
-        let addresses = monitor.take_addresses();
+        let addresses = monitor.take_addresses().unwrap();
         let of_lo = addresses.iter().find(|(index, _)| *index == lo.index);
         let is_loopback = |a: &Address| a.addr.to_string() == "127.0.0.1" && a.len == 8;
         assert!(of_lo.unwrap().1.iter().any(is_loopback), "{of_lo:?}");
-        assert_eq!(monitor.take_addresses(), []);
+        assert_eq!(monitor.take_addresses(), Some(vec![]));
+    }
+
+    /// Needs no privileges.
+    #[test]
+    fn a_first_listing_that_takes_too_long_goes_on_later() {
+        let mut monitor = KernelMonitor::open_within(Duration::ZERO).unwrap();
+        assert!(!monitor.knows_all_links() && !monitor.listings_fail());
+        assert_eq!(monitor.take_addresses(), None);
+        // As the daemon does: it reads when something is due, or there is something to read.
+        while !monitor.knows_all_links() {
+            match monitor.read_until(monitor.next_listing().map(|_| in_a_moment())) {
+                Err(error) if error.kind() != io::ErrorKind::WouldBlock => panic!("{error}"),
+                _ => {}
+            }
+        }
+        let links = monitor.take_links();
+        assert!(links.iter().flat_map(|(_, l)| l).any(|l| l.name == "lo"));
+        assert!(!monitor.take_addresses().unwrap().is_empty());
+    }
+
+    fn in_a_moment() -> Instant {
+        Instant::now() + Duration::from_millis(1)
+    }
+
+    #[test]
+    fn the_second_part_of_a_listing_is_due_as_soon_as_the_first_has_ended() {
+        let mut links = LinkTable::default();
+        links.list_again();
+        assert_eq!(links.next_request(), None, "the kernel answers");
+        let done = dumped(message(NLMSG_DONE, &[0; 4]), links.sequence);
+        decoded(&done, &mut links);
+        assert!(links.next_request().unwrap() <= Instant::now());
+        links.list_addresses();
+        assert_eq!(links.next_request(), None);
     }
 
     #[test]
@@ -1096,11 +1255,12 @@ mod tests {
         let mut links = links.iter().flat_map(|(_, link)| link);
         let link = links.find(|link| link.name == "lost0").unwrap();
         assert!(link.up && link.dropped, "{link:?}");
-        let addresses = monitor.take_addresses();
+        let addresses = monitor.take_addresses().unwrap();
         let (_, addresses) = addresses.iter().find(|(i, _)| *i == link.index).unwrap();
         let ipv4 = addresses.iter().filter(|a| a.addr.is_ipv4());
         let ipv4: Vec<String> = ipv4.map(|a| a.addr.to_string()).collect();
         assert_eq!(ipv4, ["192.0.2.77", "192.0.2.79"]);
+        ip("link delete lost0");
     }
 
     #[test]
@@ -1124,9 +1284,10 @@ mod tests {
         let all: Vec<_> = all.filter(|a| a.interface == "order0").collect();
         let kernel: Vec<_> = all.iter().map(|a| a.addr).collect();
         assert_eq!(kernel.len(), 3, "{kernel:?}");
-        let followed = monitor.take_addresses();
+        let followed = monitor.take_addresses().unwrap();
         let (_, followed) = followed.iter().find(|(i, _)| *i == all[0].index).unwrap();
         let followed: Vec<_> = followed.iter().map(|a| a.addr).collect();
         assert_eq!(followed, kernel);
+        ip("link delete order0");
     }
 }

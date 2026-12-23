@@ -35,7 +35,7 @@ mod addresses;
 mod monitor;
 
 pub use addresses::{interface_addresses, Address, InterfaceAddress};
-pub use monitor::{KernelEvent, KernelMonitor, Link, RouteChange};
+pub use monitor::{KernelEvent, KernelMonitor, Link, RouteChange, FIRST_LISTING};
 
 // --- rtnetlink constants (stable kernel ABI; not all are in `libc`) ----------
 

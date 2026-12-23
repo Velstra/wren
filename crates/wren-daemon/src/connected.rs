@@ -120,10 +120,9 @@ pub fn all() -> io::Result<Vec<InterfaceAddress>> {
 /// The interface that has the address `local` and the neighbour `peer` on its link: in the
 /// subnet of that address, or at the other end it is configured with (`addr A peer B`), as
 /// is usual on a tunnel but possible on any interface. `None` also if several have it, as
-/// they may in different VRFs, or if nobody listens to the kernel: then nobody would notice
-/// either when the link goes down.
+/// they may in different VRFs, or if the addresses can't be read.
 pub fn link_between(local: IpAddr, peer: IpAddr) -> Option<String> {
-    link_among(&links::addresses()?, local, peer)
+    link_among(&all().ok()?, local, peer)
 }
 
 /// [`link_between`] among these addresses.

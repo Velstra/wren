@@ -12,7 +12,7 @@ use std::mem;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-use crate::monitor::attributes;
+use crate::monitor::{attributes, missing_again};
 use crate::{
     align4, interface_name, ip_from_octets, IFA_ADDRESS, IFA_LOCAL, NLMSGHDR_LEN, NLMSG_DONE,
     NLMSG_ERROR, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, RTM_NEWADDR,
@@ -89,6 +89,8 @@ pub(crate) struct AddressTable {
     known: HashMap<u32, Vec<Address>>,
     /// Those that a notification or the listing told about since that listing began.
     confirmed: HashSet<Key>,
+    /// How many disturbed listings in a row lacked an address.
+    missing: HashMap<Key, u32>,
     /// Whether that listing goes on.
     listing: bool,
     /// Interfaces whose addresses changed since the last report.
@@ -104,10 +106,28 @@ impl AddressTable {
     /// The listing is complete: what neither it nor a notification told about is gone.
     pub(crate) fn listing_ends(&mut self) {
         self.listing = false;
+        self.missing.clear();
         let confirmed = mem::take(&mut self.confirmed);
+        self.retain(|address| confirmed.contains(address));
+    }
+
+    /// The listing has ended, but something changed meanwhile, so that it may lack some. What
+    /// several in a row lack is gone.
+    pub(crate) fn listing_disturbed(&mut self) {
+        let of = |(index, all): (&u32, &Vec<Address>)| -> Vec<Key> {
+            all.iter().map(|address| key(*index, address)).collect()
+        };
+        let known: Vec<Key> = self.known.iter().flat_map(of).collect();
+        let gone = missing_again(&mut self.missing, known.into_iter(), &self.confirmed);
+        if !gone.is_empty() {
+            self.retain(|address| !gone.contains(address));
+        }
+    }
+
+    fn retain(&mut self, stays: impl Fn(&Key) -> bool) {
         for (index, addresses) in &mut self.known {
             let before = addresses.len();
-            addresses.retain(|address| confirmed.contains(&key(*index, address)));
+            addresses.retain(|address| stays(&key(*index, address)));
             if addresses.len() != before {
                 self.changed.insert(*index);
             }
@@ -154,6 +174,7 @@ impl AddressTable {
         }
         if self.listing {
             self.confirmed.insert(new);
+            self.missing.remove(&new);
         }
         Some(())
     }
