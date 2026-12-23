@@ -51,7 +51,12 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | PASS | PASS |
 | `ospf-lan` | OSPFv2 with three routers on one LAN. The designated router crashes, its backup takes over and keeps the role when the old one returns. Then the new one is cut off without losing its link, so for a while there are two. | PASS | PASS |
 | `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops. Then the link that carries the traffic fails: down at Wren, down at the peer, and silently. The other one has to take over; a ping every 100 ms measures the outage (`timing.txt`). | XFAIL | XFAIL |
+| `ospf-one-way`, `ospf3-one-way` | Wren's packets get lost and the peer's still arrive. Wren gives up the peer's routes once the peer says that it does not hear Wren, and has them again when the link works. | PASS | PASS |
+| `ospf-parallel-one-way`, `ospf3-parallel-one-way` | The same on one of two parallel links, the one that carries the traffic: both sides use only the other one, no traffic is lost, and both links are used again when the link works. | PASS | PASS |
 | `ospf-quick-restart`, `ospf3-quick-restart` | The peer, then Wren, crashes, is back within a second and announces another external prefix than before. The old one has to go. | PASS | PASS |
+| `ospf-planned-restart` | FRR announces a graceful restart, goes on for a few seconds, stops, and comes back. Wren helps (RFC 3623) and does not touch the routes. FRR also has an opaque LSA. BIRD is not covered. | PASS | N/A |
+| `ospf-planned-lan-dr`, `ospf-planned-lan-other` | The same with three routers on one LAN. FRR is the designated router, or neither that nor the backup. The routes over the LAN stay, and so does the designated router. | PASS | N/A |
+| `ospf-planned-lan-backup` | The same with FRR as the backup designated router. | XFAIL | N/A |
 | `ospf-ids` | External networks with the same address and up to four masks come and go one by one, and the others keep their routes. Then Wren restarts with other networks while the peer has the old LSAs. | PASS | PASS |
 | `ospf-ids-area` | The same for summaries, with a restart, and for type-7 LSAs that the peer or Wren translates. | PASS | PASS |
 | `ospf-restart-changed`, `ospf3-restart-changed` | Wren crashes and is back at once with another external metric and one network less. The peer replaces its old copies, which have the same sequence number. | PASS | PASS |
@@ -80,7 +85,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `link-down-ospf`, `link-down-ospf3`, `link-down-babel` | The same for OSPFv2, OSPFv3 and Babel. | XFAIL | XFAIL |
 | `link-down-isis` | The same for IS-IS. | XFAIL | N/A |
 | `link-down-ospf3-bfd` | The same for OSPFv3 with BFD at 200 ms × 3. | PASS | PASS |
-| `reinstall` | After the link was down for 3 s, the routes are back in the kernel within 3 s. | PASS | PASS |
+| `reinstall` | After the link was down for 3 s, a static route over it is back in the kernel within 3 s. No routing protocol runs, so nothing but the kernel's change brings it back. | PASS | PASS |
 
 `N/A` means the case does not apply to that peer by design. The EVPN case is defined against FRR only. Neither peer has Shortest Path Bridging, so there is no case for it.
 
@@ -181,7 +186,7 @@ These limits come from what the matrix does, not from what Wren can do. Do not r
 - **Authentication is limited to what Wren has:** passwords and MD5 for OSPFv2, HMAC-SHA-256 for OSPFv3. Wren has no authentication for RIPv2, RIPng and Babel, so there is nothing to test there. FRR has no RFC 5310, so HMAC-SHA-256 for IS-IS is not covered.
 - **IS-IS has no life cycle at level 1.** Only `isis-attached` uses that level.
 - **OSPFv3 has no stub or NSSA case,** because Wren does not support these areas in OSPFv3.
-- **Not every interior protocol gets every event.** `babel` and `babel-quick-restart` do not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes. A case stops at its open defect, so on this version the later phases of the OSPF parallel-link cases do not run.
+- **Not every interior protocol gets every event.** `babel` and `babel-quick-restart` do not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes.
 - **Not in the matrix:** ADD-PATH, route reflection, communities, RPKI, FlowSpec, BGP-LS, Shortest Path Bridging, VRRP and multicast. Most of these have smoke tests against Wren itself; see [Coverage and release status](roadmap.md). There is no vendor appliance and no scale or throughput measurement.
 
 ## Open defects {#open}
@@ -190,8 +195,8 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 
 | Defect | Cases |
 | --- | --- |
-| OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
 | OSPFv2, OSPFv3, IS-IS and Babel do not react when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour times out: about ten seconds for Babel, up to 40 s for OSPFv3. BFD at 200 ms × 3 keeps it under a second for OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). | `link-down-ospf`, `link-down-ospf3`, `link-down-isis`, `link-down-babel`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
+| OSPF elects the designated router and its backup anew only when a neighbor comes up or goes down, not when one starts or stops declaring itself either of them, or changes its priority (RFC 2328 section 10.5). Wren can then lack the adjacency with the backup, and does not help it through a graceful restart. In this case its routes stay. | `ospf-planned-lan-backup` |
 
 ## Defects the matrix found {#found}
 

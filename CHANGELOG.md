@@ -297,7 +297,9 @@ follows [Semantic Versioning](https://semver.org/).
   not affected.
 - **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
   `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
-  address up in, a source change for code embedding the crates.
+  address up in, a source change for code embedding the crates. `compute` and `routes`
+  there take the Full neighbors on point-to-point links (`P2pNeighbor`), and
+  `NeighborAction` in both crates has a new variant, `AdjacencyDown`.
 - **Routes to loopback, multicast and IPv6 link-local destinations are no longer
   learned.** Whatever protocol brings a route within `127.0.0.0/8`, `::1`,
   `224.0.0.0/4`, `ff00::/8`, `fe80::/10` or `::ffff:0:0/96` (IPv4-mapped), or a host
@@ -884,6 +886,37 @@ follows [Semantic Versioning](https://semver.org/).
   address of a type-7 LSA. Without one the border router does not translate the LSA, and
   the route was missing in all other areas. Now another address on a network of the
   interface is used.
+- **OSPFv2 and OSPFv3 use parallel links to the same router.** Of several point-to-point
+  links with the same cost only the first one was used. With OSPFv2, a route could also
+  have the neighbor's address on another link than the one it was calculated for.
+  Traffic is now spread over all of them, because `cost` applies to every interface. A
+  link cannot be kept as a backup; to take it out of use, remove it from `interfaces`.
+- **OSPFv2 and OSPFv3 give up the routes through a neighbor that no longer hears Wren.**
+  Such a neighbor says so in its Hellos, and Wren noted it but kept announcing and using
+  the link. If only one direction of a link had failed, the routes stayed for as long as
+  that lasted, because the neighbor's Hellos kept the dead interval from ending. The same
+  happened, for a few seconds, when a neighbor started the database exchange over. As the
+  helper in a graceful restart (RFC 3623), Wren now keeps the routes over a link until the
+  neighbor has restarted and is fully adjacent on it again; it used to stop at the first
+  Hello. A link that was not fully adjacent before the restart is not kept.
+  **Upgrading:** after a crash and quick restart of a neighbor its routes are now gone until
+  the exchange is complete, about five seconds. With OSPFv2 a graceful restart of the
+  neighbor avoids that. For OSPFv3 Wren has no helper.
+- **OSPFv2 helps FRR through a planned graceful restart.** FRR announces one only to
+  neighbors that set the O-bit (RFC 5250) in their Database Descriptions, which Wren did
+  not. Wren now sets it. It reads the announcement of a restart, and acknowledges other
+  opaque LSAs without keeping or forwarding them, as before. A designated router that
+  restarts keeps its role meanwhile, so the routes over the LAN stay too. During the grace
+  period, neither the dead interval nor BFD takes the routes through that neighbor away.
+  A backup designated router is not always helped yet: Wren can miss that a neighbor has
+  become the backup, and then has no adjacency with it.
+- **A quick or graceful restart of Wren no longer costs its only neighbor the routes for
+  about five seconds.** With several neighbors that can still happen. When the neighbor returned Wren's Router-LSA from before the restart,
+  Wren answered at once with one that did not have the link to it yet. The complete one
+  followed within a second, was therefore ignored (RFC 2328 MinLSArrival), and came again
+  only with the retransmission. OSPFv2 and OSPFv3 now wait until the exchange is complete.
+- **OSPFv3 uses parallel LANs to the same router.** Of two paths of the same cost over
+  different LANs, or over a LAN and a point-to-point link, one could be missing.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it
   receives.** Wren called itself a border router then and ignored them, so it had no route
   to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,

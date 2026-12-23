@@ -53,10 +53,13 @@ ALL_CASES=(
   dual-stack unnumbered filters max-prefix bfd bfd-multihop bfd-multihop-reroute evpn withdraw restart bgp-bfd-flap tcp-ao large-table
   ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
   ospf-stub ospf-nssa ospf-nssa-address ospf-forward-addr ospf-loopback ospf-bfd
-  ospf-lan ospf-parallel ospf-quick-restart ospf-restart-changed ospf-same-address
+  ospf-lan ospf-parallel ospf-quick-restart ospf-restart-changed ospf-same-address ospf-one-way
+  ospf-parallel-one-way ospf-planned-restart ospf-planned-lan-dr ospf-planned-lan-backup
+  ospf-planned-lan-other
   ospf-ids ospf-ids-area ospf-areas-border ospf-areas-inside ospf-areas-ring ospf-areas-nssa
   ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-forward-addr ospf3-loopback ospf3-bfd
-  ospf3-lan ospf3-lan-split ospf3-parallel ospf3-quick-restart ospf3-restart-changed
+  ospf3-lan ospf3-lan-split ospf3-parallel ospf3-quick-restart ospf3-restart-changed ospf3-one-way
+  ospf3-parallel-one-way
   ospf3-areas-border ospf3-areas-inside ospf3-areas-ring
   rip ripng babel babel-dual babel-withdraw babel-flap babel-quick-restart
   isis isis-v6 isis-lan isis-attached isis-auth isis-parallel reinstall

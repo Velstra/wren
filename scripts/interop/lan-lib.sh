@@ -78,6 +78,7 @@ lan_start() {
   wren_conf
   peer_conf
   as_third peer_conf
+  if [[ -n "${LAN_CONF_HOOK:-}" ]]; then "$LAN_CONF_HOOK"; as_third "$LAN_CONF_HOOK"; fi
   igp_peer_start
   as_third igp_peer_start
   pcap_start
