@@ -3118,6 +3118,12 @@ pub async fn run(
                         s.prefixes.remove(prefix);
                     }
                 }
+                // Every IPv4 prefix this UPDATE touches, for the ADD-PATH peers.
+                let touched: BTreeSet<Prefix> = reachable_unicast(&update)
+                    .chain(&update.withdrawn)
+                    .chain(mp_unreach_unicast(&update).map(|(_, p)| p))
+                    .copied()
+                    .collect();
                 // Withdrawals: base-NLRI IPv4 (the Withdrawn Routes field, carrying a
                 // per-route ADD-PATH Path Identifier when negotiated) and MP_UNREACH_NLRI
                 // (RFC 4760 §4, the same for IPv4).
@@ -3156,7 +3162,9 @@ pub async fn run(
                     prospective.extend(reachable_unicast(&update).copied());
                     if prospective.len() as u32 > limit {
                         warn!(peer = %peer, count = prospective.len(), limit, "BGP peer exceeded max-prefix; tearing down");
-                        let taught = rib.prefixes_from(peer);
+                        // With what this UPDATE has withdrawn above.
+                        let taught = touched.into_iter().chain(rib.prefixes_from(peer));
+                        let taught: BTreeSet<Prefix> = taught.collect();
                         for ev in rib.withdraw_peer(peer) {
                             apply_event(ev, vrf_table, &updates, &sessions, &advertised).await;
                         }
@@ -3420,15 +3428,10 @@ pub async fn run(
                         }
                     }
                 }
-                // ADD-PATH (RFC 7911): for every IPv4 prefix this UPDATE touched,
+                // ADD-PATH (RFC 7911): for every prefix this UPDATE touched,
                 // recompute the full path set advertised to add-path-send peers. A
                 // non-best path appearing or leaving does not move the Loc-RIB best,
                 // so the single-best propagation above would not carry it.
-                let touched: BTreeSet<Prefix> = reachable_unicast(&update)
-                    .chain(&update.withdrawn)
-                    .chain(mp_unreach_unicast(&update).map(|(_, p)| p))
-                    .copied()
-                    .collect();
                 propagate_paths(touched, &rib, &mut addpath, &sessions);
             }
         }
