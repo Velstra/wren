@@ -401,7 +401,6 @@ fn addr_of(addr: *const libc::sockaddr, netmask: *const libc::sockaddr) -> Optio
 }
 
 /// The IP address in a socket address of `getifaddrs`, if there is one.
-#[cfg(feature = "_ifaddr")]
 pub fn ip_of(addr: *const libc::sockaddr) -> Option<IpAddr> {
     if addr.is_null() {
         return None;
