@@ -480,6 +480,11 @@ follows [Semantic Versioning](https://semver.org/).
   - The end of a learned route no longer withdraws a route wren originates for the
     same prefix.
   - Withdrawals of many prefixes are split to the 4096-octet message size.
+- **BGP: IPv6 FlowSpec rules are read as IPv6.** An IPv6 prefix in a rule carries an
+  offset between its length and its bits (RFC 8956), which wren did not know. It now
+  installs such rules with their IPv6 prefix, and they appear in `show bgp flowspec` and
+  `monitor flowspec`. A rule with an offset other than 0 is valid, but wren cannot use
+  it: it ignores that rule, logs the neighbour, and takes the other rules of the UPDATE.
 - **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
   UPDATE replaces what the peer announced for the same prefix. When the new version
   failed a loop check (AS_PATH, confederation, ORIGINATOR_ID / CLUSTER_LIST) or was
