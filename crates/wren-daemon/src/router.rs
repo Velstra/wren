@@ -24,6 +24,7 @@ use crate::fib::FibHandle;
 use crate::fibwatch::{calls_for_pass, Throttle, Trigger};
 use crate::monitor::{fanout, Feed, Subscriber};
 use crate::redist::Relay;
+use crate::refuse::Refusals;
 
 /// How often the router compares the kernel with the RIB when nothing else asks for
 /// it. A transient kernel error (ENOBUFS/EINTR — see the netlink backend's own bounded
@@ -606,6 +607,7 @@ pub async fn run(
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconcile.tick().await;
     let mut trigger = Trigger::new(Instant::now());
+    let mut refusals = Refusals::default();
     // The redistribution targets registered so far. Routes seeded into the RIB before
     // the loop runs (the static routes, installed directly in `main`) never pass
     // through the fan-out, so every target starts with the current best routes.
@@ -623,7 +625,7 @@ pub async fn run(
                     // steady state `try_recv` returns empty immediately, so a lone
                     // update behaves exactly as before with no added latency.
                     let mut coalesced: BTreeMap<(u32, Prefix), FibChange> = BTreeMap::new();
-                    if let Some(change) = ingest(rib, first, &imports) {
+                    if let Some(change) = ingest(rib, first, &imports, &mut refusals) {
                         coalesced.insert(fib_key(&change), change);
                     }
                     let mut drained = 0;
@@ -631,7 +633,7 @@ pub async fn run(
                         match updates.try_recv() {
                             Ok(u) => {
                                 drained += 1;
-                                if let Some(change) = ingest(rib, u, &imports) {
+                                if let Some(change) = ingest(rib, u, &imports, &mut refusals) {
                                     coalesced.insert(fib_key(&change), change);
                                 }
                             }
@@ -1552,7 +1554,13 @@ pub fn render_routes(
 /// (or `None` if the installed best route did not change). This is the RIB half of
 /// the pipeline, split out from FIB programming so a burst of updates can be folded
 /// into the RIB first and programmed once per prefix (see [`run`]'s coalescing).
-fn ingest(rib: &mut Rib, update: RouteUpdate, imports: &ImportFilters) -> Option<FibChange> {
+/// A learned route that no router may forward never gets in (see [`Refusals`]).
+fn ingest(
+    rib: &mut Rib,
+    update: RouteUpdate,
+    imports: &ImportFilters,
+    refusals: &mut Refusals,
+) -> Option<FibChange> {
     match update {
         RouteUpdate::Announce(route) => {
             let (table, prefix, protocol, source) =
@@ -1560,6 +1568,7 @@ fn ingest(rib: &mut Rib, update: RouteUpdate, imports: &ImportFilters) -> Option
             // A filter may reject a hold-down, but not make it better than it is.
             let hold_down = route.is_hold_down().then(|| route.clone());
             match apply_import(imports, route) {
+                Decision::Accept(route) if refusals.refuse(&route) => None,
                 Decision::Accept(route) => rib.update(hold_down.unwrap_or(route)),
                 Decision::Reject => {
                     debug!(%prefix, protocol = protocol.name(), "route rejected by import filter");
@@ -1614,7 +1623,7 @@ async fn apply(
     subscribers: &mut Vec<Subscriber<RouteEvent>>,
     failed: &mut BTreeSet<(u32, Prefix)>,
 ) -> Option<RedistEvent> {
-    let change = ingest(rib, update, imports)?;
+    let change = ingest(rib, update, imports, &mut Refusals::default())?;
     let event = redist_event(&change);
     reconcile_desired(
         rib,
@@ -1893,6 +1902,36 @@ mod tests {
             .expect("installed");
         assert_eq!(best.metric, 101); // 1 + add-metric 100
         assert_eq!(h.installed("8.8.8.0/24").await.unwrap().metric, 101);
+    }
+
+    #[tokio::test]
+    async fn a_learned_loopback_route_stays_out_and_a_static_one_goes_in() {
+        let mut h = Harness::new();
+        h.announce(bgp_route("127.0.0.1/32", 0)).await;
+        h.announce(bgp_route("fe80::/64", 0)).await;
+        assert!(h.is_empty().await && h.rib.is_empty());
+        h.announce(static_route("127.0.0.53/32")).await;
+        assert!(h.installed("127.0.0.53/32").await.is_some());
+        // The protocol takes back what never got in.
+        h.feed(RouteUpdate::Withdraw {
+            table: wren_core::RT_TABLE_MAIN,
+            prefix: "127.0.0.1/32".parse().unwrap(),
+            protocol: Protocol::Bgp,
+            source: 0,
+        })
+        .await;
+        assert!(h.installed("127.0.0.53/32").await.is_some());
+    }
+
+    /// Prefixes that cover special addresses, and 169.254.0.0/16, which many tunnels
+    /// are numbered from.
+    #[tokio::test]
+    async fn default_routes_and_tunnel_networks_are_learned() {
+        let mut h = Harness::new();
+        for prefix in ["0.0.0.0/0", "0.0.0.0/1", "169.254.7.0/30", "169.254.0.0/16"] {
+            h.announce(bgp_route(prefix, 0)).await;
+            assert!(h.installed(prefix).await.is_some(), "{prefix}");
+        }
     }
 
     #[tokio::test]
@@ -3833,6 +3872,7 @@ mod tests {
                 &mut rib,
                 RouteUpdate::Announce(bgp_route("203.0.113.0/24", metric)),
                 &imports,
+                &mut Refusals::default(),
             ) {
                 coalesced.insert(fib_key(&change), change);
             }

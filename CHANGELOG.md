@@ -251,6 +251,12 @@ follows [Semantic Versioning](https://semver.org/).
 - **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
   `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
   address up in, a source change for code embedding the crates.
+- **Routes to loopback, multicast and IPv6 link-local destinations are no longer
+  learned.** Whatever protocol brings a route within `127.0.0.0/8`, `::1`,
+  `224.0.0.0/4`, `ff00::/8` or `fe80::/10`, or a host route to the unspecified
+  address, the router leaves it out and logs one warning per source. Before, a
+  neighbour that announced `127.0.0.1/32` got it into the routing table. Static routes
+  to them stay possible, and `169.254.0.0/16` is learned as before.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a

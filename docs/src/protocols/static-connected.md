@@ -16,6 +16,33 @@ Save as `fallback.toml` and run `wren check -c fallback.toml`. With the kernel b
 
 When the link to the gateway fails, Linux removes the route. Wren installs it again [as soon as the link and its address are back](../architecture.md#kernel-reconciliation).
 
+## Destinations that are never learned {#never-learned}
+
+Wren keeps a route out of its table if a routing protocol (RIP, OSPF, IS-IS, Babel or BGP) learned it and its destination is one of these:
+
+- loopback: `127.0.0.0/8`, `::1`
+- multicast: `224.0.0.0/4`, `ff00::/8`
+- IPv6 link-local: `fe80::/10`
+- the unspecified address as a host route: `0.0.0.0/32`, `::/128`
+
+A shorter prefix that merely covers them, like a default route, is not affected. The first such route of each source gives one warning in the log, with the next hop; the rest appear at debug level. `wren show routes` does not list a refused route, but the protocol's own table, such as `wren show rip`, still does. The protocols may still pass such a route on to other routers, so stop it where it comes from.
+
+A static route to such a destination is installed as configured.
+
+`169.254.0.0/16` is not on the list, because many tunnels are numbered from it. If your network has no such tunnels, reject it with a [filter](../configuration.md#route-filters--filter-and-import). This also keeps a neighbour from drawing traffic for `169.254.169.254`, the metadata address of many clouds:
+
+```toml
+[[filter]]
+name = "no-link-local"
+default = "accept"
+[[filter.rule]]
+prefix = ["169.254.0.0/16+"]
+action = "reject"
+
+[import]
+ospf = "no-link-local"
+```
+
 ## Interpret connected networks {#connected-direct-networks}
 
 Linux creates a route when it configures a local subnet. Wren can use connected networks for route selection and redistribution. Interface routes stay under kernel ownership; they are omitted from the [forwarding export stream](../monitoring.md#streaming-the-forwarding-table--wren-monitor-routes). Inspect `ip -4 route show proto kernel` to see routes installed by address configuration.
