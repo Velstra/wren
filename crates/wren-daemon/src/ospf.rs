@@ -1999,7 +1999,9 @@ impl Ospf {
         if self.is_abr() {
             flags |= RTR_FLAG_B;
         }
-        if self.is_asbr() {
+        // Outside the NSSA its border router is the ASBR of what it translates
+        // (RFC 3101 §3.1).
+        if self.is_asbr() || (self.is_nssa_border() && !self.no_externals(area)) {
             flags |= RTR_FLAG_E;
         }
         Lsa {
@@ -2011,6 +2013,11 @@ impl Ospf {
     /// Whether this router redistributes external routes (an AS boundary router).
     fn is_asbr(&self) -> bool {
         !self.externals.is_empty()
+    }
+
+    /// Whether this router is an area border router of an NSSA.
+    fn is_nssa_border(&self) -> bool {
+        self.is_abr() && self.areas.keys().any(|area| self.is_nssa(*area))
     }
 
     /// (Re)originate this ASBR's AS-external (type-5) LSAs from [`Ospf::externals`]
@@ -4604,6 +4611,49 @@ mod tests {
         }
     }
 
+    /// Others use the type-5 LSAs that a border router of an NSSA translates only if it says
+    /// that it is an ASBR, and only from that do other border routers announce it (RFC 3101
+    /// section 3.1).
+    #[tokio::test]
+    async fn a_border_router_of_an_nssa_is_an_asbr_elsewhere() {
+        let (area_2, stub) = (ip("0.0.0.2"), ip("0.0.0.3"));
+        let flags = |speaker: &Ospf, area| match speaker.build_router_lsa(area).body {
+            LsaBody::Router(body) => body.flags,
+            _ => unreachable!(),
+        };
+        let mut translator = beside_a_router(NSSA).await;
+        translator.cfg.stub_areas.insert(stub);
+        attach(&mut translator, area_2, 5);
+        assert_eq!(flags(&translator, area_2), 0); // no backbone, so no border router
+        attach(&mut translator, stub, 6);
+        attach(&mut translator, BACKBONE, 7);
+        for (area, expected) in [
+            (BACKBONE, RTR_FLAG_B | RTR_FLAG_E),
+            (area_2, RTR_FLAG_B | RTR_FLAG_E),
+            (stub, RTR_FLAG_B),
+            (NSSA, RTR_FLAG_B),
+        ] {
+            assert_eq!(flags(&translator, area), expected, "area {area}");
+        }
+
+        // The next border router, between the backbone and area 2.
+        let mut speaker = beside_a_router(BACKBONE).await;
+        attach(&mut speaker, area_2, 5);
+        let lsdb = &mut speaker.areas.get_mut(&BACKBONE).unwrap().lsdb;
+        let from_translator = |l: &&Lsa| l.header.advertising_router == HIGH;
+        let mut lsa = lsdb.iter().find(from_translator).unwrap().clone();
+        let LsaBody::Router(body) = &mut lsa.body else {
+            unreachable!()
+        };
+        body.flags = flags(&translator, BACKBONE);
+        lsa.header.ls_seq += 1;
+        lsdb.install(lsa);
+        speaker.originate_summaries().await;
+        let lsdb = &speaker.areas[&area_2].lsdb;
+        let asbrs: Vec<_> = lsdb.iter().filter_map(summary_asbr).collect();
+        assert_eq!(asbrs, [(HIGH, 10)]);
+    }
+
     /// An ASBR in an NSSA announces type 7 only, so nobody outside needs the way to it. What
     /// another border router says about the way to it still counts.
     #[tokio::test]
@@ -4652,7 +4702,6 @@ mod tests {
         assert_eq!(announced(&speaker, NSSA), []);
     }
 
-    /// Make `speaker` a border router, with 10.0.0.1/24 in the backbone.
     /// Give `speaker` another interface, on the network `net` in `area`.
     pub(super) fn attach(speaker: &mut Ospf, area: Ipv4Addr, net: u8) {
         speaker.ifaces.push(Iface {

@@ -227,6 +227,13 @@ follows [Semantic Versioning](https://semver.org/).
     `redistribute = ["connected"]`, may stop matching. Adapt it to the new prefix.
   - OSPFv3 now uses `lo`. If `lo` is in another area than the other interfaces, the
     router becomes an area border router; move `lo` to their area if it should not.
+- **Upgrading: a router in several OSPF areas needs an interface in area 0.** Without one
+  Wren is no longer an area border router (RFC 3509, see *Fixed*). It then stops announcing
+  the default route into a stub area and the type-7 default into an NSSA, and stops
+  translating type-7 LSAs to type 5. Hosts that depend on such a default lose their way out.
+  Before the upgrade, give the router an interface in area 0. If no other router is in
+  area 0, `lo` is enough, with an address outside `127.0.0.0/8`. A router in a single area
+  is not affected.
 - **Addresses on a loopback are advertised as host routes.** With `lo` among the
   interfaces of OSPFv2, OSPFv3, RIP, RIPng, Babel or IS-IS, each of its addresses
   is now a `/32` or `/128`, also when it is configured with a shorter mask, and in
@@ -758,7 +765,11 @@ follows [Semantic Versioning](https://semver.org/).
 - **External routes of a router in another area work in OSPFv2 and OSPFv3.** Wren neither
   announced nor used the LSAs that lead to such a router (ASBR-summary, type 4, and
   Inter-Area-Router-LSA). The routes were missing on Wren behind any border router, and on
-  any router behind Wren as the border router, unless they had a forwarding address.
+  any router behind Wren as the border router, also those with a forwarding address.
+- **Other routers use the external routes that Wren translates from an NSSA.** A border
+  router of an NSSA has to call itself an ASBR in its other areas (RFC 3101 §3.1). Wren did
+  so only if it had external routes of its own, so the translated ones were in everybody's
+  database and in nobody's routing table.
 - **An OSPF area gets the networks of all other areas.** As a border router Wren announced
   only the backbone's own networks into another area. Networks of its other areas, and
   those that other border routers announce into the backbone, were missing there, so two

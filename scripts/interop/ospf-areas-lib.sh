@@ -15,6 +15,7 @@ declare -A THIRD_EXT=([4]=10.33.5.0/24 [6]=2001:db8:33:5::/64)
 declare -A THIRD_EXT_ADDR=([4]=10.33.5.1 [6]=2001:db8:33:5::1)
 OSPF_TYPE=point-to-point
 AREAS_ROLE=border   # of Wren: border | inside | ring
+AREAS_NSSA=0        # 1: area 1 is an NSSA (OSPFv2, border)
 
 interop_topology() {
   interop_netns PEER_PID
@@ -80,6 +81,7 @@ areas_conf() {
   if [[ $AREAS_ROLE != inside ]]; then
     IGP_EXT=0 wren_conf
     printf '[[%s.interface]]\nname = "%s"\narea = "0.0.0.1"\n' "$IGP" "$MIDDLE_IF" >>"$CASE_DIR/wren.toml"
+    if (( AREAS_NSSA )); then sed -i '/^network-type/a nssa-areas = ["0.0.0.1"]' "$CASE_DIR/wren.toml"; fi
     peer_conf
     if [[ $AREAS_ROLE == ring ]]; then areas_peer_link; fi
   else
@@ -91,6 +93,7 @@ areas_conf() {
   (
     declare -A PEER_EXT=(["$FAMS"]="$third_ext")
     OSPF_AREA=0.0.0.1 PEER_STUB_AREA=""
+    if (( AREAS_NSSA )); then OSPF_AREA_KIND=nssa; fi
     if [[ $AREAS_ROLE == ring ]]; then OSPF_LINK2=1; fi
     as_third peer_conf
   )
