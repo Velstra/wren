@@ -284,6 +284,13 @@ follows [Semantic Versioning](https://semver.org/).
   was read for 0.1 s, or longer if reading takes long, and 10,000 routes take a few
   seconds. As before, wren does not remove a route of the same prefix with another
   metric by mistake.
+- **A route that changes no longer disappears first.** wren used to remove every
+  route that differed from the wanted one and to install the new ones afterwards, so
+  a new gateway or metric left each destination without a route in between, IPv6
+  included. It now replaces a route in place, or installs the new one and then
+  removes the old one. Routes that are to go are still removed before anything is
+  installed, and `wren monitor routes` reports a change as one update instead of a
+  withdrawal and an update.
 - **A reload by `SIGHUP` is no longer lost while wren is busy.** While routes were
   written to the kernel the signal was refused with a line in the log, and a changed
   file never took effect. It is now remembered: one reload follows, however many signals
