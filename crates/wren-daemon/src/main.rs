@@ -359,7 +359,7 @@ async fn main() -> Result<()> {
     // The static routes actually admitted into the RIB (after each VRF import
     // route-map): the baseline the router diffs a SIGHUP reload against.
     let seeded_statics = statics;
-    let startup_exported = router::seed_startup_routes(
+    let startup_routes = router::seed_startup_routes(
         &mut rib,
         &fib,
         &seeded_statics,
@@ -368,7 +368,7 @@ async fn main() -> Result<()> {
     )
     .await
     .context("programming startup routes")?;
-    let installed = startup_exported.len();
+    let installed = startup_routes.exported.len();
     for r in rib.iter_best() {
         info!(prefix = %r.prefix, table = r.table, protocol = r.protocol.name(), metric = r.metric, "best route");
     }
@@ -397,8 +397,7 @@ async fn main() -> Result<()> {
     let (reload_tx, reload_rx) = mpsc::channel::<router::RouterReload>(1);
     let (reload_requests_tx, mut reload_requests_rx) =
         mpsc::channel::<tokio::sync::oneshot::Sender<router::ReloadStatus>>(1);
-    let (reload_status, mut reload_progress) =
-        tokio::sync::watch::channel(router::ReloadStatus::startup());
+    let (reload_status, mut reload_progress) = tokio::sync::watch::channel(startup_routes.status());
     // SIGHUP BGP neighbour hot-reload → the BGP task. On SIGHUP the reload task diffs the
     // re-read neighbour set against the running one and sends the add/remove delta here;
     // the BGP engine starts the added peers and tears the removed ones down, leaving
@@ -1524,7 +1523,7 @@ async fn main() -> Result<()> {
         queries_rx,
         subscribe_rx,
         &seeded_statics,
-        startup_exported,
+        startup_routes,
         reload_rx,
         reload_status.clone(),
         &vrf_exports,

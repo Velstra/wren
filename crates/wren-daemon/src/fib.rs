@@ -23,6 +23,7 @@ use wren_core::{Fib, FibChange, FibError, Route};
 /// One unit of work for the FIB thread, carrying a one-shot channel for its reply.
 enum FibJob {
     Apply(FibChange, oneshot::Sender<Result<(), FibError>>),
+    TryInstall(Route, oneshot::Sender<Result<Option<FibError>, FibError>>),
     RemoveOwned(Route, oneshot::Sender<Result<(), FibError>>),
     OwnedRoutes(oneshot::Sender<Result<Vec<Route>, FibError>>),
 }
@@ -60,6 +61,15 @@ impl FibHandle {
         rx.await.unwrap_or_else(|_| Err(worker_gone()))
     }
 
+    /// Install `route` if the kernel can take it now (see [`Fib::try_install`]).
+    pub async fn try_install(&self, route: Route) -> Result<Option<FibError>, FibError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(FibJob::TryInstall(route, reply))
+            .map_err(|_| worker_gone())?;
+        rx.await.unwrap_or_else(|_| Err(worker_gone()))
+    }
+
     /// Read back the routes this daemon owns in the forwarding plane (startup
     /// reconciliation).
     pub async fn owned_routes(&self) -> Result<Vec<Route>, FibError> {
@@ -87,6 +97,9 @@ pub fn spawn(mut fib: Box<dyn Fib + Send>) -> FibHandle {
                     }
                     FibJob::Apply(change, reply) => {
                         let _ = reply.send(fib.apply(&change));
+                    }
+                    FibJob::TryInstall(route, reply) => {
+                        let _ = reply.send(fib.try_install(&route));
                     }
                     FibJob::OwnedRoutes(reply) => {
                         let _ = reply.send(fib.owned_routes());

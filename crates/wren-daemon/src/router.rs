@@ -87,11 +87,11 @@ impl ReloadStatus {
     }
 
     /// Whether this generation's reconciliation has finished: `converged`, or
-    /// `degraded` — every configured route is in the kernel and only learned
-    /// routes were refused (they stay queued for retry and are named in the
-    /// receipt). A refused learned route must not hold a reload open: it is
-    /// not the operator's change, and a peer could otherwise keep every
-    /// commit from completing.
+    /// `degraded` — everything is applied except for routes the kernel does not
+    /// take (they stay queued for retry and are named in the receipt). Such a route
+    /// must not hold a reload open unless it is part of what the reload changed: a
+    /// peer that announces an impossible one could otherwise keep every commit from
+    /// completing, and so could an unplugged uplink.
     pub fn is_complete(&self) -> bool {
         matches!(self.state, "converged" | "degraded")
     }
@@ -135,21 +135,68 @@ pub struct RouterReload {
     pub vrf_exports: HashMap<u32, Filter>,
 }
 
+/// Why the kernel does not have a route it should have.
+type Refusals = BTreeMap<(u32, Prefix), String>;
+
+/// What startup left behind for the router loop to continue with.
+#[derive(Debug, Default)]
+pub struct StartupRoutes {
+    /// The routes in the kernel.
+    pub exported: ExportedRoutes,
+    refused: Refusals,
+}
+
+impl StartupRoutes {
+    /// The status of the configuration the daemon started with. There is no earlier one
+    /// to compare a refused route with, so it does not make the first reload fail.
+    pub fn status(&self) -> ReloadStatus {
+        if self.refused.is_empty() {
+            return ReloadStatus::startup();
+        }
+        let named = self.refused.keys().map(|(table, prefix)| FailedRoute {
+            table: *table,
+            prefix: *prefix,
+            protocol: Protocol::Static,
+        });
+        ReloadStatus {
+            state: "degraded",
+            pending_prefixes: self.refused.len(),
+            detail: Some(applied_except(self.refused.len())),
+            failed_routes: named.collect(),
+            ..ReloadStatus::startup()
+        }
+    }
+}
+
+fn applied_except(pending: usize) -> String {
+    match pending {
+        1 => "applied; 1 route pending".into(),
+        n => format!("applied; {n} routes pending"),
+    }
+}
+
 /// Seed admitted statics into the RIB, then program only its final best paths.
-/// Export decisions never remove candidates from the RIB. The returned cache is
-/// evidence of successful writes, not a reconstruction from configured routes.
-/// Startup callers must propagate errors before exposing a healthy daemon.
+/// Export decisions never remove candidates from the RIB. The result is evidence of
+/// successful writes, not a reconstruction from configured routes.
+///
+/// A route the kernel refuses is no error: its gateway may become reachable, or its
+/// interface appear, long after the daemon started, and the router loop retries it. A
+/// request that fails or a table that cannot be read is one, and callers must propagate
+/// it before exposing a healthy daemon.
 pub async fn seed_startup_routes(
     rib: &mut Rib,
     fib: &FibHandle,
     statics: &[Route],
     vrf_exports: &HashMap<u32, Filter>,
     fib_export: Option<&Filter>,
-) -> anyhow::Result<ExportedRoutes> {
+) -> anyhow::Result<StartupRoutes> {
     for route in statics {
         rib.update(route.clone());
     }
-    let mut exported = ExportedRoutes::new();
+    let StartupRoutes {
+        mut exported,
+        mut refused,
+    } = StartupRoutes::default();
     for best in rib.iter_best() {
         let Some(route) = export_route(best, vrf_exports.get(&best.table)) else {
             continue;
@@ -157,23 +204,49 @@ pub async fn seed_startup_routes(
         let Some(route) = export_route(&route, fib_export) else {
             continue;
         };
-        fib.apply(FibChange::Install(route.clone()))
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?;
-        exported.insert((route.table, route.prefix), route);
+        let key = (route.table, route.prefix);
+        match fib.try_install(route.clone()).await? {
+            None => {
+                exported.insert(key, route);
+            }
+            Some(reason) => {
+                warn!(error = %reason, prefix = %route.prefix, table = route.table, "route installation pending");
+                refused.insert(key, reason.0);
+            }
+        }
     }
-    let observed = fib
-        .owned_routes()
-        .await
-        .map_err(|error| anyhow::anyhow!(error))?;
+    let observed = fib.owned_routes().await?;
+    // The kernel drops a route whose link goes down, also right after it took it.
+    exported.retain(|key, want| {
+        let present = observed.iter().any(|have| same_forwarding(want, have));
+        if !present {
+            warn!(prefix = %key.1, table = key.0, "route installation pending");
+            refused.insert(*key, "removed by the kernel".into());
+        }
+        present
+    });
     anyhow::ensure!(
-        observed.len() == exported.len()
-            && exported
-                .values()
-                .all(|want| observed.iter().any(|have| same_forwarding(want, have))),
+        observed.len() == exported.len(),
         "startup forwarding-plane readback does not match exported routes"
     );
-    Ok(exported)
+    Ok(StartupRoutes { exported, refused })
+}
+
+/// The static routes by VRF table and prefix, before export policy.
+#[derive(Debug, Default)]
+struct Statics {
+    /// Those of the running configuration.
+    current: BTreeMap<(u32, Prefix), Route>,
+    /// Those of the last configuration that was applied completely, or that the daemon
+    /// started with. A reload that failed does not count, so repeating it fails again.
+    applied: BTreeMap<(u32, Prefix), Route>,
+}
+
+impl Statics {
+    /// Whether a reload that is not complete yet added, changed or removed this one.
+    fn is_changed(&self, key: &(u32, Prefix)) -> bool {
+        self.current.get(key) != self.applied.get(key)
+    }
 }
 
 /// Connected routes belong to the kernel. Each export boundary transforms an
@@ -343,7 +416,7 @@ pub async fn run(
     mut queries: mpsc::Receiver<QueryRequest>,
     mut subscribes: mpsc::Receiver<RouteSubscribe>,
     statics: &[Route],
-    mut exported: ExportedRoutes,
+    startup: StartupRoutes,
     mut reloads: mpsc::Receiver<RouterReload>,
     status: watch::Sender<ReloadStatus>,
     vrf_exports: &HashMap<u32, Filter>,
@@ -353,19 +426,31 @@ pub async fn run(
     let mut fib_export = fib_export.cloned();
     let mut vrf_exports = vrf_exports.clone();
     let mut generation = 0;
-    let mut managed: BTreeSet<(u32, Prefix)> = exported.keys().copied().collect();
+    // Why the prefixes in `failed` below are missing, where the kernel said so.
+    let StartupRoutes {
+        mut exported,
+        refused: mut reasons,
+    } = startup;
+    let mut managed: BTreeSet<(u32, Prefix)> =
+        exported.keys().chain(reasons.keys()).copied().collect();
     // The static routes the running configuration defines, keyed by (vrf, prefix) —
     // the pre-export baseline a SIGHUP reload diffs against. Keep it separate from
     // the exact successful startup writes passed in `exported`: an export-denied
     // static is still configured, but must never enter snapshots or FIB repair.
-    let mut current_statics: BTreeMap<(u32, Prefix), Route> = BTreeMap::new();
-    for route in statics {
-        let key = (route.table, route.prefix);
-        current_statics.insert(key, route.clone());
-    }
+    let mut statics = {
+        let current: BTreeMap<_, _> = statics
+            .iter()
+            .map(|route| ((route.table, route.prefix), route.clone()))
+            .collect();
+        Statics {
+            applied: current.clone(),
+            current,
+        }
+    };
     // Prefixes whose last FIB write (install or remove) errored — retried on the
-    // periodic reconcile tick below until they succeed (review finding M8).
-    let mut failed: BTreeSet<(u32, Prefix)> = BTreeSet::new();
+    // periodic reconcile tick below until they succeed (review finding M8). Startup may
+    // leave some.
+    let mut failed: BTreeSet<(u32, Prefix)> = reasons.keys().copied().collect();
     // Open route-export subscriptions (`wren monitor routes`); each receives live
     // RouteEvents. Closed ones are pruned lazily on the next fan-out.
     let mut subscribers: Vec<mpsc::Sender<RouteEvent>> = Vec::new();
@@ -412,17 +497,31 @@ pub async fn run(
                             .map(|route| ((route.table, route.prefix), route))
                     }).collect();
                     let pass = reconcile_selected(&desired, fib,
-                        &mut exported, &mut subscribers, &mut failed, &changed, &mut monitor_valid).await;
+                        &mut exported, &mut subscribers, &mut failed, &changed, &mut monitor_valid, &mut reasons).await;
                     for change in coalesced.values() {
                         redistribute(redist, &redist_event(change)).await;
                     }
-                    publish_completion(&status, generation, &failed, &pass);
+                    publish_completion(&status, generation, &failed, &pass, &mut statics);
                     managed.retain(|key| failed.contains(key) || exported.contains_key(key));
                 }
                 None => break, // every protocol sender dropped — shut the router down
             },
             Some(req) = queries.recv() => {
-                let _ = req.respond.send(answer_query(rib, vrfs, &req.query));
+                let _ = req.respond.send(answer_query(rib, vrfs, &req.query, |route| {
+                    let key = (route.table, route.prefix);
+                    if !failed.contains(&key) {
+                        return None;
+                    }
+                    let want = export_route(route, vrf_exports.get(&route.table))
+                        .and_then(|route| export_route(&route, fib_export.as_ref()))?;
+                    if exported.get(&key).is_some_and(|have| same_forwarding(&want, have)) {
+                        return None;
+                    }
+                    Some(match reasons.get(&key) {
+                        Some(reason) => format!("pending ({reason})"),
+                        None => "pending".into(),
+                    })
+                }));
             }
             Some(sub) = subscribes.recv() => {
                 if monitor_valid {
@@ -438,10 +537,10 @@ pub async fn run(
                 let mut staged = rib.clone();
                 let next: BTreeMap<_, _> = reload.statics.into_iter()
                     .map(|route| ((route.table, route.prefix), route)).collect();
-                managed.extend(current_statics.keys().copied());
+                managed.extend(statics.current.keys().copied());
                 managed.extend(next.keys().copied());
                 let mut changes = BTreeMap::new();
-                for (key, old) in &current_statics {
+                for (key, old) in &statics.current {
                     if next.get(key) != Some(old) {
                         if let Some(change) = staged.withdraw(key.0, key.1, Protocol::Static, old.source) {
                             changes.insert(*key, change);
@@ -449,31 +548,31 @@ pub async fn run(
                     }
                 }
                 for (key, route) in &next {
-                    if current_statics.get(key) != Some(route) {
+                    if statics.current.get(key) != Some(route) {
                         if let Some(change) = staged.update(route.clone()) {
                             changes.insert(*key, change);
                         }
                     }
                 }
                 *rib = staged;
-                current_statics = next;
+                statics.current = next;
                 imports = reload.imports;
                 fib_export = reload.fib_export;
                 vrf_exports = reload.vrf_exports;
                 generation = reload.generation;
                 let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
-                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid).await;
+                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid, &mut reasons).await;
                 for change in changes.values() {
                     redistribute(redist, &redist_event(change)).await;
                 }
-                publish_completion(&status, generation, &failed, &pass);
+                publish_completion(&status, generation, &failed, &pass, &mut statics);
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
             }
             _ = reconcile.tick(), if status.borrow().generation == generation => {
                 begin_attempt(&status, generation);
                 let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
-                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid).await;
-                publish_completion(&status, generation, &failed, &pass);
+                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid, &mut reasons).await;
+                publish_completion(&status, generation, &failed, &pass, &mut statics);
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
             }
         }
@@ -508,45 +607,55 @@ fn begin_attempt(status: &watch::Sender<ReloadStatus>, generation: u64) {
     });
 }
 
-/// Publish what a pass established. A pass that completed with only learned
-/// routes refused is `degraded`, which ends the reload; a refused static
-/// route is the generation's own configuration missing from the kernel and
-/// keeps it `pending` (retried on the reconcile tick, as an unknown pass is).
-/// Either way the receipt names the refused routes.
+/// Publish what a pass established. A static route the kernel refuses keeps the
+/// generation `pending` (retried on the reconcile tick, as an unknown pass is) if this
+/// configuration brought the route: it may be a mistake. Any other refused route leaves
+/// it `degraded`, which ends the reload. Either way the receipt names the routes.
+///
+/// If that completes the running configuration, the next reload is compared with it.
 fn publish_completion(
     status: &watch::Sender<ReloadStatus>,
     generation: u64,
     failed: &BTreeSet<(u32, Prefix)>,
     pass: &Pass,
+    statics: &mut Statics,
 ) {
-    let (state, detail, failed_routes): (_, Option<&str>, _) = match pass {
+    let is_new = |route: &FailedRoute| {
+        route.protocol == Protocol::Static && statics.is_changed(&(route.table, route.prefix))
+    };
+    let (state, detail, failed_routes) = match pass {
         Pass::Converged => ("converged", None, Vec::new()),
         Pass::Unknown => (
             "pending",
-            Some("forwarding-plane reconciliation incomplete; retry scheduled"),
+            Some("forwarding-plane reconciliation incomplete; retry scheduled".into()),
             Vec::new(),
         ),
-        Pass::Refused(routes) if routes.iter().any(|r| r.protocol == Protocol::Static) => (
+        Pass::Refused(routes) if routes.iter().any(is_new) => (
             "pending",
-            Some("the kernel refused a configured route; retry scheduled"),
+            Some("the kernel refused a new or changed static route; retry scheduled".into()),
             routes.clone(),
         ),
         Pass::Refused(routes) => (
             "degraded",
-            Some("the kernel refused learned routes; retry scheduled"),
+            Some(applied_except(failed.len())),
             routes.clone(),
         ),
     };
+    let mut complete = false;
     status.send_modify(|current| {
         // An older in-flight generation must not overwrite a newer admission.
         if current.generation == generation && current.state != "rejected" {
             current.in_flight = false;
             current.state = state;
             current.pending_prefixes = failed.len();
-            current.detail = detail.map(Into::into);
+            current.detail = detail;
             current.failed_routes = failed_routes;
+            complete = current.is_complete();
         }
     });
+    if complete {
+        statics.applied.clone_from(&statics.current);
+    }
 }
 
 /// Kernel dumps canonicalize inferred interface, IPv6 metric and single-path weight. Do not
@@ -632,6 +741,7 @@ async fn reconcile_desired_checked(
     failed: &mut BTreeSet<(u32, Prefix)>,
     managed: &BTreeSet<(u32, Prefix)>,
     monitor_valid: &mut bool,
+    reasons: &mut Refusals,
 ) -> Pass {
     let desired: ExportedRoutes = rib
         .iter_best()
@@ -657,10 +767,12 @@ async fn reconcile_desired_checked(
         failed,
         &keys,
         monitor_valid,
+        reasons,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_selected(
     desired: &ExportedRoutes,
     fib: &FibHandle,
@@ -669,6 +781,7 @@ async fn reconcile_selected(
     failed: &mut BTreeSet<(u32, Prefix)>,
     keys: &BTreeSet<(u32, Prefix)>,
     monitor_valid: &mut bool,
+    reasons: &mut Refusals,
 ) -> Pass {
     *monitor_valid = false;
     failed.extend(keys.iter().copied());
@@ -713,6 +826,8 @@ async fn reconcile_selected(
         return Pass::Unknown;
     }
     let index = inventory_index(&after_removals);
+    let known = reasons.clone();
+    reasons.retain(|key, _| !keys.contains(key));
     let mut installed = false;
     for (key, route) in desired {
         if !index
@@ -722,7 +837,15 @@ async fn reconcile_selected(
             installed = true;
             if let Err(error) = fib.apply(FibChange::Install(route.clone())).await {
                 writes_ok = false;
-                warn!(%error, prefix = %route.prefix, "route installation pending");
+                // Every pass asks again. Only a new answer is worth a warning.
+                if known.get(key) == Some(&error.0) {
+                    debug!(%error, prefix = %route.prefix, table = key.0, "route installation pending");
+                } else {
+                    warn!(%error, prefix = %route.prefix, table = key.0, "route installation pending");
+                }
+                reasons.insert(*key, error.0);
+            } else if known.contains_key(key) {
+                info!(prefix = %route.prefix, table = key.0, "pending route installed");
             }
         }
     }
@@ -797,6 +920,7 @@ async fn reconcile_desired(
         failed,
         managed,
         &mut true,
+        &mut Refusals::new(),
     )
     .await
     .converged()
@@ -1001,9 +1125,15 @@ async fn redistribute(targets: &[RedistTarget], event: &RedistEvent) {
 }
 
 /// Render the answer to a [`Query`] as the text the control client prints.
-fn answer_query(rib: &Rib, vrfs: &[VrfInfo], query: &Query) -> String {
+/// `missing` says what of a route the kernel lacks.
+fn answer_query(
+    rib: &Rib,
+    vrfs: &[VrfInfo],
+    query: &Query,
+    missing: impl Fn(&Route) -> Option<String>,
+) -> String {
     match query {
-        Query::Routes { protocol } => render_routes(rib, *protocol),
+        Query::Routes { protocol } => render_routes(rib, *protocol, missing),
         Query::Metrics => render_router_metrics(rib),
         Query::Vrfs => render_vrfs(rib, vrfs),
     }
@@ -1072,7 +1202,11 @@ pub fn render_router_metrics(rib: &Rib) -> String {
 
 /// Format the RIB's best routes one per line, à la `ip route`, optionally filtered
 /// to a single protocol. Empty output becomes a friendly "no routes" line.
-pub fn render_routes(rib: &Rib, protocol: Option<Protocol>) -> String {
+pub fn render_routes(
+    rib: &Rib,
+    protocol: Option<Protocol>,
+    missing: impl Fn(&Route) -> Option<String>,
+) -> String {
     let mut out = String::new();
     for route in rib.iter_best() {
         if protocol.is_some_and(|p| route.protocol != p) {
@@ -1093,12 +1227,16 @@ pub fn render_routes(rib: &Rib, protocol: Option<Protocol>) -> String {
         if route.table != wren_core::RT_TABLE_MAIN {
             let _ = write!(out, " table {}", route.table);
         }
-        let _ = writeln!(
+        let _ = write!(
             out,
             " proto {} metric {}",
             route.protocol.name(),
             route.metric
         );
+        if let Some(missing) = missing(route) {
+            let _ = write!(out, " {missing}");
+        }
+        out.push('\n');
     }
     if out.is_empty() {
         match protocol {
@@ -1534,16 +1672,19 @@ mod tests {
             0,
         ));
 
-        let all = render_routes(&rib, None);
+        let all = render_routes(&rib, None, |_| None);
         assert!(all.contains("10.0.0.0/24 via 192.0.2.1 dev eth0 proto ospf metric 20"));
         assert!(all.contains("0.0.0.0/0 via 192.0.2.254 proto static metric 0"));
 
-        let only_ospf = render_routes(&rib, Some(Protocol::Ospf));
+        let only_ospf = render_routes(&rib, Some(Protocol::Ospf), |_| None);
         assert!(only_ospf.contains("proto ospf"));
         assert!(!only_ospf.contains("proto static"));
 
         // No matching routes yields the friendly per-protocol message.
-        assert_eq!(render_routes(&rib, Some(Protocol::Bgp)), "no bgp routes\n");
+        assert_eq!(
+            render_routes(&rib, Some(Protocol::Bgp), |_| None),
+            "no bgp routes\n"
+        );
     }
 
     #[tokio::test]
@@ -1611,7 +1752,8 @@ mod tests {
                 global.as_ref(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .exported;
             assert_eq!(rib.iter_best().cloned().collect::<Vec<_>>(), vec![route]);
             assert!(exported.is_empty());
             assert!(fib.owned_routes().await.unwrap().is_empty());
@@ -1661,7 +1803,8 @@ mod tests {
             Some(&global),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .exported;
         let mut expected = route.clone();
         expected.metric = 37;
         expected.nexthops = vec![NextHop::via("192.0.2.2".parse().unwrap())];
@@ -1727,7 +1870,8 @@ mod tests {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .exported;
         assert_eq!(*attempts.lock().unwrap(), vec![last.clone()]);
         assert_eq!(
             exported.values().cloned().collect::<Vec<_>>(),
@@ -2098,7 +2242,7 @@ mod tests {
                 qrx,
                 srx,
                 &[],
-                ExportedRoutes::new(),
+                StartupRoutes::default(),
                 rrx,
                 status,
                 &HashMap::new(),
@@ -2626,7 +2770,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut Refusals::new()
         )
         .await
         .converged());
@@ -2643,7 +2788,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut Refusals::new()
         )
         .await
         .converged());
@@ -2659,7 +2805,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut Refusals::new()
         )
         .await
         .converged());
@@ -2691,7 +2838,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut Refusals::new()
         )
         .await
         .converged());
@@ -2704,7 +2852,8 @@ mod tests {
             &mut subs,
             &mut failed,
             &keys,
-            &mut valid
+            &mut valid,
+            &mut Refusals::new()
         )
         .await
         .converged());
@@ -2837,11 +2986,29 @@ mod tests {
             failed_routes: Vec::new(),
             in_flight: false,
         });
-        publish_completion(&status, 1, &BTreeSet::new(), &Pass::Converged);
+        publish_completion(
+            &status,
+            1,
+            &BTreeSet::new(),
+            &Pass::Converged,
+            &mut Statics::default(),
+        );
         assert_eq!(status.borrow().state, "pending");
-        publish_completion(&status, 2, &BTreeSet::new(), &Pass::Unknown);
+        publish_completion(
+            &status,
+            2,
+            &BTreeSet::new(),
+            &Pass::Unknown,
+            &mut Statics::default(),
+        );
         assert_eq!(status.borrow().state, "pending");
-        publish_completion(&status, 2, &BTreeSet::new(), &Pass::Converged);
+        publish_completion(
+            &status,
+            2,
+            &BTreeSet::new(),
+            &Pass::Converged,
+            &mut Statics::default(),
+        );
         assert_eq!(status.borrow().state, "converged");
         assert_eq!(
             ReloadStatus::startup().render(),
@@ -2875,7 +3042,7 @@ mod tests {
                 queries_rx,
                 subscribe_rx,
                 &[],
-                ExportedRoutes::new(),
+                StartupRoutes::default(),
                 reload_rx,
                 status.clone(),
                 &HashMap::new(),
@@ -3037,7 +3204,7 @@ mod tests {
             queries_rx,
             subscribe_rx,
             &[],
-            ExportedRoutes::new(),
+            StartupRoutes::default(),
             reload_rx,
             status.clone(),
             &vrf_exports,
@@ -3126,6 +3293,173 @@ mod tests {
         assert!(outcome
             .render()
             .contains("failed-route 254 198.51.100.0/24 static\n"));
+    }
+
+    /// A kernel that takes no route through a gateway in `unreachable`, as while a cable
+    /// is unplugged.
+    #[derive(Clone, Default)]
+    struct Unplugged {
+        kernel: std::sync::Arc<std::sync::Mutex<MemoryFib>>,
+        unreachable: std::sync::Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
+    }
+
+    impl Unplugged {
+        fn refusal(&self, route: &Route) -> Option<wren_core::FibError> {
+            let unreachable = self.unreachable.lock().unwrap();
+            let mut gateways = route.nexthops.iter().filter_map(|hop| hop.gateway);
+            gateways
+                .any(|gateway| unreachable.contains(&gateway))
+                .then(|| wren_core::FibError("Network is unreachable".into()))
+        }
+    }
+
+    impl Fib for Unplugged {
+        fn apply(&mut self, change: &FibChange) -> Result<(), wren_core::FibError> {
+            if let FibChange::Install(route) = change {
+                self.refusal(route).map_or(Ok(()), Err)?;
+            }
+            self.kernel.lock().unwrap().apply(change)
+        }
+        fn try_install(
+            &mut self,
+            route: &Route,
+        ) -> Result<Option<wren_core::FibError>, wren_core::FibError> {
+            match self.refusal(route) {
+                Some(reason) => Ok(Some(reason)),
+                None => self
+                    .apply(&FibChange::Install(route.clone()))
+                    .map(|()| None),
+            }
+        }
+        fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
+            self.kernel.lock().unwrap().remove_owned(route)
+        }
+        fn owned_routes(&mut self) -> Result<Vec<Route>, wren_core::FibError> {
+            self.kernel.lock().unwrap().owned_routes()
+        }
+    }
+
+    fn static_via(prefix: &str, gateway: &str) -> Route {
+        Route::new(
+            prefix.parse().unwrap(),
+            Protocol::Static,
+            vec![NextHop::via(gateway.parse().unwrap())],
+            0,
+        )
+    }
+
+    /// An uplink without its cable costs the routes through it, and nothing else: wren
+    /// starts, takes reloads that leave those routes alone, still refuses a mistake in a
+    /// new one, and installs what is missing when the cable is back.
+    #[tokio::test]
+    async fn an_unplugged_uplink_stops_neither_the_start_nor_a_reload() {
+        let works = static_via("10.1.0.0/16", "192.0.2.1");
+        let waits = static_via("0.0.0.0/0", "198.51.100.1");
+        let world = Unplugged::default();
+        *world.unreachable.lock().unwrap() = vec!["198.51.100.1".parse().unwrap()];
+        let fib = crate::fib::spawn(Box::new(world.clone()));
+        let mut rib = Rib::new();
+        let configured = [works.clone(), waits.clone()];
+        let startup = seed_startup_routes(&mut rib, &fib, &configured, &HashMap::new(), None)
+            .await
+            .expect("a refused route does not stop the start");
+        let status = startup.status();
+        assert_eq!(
+            status.render(),
+            "scope routing\ngeneration 0\nstate degraded\npending-prefixes 1\n\
+             detail applied; 1 route pending\nfailed-route 254 0.0.0.0/0 static\n"
+        );
+        assert_eq!(fib.owned_routes().await.unwrap(), vec![works.clone()]);
+
+        let (updates, updates_rx) = mpsc::channel(4);
+        let (queries, queries_rx) = mpsc::channel(4);
+        let (_subscribe, subscribe_rx) = mpsc::channel(4);
+        let (reloads, reload_rx) = mpsc::channel(1);
+        let (status, mut progress) = watch::channel(status);
+        let (imports, vrf_exports) = (ImportFilters::new(), HashMap::new());
+        let router = run(
+            &mut rib,
+            &fib,
+            updates_rx,
+            &imports,
+            None,
+            &[],
+            &[],
+            queries_rx,
+            subscribe_rx,
+            &configured,
+            startup,
+            reload_rx,
+            status.clone(),
+            &vrf_exports,
+        );
+        let driver = async {
+            let show = || async {
+                let (respond, answer) = tokio::sync::oneshot::channel();
+                let query = Query::Routes { protocol: None };
+                queries.send(QueryRequest { query, respond }).await.unwrap();
+                answer.await.unwrap()
+            };
+            let shown = show().await;
+            assert!(
+                shown.contains("metric 0 pending (Network is unreachable)\n"),
+                "{shown}"
+            );
+            assert_eq!(shown.matches("pending").count(), 1, "{shown}");
+
+            let mut generation = 0;
+            let mut reload = |statics: Vec<Route>| {
+                generation += 1;
+                status.send_modify(|receipt| {
+                    receipt.generation = generation;
+                    (receipt.state, receipt.in_flight) = ("pending", true);
+                });
+                let reload = RouterReload {
+                    generation,
+                    statics,
+                    imports: ImportFilters::new(),
+                    fib_export: None,
+                    vrf_exports: HashMap::new(),
+                };
+                reloads.try_send(reload).unwrap();
+                let mut done = status.subscribe();
+                async move {
+                    let done = done.wait_for(|status| !status.in_flight).await;
+                    done.unwrap().state
+                }
+            };
+            let more = static_via("10.2.0.0/16", "192.0.2.1");
+            let good = vec![works.clone(), waits.clone(), more.clone()];
+            assert_eq!(
+                reload(good.clone()).await,
+                "degraded",
+                "an unrelated change"
+            );
+            let mistake = static_via("10.3.0.0/16", "198.51.100.1");
+            let bad = [good.clone(), vec![mistake]].concat();
+            assert_eq!(reload(bad.clone()).await, "pending", "a new route");
+            assert_eq!(reload(bad).await, "pending", "the same again");
+            assert_eq!(reload(good.clone()).await, "degraded", "and back");
+            assert_eq!(fib.owned_routes().await.unwrap().len(), 2);
+
+            world.unreachable.lock().unwrap().clear();
+            tokio::time::pause();
+            tokio::time::advance(FIB_RECONCILE_INTERVAL).await;
+            tokio::time::resume();
+            let back = progress.wait_for(|status| status.state == "converged");
+            tokio::time::timeout(Duration::from_secs(5), back)
+                .await
+                .expect("installed by the next periodic pass")
+                .unwrap();
+            let mut installed = fib.owned_routes().await.unwrap();
+            installed.sort_by_key(|route| route.prefix);
+            let mut want = good;
+            want.sort_by_key(|route| route.prefix);
+            assert_eq!(installed, want);
+            assert!(!show().await.contains("pending"));
+            drop(updates);
+        };
+        tokio::join!(router, driver);
     }
 
     #[test]

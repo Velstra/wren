@@ -14,6 +14,17 @@ follows [Semantic Versioning](https://semver.org/).
   the carrier returned, it changed no route in the kernel on any link, whatever
   the protocols, BFD or a reload said, and it refused to start. The mark is now
   ignored, as it already was for multipath routes.
+- **Wren starts although the kernel refuses a static route.** One route whose gateway is
+  out of reach, whose link is down or whose interface does not exist yet, as at boot
+  with an unplugged uplink, ended the daemon, and all other routing with it. Such a
+  route is now skipped with a warning and installed by the periodic pass, at most 15 s
+  after the kernel can take it. `show routes` marks it `pending` with the reason, and
+  `show reload` names it. Wren still does not start without the right to change routes
+  or if it cannot read them.
+- **A route that is missing anyway no longer makes every reload fail.** While the kernel
+  refused any static route, a reload waited 30 s and failed, whatever it changed. It now
+  fails only for a static route that it adds or changes itself, also when it is
+  repeated. Otherwise it ends as `degraded` and names the missing routes.
 - **OSPFv3 reaches Full with FRR.** The LSA headers in Wren's Database
   Description packets had length and checksum 0 for its own LSAs. FRR rejects
   such a packet as malformed, so no OSPFv3 adjacency with it reached Full. Both

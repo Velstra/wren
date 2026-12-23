@@ -550,6 +550,15 @@ pub trait Fib {
     /// Apply one change.
     fn apply(&mut self, change: &FibChange) -> Result<(), FibError>;
 
+    /// Install `route` if the plane can take it as things stand. `Ok(Some(reason))` is
+    /// its answer that it cannot, because a gateway is out of reach or an interface is
+    /// missing; an error means that the request itself failed. Backends that cannot tell
+    /// the two apart report every failure as an error.
+    fn try_install(&mut self, route: &Route) -> Result<Option<FibError>, FibError> {
+        self.apply(&FibChange::Install(route.clone()))
+            .map(|()| None)
+    }
+
     /// Remove this specific previously installed route, not an arbitrary route
     /// sharing its prefix. Kernel FIBs can hold connected and learned routes at
     /// the same destination; reconciliation must preserve their origin, metric,

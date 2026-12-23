@@ -584,6 +584,26 @@ fn invalid(message: impl Into<String>) -> NetlinkFailure {
     }
 }
 
+/// The interface a route names is not (or no longer) the one it was meant for.
+fn no_device(fib: FibError) -> NetlinkFailure {
+    NetlinkFailure {
+        fib,
+        errno: Some(libc::ENODEV),
+    }
+}
+
+/// Whether the kernel's answer is about the route and its next hops, and may be another
+/// one later, and not about the request or the daemon's rights. Linux gives
+/// `ENETUNREACH` (IPv4) and `EHOSTUNREACH` (IPv6) for a gateway it cannot reach over a
+/// connected network, `ENETDOWN` for an interface that is down, `ENODEV` for one that is
+/// gone, and `EINVAL` for an IPv6 gateway that is an address of this host.
+fn refuses_route(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::ENODEV | libc::EINVAL
+    )
+}
+
 fn syscall_error(context: &str, error: io::Error) -> NetlinkFailure {
     NetlinkFailure {
         fib: FibError(format!("{context}: {error}")),
@@ -1206,10 +1226,20 @@ impl KernelFib {
         expected: Option<&Route>,
         interfaces: &InterfaceBindings,
     ) -> Result<(), FibError> {
+        self.request_retried(msg, expected, interfaces)
+            .map_err(|error| error.fib)
+    }
+
+    fn request_retried(
+        &mut self,
+        msg: &[u8],
+        expected: Option<&Route>,
+        interfaces: &InterfaceBindings,
+    ) -> Result<(), NetlinkFailure> {
         let mut budget = ExchangeBudget::new();
         let mut attempt = 0u32;
         loop {
-            interfaces.validate(&mut if_index)?;
+            interfaces.validate(&mut if_index).map_err(no_device)?;
             if let Some(expected) = expected {
                 // Linux IPv4 treats RTA_PRIORITY=0 as a wildcard even when
                 // the attribute is explicitly present. Check actual existence
@@ -1217,12 +1247,10 @@ impl KernelFib {
                 // An absent zero-metric retry must not remove metric20 instead.
                 // This is not atomic exclusion against concurrent foreign FIB
                 // writers: rtnetlink provides no compare-and-delete for zero.
-                let observed = self
-                    .dump_owned_budget(&mut budget)
-                    .map_err(|error| error.fib)?;
+                let observed = self.dump_owned_budget(&mut budget)?;
                 // Even an apparent absence cannot be trusted as successful
                 // deletion if the selector's interface changed during the dump.
-                interfaces.validate(&mut if_index)?;
+                interfaces.validate(&mut if_index).map_err(no_device)?;
                 if !observed
                     .iter()
                     .any(|route| same_kernel_route(expected, route))
@@ -1242,10 +1270,10 @@ impl KernelFib {
                     attempt += 1;
                     // Linear backoff (20ms, 40ms, 60ms): brief, since these bursts
                     // clear fast, and bounded so the router loop is never stalled long.
-                    let remaining = budget.remaining().map_err(|error| error.fib)?;
+                    let remaining = budget.remaining()?;
                     std::thread::sleep(Duration::from_millis(20 * attempt as u64).min(remaining));
                 }
-                Err(e) => return Err(e.fib),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1329,6 +1357,17 @@ impl KernelFib {
     }
 }
 
+fn build_install_msg(seq: u32, route: &Route) -> Result<EncodedRouteRequest, FibError> {
+    build_route_msg(
+        RTM_NEWROUTE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+        &route.prefix,
+        route.table,
+        Some(route),
+    )
+}
+
 impl Fib for KernelFib {
     fn remove_owned(&mut self, route: &Route) -> Result<(), FibError> {
         if owned_protocol(rtprot(route.protocol)).is_none() {
@@ -1346,17 +1385,24 @@ impl Fib for KernelFib {
         let guard = (route.metric == 0 && route.prefix.addr().is_ipv4()).then_some(route);
         self.request_guarded(&msg.bytes, guard, &msg.interfaces)
     }
+    fn try_install(&mut self, route: &Route) -> Result<Option<FibError>, FibError> {
+        let mut names = route.nexthops.iter().filter_map(|hop| hop.iface.as_deref());
+        if let Some(name) = names.find(|name| if_index(name).is_none()) {
+            let absent = format!("route interface {name:?} is absent or invalid");
+            return Ok(Some(FibError(absent)));
+        }
+        let seq = self.next_seq();
+        let msg = build_install_msg(seq, route)?;
+        match self.request_retried(&msg.bytes, None, &msg.interfaces) {
+            Ok(()) => Ok(None),
+            Err(error) if error.errno.is_some_and(refuses_route) => Ok(Some(error.fib)),
+            Err(error) => Err(error.fib),
+        }
+    }
     fn apply(&mut self, change: &FibChange) -> Result<(), FibError> {
         let seq = self.next_seq();
         let msg = match change {
-            FibChange::Install(route) => build_route_msg(
-                RTM_NEWROUTE,
-                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                seq,
-                &route.prefix,
-                route.table,
-                Some(route),
-            ),
+            FibChange::Install(route) => build_install_msg(seq, route),
             FibChange::Remove { table, prefix } => build_route_msg(
                 RTM_DELROUTE,
                 NLM_F_REQUEST | NLM_F_ACK,
