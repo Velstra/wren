@@ -9,6 +9,9 @@
 # --jobs runs N cells at the same time (default 1). The cells share nothing but the
 # CPU: they spend most of their time waiting for protocol timers.
 #
+# A BFD cell that fails on a busy machine may only have waited for a CPU. Real-time
+# priority rules that out: sudo chrt --rr 1 sudo -u "$USER" bash scripts/interop-matrix.sh ...
+#
 # Environment:
 #   WREN_INTEROP_OUT           evidence directory (default target/interop/<timestamp>)
 #   WREN                       the wren binary under test (default: target/debug/wren,

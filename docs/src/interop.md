@@ -100,6 +100,14 @@ Requirements:
 
 A cell takes between a few seconds and 3 minutes, nearly all of it spent waiting for protocol timers. `--jobs` therefore pays off beyond the number of cores.
 
+The BFD cells are the exception: a session fails when a daemon gets no CPU for its detection time, a few hundred milliseconds. On a busy machine or VM that happens, and the cell then fails without a fault in Wren or the peer. To tell the two apart, run the cell with real-time priority, which every process of it inherits:
+
+```sh
+sudo chrt --rr 1 sudo -u "$USER" bash scripts/interop-matrix.sh --case bfd,ospf-bfd
+```
+
+A cell that fails with it too is worth a look at its evidence.
+
 The runner builds `target/debug/wren` if it is missing, or tests the binary named by `WREN`. It writes the evidence to `WREN_INTEROP_OUT`, which defaults to `target/interop/<timestamp>`. A hung case is killed after `WREN_INTEROP_CASE_TIMEOUT` seconds (default 300). The PID namespace takes every daemon of the case down with it.
 
 Each cell is one of:
