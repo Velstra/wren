@@ -8343,8 +8343,8 @@ mod tests {
     #[tokio::test]
     async fn a_command_in_the_middle_of_a_received_message_costs_no_bytes() {
         // While a large UPDATE is still arriving, the central task keeps handing the
-        // session commands and changes. Each one used to drop the part already read, so the rest
-        // of the message was taken for a header and the session reset itself.
+        // session commands and changes. The part already read has to survive each of them:
+        // without it, the rest of the message would be taken for a header.
         let (_rd, mut wr, mut rx, session, _, _) = quiet_established_session(
             test_local(),
             test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),

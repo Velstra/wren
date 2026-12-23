@@ -3,8 +3,7 @@
 # it, one that connects late, and one that stops reading. Fully self-contained and
 # rootless.
 #
-# A session used to be reset when 256 changes were waiting for it, so a table of some
-# thousand routes never got through. What is checked now, by scripts/bgp-load/peers.py:
+# scripts/bgp-load/peers.py checks:
 #   * the receiver and the late peer end up with exactly the announced routes, changes
 #     and withdrawals in the middle of the load included, and no session is reset;
 #   * End-of-RIB follows the complete table;
