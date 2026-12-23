@@ -1549,7 +1549,7 @@ async fn main() -> Result<()> {
     let bgp_started = cfg.bgp.as_ref().filter(|b| b.enabled);
     let bgp_peers = bgp_started.and_then(|b| build_bgp_config(&cfg, b, &by_name).ok());
     let mut bgp_running =
-        bgp_reload::Running::new(bgp_started, bgp_peers.map(|b| b.peers).unwrap_or_default());
+        bgp_reload::Running::new(&cfg, &bgp_peers.map(|b| b.peers).unwrap_or_default());
     // SIGTERM is what an init system (systemd `stop`, a container runtime) sends to
     // ask for shutdown — Ctrl-C only delivers SIGINT. Without this, a `systemctl
     // stop wren` hard-kills the process and NONE of the graceful-shutdown work runs
@@ -2562,20 +2562,16 @@ fn apply_protocol_reload(
     // BGP: hand the neighbours that come and go to the engine, and name every other
     // change, which the engine does not take over.
     let peers = reloaded.bgp_peers.unwrap_or_default();
-    let changes = bgp_running.changes(reloaded.cfg.bgp.as_ref(), &peers);
+    let changes = bgp_running.changes(&reloaded.cfg, &peers);
     if !changes.needs_restart.is_empty() {
         warn!(
             changed = changes.needs_restart.join(", "),
             "BGP keeps its old settings: the change takes effect when wren is restarted"
         );
     }
-    let bgp::BgpReconfig { add, remove } = changes.neighbors;
+    let bgp::BgpReconfig { add, remove } = &changes.neighbors;
     if !add.is_empty() || !remove.is_empty() {
-        let delta = bgp::BgpReconfig {
-            add: add.clone(),
-            remove: remove.clone(),
-        };
-        if bgp_reload_tx.try_send(delta).is_err() {
+        if bgp_reload_tx.try_send(changes.neighbors.clone()).is_err() {
             warn!("BGP engine gone; neighbour hot-reload skipped");
         } else {
             info!(
@@ -2583,7 +2579,7 @@ fn apply_protocol_reload(
                 removed = remove.len(),
                 "BGP neighbours hot-reloaded"
             );
-            bgp_running.follow(add, &remove);
+            bgp_running.follow(changes);
         }
     }
     // Dynamic protocol engines (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP): start,

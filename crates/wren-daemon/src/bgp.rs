@@ -4944,6 +4944,7 @@ fn local_with_peers(
 /// session and learned routes survive the reload. A change to an existing peer (timers,
 /// filters, policy) is not handed over: it takes effect when wren is restarted, and
 /// [`crate::bgp_reload`] says so.
+#[derive(Clone)]
 pub struct BgpReconfig {
     /// Newly-configured peers to dial and bring up.
     pub add: Vec<BgpPeerCfg>,
