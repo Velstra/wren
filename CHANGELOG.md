@@ -335,6 +335,15 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the
+  kernel's table back was limited to 8 MiB, and routes of other programs and tables
+  count as well. Beyond that wren changed no route in the kernel any more, although its
+  neighbours still got every change, and only a repeated warning in the log said so. With
+  such a table in the kernel, for example after a crash, wren did not start either. The
+  limit is now 256 MiB, and a readback asks for the name of an interface once instead of
+  for every route, which used up most of the 5 s it may take. Tested with 200,000 routes
+  from one neighbour, and with a start while they are in the kernel. Larger tables load
+  slowly, and a full Internet table is not tested.
 - **A reload says which BGP changes it does not take over.** A reload adds and removes
   neighbors. Every other change to BGP takes a restart of wren, and the log says so at
   each reload: a change to a neighbor that stays, with its filters, to the rest of
