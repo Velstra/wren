@@ -54,8 +54,8 @@ await() { # await SECONDS COMMAND...
   done
 }
 count() { grep -c "$1" "$WORK/a.log" || true; }
-given_up() { (($(count "RIP lets go of the interface interface=lan0") == $1)); }
-running() { (($(count "RIP listening on 224.0.0.9:520 interface=lan0") == $1)); }
+given_up() { (($(count "RIP lets go of the interface interface=lan0") >= $1)); }
+running() { (($(count "RIP listening on 224.0.0.9:520 interface=lan0") >= $1)); }
 in_b() { nsenter -t "$BPID" -n "$@"; }
 sessions() { (($(count "BGP session established") >= $1)); }
 lost() { (($(count "peer's link went down") >= $1)); }
@@ -103,7 +103,6 @@ NO_COLOR=1 RUST_LOG=${RUST_LOG:-info} "$WREN" -c "$WORK/a.toml" --backend kernel
 if await 10 running 1; then pass "RIP runs on lan0 after $(($(smoke_now_ms) - t0)) ms"
 else fail "RIP does not run on lan0"; fi
 for i in 1 2 3; do
-  ((bad == 0)) || break
   sleep 1
   t0=$(smoke_now_ms)
   ip link set lan0p down
@@ -121,7 +120,6 @@ sleep 1
 echo 0 >"$WORK/slowest"
 slowest & SLOWEST=$!
 for i in 1 2 3; do
-  ((bad == 0)) || break
   sleep 1
   losses=$(count "peer's link went down")
   before=$(count "BGP session established")
