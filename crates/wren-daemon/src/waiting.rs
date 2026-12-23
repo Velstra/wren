@@ -21,6 +21,7 @@
 //! undone within a tick is not seen, and none is reported twice. Whether the link is up
 //! is not part of it.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
@@ -187,25 +188,27 @@ pub(crate) fn is_up(ifname: &str) -> bool {
     rc == 0 && unsafe { req.ifr_ifru.ifru_flags } & libc::IFF_UP as libc::c_short != 0
 }
 
-/// Whether `ifname` has an IPv6 link-local address it can send from. One that was just
+/// The interfaces with an IPv6 link-local address they can send from. One that was just
 /// assigned cannot be used until duplicate address detection is over.
-pub(crate) fn has_link_local(ifname: &str) -> bool {
+pub(crate) fn with_link_local() -> HashSet<String> {
     std::fs::read_to_string("/proc/net/if_inet6")
-        .is_ok_and(|table| usable_link_local(&table, ifname))
+        .map(|table| parse_link_local(&table))
+        .unwrap_or_default()
 }
 
-/// [`has_link_local`] over the text of `/proc/net/if_inet6`: per line the address, the
+/// [`with_link_local`] over the text of `/proc/net/if_inet6`: per line the address, the
 /// interface index, the prefix length, the scope, the flags and the interface name.
-fn usable_link_local(table: &str, ifname: &str) -> bool {
+fn parse_link_local(table: &str) -> HashSet<String> {
     const SCOPE_LINK: u32 = 0x20;
     const UNUSABLE: u32 = libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED;
     let hex = |field: Option<&str>| u32::from_str_radix(field?, 16).ok();
-    table.lines().any(|line| {
+    let usable = table.lines().filter_map(|line| {
         let mut fields = line.split_whitespace().skip(3);
-        hex(fields.next()) == Some(SCOPE_LINK)
-            && hex(fields.next()).is_some_and(|flags| flags & UNUSABLE == 0)
-            && fields.next() == Some(ifname)
-    })
+        let link_local = hex(fields.next()) == Some(SCOPE_LINK)
+            && hex(fields.next()).is_some_and(|flags| flags & UNUSABLE == 0);
+        fields.next().filter(|_| link_local)
+    });
+    usable.map(str::to_owned).collect()
 }
 
 /// Keep a BFD session for BGP to the link-local address `peer` on `ifname`, from when the
@@ -219,12 +222,17 @@ pub(crate) async fn follow_bfd_peer(
     notify: mpsc::Sender<Target>,
     shutdown: watch::Receiver<bool>,
 ) {
-    let look = |known| (index_or(&ifname, known), has_link_local(&ifname));
+    let look = |known| {
+        let index = index_or(&ifname, known);
+        // Only asked for a new index: the addresses of all interfaces are read for it.
+        let can_send = index != 0 && index != known && with_link_local().contains(&ifname);
+        (index, can_send)
+    };
     follow_bfd_on(look, peer, table, auth, register, notify, shutdown).await;
 }
 
 /// [`follow_bfd_peer`] on the interface that `look` describes, given the index known so
-/// far: its index, 0 if it is gone, and whether it can send.
+/// far: its index, 0 if it is gone, and for a new index whether it can send.
 async fn follow_bfd_on(
     look: impl Fn(u32) -> (u32, bool),
     peer: IpAddr,
@@ -469,7 +477,7 @@ mod tests {
         let line = |scope: &str, flags: &str, name: &str| {
             format!("fe800000000000000000000000000001 02 40 {scope} {flags}     {name}\n")
         };
-        let usable = |table: String| usable_link_local(&table, "eth0");
+        let usable = |table: String| parse_link_local(&table).contains("eth0");
         assert!(usable(line("20", "80", "eth0")));
         assert!(usable(line("20", "40", "eth1") + &line("20", "80", "eth0")));
         assert!(!usable(line("20", "c0", "eth0")), "tentative");

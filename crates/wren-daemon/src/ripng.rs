@@ -7,6 +7,7 @@
 //! socket-option plumbing is the IPv6 analogue of the RIP runner and reuses its
 //! `setsockopt` helpers.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io;
 use std::mem;
@@ -30,7 +31,7 @@ use crate::connected;
 use crate::rip::{render_rip_routes, Greeted, OwnNetworks, RipQuery, RipQueryRequest};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
-use crate::waiting::{has_link_local, Receiver, Waiting};
+use crate::waiting::{with_link_local, Receiver, Waiting};
 
 /// Advance timers / flush triggered updates this often (seconds).
 const HOUSEKEEPING_SECS: u64 = 1;
@@ -150,8 +151,12 @@ pub async fn run(
                 for ev in events {
                     forward_event(ev, &updates).await;
                 }
+                let addressed = match ifaces.iter().any(|i| i.greeted != Greeted::Addressed) {
+                    true => with_link_local(),
+                    false => HashSet::new(),
+                };
                 for iface in &mut ifaces {
-                    greet(iface, &table, has_link_local(&iface.name)).await;
+                    greet(iface, &table, addressed.contains(&iface.name)).await;
                 }
                 flush_triggered(&mut table, &ifaces).await;
             }

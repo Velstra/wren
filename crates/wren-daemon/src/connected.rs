@@ -19,6 +19,10 @@
 //! It uses `getifaddrs(3)` via `libc`, the same minimal-dependency style as the rest of
 //! the daemon's platform glue.
 
+#[cfg(feature = "_ifaddr")]
+use std::collections::HashMap;
+#[cfg(feature = "_connected")]
+use std::collections::HashSet;
 use std::ffi::CStr;
 #[cfg(feature = "_ifaddr")]
 use std::io;
@@ -126,31 +130,60 @@ pub fn is_loopback(ifname: &str) -> bool {
     read.is_ok() && loopback
 }
 
-/// The IPv4 and IPv6 addresses of `ifname`, in the kernel's order (the primary
-/// first), without those that no other host may see: `127.0.0.0/8` and `::1`
-/// (RFC 1122 §3.2.1.3, RFC 4291 §2.5.3), on whatever interface they are, and without
-/// the virtual addresses of our VRRP routers. Nobody may take a failure to read them for
-/// an interface that has lost its addresses.
+/// The addresses of all interfaces, from one reading. Reading them takes longer the more
+/// interfaces there are, whether for one or for all: whoever needs those of several
+/// interfaces must not read them for each.
 #[cfg(feature = "_ifaddr")]
-pub fn addresses(ifname: &str) -> io::Result<Vec<IfaceAddr>> {
-    let managed = VIRTUAL.read().unwrap_or_else(|e| e.into_inner());
-    let is_virtual = |addr: IpAddr| managed.iter().any(|(n, a)| n == ifname && *a == addr);
-    let mut out = Vec::new();
-    for_each_ifaddr(|name, ifa| {
-        if name != ifname || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
-            return;
-        }
-        if let Some((addr, len)) = addr_of(ifa.ifa_addr, ifa.ifa_netmask) {
-            if !addr.is_loopback() && !is_virtual(addr) {
-                out.push(IfaceAddr {
-                    addr,
-                    len,
-                    loopback: has_loopback_flag(ifa),
-                });
+#[derive(Default)]
+pub struct IfaceAddrs(HashMap<String, Vec<IfaceAddr>>);
+
+#[cfg(feature = "_ifaddr")]
+impl IfaceAddrs {
+    /// Read them now. Nobody may take a failure for interfaces that have lost their
+    /// addresses.
+    pub fn read() -> io::Result<Self> {
+        let managed = VIRTUAL.read().unwrap_or_else(|e| e.into_inner());
+        let is_virtual = |name: &str, addr| managed.iter().any(|(n, a)| n == name && *a == addr);
+        let mut all: HashMap<String, Vec<IfaceAddr>> = HashMap::new();
+        for_each_ifaddr(|name, ifa| {
+            if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+                return;
             }
-        }
-    })?;
-    Ok(out)
+            let Some((addr, len)) = addr_of(ifa.ifa_addr, ifa.ifa_netmask) else {
+                return;
+            };
+            if addr.is_loopback() || is_virtual(name, addr) {
+                return;
+            }
+            let loopback = has_loopback_flag(ifa);
+            let addr = IfaceAddr {
+                addr,
+                len,
+                loopback,
+            };
+            all.entry(name.to_owned()).or_default().push(addr);
+        })?;
+        Ok(Self(all))
+    }
+
+    /// The IPv4 and IPv6 addresses of `ifname`, in the kernel's order (the primary
+    /// first), without those that no other host may see: `127.0.0.0/8` and `::1`
+    /// (RFC 1122 §3.2.1.3, RFC 4291 §2.5.3), on whatever interface they are, and without
+    /// the virtual addresses of our VRRP routers.
+    pub fn of(&self, ifname: &str) -> &[IfaceAddr] {
+        self.0.get(ifname).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The addresses of the one interface `ifname`, as [`IfaceAddrs::of`] has them.
+#[cfg(any(
+    feature = "ospf",
+    feature = "ospf3",
+    feature = "isis",
+    all(test, feature = "_ifaddr")
+))]
+pub fn addresses(ifname: &str) -> io::Result<Vec<IfaceAddr>> {
+    Ok(IfaceAddrs::read()?.of(ifname).to_vec())
 }
 
 /// The networks that the addresses of one interface attach us to, each once, without
@@ -183,16 +216,18 @@ pub struct ConnectedNet {
 
 /// Discover the IPv4/IPv6 networks directly attached to `ifnames`, each once.
 /// Interfaces not in the list, non-contiguous netmasks, IPv6 link-local prefixes and
-/// the host-only addresses [`addresses`] leaves out are skipped.
+/// the host-only addresses [`IfaceAddrs::of`] leaves out are skipped.
 #[cfg(feature = "_connected")]
 pub fn discover(ifnames: &[String]) -> io::Result<Vec<ConnectedNet>> {
+    let addrs = IfaceAddrs::read()?;
     let mut out: Vec<ConnectedNet> = Vec::new();
+    let mut seen = HashSet::new();
     for ifname in ifnames {
-        if out.iter().any(|n| n.ifname == *ifname) {
+        if !seen.insert(ifname) {
             continue; // listed twice
         }
         out.extend(
-            networks(&addresses(ifname)?)
+            networks(addrs.of(ifname))
                 .into_iter()
                 .map(|prefix| ConnectedNet {
                     ifname: ifname.clone(),

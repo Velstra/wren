@@ -275,14 +275,18 @@ pub async fn run(
                     // It may be in a tree already: IGMP can have been faster.
                     reprogram_all(&mroute, &tree, &index_to_vif, &mut installed);
                 }
+                let addrs = match ifaces.values().any(|i| i.addr.is_unspecified()) {
+                    true => all_ifaddrs(),
+                    false => Vec::new(),
+                };
                 for iface in ifaces.values_mut() {
                     // Our address on the link may be assigned after the link appeared.
                     if iface.addr.is_unspecified() {
-                        if let Some(addr) = iface_ipv4(&iface.name) {
+                        if let Some(&(_, addr)) = addrs.iter().find(|(name, _)| *name == iface.name) {
                             info!(iface = %iface.name, %addr, "PIM interface has an address");
                             iface.addr = addr;
                             iface.hello_due = true;
-                            rpf.local_addrs = all_local_ipv4();
+                            rpf.local_addrs = addrs.iter().map(|&(_, addr)| addr).collect();
                         }
                     }
                     if iface.hello_due {
@@ -825,14 +829,6 @@ fn bind_to_device(fd: i32, ifname: &str) -> Result<()> {
             .with_context(|| format!("SO_BINDTODEVICE {ifname:?}"));
     }
     Ok(())
-}
-
-/// The first usable IPv4 address of `ifname`, via `getifaddrs`.
-fn iface_ipv4(ifname: &str) -> Option<Ipv4Addr> {
-    all_ifaddrs()
-        .into_iter()
-        .find(|(name, _)| name == ifname)
-        .map(|(_, addr)| addr)
 }
 
 /// Every non-loopback IPv4 address on the host (used to recognise a *local* RPF

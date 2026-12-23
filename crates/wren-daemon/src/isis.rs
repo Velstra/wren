@@ -2713,9 +2713,8 @@ fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
 /// The IPv4 address of the router itself rather than of a network: the first host
 /// address on one of its IS-IS interfaces, normally a loopback or dummy.
 fn router_address(interfaces: &[IsisIfaceCfg]) -> Option<Ipv4Addr> {
-    let addrs = interfaces
-        .iter()
-        .flat_map(|ic| connected::addresses(&ic.name).unwrap_or_default());
+    let all = connected::IfaceAddrs::read().unwrap_or_default();
+    let addrs = interfaces.iter().flat_map(|ic| all.of(&ic.name));
     addrs
         .filter(|a| a.network().is_some_and(|n| n.len() == 32))
         .find_map(|a| match a.addr {

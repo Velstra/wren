@@ -617,14 +617,11 @@ pub async fn run(
         Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id), u64::MAX),
         Auth::None => SeqStore::default(),
     };
+    let addrs = connected::IfaceAddrs::read().unwrap_or_default();
     let local = LocalAddrs::read(ifaces.iter().map(|i| {
         (
             i.name.clone(),
-            connected::addresses(&i.name)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| a.addr)
-                .collect(),
+            addrs.of(&i.name).iter().map(|a| a.addr).collect(),
         )
     }));
     let mut ospf = Ospf {
