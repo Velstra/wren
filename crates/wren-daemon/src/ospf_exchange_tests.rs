@@ -762,6 +762,33 @@ async fn a_newer_copy_of_our_own_lsa_is_superseded() {
     }
 }
 
+/// After a restart, the neighbour returns our old Router-LSA, which has the link to it. The
+/// first new one has it, too: a second one within MinLSArrival would be dropped, and the
+/// neighbour without a route through us until the retransmission.
+#[tokio::test]
+async fn the_link_stays_announced_while_we_restart() {
+    let mut link = Link::new(1500, [0, 0]).await;
+    assert!(link.run(5, |_| 1).await, "{}", link.describe());
+    let link_known = |neighbour: &Ospf| {
+        let mut lsas = lsdbs(neighbour)[AREA_DB].iter();
+        lsas.any(|lsa| match &lsa.body {
+            LsaBody::Router(body) => {
+                let mut links = body.links.iter();
+                lsa.header.advertising_router == LOW
+                    && links.any(|l| l.link_type == RouterLinkType::PointToPoint)
+            }
+            _ => false,
+        })
+    };
+    assert!(link_known(&link.sides[1]));
+    link.restart(0).await;
+    while !link.wire.is_empty() {
+        link.step(1).await;
+        assert!(link_known(&link.sides[1]), "{}", link.describe());
+    }
+    assert!(link.converged(), "{}", link.describe());
+}
+
 /// The first instance after a restart has the number of the first one before it. If the
 /// content is another one, the checksum decides which is newer (RFC 2328 §13.1), and ours
 /// has to win in the end.
@@ -957,11 +984,12 @@ async fn a_summary_from_before_a_restart_is_aged_out() {
 
 impl Link {
     /// The second after its start in which `sides[0]` withdraws a summary from before. The
-    /// exchange is over in second 8.
+    /// exchange is over at once, in second 3.
     pub(super) async fn leftover_withdrawn_at(&mut self, third: Option<NeighborState>) -> u64 {
         self.now = 3;
         self.sides[1].lsa_installed_at.clear();
         assert!(self.run(2, |_| 1).await, "{}", self.describe());
+        assert_eq!(self.now, 3, "a retransmission was needed");
         assert_eq!(summaries(&self.sides[1]), 1);
         if let Some(state) = third {
             add_neighbor(&mut self.sides[0], Ipv4Addr::new(9, 9, 9, 9), state);
@@ -983,7 +1011,7 @@ impl Link {
 /// yet. On a broadcast link that takes until the wait timer is over (RFC 2328 §9.4).
 #[tokio::test]
 async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
-    for (other_link, expected) in [(false, 18), (true, 50)] {
+    for (other_link, expected) in [(false, 13), (true, 50)] {
         let mut link = Link::border_routers().await;
         link.restart(0).await;
         if other_link {
@@ -997,7 +1025,7 @@ async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
 #[tokio::test]
 async fn a_summary_from_before_a_restart_waits_for_a_slow_neighbour() {
     for (state, expected) in [
-        (NeighborState::TwoWay, 18), // as two routers that are not designated stay
+        (NeighborState::TwoWay, 13), // as two routers that are not designated stay
         (NeighborState::ExStart, 50),
         (NeighborState::Loading, 50),
     ] {

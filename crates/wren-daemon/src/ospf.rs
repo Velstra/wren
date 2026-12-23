@@ -1924,10 +1924,13 @@ impl Ospf {
         for lsa in &reflood_ext {
             self.flood_external_except(lsa, src_addr).await;
         }
-        if reclaim_self {
-            // Re-originate our LSAs with the now-advanced sequence numbers so the
-            // fresh instances flood out and supersede the foreign copies of our
-            // own LSAs that this batch carried.
+        // Supersede the foreign copies of our own LSAs that this batch carried, with the
+        // numbers raised above. If the exchange with this neighbour is still going on, it is
+        // our old LSA from before a restart, and that is done on reaching Full: one without
+        // the link to the neighbour now, and the right one within MinLSArrival, would leave
+        // it without a route through us until the retransmission.
+        let full = |n: &OspfNeighbor| n.fsm.state == NeighborState::Full;
+        if reclaim_self && self.ifaces[idx].neighbors.get(&nbr_id).is_some_and(full) {
             self.originate_externals().await;
             self.reoriginate_and_flood().await;
         }

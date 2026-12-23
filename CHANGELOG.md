@@ -862,6 +862,11 @@ follows [Semantic Versioning](https://semver.org/).
   complete, unless it restarts gracefully (RFC 3623, OSPFv2 only). As the helper in such a
   restart, Wren now keeps them until the neighbor is fully adjacent again on every link;
   it used to stop at the first Hello.
+- **A quick or graceful restart of Wren no longer costs the neighbor its routes for about
+  five seconds.** When the neighbor returned Wren's Router-LSA from before the restart,
+  Wren answered at once with one that did not have the link to it yet. The complete one
+  followed within a second, was therefore ignored (RFC 2328 MinLSArrival), and came again
+  only with the retransmission. OSPFv2 and OSPFv3 now wait until the exchange is complete.
 - **OSPFv3 uses parallel LANs to the same router.** Of two paths of the same cost over
   different LANs, or over a LAN and a point-to-point link, one could be missing.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it

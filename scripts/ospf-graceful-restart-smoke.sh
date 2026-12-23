@@ -18,6 +18,9 @@
 #   * phase gr   — A runs `graceful-restart = true`: on shutdown it floods a Grace-LSA
 #     (grace period 30 s). B enters helper mode and HOLDS the adjacency for the whole
 #     window (no inactivity teardown), so the route to 10.99.0.0/24 stays installed.
+#     Then A starts again, within the grace period. Its first Hellos do not list B, but B
+#     keeps the route until the adjacency is Full again: no route change at B from before
+#     the shutdown until after the restart, and no lost packet of a ping every 100 ms.
 #   * phase nogr — A runs without graceful restart: shutdown floods no Grace-LSA, so B
 #     expires A on the 4 s dead interval and tears the adjacency down.
 # The discriminator is B's "OSPF neighbour dead (inactivity)" event: absent under GR
@@ -97,6 +100,10 @@ smoke_ns --timeout 120 bash -c '
     echo "phase $tag: route-installed=$up" >>"$WORK/summary.txt"
     if [[ $up -ne 1 ]]; then pkill -f "$WORK/a_$tag.sock" 2>/dev/null || true; kill $BW 2>/dev/null || true; return; fi
 
+    nsenter -t $BPID -n ip monitor route >"$WORK/monitor_$tag.txt" & MON=$!
+    nsenter -t $BPID -n ping -D -n -i 0.1 10.99.0.1 >"$WORK/ping_$tag.txt" & PING=$!
+    sleep 0.5
+
     # Stop A with SIGINT (wren`s graceful shutdown) and leave it down; sample B`s route
     # for 8s. On graceful shutdown A floods its Grace-LSA (when GR is enabled) before exit.
     pkill -INT -f "$WORK/a_$tag.sock" 2>/dev/null || true
@@ -109,6 +116,20 @@ smoke_ns --timeout 120 bash -c '
       sleep 0.5
     done
     echo "phase $tag: missing=$missing/$samples" >>"$WORK/summary.txt"
+
+    if [[ "$tag" == gr ]]; then
+      RUST_LOG=wren=info "$WREN" --config "$WORK/a_gr.toml" --backend kernel --socket "$WORK/a_gr.sock" >"$WORK/a_gr2.log" 2>&1 &
+      back=0
+      for _ in $(seq 1 40); do   # up to 20 s, the grace period is 30 s
+        if grep -q "neighbour restart complete" "$WORK/b_gr.log"; then back=1; break; fi
+        sleep 0.5
+      done
+      sleep 2
+      echo "phase $tag: back=$back" >>"$WORK/summary.txt"
+      pkill -KILL -f "$WORK/a_gr.sock" 2>/dev/null || true
+    fi
+    kill -INT $PING; wait $PING || true
+    kill $MON
     kill $BW 2>/dev/null || true
     nsenter -t $BPID -n ip route flush proto ospf 2>/dev/null || true
     sleep 0.5
@@ -144,6 +165,14 @@ fi
 gr_missing="$(get gr missing | cut -d/ -f1)"
 [[ "$gr_missing" == 0 ]] \
   || { echo "FAIL: graceful restart flapped the route ($gr_missing missing samples)"; ok=0; }
+
+# A is back within the grace period: nothing changed at B, and nothing got lost.
+[[ "$(get gr back)" == 1 ]] || { echo "FAIL: B did not see the end of the restart"; ok=0; }
+if grep -q "10.99.0.0/24" "$WORK/monitor_gr.txt"; then
+  echo "FAIL: B changed the route during the graceful restart:"; cat "$WORK/monitor_gr.txt"; ok=0
+fi
+grep -q " 0% packet loss" "$WORK/ping_gr.txt" \
+  || { echo "FAIL: packets got lost during the graceful restart"; tail -3 "$WORK/ping_gr.txt"; ok=0; }
 
 # Control phase: without a Grace-LSA, B expires A on the dead interval — the discriminator.
 grep -q "neighbour dead (inactivity).*neighbor=10.0.0.1" <<<"$b_nogr" \
