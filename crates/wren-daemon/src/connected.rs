@@ -24,13 +24,10 @@ use std::collections::HashMap;
 #[cfg(feature = "_connected")]
 use std::collections::HashSet;
 use std::ffi::CStr;
-#[cfg(feature = "_ifaddr")]
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 
-#[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
-use std::net::IpAddr;
 #[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
 use std::sync::RwLock;
 #[cfg(feature = "_ifaddr")]
@@ -87,7 +84,6 @@ impl IfaceAddr {
 
 /// Call `f` with the name and the entry of every interface address, and once more
 /// for each interface itself (family `AF_PACKET`).
-#[cfg(feature = "_ifaddr")]
 pub fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) -> io::Result<()> {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a linked list into `head`; we check its result
@@ -111,7 +107,6 @@ pub fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) -> io::Result<()
 
 /// The interface of an address that getifaddrs names by its label, such as `lo:1`.
 /// The kernel allows no colon in the name of an interface.
-#[cfg(feature = "_ifaddr")]
 fn without_label(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
 }
@@ -119,6 +114,28 @@ fn without_label(name: &str) -> &str {
 #[cfg(feature = "_ifaddr")]
 fn has_loopback_flag(ifa: &libc::ifaddrs) -> bool {
     ifa.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0
+}
+
+/// The interface that has the address `addr`; `None` if none has, or several do, as they
+/// may in different VRFs.
+pub fn interface_of(addr: IpAddr) -> Option<String> {
+    let mut found: Vec<String> = Vec::new();
+    for_each_ifaddr(|name, ifa| {
+        if ifa.ifa_addr.is_null() {
+            return;
+        }
+        // SAFETY: reading sa_family from a non-null sockaddr is always valid.
+        let has = match unsafe { (*ifa.ifa_addr).sa_family } as i32 {
+            libc::AF_INET => IpAddr::V4(read_sin_addr(ifa.ifa_addr)),
+            libc::AF_INET6 => IpAddr::V6(read_sin6_addr(ifa.ifa_addr)),
+            _ => return,
+        };
+        if has == addr && !found.iter().any(|f| f == name) {
+            found.push(name.to_string());
+        }
+    })
+    .ok()?;
+    found.pop().filter(|_| found.is_empty())
 }
 
 /// Whether `ifname` is a loopback interface: it has addresses, but no neighbours. `false`

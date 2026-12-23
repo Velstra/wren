@@ -73,6 +73,7 @@ use wren_core::{Prefix, Protocol, Route};
 use wren_filter::Filter;
 
 use crate::bgp_vpn::{VpnAdvert, VpnChannels, VpnConfig, VpnOut, VpnState};
+use crate::links;
 use crate::monitor::{fanout as fanout_monitor, Feed, Subscriber};
 use crate::router::{Redistribution, RouteUpdate};
 
@@ -676,6 +677,8 @@ enum SessionCmd {
     /// central task withdraws the peer's routes and the connector re-establishes
     /// once the path recovers — sub-second failover instead of the Hold Timer.
     BfdDown,
+    /// The link to the peer went down. Ends the session like [`Self::BfdDown`].
+    LinkDown,
     /// Send a ROUTE-REFRESH to the peer (RFC 2918), asking it to re-advertise its
     /// routes to us — triggered by the operator's `bgp refresh <peer>`.
     SendRefresh,
@@ -2162,6 +2165,14 @@ pub async fn run(
     // The routes currently retained as stale per restarting peer, with the deadline
     // by which the peer must return (its Restart Timer).
     let mut stale: HashMap<IpAddr, StalePeer> = HashMap::new();
+    // The link each directly connected peer is reached over, as long as we have its
+    // session or hold on to its routes. If the link goes down, both end at once.
+    let mut peer_links: HashMap<IpAddr, PeerLink> = HashMap::new();
+    let mut scopes: HashMap<IpAddr, String> = HashMap::new();
+    for p in &cfg.peers {
+        scopes.extend(p.scope.clone().map(|scope| (p.addr, scope)));
+    }
+    let mut links = links::Changes::new();
     // Peers that exceeded their max-prefix limit (RFC 4486 §4): their session is torn
     // down and kept down — any reconnection is shut down again and their UPDATEs are
     // ignored — until the daemon is reconfigured (no auto-restart timer yet).
@@ -2565,6 +2576,22 @@ pub async fn run(
                 }
                 continue;
             }
+            _ = links.changed() => {
+                let lost: Vec<IpAddr> =
+                    peer_links.iter().filter(|(_, l)| l.went_down()).map(|(p, _)| *p).collect();
+                for peer in lost {
+                    if let Some(cmd_tx) = sessions.get(&peer) {
+                        info!(%peer, interface = %peer_links[&peer].ifname, "BGP peer's link went down; tearing down the session");
+                        fanout(cmd_tx, peer, SessionCmd::LinkDown, &teardown);
+                    } else if let Some(s) = stale.remove(&peer) {
+                        // It restarts, but the path to it is gone.
+                        info!(%peer, count = s.len(), "BGP graceful restart: the peer's link went down; flushing stale routes");
+                        flush_stale(peer, s.prefixes, &mut rib, vrf_table, &updates, &sessions, &teardown).await;
+                        flush_stale_vpn(peer, s.vpn, &mut vpn, &updates).await;
+                    }
+                }
+                continue;
+            }
             // A new `wren monitor evpn` client: replay the MAC-VRF snapshot, then
             // retain it for live changes (the EVPN↔fabric bridge feed).
             Some(sub) = evpn_subscribes.recv() => {
@@ -2605,6 +2632,8 @@ pub async fn run(
                     neighbors.remove(&addr);
                     est_inbound.remove(&addr);
                     current_conn.remove(&addr);
+                    peer_links.remove(&addr);
+                    scopes.remove(&addr);
                     gr_helper.remove(&addr);
                     stale.remove(&addr);
                     damped.remove(&addr);
@@ -2672,6 +2701,7 @@ pub async fn run(
                         debug!(peer = %addr, "BGP reconfig: neighbour already present; leaving it untouched");
                         continue;
                     }
+                    scopes.extend(peer.scope.clone().map(|scope| (addr, scope)));
                     info!(peer = %addr, remote_as = peer.remote_as, "BGP neighbour configured; starting session");
                     neighbors.insert(
                         addr,
@@ -2797,6 +2827,13 @@ pub async fn run(
                 }
                 info!(peer = %p, "BGP session established");
                 bfd.local_address(p, cfg.vrf_table, local_addr);
+                let link = local.peers.get(&p).and_then(|props| {
+                    PeerLink::of(props, local_addr, scopes.get(&p).map(String::as_str))
+                });
+                match link {
+                    Some(link) => peer_links.insert(p, link),
+                    None => peer_links.remove(&p),
+                };
                 // RFC 8212 default-deny, said out loud exactly once per session: a peer
                 // that is up but exchanging nothing looks identical to a broken one, so
                 // the reason is stated at the moment the session comes up rather than
@@ -3038,7 +3075,9 @@ pub async fn run(
                 // in service (and in the kernel FIB) as stale and its Restart Timer
                 // starts. The F flag is judged on the OPEN after the restart, not
                 // here. Routes of any other family are withdrawn as usual.
-                let helped = gr_helper.get(&p).filter(|_| retain);
+                // If the link to the peer went down, its forwarding state is no use.
+                let link_down = peer_links.get(&p).is_some_and(PeerLink::went_down);
+                let helped = gr_helper.get(&p).filter(|_| retain && !link_down);
                 let (keep, drop) = gr_retention(helped, rib.prefixes_from(p));
                 let keep_vpn: BTreeSet<VpnKey> = if helped.is_some_and(|g| g.vpnv4.is_some()) {
                     vpn.keys_from(p).into_iter().collect()
@@ -5217,6 +5256,59 @@ fn should_advertise(communities: &[u32], to_type: PeerType) -> bool {
     }
 }
 
+/// The link a directly connected peer is reached over.
+struct PeerLink {
+    ifname: String,
+    ifindex: u32,
+    /// When the session over it was established.
+    since: std::time::Instant,
+}
+
+impl PeerLink {
+    /// The link to a peer whose session has the local address `local`, if it depends on
+    /// one: for a link-local address, that of the interface `scope`, and for an external
+    /// peer that may only be one hop away. Any other can be reached another way.
+    fn of(props: &PeerProps, local: IpAddr, scope: Option<&str>) -> Option<Self> {
+        let ifname = match scope {
+            Some(scope) => scope.to_string(),
+            None if one_hop_away(props.peer_type, props.ebgp_multihop, props.ttl_security) => {
+                crate::connected::interface_of(local)?
+            }
+            None => return None,
+        };
+        Some(PeerLink {
+            ifindex: wren_netlink::interface_index(&ifname).ok()??,
+            ifname,
+            since: std::time::Instant::now(),
+        })
+    }
+
+    /// Whether the link went down, or the interface was deleted.
+    fn went_down(&self) -> bool {
+        let index = crate::waiting::index_or(&self.ifname, self.ifindex);
+        index != self.ifindex || links::went_down(&self.ifname, self.since)
+    }
+}
+
+/// Whether a peer can only be reached if it is directly connected.
+fn one_hop_away(peer_type: PeerType, multihop: Option<u8>, ttl_security: Option<u8>) -> bool {
+    peer_type == PeerType::Ebgp
+        && multihop.is_none_or(|ttl| ttl == 1)
+        && ttl_security.is_none_or(|hops| hops == 1)
+}
+
+/// Wait before the next attempt to connect: [`CONNECT_RETRY`], or until a link changed,
+/// but at least a second.
+async fn retry_pause(links: &mut links::Changes) {
+    tokio::select! {
+        _ = sleep(CONNECT_RETRY) => {}
+        _ = async {
+            sleep(Duration::from_secs(1)).await;
+            links.changed().await;
+        } => {}
+    }
+}
+
 /// Actively dial a peer, run the session, and retry on failure.
 async fn connector(
     peer: PeerInfo,
@@ -5227,6 +5319,7 @@ async fn connector(
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut waiting_reported = false;
+    let mut links = links::Changes::new();
     loop {
         // The neighbour was de-configured by a live reload (SIGHUP): stop dialling.
         if *cancel.borrow() {
@@ -5300,7 +5393,7 @@ async fn connector(
         }
         tokio::select! {
             _ = cancel.changed() => return,
-            _ = sleep(CONNECT_RETRY) => {}
+            _ = retry_pause(&mut links) => {}
         }
     }
 }
@@ -6622,7 +6715,7 @@ async fn drive_session(
                     .await;
                 return Ok(());
             }
-            Step::Cmd(SessionCmd::BfdDown) => {
+            Step::Cmd(SessionCmd::BfdDown | SessionCmd::LinkDown) => {
                 // The forwarding path failed (BFD). Notify the peer with a Cease and
                 // — unlike Shutdown — report Down so the central task withdraws this
                 // peer's routes and the connector re-establishes when the path is
@@ -6702,6 +6795,7 @@ fn closed_queue_step(first: SessionCmd, cmd_rx: &mut mpsc::Receiver<SessionCmd>)
                 | SessionCmd::CeaseDeconfigured
                 | SessionCmd::CeaseOverLimit
                 | SessionCmd::BfdDown
+                | SessionCmd::LinkDown
         ) {
             return Step::Cmd(cmd);
         }
@@ -9108,6 +9202,17 @@ mod tests {
     fn ordinary_or_absent_communities_advertise_freely() {
         assert!(should_advertise(&[], PeerType::Ebgp));
         assert!(should_advertise(&[0xFDE9_0064], PeerType::Ebgp)); // 65001:100
+    }
+
+    #[test]
+    fn only_a_directly_connected_ebgp_peer_depends_on_its_link() {
+        assert!(one_hop_away(PeerType::Ebgp, None, None));
+        assert!(one_hop_away(PeerType::Ebgp, None, Some(1)));
+        assert!(!one_hop_away(PeerType::Ebgp, Some(2), None));
+        assert!(!one_hop_away(PeerType::Ebgp, None, Some(3)));
+        // Between loopbacks, as a rule.
+        assert!(!one_hop_away(PeerType::Ibgp, None, None));
+        assert!(!one_hop_away(PeerType::Confed, None, None));
     }
 
     #[test]
