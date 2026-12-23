@@ -1957,9 +1957,10 @@ impl Ospf {
                             installed = true;
                             continue;
                         }
-                        if is_area_network(key.0) && !originated && lsa.header.ls_age < MAX_AGE {
-                            // The same for a summary or a type-7 LSA, but we may only
-                            // not know the route again yet: see `flush_leftovers`.
+                        if can_be_leftover(key.0) && !originated && lsa.header.ls_age < MAX_AGE {
+                            // The same for a summary, a type-7 or a Network-LSA, but we may
+                            // only not know the route again yet, or not be the designated
+                            // router again: see `flush_leftovers`.
                             self.areas.get_mut(&area).unwrap().lsdb.install(lsa);
                             self.lsa_installed_at.insert((scope, key), now);
                             continue;
@@ -2251,8 +2252,12 @@ impl Ospf {
         }
     }
 
-    /// Whether we currently originate this LSA of type 3, 5 or 7.
+    /// Whether we currently originate this LSA of type 2, 3, 4, 5 or 7.
     fn originates_network(&self, scope: Ipv4Addr, key: &LsaKey) -> bool {
+        if key.0 == LsType::Network {
+            let area = self.areas.get(&scope);
+            return area.is_some_and(|a| a.originated_networks.contains(key));
+        }
         self.network_ids
             .get(&(scope, key.0))
             .is_some_and(|ids| ids.contains(key.1))
@@ -2568,9 +2573,10 @@ impl Ospf {
         self.external_lsdb.remove_max_aged(&pending);
     }
 
-    /// Age out the summaries and type-7 LSAs of ours from before a restart that we have
-    /// not originated again within `LEFTOVER_SECS` (RFC 2328 §13.4). The neighbours would
-    /// use them for up to an hour. Right after the restart is too early: the routes from
+    /// Age out the summaries, type-7 and Network-LSAs of ours that a neighbour returned and
+    /// that we have not originated again within `LEFTOVER_SECS` (RFC 2328 §13.4). They are
+    /// from before a restart, or could not be withdrawn because the link was down. The
+    /// neighbours would keep them for up to an hour. Right after the restart is too early: the routes from
     /// other neighbours are not there yet, and an LSA that is aged out and comes back
     /// within a second is ignored at first (MinLSArrival).
     async fn flush_leftovers(&mut self, now: u64) {
@@ -2581,7 +2587,7 @@ impl Ospf {
         for (area, state) in &self.areas {
             for lsa in state.lsdb.iter() {
                 let key = lsa.key();
-                let is_leftover = is_area_network(key.0)
+                let is_leftover = can_be_leftover(key.0)
                     && key.2 == self.cfg.router_id
                     && lsa.header.ls_age < MAX_AGE
                     && !self.originates_network(*area, &key);
@@ -2594,7 +2600,7 @@ impl Ospf {
             }
         }
         for (area, mut lsa) in due {
-            info!(id = %lsa.header.link_state_id, ls_type = ?lsa.header.ls_type, "OSPF withdrawing an LSA of ours from before the restart");
+            info!(id = %lsa.header.link_state_id, ls_type = ?lsa.header.ls_type, "OSPF withdrawing an old LSA of ours that a neighbour returned");
             lsa.header.ls_age = MAX_AGE;
             if let Some(lsa) = self.install_originated(area, lsa) {
                 self.flood_lsa(area, &lsa).await;
@@ -4090,12 +4096,12 @@ fn shutdown_lsas<'a>(router_id: Ipv4Addr, lsas: impl Iterator<Item = &'a Lsa>) -
         .collect()
 }
 
-/// Whether LSAs of this type get their Link State ID from [`NetworkIds`] and are flooded in
-/// one area.
-fn is_area_network(ls_type: LsType) -> bool {
+/// Whether we can have LSAs of this type in an area at one time and not at another, so that a
+/// neighbour can hold one that we no longer originate.
+fn can_be_leftover(ls_type: LsType) -> bool {
     matches!(
         ls_type,
-        LsType::SummaryNetwork | LsType::SummaryAsbr | LsType::Nssa
+        LsType::Network | LsType::SummaryNetwork | LsType::SummaryAsbr | LsType::Nssa
     )
 }
 

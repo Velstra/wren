@@ -385,6 +385,13 @@ impl Area {
             originated_summaries: HashSet::new(),
         }
     }
+
+    /// Whether we currently originate this LSA. Does not know our Router-LSA.
+    fn originates(&self, key: &LsaKey) -> bool {
+        self.originated_networks.contains(key)
+            || self.originated_prefixes.contains(key)
+            || self.originated_summaries.contains(key)
+    }
 }
 
 /// A raw OSPFv3 datagram (the IPv6 header is not delivered on a v6 raw socket).
@@ -1537,12 +1544,12 @@ impl Ospf {
                                     continue;
                                 }
                                 let state = self.areas.get_mut(&area).unwrap();
-                                if is_inter_area(key.0)
-                                    && !state.originated_summaries.contains(&key)
+                                if can_be_leftover(key.0)
+                                    && !state.originates(&key)
                                     && lsa.header.ls_age < MAX_AGE
                                 {
-                                    // We may only not know the route again yet: see
-                                    // `flush_leftovers`.
+                                    // We may only not know the route again yet, or not be the
+                                    // designated router again: see `flush_leftovers`.
                                     state.lsdb.install(lsa);
                                     self.lsa_installed_at.insert((area, key), now);
                                     continue;
@@ -2007,9 +2014,10 @@ impl Ospf {
         Some(lsa)
     }
 
-    /// Age out the inter-area LSAs of ours from before a restart that we have not
-    /// originated again within `LEFTOVER_SECS` (RFC 2328 §13.4). The neighbours would use
-    /// them for up to an hour. Our Link State IDs are numbers that a restart gives out
+    /// Age out the inter-area LSAs of ours and those of a designated router that a neighbour
+    /// returned and that we have not originated again within `LEFTOVER_SECS` (RFC 2328
+    /// §13.4). They are from before a restart, or could not be withdrawn because the link was
+    /// down. The neighbours would keep them for up to an hour. Our Link State IDs are numbers that a restart gives out
     /// anew, so the same network can have another one now. Right after the restart is too
     /// early: the routes from other neighbours are not there yet, and an LSA that is aged
     /// out and comes back within a second is ignored at first (MinLSArrival).
@@ -2021,10 +2029,10 @@ impl Ospf {
         for (area, state) in &self.areas {
             for lsa in state.lsdb.iter() {
                 let key = lsa.key();
-                let is_leftover = is_inter_area(key.0)
+                let is_leftover = can_be_leftover(key.0)
                     && lsa.header.advertising_router == self.cfg.router_id
                     && lsa.header.ls_age < MAX_AGE
-                    && !state.originated_summaries.contains(&key);
+                    && !state.originates(&key);
                 let since = self.lsa_installed_at.get(&(*area, key));
                 if is_leftover
                     && now >= since.map_or(known_at, |at| known_at.max(*at)) + LEFTOVER_SECS
@@ -2034,7 +2042,7 @@ impl Ospf {
             }
         }
         for (area, mut lsa) in due {
-            info!(id = %lsa.header.link_state_id, "OSPFv3 withdrawing an inter-area LSA of ours from before the restart");
+            info!(id = %lsa.header.link_state_id, ls_type = ?lsa.header.ls_type, "OSPFv3 withdrawing an old LSA of ours that a neighbour returned");
             lsa.header.ls_age = MAX_AGE;
             if let Some(lsa) = self.install_originated(area, lsa) {
                 self.flood_lsa(area, &lsa).await;
@@ -3294,9 +3302,16 @@ fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, Lsa>, acked: &[LsaHead
     }
 }
 
-/// Whether a border router originates LSAs of this type for what is in other areas.
-fn is_inter_area(ls_type: LsType) -> bool {
-    matches!(ls_type, LsType::InterAreaPrefix | LsType::InterAreaRouter)
+/// Whether we can have LSAs of this type in an area at one time and not at another, so that a
+/// neighbour can hold one that we no longer originate.
+fn can_be_leftover(ls_type: LsType) -> bool {
+    matches!(
+        ls_type,
+        LsType::Network
+            | LsType::IntraAreaPrefix
+            | LsType::InterAreaPrefix
+            | LsType::InterAreaRouter
+    )
 }
 
 /// Install `lsa`, an instance of an LSA of ours, at MaxAge and return it to be flooded.

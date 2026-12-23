@@ -966,6 +966,11 @@ follows [Semantic Versioning](https://semver.org/).
   neighbours that are directly connected. Babel still waits for missing Hellos.
 - **An OSPF router that is no area border router any more withdraws its summaries.** The
   other routers kept the routes through it for up to an hour.
+- **OSPFv2 and OSPFv3 withdraw what they announced for a network as its designated router,
+  also if the link was down at that moment.** When the router came back and another one had
+  the role, its neighbours kept the old Network-LSA for up to an hour, in OSPFv3 the LSA
+  with the prefixes of the network too. No route used them. Wren now ages them out 10
+  seconds after a neighbour returned them, after a restart as well.
 - **RIP, RIPng, OSPF, IS-IS, BGP and multicast no longer stall on a host that creates and deletes links
   all the time**, as one with many containers does. They read the interface addresses with
   `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
