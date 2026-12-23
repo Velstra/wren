@@ -59,7 +59,7 @@ wren show routes
 
 A signal that arrives while Wren starts or writes routes to the kernel is kept. One reload follows, however many signals came, with the file as it is then. `wren reload` fails with `busy` in that moment; run it again.
 
-A rejected reload leaves the running configuration active. Check the daemon log for parsing or resolution errors. [Complete test and expected conditions](https://github.com/Velstra/wren/blob/main/scripts/bgp-hot-reload-smoke.sh).
+A rejected reload leaves the running configuration active. Check the daemon log for parsing or resolution errors. For a TOML error it does not have the line, which may hold a key; `wren check` on a terminal shows it. [Complete test and expected conditions](https://github.com/Velstra/wren/blob/main/scripts/bgp-hot-reload-smoke.sh).
 
 ## Subscribe to forwarding changes {#streaming-the-forwarding-table--wren-monitor-routes}
 
@@ -156,7 +156,7 @@ The `vni … mac` lines keep their format for multihomed MACs too. Their `vtep` 
 wren show metrics
 ```
 
-The Unix socket returns Prometheus exposition text. Inspect `wren_bgp_neighbor_up` by neighbor and ASN and `wren_rib_routes` by protocol. For node_exporter’s textfile collector, write a temporary file in its configured directory and rename it into place after a successful read.
+The Unix socket returns Prometheus exposition text. Inspect `wren_bgp_neighbor_up` by neighbor and ASN and `wren_rib_routes` by protocol. With BFD in use, `wren_bfd_session_up` has every session with its kind (`hops="single"` or `"multi"`), and `wren_bfd_discarded_packets_total` counts packets that failed the [checks on where they came from](protocols/bfd.md#single-hop). For node_exporter’s textfile collector, write a temporary file in its configured directory and rename it into place after a successful read.
 
 ## Stream BGP events to a collector {#bmp--streaming-bgp-state-to-a-monitoring-station}
 

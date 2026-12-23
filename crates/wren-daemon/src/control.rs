@@ -215,6 +215,13 @@ async fn handle_conn(stream: UnixStream, channels: Channels) -> Result<()> {
         if let Some(bgp) = &channels.bgp {
             out.push_str(&ask(bgp, BgpQuery::Metrics, "bgp").await);
         }
+        if let Some(bfd) = &channels.bfd {
+            let metrics = ask(bfd, BfdQuery::Metrics, "bfd").await;
+            // Not the message that BFD is not enabled.
+            if metrics.starts_with("# HELP") {
+                out.push_str(&metrics);
+            }
+        }
         response = Some(out);
     }
     if response.is_none() {

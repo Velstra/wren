@@ -434,7 +434,7 @@ struct Isis {
     /// pairs currently registered (the neighbours with an up adjacency that advertise
     /// an IP). Unused when `cfg.bfd` is false.
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
+    bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
     bfd_registered: HashSet<(IpAddr, u32)>,
 }
 
@@ -687,8 +687,8 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut queries: mpsc::Receiver<IsisQueryRequest>,
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
-    bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
-    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
+    bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
+    mut bfd_down: mpsc::Receiver<crate::bfd_path::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ifaces = Vec::with_capacity(cfg.interfaces.len());
@@ -2031,6 +2031,7 @@ impl Isis {
                     peer: addr,
                     scope_id: scope,
                     table: self.cfg.vrf_table,
+                    path: crate::bfd_path::PathOptions::SINGLE_HOP,
                     consumer: crate::bfd::BfdConsumer::Isis,
                     notify: self.bfd_notify.clone(),
                     auth: None, // IS-IS uses the global [bfd] key
@@ -2045,6 +2046,7 @@ impl Isis {
                     peer: addr,
                     scope_id: scope,
                     table: self.cfg.vrf_table,
+                    local: None,
                     consumer: crate::bfd::BfdConsumer::Isis,
                 })
                 .await;
@@ -2056,7 +2058,7 @@ impl Isis {
     /// failure), mirroring the holding-time expiry in [`Self::housekeeping`]: remove
     /// the neighbour, re-run any affected DIS election, re-originate the LSP and
     /// re-run SPF. The BFD reconcile then drops the stale session.
-    async fn force_neighbor_down(&mut self, down: crate::bfd_net::Target) {
+    async fn force_neighbor_down(&mut self, down: crate::bfd_path::Target) {
         let mut dead_levels: Vec<IsLevel> = Vec::new();
         let mut redo_dis: Vec<(usize, IsLevel)> = Vec::new();
         for idx in 0..self.ifaces.len() {
@@ -2847,7 +2849,7 @@ mod tests {
                 let sys = SystemId::new([2, 0, 0, 0, 0, 2]);
                 iface.neighbors.insert(sys, nbr);
             }
-            isis.force_neighbor_down(crate::bfd_net::Target {
+            isis.force_neighbor_down(crate::bfd_path::Target {
                 peer,
                 scope: if scoped { 2 } else { 0 },
                 table: wren_core::RT_TABLE_MAIN,
@@ -3295,7 +3297,7 @@ mod tests {
         }
         assert_ne!(sessions[0], sessions[1]);
         let (peer, scope) = sessions[1];
-        isis.force_neighbor_down(crate::bfd_net::Target {
+        isis.force_neighbor_down(crate::bfd_path::Target {
             peer,
             scope,
             table: wren_core::RT_TABLE_MAIN,

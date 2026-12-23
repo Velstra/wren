@@ -53,6 +53,7 @@ fn resolve(text: &str) -> Result<SpbSettings, ConfigError> {
 fn err(text: &str) -> String {
     match Config::from_toml(text) {
         Ok(_) => panic!("config was accepted:\n{text}"),
+        Err(ConfigError::Toml { quoted, .. }) => quoted.expose().to_string(),
         Err(e) => e.to_string(),
     }
 }

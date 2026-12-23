@@ -19,7 +19,7 @@ follows [Semantic Versioning](https://semver.org/).
 ### Added
 
 - **The interoperability matrix covers the interior protocols, and runs in CI.**
-  `scripts/interop-matrix.sh` has 49 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
+  `scripts/interop-matrix.sh` has 50 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
   Babel, IS-IS and BFD against FRR and BIRD: exchange, withdrawal, link flaps
   and restarts, judged by the kernel's routes and by packets in both directions.
   `--jobs N` runs cells in parallel. A new workflow runs the matrix every night
@@ -191,6 +191,22 @@ follows [Semantic Versioning](https://semver.org/).
 - **The cost of a Babel link can be set.** `rxcost` in a `[[babel.interface]]`
   entry (1 to 65534) replaces the default of 256, for example with the 96 that
   BIRD and FRR (`babel wired`) use on wired links. The default is unchanged.
+- **Multihop BFD (RFC 5883).** `bfd = true` now works for a BGP neighbour behind
+  another router, over IPv4 and IPv6 and in a VRF: the session runs on UDP port 4784,
+  from `update-source` or else the address of the BGP session. iBGP neighbours, and
+  eBGP ones that `ebgp-multihop` or `ttl-security` allows more than one hop, get such
+  a session unless they are on a connected network. `bfd-multihop = true|false`
+  overrides that, for peers that decide differently. `bfd-min-ttl` limits the
+  distance packets may come from; it defaults to what `ttl-security` allows.
+  `[bfd.multihop]` has `min-tx`, `min-rx` (1000 ms) and `detect-mult` (3) of its own.
+  Set a key as well (`bfd-auth-type`, `bfd-auth-key`). Without one, whoever can send
+  with the neighbour's address can take the session down; `bfd-min-ttl` only keeps out
+  senders that are too far away. The log warns about a session without a key.
+  Checked against FRR and BIRD (`scripts/interop/bfd-multihop.sh`).
+- **BFD in `show metrics`:** `wren_bfd_session_up` for every session and
+  `wren_bfd_discarded_packets_total` by reason. `show bfd` has new last columns with
+  the kind of session, whether it is authenticated, the lowest TTL it accepts and its
+  local address.
 
 ### Changed
 
@@ -302,15 +318,23 @@ follows [Semantic Versioning](https://semver.org/).
   transit and only skipped its multicast trees; it now leaves it out of the
   computation entirely. A bridge with only SPBV VLANs may advertise
   SPSourceID 0 with the V bit clear (§28.12.5 g) and stays a normal bridge.
+- **iBGP between loopback addresses uses multihop BFD.** Such a session worked
+  before if the two routers shared a link, as a single-hop one on port 3784. With only
+  one end upgraded BFD stays Down and BGP keeps running on its hold timer alone, so a
+  failure is noticed later. Upgrade both ends together, or set `bfd-multihop = false`
+  until the other one follows. FRR and BIRD expect port 4784 here.
+- **A reload applies the BFD settings of BGP neighbours.** They were read at start
+  only, so a neighbour added by a reload had no BFD. Sessions of neighbours whose
+  settings did not change are not touched.
+- **BFD discriminators are random** instead of counted from 1 (RFC 5880 §6.3).
 
 ### Fixed
 
 - **A reload says which BGP changes it does not take over.** A reload adds and removes
   neighbors. Every other change to BGP takes a restart of wren, and the log says so at
-  each reload: a change to a neighbor that stays, with its filters and BFD options, to
-  the rest of `[bgp]`, the router ID, the VPNv4 settings of a `[[vrf]]` or the filter of
-  `[export] bgp`. BFD is set up when wren starts, so the log also names it for a neighbor
-  that a reload adds or removes.
+  each reload: a change to a neighbor that stays, with its filters, to the rest of
+  `[bgp]`, the router ID, the VPNv4 settings of a `[[vrf]]` or the filter of
+  `[export] bgp`.
 - **Changing or removing many IPv4 routes took minutes and cut the traffic
   meanwhile.** Before it removed a route with metric 0, wren read all routes back
   from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,
@@ -370,6 +394,8 @@ follows [Semantic Versioning](https://semver.org/).
   (3 × `detect-mult` packets) was refused until wren restarted. The number is now
   forgotten after twice the detection time (RFC 5880 §6.8.1). wren's own numbers start
   at a random value instead of 1, so packets from before a restart do not fit again.
+  The session then goes on with another discriminator, so that recorded packets cannot
+  bring it up again.
 - **An unusable BFD key refuses the configuration.** With an unknown `auth-type`, or
   without a key, `[bfd]` ran without authentication and a BGP neighbour with the key of
   `[bfd]`; an error or a warning in the log was all. Now wren does not start with it, a
@@ -379,8 +405,10 @@ follows [Semantic Versioning](https://semver.org/).
     `bfd-auth-type`. The rest was never taken from `[bfd]`: the neighbour used the key of
     `[bfd]` as a whole, and that is what removing the lines keeps.
   - such options on a neighbour with `bfd = false`, or while `[bgp]` is disabled.
-- **The log says why a reload was refused.** It had only "invalid configuration". For a
-  TOML error it has the position, as the line itself may hold a key; `wren check` shows it.
+- **The log says why a reload was refused.** It had only "invalid configuration".
+- **Errors in the configuration do not repeat what may be a key.** They have the position
+  in the file, the name of a missing option, and for an unknown option or `auth-type` what
+  is allowed. `wren check` on a terminal still shows the line.
 - **BFD used a whole CPU when Echo was configured but not possible.** Without
   `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
   a session was Up. Such sessions now run without Echo, and `show bfd` says so.
@@ -396,9 +424,8 @@ follows [Semantic Versioning](https://semver.org/).
   outstanding, unpredictable sequence number; before, a neighbour's own Echo could
   pass for one of ours, so a neighbour that did not return Echoes went unnoticed.
   `show bfd` counts the discarded packets and the log mentions them at most once a
-  minute. wren has no multihop BFD (RFC 5883): `bfd = true` on a BGP neighbour behind
-  another router worked by accident, stays down now, and is warned about where the
-  configuration shows it.
+  minute. `bfd = true` on a BGP neighbour behind another router worked by accident;
+  it now takes a multihop session, see above.
 - **BGP: sessions stay up with large tables.** Each session has a table of the routes it
   has yet to announce, where it had a queue of 256 commands that a peer announcing some
   thousand routes filled. A route that changes again replaces its waiting entry, so a

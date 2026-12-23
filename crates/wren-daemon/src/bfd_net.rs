@@ -23,16 +23,28 @@ use tokio::net::UdpSocket;
 use tracing::{info, warn};
 use wren_core::RT_TABLE_MAIN;
 
+use crate::bfd_path::{unspecified, Hops, SessionKey, Target};
 use crate::bfd_rx::{self, Kernel, LinkSource, Links, Received};
 use crate::bfd_vrf;
 use crate::sockopt::setsockopt_int;
 
-/// The well-known UDP port for single-hop BFD Control packets (RFC 5881 §4).
-pub const CONTROL_PORT: u16 = 3784;
+/// The UDP port for single-hop BFD Control packets (RFC 5881 §4).
+const SINGLE_HOP_PORT: u16 = 3784;
 
-/// The IP TTL / IPv6 hop limit single-hop BFD transmits with, so the receiver can
-/// apply the GTSM check that the neighbour is exactly one hop away (RFC 5881 §5).
-pub const SINGLE_HOP_TTL: u8 = 255;
+/// The UDP port for multihop BFD Control packets (RFC 5883 §5).
+const MULTIHOP_PORT: u16 = 4784;
+
+/// The IP TTL / IPv6 Hop Limit BFD transmits with. It lets the receiver check that a
+/// single-hop neighbour is exactly one hop away (RFC 5881 §5), or how far a multihop one is.
+pub const SENT_TTL: u8 = 255;
+
+/// The port packets of a session of kind `hops` are sent to.
+fn port_of(hops: Hops) -> u16 {
+    match hops {
+        Hops::Single => SINGLE_HOP_PORT,
+        Hops::Multi => MULTIHOP_PORT,
+    }
+}
 
 /// The first source port a session may use, up to 65535 (RFC 5881 §4).
 const FIRST_SOURCE_PORT: u16 = 49152;
@@ -40,30 +52,20 @@ const FIRST_SOURCE_PORT: u16 = 49152;
 /// How many source ports are tried before giving up, should they be in use.
 const SOURCE_PORT_TRIES: u16 = 64;
 
-/// Where a session's packets go: the peer, the interface it is on if its address is a
-/// link-local one (`0` otherwise), and the VRF's routing table.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Target {
-    pub peer: IpAddr,
-    pub scope: u32,
-    pub table: u32,
+/// Which receive socket: the VRF's routing table, whether for IPv6, and the kind of session.
+type ListenerKey = (u32, bool, Hops);
+
+/// Where a transmit socket sends from.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Source {
+    /// The address, `None` for the one the kernel chooses.
+    pub addr: Option<IpAddr>,
+    /// The port, `0` for any BFD may use.
+    pub port: u16,
 }
 
-impl Target {
-    /// Whether this is the neighbour with address `peer` on interface `ifindex`. Only a
-    /// link-local address needs the interface: another one is the same neighbour on all.
-    #[cfg_attr(
-        not(any(feature = "ospf3", feature = "isis", feature = "babel")),
-        allow(dead_code)
-    )]
-    pub fn is_neighbour(&self, peer: IpAddr, ifindex: u32) -> bool {
-        self.peer == peer && (self.scope == 0 || self.scope == ifindex)
-    }
-}
-
-/// The receive socket of one VRF and address family.
+/// The receive socket of one VRF, address family and kind of session.
 struct Listener {
-    table: u32,
     /// The VRF device it is bound to, `0` for none. A VRF that is deleted and created
     /// again has another index, and needs another socket.
     device: u32,
@@ -75,8 +77,7 @@ pub struct Net {
     /// The table of the VRF the whole process runs in (`ip vrf exec`), if it does: every
     /// socket it opens is bound to that VRF, so that is its default one.
     home: Option<u32>,
-    /// By table and whether the family is IPv6.
-    listeners: HashMap<(u32, bool), Listener>,
+    listeners: HashMap<ListenerKey, Listener>,
     /// Counts the datagrams, so that each socket is the first to be asked in turn: a flood
     /// on one of them does not keep the others from being read.
     turn: AtomicUsize,
@@ -101,10 +102,19 @@ impl Net {
         }
     }
 
-    /// Whether a packet from `to.peer` may arrive on interface `ifindex`; see
-    /// [`Links::accept`].
-    pub fn on_link(&mut self, to: Target, ifindex: u32) -> bool {
-        self.links.accept(to.peer, ifindex, vrf_table(to), &Kernel)
+    /// Whether a packet for the session `key` may arrive on interface `ifindex`; see
+    /// [`Links::accept`] and [`Links::accept_from_afar`].
+    pub fn may_arrive(&mut self, key: SessionKey, ifindex: u32) -> bool {
+        let (peer, table) = (key.to.peer, vrf_table(key.to));
+        match key.hops {
+            Hops::Single => self.links.accept(peer, ifindex, table, &Kernel),
+            Hops::Multi => self.links.accept_from_afar(peer, ifindex, table, &Kernel),
+        }
+    }
+
+    /// Whether the peer is on a connected network, `None` if that is not known.
+    pub fn connected(&mut self, to: Target) -> Option<bool> {
+        self.links.connected(to.peer, vrf_table(to), &Kernel)
     }
 
     /// Whether interface `ifindex` is in the VRF packets to `to` leave through.
@@ -141,58 +151,55 @@ impl Net {
         Some(self.table(table.unwrap_or(RT_TABLE_MAIN)))
     }
 
-    /// Open a transmit socket for `to`, and the receive socket its answers arrive on if
-    /// that is not open yet. `port` is the source port to use, `0` for any.
-    pub fn open(&mut self, to: Target, port: u16) -> Result<net::UdpSocket> {
+    /// Open a transmit socket for the session `key`, and the receive socket its answers
+    /// arrive on if that is not open yet.
+    pub fn open(&mut self, key: SessionKey, from: Source) -> Result<net::UdpSocket> {
+        let (to, hops) = (key.to, key.hops);
         let device = self.device(to)?;
         let table = self.socket_table(to);
         let v6 = to.peer.is_ipv6();
-        let current = self.listeners.get(&(table, v6));
+        let current = self.listeners.get(&(table, v6, hops));
         if current.is_none_or(|l| l.device != device) {
             // The old one first, or its port is still taken.
-            self.listeners.remove(&(table, v6));
+            self.listeners.remove(&(table, v6, hops));
+            let port = port_of(hops);
             let sock = self
-                .listen(v6, device)
-                .with_context(|| format!("opening the receive socket on port {CONTROL_PORT}"))?;
-            info!(port = CONTROL_PORT, ipv6 = v6, table, "BFD listening");
-            let listener = Listener {
-                table,
-                device,
-                sock,
-            };
-            self.listeners.insert((table, v6), listener);
+                .listen(v6, device, port)
+                .with_context(|| format!("opening the receive socket on port {port}"))?;
+            info!(port, ipv6 = v6, table, "BFD listening");
+            self.listeners
+                .insert((table, v6, hops), Listener { device, sock });
         }
-        transmit(to, device, port)
+        transmit(to, device, port_of(hops), from)
     }
 
-    /// Close the receive sockets that serve none of `targets`.
-    pub fn close_unused(&mut self, targets: impl Iterator<Item = Target>) {
-        self.close_unused_by(targets, &Kernel);
+    /// Close the receive sockets that serve none of `sessions`.
+    pub fn close_unused(&mut self, sessions: impl Iterator<Item = SessionKey>) {
+        self.close_unused_by(sessions, &Kernel);
     }
 
     /// Closes nothing while it is unknown which sockets a session uses: one that is Up would
     /// not open its receive socket again before it has failed.
     fn close_unused_by(
         &mut self,
-        mut targets: impl Iterator<Item = Target>,
+        mut sessions: impl Iterator<Item = SessionKey>,
         source: &impl LinkSource,
     ) {
-        let mut table_of = |to: Target| Some((self.known_table(to, source)?, to.peer.is_ipv6()));
-        let Some(used) = targets.try_fold(HashSet::new(), |mut used, to| {
-            used.insert(table_of(to)?);
+        let mut listener_of = |key: SessionKey| -> Option<ListenerKey> {
+            let table = self.known_table(key.to, source)?;
+            Some((table, key.to.peer.is_ipv6(), key.hops))
+        };
+        let Some(used) = sessions.try_fold(HashSet::new(), |mut used, key| {
+            used.insert(listener_of(key)?);
             Some(used)
         }) else {
             return;
         };
-        self.listeners.retain(|key, l| {
+        self.listeners.retain(|key, _| {
             let keep = used.contains(key);
             if !keep {
-                info!(
-                    port = CONTROL_PORT,
-                    ipv6 = key.1,
-                    table = l.table,
-                    "BFD no longer listening"
-                );
+                let (table, ipv6, hops) = *key;
+                info!(port = port_of(hops), ipv6, table, "BFD no longer listening");
             }
             keep
         });
@@ -201,7 +208,7 @@ impl Net {
     /// Open a receive socket next to the ones there are. To the kernel, a socket bound to a
     /// device and one that is not are in each other's way, unless both may share the port.
     /// They may for as long as this takes, and nobody else can take a share of it later.
-    fn listen(&self, v6: bool, device: u32) -> Result<UdpSocket> {
+    fn listen(&self, v6: bool, device: u32, port: u16) -> Result<UdpSocket> {
         let share = |on| {
             for l in self.listeners.values() {
                 let fd = l.sock.as_raw_fd();
@@ -211,18 +218,18 @@ impl Net {
             }
         };
         share(1);
-        let sock = listen(v6, device);
+        let sock = listen(v6, device, port);
         share(0);
         sock
     }
 
     /// Receive a datagram on any of the receive sockets, with the table of the VRF it
-    /// arrived in. Waits for ever while there are none. Cancel safe.
-    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<(u32, Received)> {
+    /// arrived in and the kind of session it is for. Waits for ever while there are none. Cancel safe.
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<((u32, Hops), Received)> {
         poll_fn(|cx| {
             let count = self.listeners.len();
             let first = self.turn.load(Ordering::Relaxed) % count.max(1);
-            for l in self.listeners.values().cycle().skip(first).take(count) {
+            for (&(table, _, hops), l) in self.listeners.iter().cycle().skip(first).take(count) {
                 loop {
                     match l.sock.poll_recv_ready(cx) {
                         Poll::Pending => break,
@@ -234,7 +241,7 @@ impl Net {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         r => {
                             self.turn.fetch_add(1, Ordering::Relaxed);
-                            return Poll::Ready(r.map(|rx| (l.table, rx)));
+                            return Poll::Ready(r.map(|rx| ((table, hops), rx)));
                         }
                     }
                 }
@@ -309,9 +316,9 @@ fn socket_in(v6: bool, device: u32) -> Result<OwnedFd> {
     Ok(sock)
 }
 
-/// The receive socket for one family in the VRF of `device`, reporting each packet's TTL
+/// The receive socket on `port` for one family in the VRF of `device`, reporting each packet's TTL
 /// and interface.
-fn listen(v6: bool, device: u32) -> Result<UdpSocket> {
+fn listen(v6: bool, device: u32, port: u16) -> Result<UdpSocket> {
     let sock = socket_in(v6, device)?;
     let fd = sock.as_raw_fd();
     let share =
@@ -321,39 +328,36 @@ fn listen(v6: bool, device: u32) -> Result<UdpSocket> {
         // It has to coexist with the IPv4 socket on the same port.
         setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1).context("IPV6_V6ONLY")?;
         bfd_rx::request_metadata_v6(fd)?;
-        bind(&sock, (Ipv6Addr::UNSPECIFIED, CONTROL_PORT).into()).context("bind")?;
+        bind(&sock, (Ipv6Addr::UNSPECIFIED, port).into()).context("bind")?;
     } else {
         bfd_rx::request_metadata_v4(fd)?;
-        bind(&sock, (Ipv4Addr::UNSPECIFIED, CONTROL_PORT).into()).context("bind")?;
+        bind(&sock, (Ipv4Addr::UNSPECIFIED, port).into()).context("bind")?;
     }
     share(0)?;
     UdpSocket::from_std(sock.into()).context("registering the socket")
 }
 
-/// A connected transmit socket, from `port` or one the RFC allows (RFC 5881 §4) to the
-/// peer's 3784, with TTL / hop limit 255. For an IPv6 link-local peer the scope pins the
-/// interface.
-fn transmit(to: Target, device: u32, port: u16) -> Result<net::UdpSocket> {
-    let v6 = to.peer.is_ipv6();
-    let sock = socket_in(v6, device)?;
+/// A connected transmit socket to `port` on the peer, with TTL / Hop Limit 255. For an IPv6
+/// link-local peer the scope pins the interface.
+fn transmit(to: Target, device: u32, port: u16, from: Source) -> Result<net::UdpSocket> {
+    let sock = socket_in(to.peer.is_ipv6(), device)?;
     let fd = sock.as_raw_fd();
-    let ttl = i32::from(SINGLE_HOP_TTL);
-    let (any, dst) = match to.peer {
+    let ttl = i32::from(SENT_TTL);
+    let dst = match to.peer {
         IpAddr::V4(_) => {
             setsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TTL, ttl).context("IP_TTL")?;
-            let dst = SocketAddr::new(to.peer, CONTROL_PORT);
-            (IpAddr::V4(Ipv4Addr::UNSPECIFIED), dst)
+            SocketAddr::new(to.peer, port)
         }
         IpAddr::V6(peer) => {
             setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, ttl)
                 .context("IPV6_UNICAST_HOPS")?;
             // Or an IPv4 session with the same port would be in its way.
             setsockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1).context("IPV6_V6ONLY")?;
-            let dst = SocketAddrV6::new(peer, CONTROL_PORT, 0, to.scope).into();
-            (IpAddr::V6(Ipv6Addr::UNSPECIFIED), dst)
+            SocketAddrV6::new(peer, port, 0, to.scope).into()
         }
     };
-    bind_source(&sock, any, port)?;
+    let addr = from.addr.unwrap_or(unspecified(to.peer));
+    bind_source(&sock, addr, from.port)?;
     let sock = net::UdpSocket::from(sock);
     sock.connect(dst).context("no way to the peer")?;
     // In a VRF whose interfaces have no address yet, the kernel connects all the same, and
@@ -364,17 +368,18 @@ fn transmit(to: Target, device: u32, port: u16) -> Result<net::UdpSocket> {
     Ok(sock)
 }
 
-/// Bind `sock` to `port`, or to a free port of the range for BFD if that is `0` or taken.
-fn bind_source(sock: &OwnedFd, any: IpAddr, port: u16) -> Result<()> {
+/// Bind `sock` to `addr` and `port`, or a free port of the range for BFD (RFC 5881 §4) if
+/// that is `0` or taken.
+fn bind_source(sock: &OwnedFd, addr: IpAddr, port: u16) -> Result<()> {
     let ports = u16::MAX - FIRST_SOURCE_PORT + 1;
     let start = RandomState::new().build_hasher().finish() as u16;
     let random = (0..SOURCE_PORT_TRIES).map(|i| FIRST_SOURCE_PORT + start.wrapping_add(i) % ports);
     let mut last = None;
     for port in (port != 0).then_some(port).into_iter().chain(random) {
-        match bind(sock, SocketAddr::new(any, port)) {
+        match bind(sock, SocketAddr::new(addr, port)) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => last = Some(e),
-            Err(e) => return Err(e).context("binding the transmit socket"),
+            Err(e) => return Err(e).with_context(|| format!("sending from {addr}")),
         }
     }
     Err(last.unwrap_or_else(|| io::ErrorKind::AddrInUse.into())).context("no free source port")
@@ -443,7 +448,9 @@ mod tests {
     #[tokio::test]
     async fn a_vrf_that_does_not_exist_is_an_error_not_the_default_one() {
         let mut net = net(None);
-        let e = net.open(to("127.0.0.1", 0x7fff_fff0), 0).unwrap_err();
+        let e = net
+            .open(SessionKey::single_hop(to("127.0.0.1", 0x7fff_fff0)), ANY)
+            .unwrap_err();
         assert!(e.to_string().contains("no VRF device"), "{e:#}");
         assert!(net.listeners.is_empty());
         assert!(!net.in_vrf(to("127.0.0.1", 0x7fff_fff0), 1));
@@ -452,29 +459,42 @@ mod tests {
     #[tokio::test]
     async fn the_receive_socket_goes_with_the_last_session_it_serves() {
         let mut net = net(None);
-        for key in [(100, false), (100, true), (200, false)] {
+        let single = |peer, table| SessionKey::single_hop(to(peer, table));
+        let multi = |peer, table| SessionKey::multihop(to(peer, table), None);
+        for key in [
+            (100, false, Hops::Single),
+            (100, true, Hops::Single),
+            (100, false, Hops::Multi),
+            (200, false, Hops::Multi),
+        ] {
             let sock = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             sock.set_nonblocking(true).unwrap();
             let listener = Listener {
-                table: key.0,
                 device: 0,
                 sock: UdpSocket::from_std(sock).unwrap(),
             };
             net.listeners.insert(key, listener);
         }
         for (left, open) in [
-            (vec![to("10.0.0.2", 100), to("10.0.0.2", 200)], 2),
-            (vec![to("10.0.0.3", 200)], 1),
+            (vec![single("10.0.0.2", 100), multi("10.0.0.2", 200)], 2),
+            (vec![multi("10.0.0.3", 200)], 1),
             (vec![], 0),
         ] {
             net.close_unused(left.iter().copied());
             assert_eq!(net.listeners.len(), open);
-            assert!(left
-                .iter()
-                .all(|to| net.listeners.contains_key(&(to.table, false))));
+            assert!(left.iter().all(|key| net.listeners.contains_key(&(
+                key.to.table,
+                false,
+                key.hops
+            ))));
         }
     }
 
+    /// Any source.
+    const ANY: Source = Source {
+        addr: None,
+        port: 0,
+    };
     /// A link-local peer is wherever its interface is, which can be unknown.
     #[tokio::test]
     async fn no_receive_socket_is_closed_while_its_sessions_are_unknown() {
@@ -491,15 +511,14 @@ mod tests {
         let sock = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         sock.set_nonblocking(true).unwrap();
         let listener = Listener {
-            table: 100,
             device: 0,
             sock: UdpSocket::from_std(sock).unwrap(),
         };
-        net.listeners.insert((100, true), listener);
-        let peer = Target {
+        net.listeners.insert((100, true, Hops::Single), listener);
+        let peer = SessionKey::single_hop(Target {
             scope: 7,
             ..to("fe80::2", RT_TABLE_MAIN)
-        };
+        });
         net.close_unused_by([peer].into_iter(), &Unreadable);
         assert_eq!(net.listeners.len(), 1);
         net.close_unused_by([].into_iter(), &Unreadable);
@@ -510,12 +529,12 @@ mod tests {
     fn a_transmit_socket_sends_with_255_from_a_port_for_bfd() {
         for peer in ["127.0.0.1", "::1"] {
             // A host without IPv6 has nothing to test.
-            let Ok(sock) = transmit(to(peer, RT_TABLE_MAIN), 0, 0) else {
+            let Ok(sock) = transmit(to(peer, RT_TABLE_MAIN), 0, 3784, ANY) else {
                 assert_eq!(peer, "::1");
                 continue;
             };
             let local = sock.local_addr().unwrap();
-            let dst = SocketAddr::new(peer.parse().unwrap(), CONTROL_PORT);
+            let dst = SocketAddr::new(peer.parse().unwrap(), 3784);
             assert_eq!((sock.peer_addr().unwrap(), local.ip()), (dst, dst.ip()));
             assert!(local.port() >= FIRST_SOURCE_PORT);
             if dst.is_ipv4() {
@@ -523,10 +542,10 @@ mod tests {
             }
             // The port asked for, unless it is taken.
             let port = local.port();
-            let other = transmit(to(peer, RT_TABLE_MAIN), 0, port).unwrap();
+            let other = transmit(to(peer, RT_TABLE_MAIN), 0, 3784, Source { port, ..ANY }).unwrap();
             assert_ne!(other.local_addr().unwrap().port(), port);
             drop(sock);
-            let again = transmit(to(peer, RT_TABLE_MAIN), 0, port).unwrap();
+            let again = transmit(to(peer, RT_TABLE_MAIN), 0, 3784, Source { port, ..ANY }).unwrap();
             assert_eq!(again.local_addr().unwrap().port(), port);
         }
     }
@@ -538,12 +557,8 @@ mod tests {
         for table in [100, 200, 300] {
             let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             senders.push((table, sock.local_addr().unwrap()));
-            let listener = Listener {
-                table,
-                device: 0,
-                sock,
-            };
-            net.listeners.insert((table, false), listener);
+            let listener = Listener { device: 0, sock };
+            net.listeners.insert((table, false, Hops::Multi), listener);
         }
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buf = [0u8; 16];
@@ -551,7 +566,7 @@ mod tests {
             for &(table, dst) in &senders {
                 tx.send_to(b"x", dst).await.unwrap();
                 let (from, rx) = net.recv(&mut buf).await.unwrap();
-                assert_eq!((from, rx.len), (table, 1));
+                assert_eq!((from, rx.len), ((table, Hops::Multi), 1));
             }
         }
         // A flood on one of them does not keep the others waiting.
@@ -572,5 +587,22 @@ mod tests {
             }
             assert_eq!(early, others.count());
         }
+    }
+
+    #[test]
+    fn a_multihop_session_sends_from_its_own_address() {
+        let from = |addr: &str| {
+            let source = Source {
+                addr: Some(addr.parse().unwrap()),
+                port: 0,
+            };
+            transmit(to("127.0.0.1", RT_TABLE_MAIN), 0, MULTIHOP_PORT, source)
+        };
+        let sock = from("127.0.0.5").unwrap();
+        assert_eq!(sock.local_addr().unwrap().ip().to_string(), "127.0.0.5");
+        assert_eq!(sock.peer_addr().unwrap().port(), 4784);
+        // An address the system does not have, or not yet.
+        let e = from("192.0.2.1").unwrap_err();
+        assert!(format!("{e:#}").contains("sending from 192.0.2.1"), "{e:#}");
     }
 }

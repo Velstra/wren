@@ -1,11 +1,12 @@
 //! What a configuration reload changes in BGP: neighbours come and go, and every other
 //! change waits for a restart of wren. That is said in the log, so that nobody relies on
-//! a filter that is not in force.
+//! a filter that is not in force. The BFD sessions of the neighbours follow a reload in
+//! [`crate::bfd_bgp`].
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use wren_config::{BgpNeighbor, Config};
+use wren_config::Config;
 use wren_filter::Filter;
 
 use crate::bgp::{BgpPeerCfg, BgpReconfig};
@@ -16,7 +17,7 @@ pub struct Running {
     /// `None` if BGP was not enabled at start.
     global: Option<Global>,
     /// The neighbours as they were when their sessions were set up.
-    peers: HashMap<IpAddr, Neighbor>,
+    peers: HashMap<IpAddr, BgpPeerCfg>,
 }
 
 /// The settings that are not those of one neighbour.
@@ -34,21 +35,12 @@ struct Global {
     export: Option<Filter>,
 }
 
-/// A neighbour as it is configured, for the options that others than the engine use,
-/// such as `bfd`, and as the engine has it, with its filters.
-#[derive(Clone, PartialEq)]
-struct Neighbor {
-    configured: BgpNeighbor,
-    resolved: BgpPeerCfg,
-}
-
 /// What a reload asks of the running engine.
 pub struct Changes {
     /// The neighbours to add and to remove.
     pub neighbors: BgpReconfig,
     /// What has changed and stays as it was until wren is restarted.
     pub needs_restart: Vec<String>,
-    added: Vec<Neighbor>,
 }
 
 /// `None` if BGP is not enabled.
@@ -70,36 +62,12 @@ fn global(cfg: &Config) -> Option<Global> {
     })
 }
 
-/// The configured neighbours, each with what [`crate::build_bgp_config`] made of it.
-fn neighbors(cfg: &Config, resolved: &[BgpPeerCfg]) -> Vec<Neighbor> {
-    let configured = cfg.bgp.iter().flat_map(|b| &b.neighbor);
-    let pairs = configured.zip(resolved);
-    pairs
-        .map(|(configured, resolved)| Neighbor {
-            configured: configured.clone(),
-            resolved: resolved.clone(),
-        })
-        .collect()
-}
-
-/// `neighbor` without BFD, which is set up when wren starts.
-fn without_bfd(neighbor: Neighbor) -> Neighbor {
-    Neighbor {
-        configured: BgpNeighbor {
-            bfd: false,
-            ..neighbor.configured
-        },
-        ..neighbor
-    }
-}
-
 impl Running {
     /// The engine was started with `cfg` and its resolved neighbours.
     pub fn new(cfg: &Config, peers: &[BgpPeerCfg]) -> Self {
-        let peers = neighbors(cfg, peers).into_iter();
         Self {
             global: global(cfg),
-            peers: peers.map(|n| (n.resolved.addr, n)).collect(),
+            peers: peers.iter().map(|p| (p.addr, p.clone())).collect(),
         }
     }
 
@@ -112,7 +80,6 @@ impl Running {
                 remove: Vec::new(),
             },
             needs_restart: Vec::new(),
-            added: Vec::new(),
         };
         let needs_restart = &mut changes.needs_restart;
         // Without an engine there is nobody to take a neighbour, and an engine is not
@@ -138,27 +105,17 @@ impl Running {
                 needs_restart.extend(changed.map(|(_, what)| what.to_string()));
             }
         }
-        for neighbor in neighbors(cfg, peers) {
-            let addr = neighbor.resolved.addr;
-            match self.peers.get(&addr) {
-                None => {
-                    if neighbor.configured.bfd {
-                        needs_restart.push(format!("BFD for the new neighbor {addr}"));
-                    }
-                    changes.neighbors.add.push(neighbor.resolved.clone());
-                    changes.added.push(without_bfd(neighbor));
-                }
-                Some(old) if *old != neighbor => {
-                    needs_restart.push(format!("neighbor {addr}"));
+        for peer in peers {
+            match self.peers.get(&peer.addr) {
+                None => changes.neighbors.add.push(peer.clone()),
+                Some(old) if old != peer => {
+                    needs_restart.push(format!("neighbor {}", peer.addr));
                 }
                 Some(_) => {}
             }
         }
-        for (addr, old) in &self.peers {
+        for addr in self.peers.keys() {
             if !peers.iter().any(|p| p.addr == *addr) {
-                if old.configured.bfd {
-                    needs_restart.push(format!("BFD for the removed neighbor {addr}"));
-                }
                 changes.neighbors.remove.push(*addr);
             }
         }
@@ -169,8 +126,8 @@ impl Running {
     pub fn follow(&mut self, changes: Changes) {
         let gone = &changes.neighbors.remove;
         self.peers.retain(|addr, _| !gone.contains(addr));
-        let added = changes.added.into_iter();
-        self.peers.extend(added.map(|n| (n.resolved.addr, n)));
+        let added = changes.neighbors.add.into_iter();
+        self.peers.extend(added.map(|p| (p.addr, p)));
     }
 }
 
@@ -255,33 +212,23 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_bfd_waits_for_a_restart() {
-        let bfd = "bfd = true\n";
-        let key =
-            |key: &str| format!("{bfd}bfd-auth-type = \"keyed-sha1\"\nbfd-auth-key = \"{key}\"\n");
+    fn bfd_is_followed_elsewhere() {
+        let key = "bfd = true\nbfd-auth-type = \"keyed-sha1\"\nbfd-auth-key = \"one\"\n";
         let with = |options: &str| format!("{HEAD}{PEER}{options}");
-        let waits = (vec![], vec![], strings(&["neighbor 10.0.0.2"]));
-        assert_eq!(reload(&running(&with("")), &with(bfd)), waits);
-        assert_eq!(reload(&running(&with(bfd)), &with("")), waits);
-        let keyed = running(&with(&key("one")));
-        assert_eq!(reload(&keyed, &with(&key("two"))), waits);
-        assert_eq!(reload(&keyed, &with(&key("one"))), (vec![], vec![], vec![]));
-        let removed = strings(&["BFD for the removed neighbor 10.0.0.2"]);
         assert_eq!(
-            reload(&keyed, HEAD),
-            (vec![], strings(&["10.0.0.2"]), removed)
+            reload(&running(&with("")), &with(key)),
+            (vec![], vec![], vec![])
         );
-        // A new neighbour comes without it, and that is said again at every reload.
-        let mut running = running(HEAD);
-        let added = (
-            strings(&["10.0.0.2"]),
-            vec![],
-            strings(&["BFD for the new neighbor 10.0.0.2"]),
+        assert_eq!(
+            reload(&running(&with(key)), &with("")),
+            (vec![], vec![], vec![])
         );
-        assert_eq!(reload(&running, &with(bfd)), added);
-        follow(&mut running, &with(bfd));
-        assert_eq!(reload(&running, &with(bfd)), waits);
-        assert_eq!(reload(&running, &with("")), (vec![], vec![], vec![]));
+        let (added, removed) = (strings(&["10.0.0.2"]), strings(&["10.0.0.2"]));
+        assert_eq!(reload(&running(HEAD), &with(key)), (added, vec![], vec![]));
+        assert_eq!(
+            reload(&running(&with(key)), HEAD),
+            (vec![], removed, vec![])
+        );
     }
 
     #[test]
