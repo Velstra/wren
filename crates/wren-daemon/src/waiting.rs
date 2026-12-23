@@ -217,8 +217,24 @@ pub(crate) async fn follow_bfd_peer(
     auth: Option<AuthConfig>,
     register: mpsc::Sender<BfdCommand>,
     notify: mpsc::Sender<Target>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let look = |known| (index_or(&ifname, known), has_link_local(&ifname));
+    follow_bfd_on(look, peer, table, auth, register, notify, shutdown).await;
+}
+
+/// [`follow_bfd_peer`] on the interface that `look` describes, given the index known so
+/// far: its index, 0 if it is gone, and whether it can send.
+async fn follow_bfd_on(
+    look: impl Fn(u32) -> (u32, bool),
+    peer: IpAddr,
+    table: u32,
+    auth: Option<AuthConfig>,
+    register: mpsc::Sender<BfdCommand>,
+    notify: mpsc::Sender<Target>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let consumer = BfdConsumer::Bgp;
     let mut registered = 0;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -226,21 +242,21 @@ pub(crate) async fn follow_bfd_peer(
             _ = shutdown.changed() => return,
             _ = tick.tick() => {}
         }
-        let index = index_or(&ifname, registered);
-        if index == registered || (index != 0 && !has_link_local(&ifname)) {
-            continue;
-        }
-        let consumer = BfdConsumer::Bgp;
-        if registered != 0 {
+        let (index, can_send) = look(registered);
+        if registered != 0 && index != registered {
+            let scope = registered;
             let command = BfdCommand::Deregister {
                 peer,
-                scope_id: registered,
+                scope_id: scope,
                 table,
                 consumer,
             };
             let _ = register.send(command).await;
+            // The BFD session has ended, perhaps too early to find out by itself.
+            let _ = notify.send(Target { peer, scope, table }).await;
+            registered = 0;
         }
-        if index != 0 {
+        if registered == 0 && index != 0 && can_send {
             let command = BfdCommand::Register {
                 peer,
                 scope_id: index,
@@ -250,8 +266,8 @@ pub(crate) async fn follow_bfd_peer(
                 auth: auth.clone(),
             };
             let _ = register.send(command).await;
+            registered = index;
         }
-        registered = index;
     }
 }
 
@@ -335,6 +351,40 @@ mod tests {
 
     fn names<T, O>(opened: &[(String, T, O)]) -> Vec<&str> {
         opened.iter().map(|(name, _, _)| name.as_str()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bgp_hears_that_the_interface_of_a_bfd_peer_is_gone() {
+        let peer: IpAddr = "fe80::2".parse().unwrap();
+        let (register, mut commands) = mpsc::channel(8);
+        let (notify, mut downs) = mpsc::channel(8);
+        let (_running, shutdown) = watch::channel(false);
+        let (interface, state) = watch::channel((0, false));
+        let look = move |_| *state.borrow();
+        tokio::spawn(follow_bfd_on(
+            look, peer, 254, None, register, notify, shutdown,
+        ));
+        let mut after = async |state| {
+            interface.send_replace(state);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut said = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                said.push(match command {
+                    BfdCommand::Register { scope_id, .. } => format!("register on {scope_id}"),
+                    BfdCommand::Deregister { scope_id, .. } => format!("deregister on {scope_id}"),
+                });
+            }
+            while let Ok(down) = downs.try_recv() {
+                said.push(format!("down on {}", down.scope));
+            }
+            said
+        };
+        assert!(after((7, false)).await.is_empty(), "no address yet");
+        assert_eq!(after((7, true)).await, ["register on 7"]);
+        // Created again, and not ready yet: the old session ends now, not with the new one.
+        assert_eq!(after((9, false)).await, ["deregister on 7", "down on 7"]);
+        assert_eq!(after((9, true)).await, ["register on 9"]);
+        assert_eq!(after((0, false)).await, ["deregister on 9", "down on 9"]);
     }
 
     #[test]
