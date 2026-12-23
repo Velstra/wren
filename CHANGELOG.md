@@ -742,6 +742,10 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv3 works with two interfaces on the same link.** A neighbor there tells each
   interface what the other one sent. Wren took the Link-LSA of its other interface for an
   old copy and announced it again with a higher number, without end.
+- **A late acknowledgment no longer ends the withdrawal of an OSPF LSA.** The withdrawal
+  has the same sequence number as the LSA. If an acknowledgment of the LSA came in after it
+  and the withdrawal itself was lost, it was not repeated, and the neighbor kept the LSA
+  for up to an hour. This concerned OSPFv2 and OSPFv3.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it
   receives.** Wren called itself a border router then and ignored them, so it had no route
   to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,

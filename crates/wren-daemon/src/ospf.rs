@@ -3866,13 +3866,13 @@ fn more_subnets(addrs: &[(Ipv4Addr, connected::IfaceAddr)], wanted: bool) -> Vec
 /// Remove from a neighbour's retransmission list every LSA the acknowledged
 /// headers confirm (RFC 2328 §13.7). An entry is cleared only when the ack is for
 /// the same or a newer instance than the one we hold pending — an ack for a stale
-/// instance (lower sequence) leaves the newer copy on the list so it keeps being
-/// retransmitted.
+/// instance leaves the newer copy on the list so it keeps being retransmitted. The
+/// withdrawal of an LSA is newer than the live one with the same number (§13.1).
 fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, Lsa>, acked: &[LsaHeader]) {
     for hdr in acked {
         let key = (hdr.ls_type, hdr.link_state_id, hdr.advertising_router);
         if let Some(pending) = retransmit_list.get(&key) {
-            if hdr.ls_seq >= pending.header.ls_seq {
+            if hdr.compare_recency(&pending.header).is_ge() {
                 retransmit_list.remove(&key);
             }
         }

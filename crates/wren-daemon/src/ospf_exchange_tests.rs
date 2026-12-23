@@ -1306,3 +1306,18 @@ async fn a_router_without_the_backbone_uses_the_summaries_of_all_its_areas() {
     });
     assert_eq!(flags.next().unwrap() & RTR_FLAG_B, 0);
 }
+
+/// The withdrawal of an LSA has the number of the live one. A late acknowledgment of that
+/// does not confirm it (RFC 2328 §13.7).
+#[test]
+fn an_acknowledgment_of_the_live_lsa_does_not_confirm_its_withdrawal() {
+    let mut live = asbr_summary_of(LOW, HIGH, 7);
+    live.stamp();
+    let mut withdrawal = live.clone();
+    withdrawal.header.ls_age = MAX_AGE;
+    let mut pending = HashMap::from([(live.key(), withdrawal.clone())]);
+    clear_acked_lsas(&mut pending, &[live.header]);
+    assert_eq!(pending.len(), 1);
+    clear_acked_lsas(&mut pending, &[withdrawal.header]);
+    assert_eq!(pending.len(), 0);
+}
