@@ -54,7 +54,8 @@ ALL_CASES=(
   ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
   ospf-stub ospf-nssa ospf-nssa-address ospf-forward-addr ospf-loopback ospf-bfd
   ospf-lan ospf-parallel ospf-quick-restart ospf-restart-changed ospf-same-address ospf-one-way
-  ospf-parallel-one-way ospf-planned-restart ospf-planned-lan-dr ospf-planned-lan-other
+  ospf-parallel-one-way ospf-planned-restart ospf-planned-lan-dr ospf-planned-lan-backup
+  ospf-planned-lan-other
   ospf-ids ospf-ids-area ospf-areas-border ospf-areas-inside ospf-areas-ring ospf-areas-nssa
   ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-forward-addr ospf3-loopback ospf3-bfd
   ospf3-lan ospf3-lan-split ospf3-parallel ospf3-quick-restart ospf3-restart-changed ospf3-one-way

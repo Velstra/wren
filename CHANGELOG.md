@@ -870,6 +870,8 @@ follows [Semantic Versioning](https://semver.org/).
   opaque LSAs without keeping or forwarding them, as before. A designated router that
   restarts keeps its role meanwhile, so the routes over the LAN stay too. During the grace
   period, neither the dead interval nor BFD takes the routes through that neighbor away.
+  A backup designated router is not always helped yet: Wren can miss that a neighbor has
+  become the backup, and then has no adjacency with it.
 - **A quick or graceful restart of Wren no longer costs its only neighbor the routes for
   about five seconds.** With several neighbors that can still happen. When the neighbor returned Wren's Router-LSA from before the restart,
   Wren answered at once with one that did not have the link to it yet. The complete one
