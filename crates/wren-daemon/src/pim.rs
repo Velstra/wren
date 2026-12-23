@@ -246,6 +246,8 @@ pub async fn run(
                         waiting.add(&iface.name, ());
                     }
                     let actions = tree.drop_interface(ifindex, &rpf);
+                    // Before its number is given to another interface.
+                    reprogram_all(&mroute, &tree, &index_to_vif, &mut installed);
                     send_join_prune_actions(&ifaces, &actions).await;
                 }
                 for (name, (), (ifindex, sock)) in waiting.poll(|name, ()| open_pim_socket(name)) {
@@ -270,6 +272,8 @@ pub async fn run(
                         hello_due: true,
                     };
                     ifaces.insert(ifindex, iface);
+                    // It may be in a tree already: IGMP can have been faster.
+                    reprogram_all(&mroute, &tree, &index_to_vif, &mut installed);
                 }
                 for iface in ifaces.values_mut() {
                     // Our address on the link may be assigned after the link appeared.
@@ -445,6 +449,19 @@ fn reprogram_group(
         .collect();
     for (source, g) in keys {
         reprogram_sg(mroute, tree, index_to_vif, installed, source, g);
+    }
+}
+
+/// Reprogram every installed entry, after an interface came or went.
+fn reprogram_all(
+    mroute: &Option<MrouteSocket>,
+    tree: &TreeTable,
+    index_to_vif: &HashMap<u32, u16>,
+    installed: &mut HashMap<(Ipv4Addr, Ipv4Addr), u32>,
+) {
+    let keys: Vec<_> = installed.keys().copied().collect();
+    for (source, group) in keys {
+        reprogram_sg(mroute, tree, index_to_vif, installed, source, group);
     }
 }
 
