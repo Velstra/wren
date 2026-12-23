@@ -139,6 +139,8 @@ const OPEN_ROLE_MISMATCH: u8 = 8;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 /// Numbers the configurations of peers, in the order they came into force.
 static NEXT_CONFIG_ID: AtomicU64 = AtomicU64::new(1);
+/// How much of a FlowSpec rule goes into a log line.
+const LOG_RULE_CHARS: usize = 200;
 /// Bound on the central task's inbound event queue.
 const PEER_QUEUE: usize = 256;
 /// Bound on the central→session command queue. Routes do not go through it.
@@ -3184,8 +3186,8 @@ pub async fn run(
                     }
                 }
                 let import = imports.get(&peer);
-                // RFC 8212 §3: reachability from an eBGP peer with no import policy is
-                // never eligible for the Decision Process, so it is discarded here — the
+                // RFC 8212 §3: reachability from an eBGP peer with no import policy, in
+                // any address family, is never eligible for the Decision Process, so it is discarded here — the
                 // RFC asks for the routes to be dropped, not for the session to be reset,
                 // so the peer keeps talking and its withdrawals above are still honoured.
                 // What was dropped is counted per peer (`show bgp neighbors`), because a
@@ -3194,8 +3196,8 @@ pub async fn run(
                     local.peers.get(&peer).is_some_and(|pp| pp.require_policy);
                 let import_deny =
                     rfc8212_deny(peer_require_policy, facts.from_ebgp, import.is_some());
-                if import_deny {
-                    let dropped = reachable_unicast(&update).count();
+                let update = if import_deny {
+                    let (update, dropped) = without_reachability(update);
                     if dropped > 0 {
                         if let Some(n) = neighbors.get_mut(&peer) {
                             n.policy_denied_in += dropped as u64;
@@ -3206,9 +3208,12 @@ pub async fn run(
                             "RFC 8212: no import policy on this eBGP peer; reachability discarded"
                         );
                     }
-                }
+                    update
+                } else {
+                    update
+                };
                 // IPv4 reachability: base NLRI with the IPv4 NEXT_HOP attribute.
-                if !import_deny && !update.nlri.is_empty() {
+                if !update.nlri.is_empty() {
                     match base_next_hop(&update) {
                         Some(nh) => {
                             let mut path = build_path(&update, IpAddr::V4(nh), None, facts);
@@ -3239,9 +3244,7 @@ pub async fn run(
                 // Unicast reachability in MP_REACH_NLRI, which carries its own next hop
                 // (RFC 4760). A link-local one (RFC 2545) is pinned to the ingress
                 // interface.
-                for (next_hop, routes, is_link_local) in
-                    mp_reach_unicast(&update).filter(|_| !import_deny)
-                {
+                for (next_hop, routes, is_link_local) in mp_reach_unicast(&update) {
                     let iface = if is_link_local {
                         ingress_iface.clone()
                     } else {
@@ -3336,7 +3339,7 @@ pub async fn run(
                 // rule into the FlowSpec RIB. The action rides in the path's
                 // ext-communities (RFC 8955 §7), captured by `build_path`. FlowSpec has
                 // no next hop, so the path's next hop is the advertising peer.
-                if let Some((afi, nlris)) = mp_reach_flowspec(&update, peer) {
+                if let Some((afi, nlris)) = mp_reach_flowspec(&update) {
                     let path = build_path(&update, peer, None, facts);
                     for spec in nlris {
                         let nlri = FlowSpecNlri { afi, spec };
@@ -3397,9 +3400,7 @@ pub async fn run(
                 // into the VRFs whose import Route Targets it carries. The same RFC 8212
                 // / OTC gate as unicast applies; per-neighbour import filters do not
                 // (VRF membership is decided by Route Targets).
-                if let Some((nh_octets, nlris)) =
-                    mp_reach_vpn(&update).filter(|_| vpn_peer && !import_deny)
-                {
+                if let Some((nh_octets, nlris)) = mp_reach_vpn(&update).filter(|_| vpn_peer) {
                     match decode_vpn_next_hop(nh_octets) {
                         Some(nh @ IpAddr::V4(_)) => {
                             let mut path = build_path(&update, nh, None, facts);
@@ -4186,6 +4187,22 @@ fn reachability_to_withdrawals(
     }
 }
 
+/// `update` with its withdrawals only, and how many routes of all address families it
+/// announced.
+fn without_reachability(update: Update) -> (Update, usize) {
+    let mp = update.attributes.iter().filter_map(|a| a.mp_reach_len());
+    let announced = update.nlri.len() + mp.sum::<usize>();
+    let mut attributes = update.attributes;
+    attributes.retain(|a| a.mp_reach_len().is_none());
+    let update = Update {
+        attributes,
+        nlri: Vec::new(),
+        nlri_path_ids: Vec::new(),
+        ..update
+    };
+    (update, announced)
+}
+
 /// Every unicast prefix an UPDATE announces, in the IPv4 NLRI field and in
 /// MP_REACH_NLRI.
 fn reachable_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
@@ -4293,6 +4310,26 @@ fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = (u32, &Prefix)> {
         .flatten()
 }
 
+/// Take the routes of address families that are not in `negotiated` out of `update`, and
+/// name those families. IPv4 unicast stays in any case, because a peer without the
+/// Multiprotocol capability has that family. `None` if no routes are left, so that the
+/// remains are not taken for an End-of-RIB.
+fn keep_negotiated(update: &Update, negotiated: &[(u16, u8)]) -> (Option<Update>, Vec<(u16, u8)>) {
+    let is_kept =
+        |family: &(u16, u8)| *family == (AFI_IPV4, SAFI_UNICAST) || negotiated.contains(family);
+    let families = update.attributes.iter().filter_map(|a| a.mp_family());
+    let (kept, ignored): (Vec<_>, Vec<_>) = families.partition(is_kept);
+    let mut update = update.clone();
+    if ignored.is_empty() {
+        return (Some(update), ignored);
+    }
+    let is_empty = kept.is_empty() && update.nlri.is_empty() && update.withdrawn.is_empty();
+    update
+        .attributes
+        .retain(|a| a.mp_family().is_none_or(|f| is_kept(&f)));
+    ((!is_empty).then_some(update), ignored)
+}
+
 /// The MP_REACH_NLRI carrying EVPN routes (AFI 25 / SAFI 70, RFC 7432 §7): the raw
 /// next-hop octets (the advertising VTEP, 4 or 16 bytes) and the EVPN NLRI.
 fn mp_reach_evpn(update: &Update) -> Option<(Vec<u8>, &[EvpnNlri])> {
@@ -4320,17 +4357,13 @@ fn mp_unreach_evpn(update: &Update) -> impl Iterator<Item = &EvpnNlri> {
 ///
 /// Leaves out the rules with an offset in a prefix (RFC 8956 §3.1). They are valid, but
 /// nothing behind the FlowSpec RIB can match on the middle of an address.
-fn mp_reach_flowspec(update: &Update, peer: IpAddr) -> Option<(u16, Vec<FlowSpec>)> {
+fn mp_reach_flowspec(update: &Update) -> Option<(u16, Vec<FlowSpec>)> {
     let (afi, nlri) = update.attributes.iter().find_map(|a| match a {
         PathAttribute::MpReachFlowSpec { afi, nlri, .. } => Some((*afi, nlri)),
         _ => None,
     })?;
-    let (ignored, usable): (Vec<_>, Vec<_>) =
-        nlri.iter().cloned().partition(FlowSpec::has_prefix_offset);
-    if let Some(first) = ignored.first() {
-        warn!(%peer, rules = ignored.len(), %first, "FlowSpec rules with a prefix offset are not supported; ignored");
-    }
-    Some((afi, usable))
+    let usable = nlri.iter().filter(|rule| !rule.has_prefix_offset());
+    Some((afi, usable.cloned().collect()))
 }
 
 /// The MP_UNREACH_NLRI FlowSpec withdrawals of an UPDATE (SAFI 133, RFC 8955),
@@ -5948,6 +5981,9 @@ async fn drive_session(
         peer_id: Ipv4Addr::UNSPECIFIED,
         four_octet: false,
         mp_ipv4: false,
+        families: Vec::new(),
+        ignored_families: Vec::new(),
+        offsets_reported: false,
         mp_ipv6: false,
         evpn_cfg: peer.evpn,
         mp_evpn: false,
@@ -6057,6 +6093,9 @@ async fn drive_session(
                             // 4-octet AS_PATH only when both speakers advertised the
                             // capability (RFC 6793 §4); we always do.
                             sess.four_octet = o.supports_four_octet_as();
+                            // Of the families we offered, those the peer has too.
+                            sess.families
+                                .retain(|&(afi, safi)| o.supports_multiprotocol(afi, safi));
                             // Send IPv4 / IPv6 NLRI only if the peer can receive them
                             // (RFC 4760 §8).
                             sess.mp_ipv4 = o.supports_ipv4_unicast();
@@ -6113,6 +6152,9 @@ async fn drive_session(
                     Message::Update(u) => {
                         if fsm.is_established() {
                             malformed_log.report(u, rd.last_message());
+                        }
+                        let update = fsm.is_established().then(|| sess.negotiated_part(u));
+                        if let Some(u) = update.flatten() {
                             if let Some((afi, safi)) = u.end_of_rib() {
                                 // An End-of-RIB marker (RFC 4724 §2): the peer has
                                 // finished re-advertising one family. Signal the
@@ -6135,7 +6177,7 @@ async fn drive_session(
                                     from_confed: sess.peer_type == PeerType::Confed,
                                     from_client: sess.peer.rr_client,
                                     ingress_iface: sess.link.as_ref().map(|(n, _)| n.clone()),
-                                    update: u.clone(),
+                                    update: u,
                                 });
                             }
                         }
@@ -6456,6 +6498,13 @@ struct Session<'a> {
     /// family in a Multiprotocol capability, or advertised none at all. Every IPv4
     /// advertisement, withdrawal and End-of-RIB is gated on it.
     mp_ipv4: bool,
+    /// The address families, as `(AFI, SAFI)`, that our OPEN offers, and once the peer's
+    /// has arrived, those that both have (RFC 4760 §8).
+    families: Vec<(u16, u8)>,
+    /// The families whose routes were ignored and that the log has named.
+    ignored_families: Vec<(u16, u8)>,
+    /// Whether the log has named a FlowSpec rule with a prefix offset.
+    offsets_reported: bool,
     /// Whether the peer advertised the IPv6-unicast Multiprotocol capability
     /// (RFC 4760) — only then do we send it IPv6 NLRI in MP_REACH_NLRI.
     mp_ipv6: bool,
@@ -6535,6 +6584,38 @@ impl Session<'_> {
     /// My-AS and the eBGP AS_PATH prepend / AGGREGATOR / OTC AS toward an eBGP peer.
     fn eff_external_as(&self) -> u32 {
         self.local_as_override.unwrap_or(self.local.external_as())
+    }
+
+    /// `update` with the routes of the negotiated address families only. The log names each
+    /// other family once per session.
+    fn negotiated_part(&mut self, update: &Update) -> Option<Update> {
+        let (update, ignored) = keep_negotiated(update, &self.families);
+        for family in ignored {
+            if !self.ignored_families.contains(&family) {
+                self.ignored_families.push(family);
+                let (afi, safi) = family;
+                warn!(peer = %self.peer.addr, afi, safi, "BGP neighbour sends routes of an address family that the session did not negotiate; ignored");
+            }
+        }
+        let update = update?;
+        self.report_offsets(&update);
+        Some(update)
+    }
+
+    /// Say once per session that the peer announces FlowSpec rules which
+    /// [`mp_reach_flowspec`] leaves out.
+    fn report_offsets(&mut self, update: &Update) {
+        let rules = update.attributes.iter().filter_map(|a| match a {
+            PathAttribute::MpReachFlowSpec { nlri, .. } => Some(nlri),
+            _ => None,
+        });
+        let first = rules.flatten().find(|rule| rule.has_prefix_offset());
+        if let Some(first) = first.filter(|_| !self.offsets_reported) {
+            self.offsets_reported = true;
+            // A rule can fill a message.
+            let rule: String = first.to_string().chars().take(LOG_RULE_CHARS).collect();
+            warn!(peer = %self.peer.addr, rule, "FlowSpec rules with a prefix offset are not supported; ignored");
+        }
     }
 
     /// Carry out the FSM's actions; returns `true` if the TCP connection must be
@@ -6623,6 +6704,11 @@ impl Session<'_> {
                             safi: SAFI_MPLS_VPN,
                         });
                     }
+                    let offered = open.capabilities.iter().filter_map(|c| match c {
+                        Capability::Multiprotocol { afi, safi } => Some((*afi, *safi)),
+                        _ => None,
+                    });
+                    self.families = offered.collect();
                     // Keep the encoded OPEN for the BMP Peer Up (RFC 7854 §4.10).
                     let open_msg = Message::Open(open);
                     self.sent_open = open_msg.encode(true, AddPath::ipv4(false));
@@ -6982,6 +7068,52 @@ mod tests {
     }
 
     #[test]
+    fn only_routes_of_negotiated_families_are_kept() {
+        let evpn = PathAttribute::MpUnreachEvpn { withdrawn: vec![] };
+        let flows = |afi| PathAttribute::MpUnreachFlowSpec {
+            afi,
+            withdrawn: vec![],
+        };
+        let unicast = |afi| PathAttribute::MpUnreachNlri {
+            afi,
+            safi: SAFI_UNICAST,
+            withdrawn: vec![],
+            path_ids: vec![],
+        };
+        let origin = PathAttribute::Origin(Origin::Igp);
+        let update = |attributes: &[&PathAttribute]| Update {
+            attributes: attributes.iter().copied().cloned().collect(),
+            ..Default::default()
+        };
+        let negotiated = [(AFI_IPV6, SAFI_UNICAST), (AFI_IPV6, SAFI_FLOWSPEC)];
+        let keep = |update: &Update| keep_negotiated(update, &negotiated);
+
+        for attribute in [unicast(AFI_IPV4), unicast(AFI_IPV6), flows(AFI_IPV6)] {
+            let update = update(&[&attribute]);
+            assert_eq!(keep(&update), (Some(update.clone()), vec![]));
+        }
+        // Each family counts for itself, and what is left is not an End-of-RIB.
+        let ignored = vec![(AFI_IPV4, SAFI_FLOWSPEC)];
+        assert_eq!(keep(&update(&[&flows(AFI_IPV4)])), (None, ignored.clone()));
+        assert_eq!(keep(&update(&[&origin, &evpn])).0, None);
+        let end_of_rib = Update::default();
+        assert_eq!(keep(&end_of_rib), (Some(end_of_rib.clone()), vec![]));
+        // The rest of the UPDATE stays.
+        let mixed = update(&[&origin, &flows(AFI_IPV4), &unicast(AFI_IPV6)]);
+        let rest = update(&[&origin, &unicast(AFI_IPV6)]);
+        assert_eq!(keep(&mixed), (Some(rest), ignored.clone()));
+        let classic = Update {
+            nlri: vec!["192.0.2.0/24".parse().unwrap()],
+            ..update(&[&origin, &flows(AFI_IPV4)])
+        };
+        let rest = Update {
+            attributes: vec![origin.clone()],
+            ..classic.clone()
+        };
+        assert_eq!(keep(&classic), (Some(rest), ignored));
+    }
+
+    #[test]
     fn flowspec_rules_with_a_prefix_offset_are_left_out_both_ways() {
         // One UPDATE, both ways: a rule with an offset of 3, then one without.
         let rules = [
@@ -7000,7 +7132,7 @@ mod tests {
             attributes: attributes.to_vec(),
             ..Default::default()
         };
-        let (afi, usable) = mp_reach_flowspec(&update, ip([192, 0, 2, 1])).unwrap();
+        let (afi, usable) = mp_reach_flowspec(&update).unwrap();
         assert_eq!(afi, AFI_IPV6);
         let shown: Vec<String> = usable.iter().map(|r| r.to_string()).collect();
         assert_eq!(shown, ["dst 2001:db8::/32"]);
@@ -8758,6 +8890,67 @@ mod tests {
             markers.push(update.end_of_rib().expect("only End-of-RIB markers"));
         }
         assert_eq!(markers[0], (AFI_IPV4, SAFI_UNICAST));
+    }
+
+    /// The families of the UPDATE a session hands on, for one that carries an IPv4
+    /// prefix, an IPv6 prefix and an IPv4 flow rule. Both ends offer unicast; the flow
+    /// rules are up to them.
+    async fn families_taken(we_offer: bool, they_offer: bool) -> Vec<(u16, u8)> {
+        let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        peer.flowspec = we_offer;
+        let flowspec = Capability::Multiprotocol {
+            afi: AFI_IPV4,
+            safi: SAFI_FLOWSPEC,
+        };
+        let open = test_peer_open(they_offer.then_some(flowspec).into_iter().collect());
+        let (_rd, mut wr, mut rx, _session, _, _) =
+            quiet_established_session(test_local(), peer, open).await;
+        let prefix = |text: &str| -> Prefix { text.parse().unwrap() };
+        let rule = FlowSpec {
+            components: vec![wren_bgp::flowspec::Component::DestPrefix(prefix(
+                "192.0.2.0/24",
+            ))],
+        };
+        let update = Update {
+            attributes: vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65002])]),
+                PathAttribute::LocalPref(100),
+                PathAttribute::MpUnreachFlowSpec {
+                    afi: AFI_IPV4,
+                    withdrawn: vec![rule],
+                },
+                PathAttribute::MpReachNlri {
+                    afi: AFI_IPV6,
+                    safi: SAFI_UNICAST,
+                    next_hop: Ipv6Addr::LOCALHOST.octets().to_vec(),
+                    nlri: vec![prefix("2001:db8:1::/48")],
+                    path_ids: vec![],
+                },
+            ],
+            withdrawn: vec![prefix("198.51.100.0/24")],
+            ..Default::default()
+        };
+        peer_send(&mut wr, &Message::Update(update)).await;
+        match timeout(Duration::from_secs(2), rx.recv()).await.unwrap() {
+            Some(PeerMsg::Update { update, .. }) => {
+                assert_eq!(update.withdrawn.len(), 1);
+                let families = update.attributes.iter().filter_map(|a| a.mp_family());
+                families.collect()
+            }
+            _ => panic!("expected the UPDATE"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_takes_the_families_that_both_ends_offered() {
+        let unicast = vec![(AFI_IPV6, SAFI_UNICAST)];
+        assert_eq!(families_taken(false, false).await, unicast);
+        assert_eq!(families_taken(true, false).await, unicast);
+        assert_eq!(families_taken(false, true).await, unicast);
+        let mut both = families_taken(true, true).await;
+        both.sort();
+        assert_eq!(both, [(AFI_IPV4, SAFI_FLOWSPEC), (AFI_IPV6, SAFI_UNICAST)]);
     }
 
     #[tokio::test]

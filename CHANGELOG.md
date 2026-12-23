@@ -15,6 +15,14 @@ follows [Semantic Versioning](https://semver.org/).
   characters used to connect and no longer do. A key of four characters or fewer was
   as good as none, because only its length counted. When the keys do not match, the
   kernel drops the segments: the session stays down, and wren's log does not say why.
+- **BGP: an eBGP neighbor needs an import policy in every address family. Check your
+  eBGP neighbors with `evpn`, `flowspec`, `srpolicy` or `link-state`.** RFC 8212 has
+  applied to unicast and VPN-IPv4 routes; it now applies to EVPN, FlowSpec, SR Policy
+  and BGP-LS routes as well. Set `import` on such a neighbor, or `require-policy = false`
+  to take everything. A filter with `default = "accept"` is enough: filters match
+  unicast routes only. The log names the neighbors without a policy when their session
+  comes up, and `policy-denied` in `show bgp neighbors` counts the routes of every
+  family. iBGP is not affected.
 
 ### Added
 
@@ -491,7 +499,15 @@ follows [Semantic Versioning](https://semver.org/).
   offset between its length and its bits (RFC 8956), which wren did not know. It now
   installs such rules with their IPv6 prefix, and they appear in `show bgp flowspec` and
   `monitor flowspec`. A rule with an offset other than 0 is valid, but wren cannot use
-  it: it ignores that rule, logs the neighbour, and takes the other rules of the UPDATE.
+  it: it ignores that rule, names the neighbour in the log once per session, and takes
+  the other rules of the UPDATE.
+- **BGP: routes are taken only for address families that the session negotiated.** A
+  session negotiates a family when both ends announce it (RFC 4760). IPv6 unicast is
+  always announced; VPN-IPv4, EVPN, FlowSpec, SR Policy and BGP-LS are with `vpnv4`,
+  `evpn`, `flowspec`, `srpolicy` and `link-state` on the neighbour. Announcements and
+  withdrawals of any other family are ignored; the log names the neighbour and the
+  family once per session. The session and the rest of the UPDATE are not affected, nor
+  is IPv4 unicast.
 - **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
   UPDATE replaces what the peer announced for the same prefix. When the new version
   failed a loop check (AS_PATH, confederation, ORIGINATOR_ID / CLUSTER_LIST) or was

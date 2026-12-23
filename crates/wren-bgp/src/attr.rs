@@ -406,6 +406,29 @@ fn discard_or_withdraw(flags: u8, canonical: u8, end: usize) -> Option<(AttrOutc
 }
 
 impl PathAttribute {
+    /// The address family, as `(AFI, SAFI)`, whose routes an MP_REACH_NLRI or an
+    /// MP_UNREACH_NLRI carries (RFC 4760). `None` for every other attribute.
+    pub fn mp_family(&self) -> Option<(u16, u8)> {
+        match self {
+            PathAttribute::MpReachNlri { afi, safi, .. }
+            | PathAttribute::MpUnreachNlri { afi, safi, .. } => Some((*afi, *safi)),
+            PathAttribute::MpReachEvpn { .. } | PathAttribute::MpUnreachEvpn { .. } => {
+                Some((AFI_L2VPN, SAFI_EVPN))
+            }
+            PathAttribute::MpReachFlowSpec { afi, .. }
+            | PathAttribute::MpUnreachFlowSpec { afi, .. } => Some((*afi, SAFI_FLOWSPEC)),
+            PathAttribute::MpReachSrPolicy { afi, .. }
+            | PathAttribute::MpUnreachSrPolicy { afi, .. } => Some((*afi, SAFI_SR_POLICY)),
+            PathAttribute::MpReachLinkState { .. } | PathAttribute::MpUnreachLinkState { .. } => {
+                Some((AFI_LINK_STATE, SAFI_LINK_STATE))
+            }
+            PathAttribute::MpReachVpn { .. } | PathAttribute::MpUnreachVpn { .. } => {
+                Some((AFI_IPV4, SAFI_MPLS_VPN))
+            }
+            _ => None,
+        }
+    }
+
     const ORIGIN: u8 = 1;
     const AS_PATH: u8 = 2;
     const NEXT_HOP: u8 = 3;
@@ -426,6 +449,19 @@ impl PathAttribute {
     const TUNNEL_ENCAP: u8 = 23;
     const ONLY_TO_CUSTOMER: u8 = 35;
     const PREFIX_SID: u8 = 40;
+
+    /// How many routes an MP_REACH_NLRI announces; `None` for any other attribute.
+    pub fn mp_reach_len(&self) -> Option<usize> {
+        match self {
+            PathAttribute::MpReachNlri { nlri, .. } => Some(nlri.len()),
+            PathAttribute::MpReachEvpn { nlri, .. } => Some(nlri.len()),
+            PathAttribute::MpReachFlowSpec { nlri, .. } => Some(nlri.len()),
+            PathAttribute::MpReachSrPolicy { nlri, .. } => Some(nlri.len()),
+            PathAttribute::MpReachLinkState { nlri, .. } => Some(nlri.len()),
+            PathAttribute::MpReachVpn { nlri, .. } => Some(nlri.len()),
+            _ => None,
+        }
+    }
 
     /// The attribute type code.
     pub fn type_code(&self) -> u8 {

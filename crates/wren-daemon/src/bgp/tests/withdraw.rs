@@ -781,6 +781,25 @@ fn a_leaked_route_replaces_the_unicast_and_vpn_routes_only() {
 }
 
 #[test]
+fn without_an_import_policy_only_the_withdrawals_count() {
+    let mut update = update_of_every_family(vec![64500], None);
+    update.attributes.push(PathAttribute::MpReachFlowSpec {
+        afi: AFI_IPV4,
+        next_hop: vec![],
+        nlri: vec![FlowSpec { components: vec![] }],
+    });
+    // Two IPv4 prefixes, and a route each of IPv6, EVPN, VPN-IPv4 and FlowSpec.
+    let (left, announced) = without_reachability(update.clone());
+    assert_eq!(announced, 6);
+    assert_eq!(reachable_unicast(&left).count(), 0);
+    assert!(mp_reach_evpn(&left).is_none() && mp_reach_vpn(&left).is_none());
+    assert!(mp_reach_flowspec(&left).is_none());
+    assert_eq!(left.withdrawn, update.withdrawn);
+    assert_eq!(left.withdrawn_path_ids, update.withdrawn_path_ids);
+    assert_eq!(mp_unreach_unicast(&left).count(), 1);
+}
+
+#[test]
 fn a_usable_update_is_left_alone() {
     let good = update_of_every_family(vec![64500], None);
     let provider = Some(BgpRole::Provider);

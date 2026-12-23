@@ -28,6 +28,9 @@
 #   * global     — the same permit-all said speaker-wide with `[bgp]
 #                  ebgp-require-policy = false` instead of per neighbour.
 #
+# A also announces a FlowSpec rule. B takes it in the last three phases and discards it
+# in the two without an import policy: the import side covers every address family.
+#
 # Usage:  bash scripts/bgp-default-deny-smoke.sh
 set -euo pipefail
 
@@ -66,7 +69,12 @@ ${3-}
 [[bgp.neighbor]]
 address   = "10.0.0.2"
 remote-as = 65002
+flowspec  = true
 $2
+
+[[bgp.flowspec.rule]]
+dest   = "10.61.0.0/24"
+action = "discard"
 EOF
 }
 
@@ -83,6 +91,7 @@ ${3-}
 [[bgp.neighbor]]
 address   = "10.0.0.1"
 remote-as = 65001
+flowspec  = true
 $2
 EOF
 }
@@ -124,6 +133,7 @@ smoke_ns bash -c '
     sleep 16
     nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show bgp routes >"$WORK/${tag}_b_bgp.txt" 2>&1 || true
     nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show bgp neighbors >"$WORK/${tag}_b_nbr.txt" 2>&1 || true
+    nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show bgp flowspec >"$WORK/${tag}_b_flow.txt" 2>&1 || true
     nsenter -t $BPID -n ip route show proto bgp >"$WORK/${tag}_b_kernel.txt" 2>&1 || true
     pkill -f "$WORK/a.sock" 2>/dev/null || true
     nsenter -t $BPID -n pkill -f "$WORK/b.sock" 2>/dev/null || true
@@ -200,6 +210,17 @@ grep -q "10.60.1.0/24" "$WORK/global_b_bgp.txt" \
 if grep -q "RFC 8212" "$WORK/b_global.log"; then
   echo "FAIL: global — B warned despite the speaker-wide opt-out"; ok=0
 fi
+
+# The FlowSpec rule follows the import policy like the prefix does.
+for tag in deny importgate; do
+  if grep -q "10.61.0.0/24" "$WORK/${tag}_b_flow.txt"; then
+    echo "FAIL: $tag — B took a FlowSpec rule with no import policy (RFC 8212)"; ok=0
+  fi
+done
+for tag in policy optout global; do
+  grep -q "10.61.0.0/24" "$WORK/${tag}_b_flow.txt" \
+    || { echo "FAIL: $tag — B did not take the FlowSpec rule"; ok=0; }
+done
 
 [[ $ok -eq 1 ]] || { echo "--- logs ---"; tail -8 "$WORK"/a_*.log "$WORK"/b_*.log 2>/dev/null; exit 1; }
 echo "bgp default-deny (RFC 8212) smoke test: OK"
