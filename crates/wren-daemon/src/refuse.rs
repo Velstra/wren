@@ -1,7 +1,8 @@
 //! Destinations that a routing protocol may not bring into the RIB: loopback,
-//! multicast and IPv6 link-local ones, and the unspecified address. None of them can be
-//! routed to another router; a neighbour that announces one is misconfigured, or
-//! wants our traffic. The router checks this in one place, for every protocol.
+//! multicast, IPv6 link-local and IPv4-mapped ones, and the unspecified address. None of
+//! them can be routed to another router; a neighbour that announces one is misconfigured,
+//! or wants our traffic. The router checks this in one place, for every protocol, and
+//! BGP where an EVPN type-5 route enters an IP-VRF, because that one bypasses the RIB.
 //! A static route is the operator's own business.
 //!
 //! `169.254.0.0/16` is link-local too (RFC 3927), but many tunnels are numbered from it,
@@ -9,6 +10,7 @@
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 use wren_core::{NextHop, Prefix, Protocol, Route};
@@ -17,17 +19,35 @@ use wren_core::{NextHop, Prefix, Protocol, Route};
 /// so without a limit a neighbour could fill the memory and the log.
 const MAX_WARNED: usize = 64;
 
-/// The routes refused so far, for one warning per source.
-#[derive(Default)]
+/// How long a source stays quiet after its warning. A neighbour that uses up
+/// [`MAX_WARNED`] hides the others for no longer than this.
+const WARN_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The sources of refused routes that had a warning in the current interval.
 pub(crate) struct Refusals {
     /// The VRF, the protocol and the next hop.
     warned: HashSet<(u32, Protocol, Option<NextHop>)>,
+    /// When the interval began.
+    since: Instant,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        Self {
+            warned: HashSet::new(),
+            since: Instant::now(),
+        }
+    }
 }
 
 impl Refusals {
-    /// Whether to keep this route out of the RIB. The first one of a source is logged
-    /// as a warning, any other for debugging only.
+    /// Whether to keep this route out of the RIB. The first one of a source in an
+    /// interval is logged as a warning, any other for debugging only.
     pub(crate) fn refuse(&mut self, route: &Route) -> bool {
+        self.refuse_at(route, Instant::now())
+    }
+
+    fn refuse_at(&mut self, route: &Route, now: Instant) -> bool {
         if !is_dynamic(route.protocol) {
             return false;
         }
@@ -37,12 +57,15 @@ impl Refusals {
         let (prefix, protocol) = (route.prefix, route.protocol.name());
         let hop = route.nexthops.first();
         let source = (route.table, route.protocol, hop.cloned());
+        if now.duration_since(self.since) >= WARN_INTERVAL {
+            (self.warned, self.since) = (HashSet::new(), now);
+        }
         if self.warned.len() < MAX_WARNED && self.warned.insert(source) {
             let via = hop.and_then(|h| h.gateway).map(|g| g.to_string());
             let interface = hop.and_then(|h| h.iface.as_deref());
             warn!(
                 %prefix, protocol, via, interface, table = route.table,
-                "refused a learned route to a {kind} destination; further ones from this source are not reported"
+                "refused a learned route to a {kind} destination; further ones from this source are not reported for an hour"
             );
         } else {
             debug!(%prefix, protocol, "refused a learned route to a {kind} destination");
@@ -61,19 +84,26 @@ fn is_dynamic(protocol: Protocol) -> bool {
 
 /// What makes this prefix one that is never routed, if anything. A shorter prefix that
 /// merely covers such addresses, like the default route, is an ordinary one.
-fn special_use(prefix: &Prefix) -> Option<&'static str> {
+pub(crate) fn special_use(prefix: &Prefix) -> Option<&'static str> {
     let addr = prefix.addr();
     let host = prefix.len() == prefix.max_len();
+    let multicast_len = if addr.is_ipv4() { 4 } else { 8 };
+    let mapped = match addr {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(a) => a.to_ipv4_mapped().is_some() && prefix.len() >= 96,
+    };
     let link_local = match addr {
         IpAddr::V4(_) => false,
         IpAddr::V6(a) => a.segments()[0] & 0xffc0 == 0xfe80 && prefix.len() >= 10,
     };
     if addr.is_loopback() {
         Some("loopback")
-    } else if addr.is_multicast() {
+    } else if addr.is_multicast() && prefix.len() >= multicast_len {
         Some("multicast")
     } else if link_local {
         Some("link-local")
+    } else if mapped {
+        Some("IPv4-mapped")
     } else if host && addr.is_unspecified() {
         Some("unspecified")
     } else {
@@ -104,6 +134,9 @@ mod tests {
             ("febf::1/128", "link-local"),
             ("0.0.0.0/32", "unspecified"),
             ("::/128", "unspecified"),
+            ("::ffff:0:0/96", "IPv4-mapped"),
+            ("::ffff:127.0.0.1/128", "IPv4-mapped"),
+            ("::ffff:10.0.0.0/104", "IPv4-mapped"),
         ] {
             assert_eq!(
                 special_use(&prefix.parse().unwrap()),
@@ -124,6 +157,12 @@ mod tests {
             "169.253.0.0/16",
             "223.255.255.0/24",
             "240.0.0.0/8",
+            "224.0.0.0/3",
+            "fe80::/9",
+            "fe00::/7",
+            "::/8",
+            "::fffe:0:0/95",
+            "::fffe:0:0/96",
             "fe00::/9",
             "fec0::/64",
             "fd00::/8",
@@ -163,5 +202,12 @@ mod tests {
             assert!(refusals.refuse(&route("127.0.0.1/32", Protocol::Rip, &via)));
         }
         assert_eq!(refusals.warned.len(), MAX_WARNED);
+        // An hour later there is room for others again.
+        let other = route("127.0.0.1/32", Protocol::Bgp, "10.0.2.1");
+        let start = refusals.since;
+        assert!(refusals.refuse_at(&other, start + WARN_INTERVAL - Duration::from_secs(1)));
+        assert_eq!(refusals.warned.len(), MAX_WARNED);
+        assert!(refusals.refuse_at(&other, start + WARN_INTERVAL));
+        assert_eq!(refusals.warned.len(), 1);
     }
 }

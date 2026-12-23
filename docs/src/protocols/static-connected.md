@@ -23,9 +23,12 @@ Wren keeps a route out of its table if a routing protocol (RIP, OSPF, IS-IS, Bab
 - loopback: `127.0.0.0/8`, `::1`
 - multicast: `224.0.0.0/4`, `ff00::/8`
 - IPv6 link-local: `fe80::/10`
+- IPv4-mapped: `::ffff:0:0/96`
 - the unspecified address as a host route: `0.0.0.0/32`, `::/128`
 
-A shorter prefix that merely covers them, like a default route, is not affected. The first such route of each source gives one warning in the log, with the next hop; the rest appear at debug level. `wren show routes` does not list a refused route, but the protocol's own table, such as `wren show rip`, still does. The protocols may still pass such a route on to other routers, so stop it where it comes from.
+A shorter prefix that merely covers them, like a default route, is not affected. The first such route of each source gives one warning in the log per hour, with the next hop; the rest appear at debug level. At most 64 sources get a warning per hour. `wren show routes` does not list a refused route, but the protocol's own table, such as `wren show rip`, still does. The protocols may still pass such a route on to other routers, so stop it where it comes from.
+
+An EVPN type-5 route to such a destination does not enter an IP-VRF; the log says so at debug level only. FlowSpec rules may name these destinations: they filter traffic and route nothing.
 
 A static route to such a destination is installed as configured.
 

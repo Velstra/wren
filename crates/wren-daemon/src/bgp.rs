@@ -1768,6 +1768,22 @@ fn evpn_event_for(vni: u32, change: &EviChange) -> EvpnEvent {
     }
 }
 
+/// Fold an EVPN change into an IP-VRF, unless it is a route to a destination that is
+/// never routed (see [`crate::refuse`]).
+fn import_into_ip_vrf(ev: &EvpnRibEvent, table: &mut IpVrfTable) -> Option<IpVrfChange> {
+    if let EvpnRibEvent::Best {
+        nlri: EvpnNlri::IpPrefix { prefix, .. },
+        ..
+    } = ev
+    {
+        if let Some(kind) = crate::refuse::special_use(prefix) {
+            debug!(%prefix, "refused an EVPN route to a {kind} destination");
+            return None;
+        }
+    }
+    table.apply(ev)
+}
+
 /// The monitor event for one IP-VRF routing change, keyed by the tenant's L3 VNI.
 fn ip_vrf_event_for(l3_vni: u32, change: &IpVrfChange) -> EvpnEvent {
     match change {
@@ -5140,7 +5156,7 @@ async fn handle_evpn_event(
     // The same fold for the tenant IP-VRFs: type-5 routes the MAC-VRFs skipped land
     // here and stream out as routing (not bridging) deltas.
     for (vrf, table) in ip_vrfs.iter_mut() {
-        if let Some(change) = table.apply(&ev) {
+        if let Some(change) = import_into_ip_vrf(&ev, table) {
             info!(ip_vrf = %vrf.name, l3_vni = vrf.l3_vni, "EVPN IP-VRF view updated");
             fanout_monitor(evpn_subscribers, ip_vrf_event_for(vrf.l3_vni, &change));
         }
@@ -10149,6 +10165,38 @@ mod tests {
         // The gateway was unspecified on the wire and must not be rendered as a
         // usable next hop.
         assert!(!out.contains("gw 0.0.0.0"), "{out}");
+    }
+
+    /// A type-5 route bypasses the RIB and its check, so the IP-VRF has one of its own.
+    #[test]
+    fn an_ip_vrf_does_not_import_a_prefix_that_is_never_routed() {
+        let vrf = test_ip_vrf(&[], None);
+        let mut table = IpVrfTable::new(vrf.rt_import.clone());
+        let mut rib = EvpnRib::new();
+        for (prefix, imported) in [
+            ("127.0.0.1/32", false),
+            ("::ffff:127.0.0.1/128", false),
+            ("169.254.7.0/30", true),
+            ("0.0.0.0/0", true),
+        ] {
+            let mut path = learned_path(true, [10, 0, 0, 9]);
+            path.ext_communities = vec![wren_bgp::evpn_rib::auto_route_target(65001, 50100)];
+            let prefix = prefix.parse().unwrap();
+            let nlri = EvpnNlri::IpPrefix {
+                rd: vrf.rd,
+                esi: Esi::ZERO,
+                eth_tag: 0,
+                prefix,
+                gw: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                label: 50100,
+            };
+            let from = ip([10, 0, 0, 9]);
+            let best = rib.update(from, nlri.clone(), path).expect("a best path");
+            assert_eq!(import_into_ip_vrf(&best, &mut table).is_some(), imported);
+            assert_eq!(table.lookup(&prefix).is_some(), imported, "{prefix}");
+            let gone = rib.withdraw(from, nlri).expect("it was the best path");
+            assert_eq!(import_into_ip_vrf(&gone, &mut table).is_some(), imported);
+        }
     }
 
     /// A tenant IP-VRF that has imported `count` remote type-5 prefixes.
