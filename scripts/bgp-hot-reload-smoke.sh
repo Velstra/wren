@@ -166,6 +166,14 @@ CFG
   echo "$n3" | grep -q "10.0.0.2 AS 65002 Established" || { echo "FAIL: B flapped across the REMOVE reload"; ok=0; }
   echo "$r3" | grep -q "10.20.0.0/24.*proto bgp"       || { echo "FAIL: B-learned route lost across the REMOVE reload"; ok=0; }
 
+  # phase 4: a change to a neighbour that stays is not taken over, and the log says so.
+  grep -q "takes effect when wren is restarted" "$WORK/a.log" && { echo "FAIL: a restart asked for without need"; ok=0; } || true
+  echo "hold-time = 30" >>"$WORK/a.toml"
+  echo "=== phase 4: SIGHUP A after CHANGING neighbour B ==="
+  kill -HUP $APID
+  sleep 2
+  grep "takes effect when wren is restarted" "$WORK/a.log" | grep "neighbor 10.0.0.2" || { echo "FAIL: nothing said about the changed neighbour B"; ok=0; }
+
   if [[ $ok -ne 1 ]]; then echo "--- A log ---"; cat "$WORK/a.log"; echo "--- C log ---"; cat "$WORK/c.log"; fi
   kill $APID 2>/dev/null || true
   kill $BPID 2>/dev/null || true

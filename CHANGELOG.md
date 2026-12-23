@@ -305,6 +305,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A reload says which BGP changes it does not take over.** A reload adds and removes
+  neighbors. A change to a neighbor that stays, such as another export filter, or to
+  the rest of `[bgp]` was dropped without a word, also for sessions that start later.
+  It still takes a restart of wren; the log now says so and names the neighbor.
 - **Changing or removing many IPv4 routes took minutes and cut the traffic
   meanwhile.** Before it removed a route with metric 0, wren read all routes back
   from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,

@@ -363,6 +363,7 @@ fn should_initiate(passive: bool, shutdown: bool) -> bool {
 }
 
 /// One configured BGP peer.
+#[derive(Clone, PartialEq)]
 pub struct BgpPeerCfg {
     /// The peer's transport address — IPv4, or IPv6 for an unnumbered/RFC 5549
     /// session (the BGP TCP connection itself rides over IPv6).
@@ -4940,9 +4941,9 @@ fn local_with_peers(
 /// The neighbour delta a live configuration reload (SIGHUP) hands the BGP engine: peers
 /// to start a session for (`add`) and peers whose neighbour statement was removed
 /// (`remove`, by transport address). Unchanged neighbours are left untouched — their
-/// session and learned routes survive the reload. Per-neighbour attribute changes on an
-/// existing peer (timers, filters, policy) are out of scope and handled as a restart of
-/// that neighbour is not attempted here.
+/// session and learned routes survive the reload. A change to an existing peer (timers,
+/// filters, policy) is not handed over: it takes effect when wren is restarted, and
+/// [`crate::bgp_reload`] says so.
 pub struct BgpReconfig {
     /// Newly-configured peers to dial and bring up.
     pub add: Vec<BgpPeerCfg>,
