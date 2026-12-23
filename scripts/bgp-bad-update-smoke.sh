@@ -3,11 +3,14 @@
 # UPDATEs wren may not use. Fully self-contained and rootless.
 #
 # An UPDATE replaces what the peer announced for the same routes, so an UPDATE that
-# cannot be used has to take them away, and must not end the session. The peer is a
+# cannot be used has to take them away. It ends the session only if it cannot be told
+# which routes those are. The peer is a
 # script, scripts/bgp-bad-update/peer.py, as no BGP implementation sends such messages.
 # It checks, for IPv4 with an IPv6 next hop, IPv6, EVPN and VPN-IPv4 routes:
-#   * a malformed attribute beside the routes, missing mandatory attributes, and a next
-#     hop that cannot be used withdraw the routes;
+#   * a malformed attribute beside the routes and missing mandatory attributes withdraw
+#     the routes;
+#   * a next hop of a wrong length, a route that is cut off and a repeated MP_REACH_NLRI
+#     end the session with a NOTIFICATION, and the log shows the message;
 #   * a withdrawal beside a malformed attribute counts;
 #   * an EVPN withdrawal need not repeat the label and the ESI (RFC 7432 §7.2);
 #   * after a graceful restart (RFC 4724), what is left of a malformed UPDATE does not
@@ -59,5 +62,10 @@ smoke_ns --timeout 120 bash -c '
     echo "--- wren log ---"; tail -40 "$WORK/log"
     exit 1
   fi
+  grep -q "routes in an UPDATE cannot be read.*ffffffff" "$WORK/log" || {
+    echo "FAIL: the log does not show the UPDATE that ended a session"
+    tail -5 "$WORK/log"
+    exit 1
+  }
 '
 echo "bgp bad update smoke test: OK"

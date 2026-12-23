@@ -57,7 +57,7 @@ use wren_bgp::fsm::{Action, BgpFsm, Event, State, CODE_CEASE, CODE_OPEN_MESSAGE}
 use wren_bgp::large_community::format_large_community;
 use wren_bgp::link_state::{BgpLsAttribute, LinkStateNlri, AFI_LINK_STATE, SAFI_LINK_STATE};
 use wren_bgp::link_state_rib::{LinkStateEntry, LinkStateRib, LinkStateRibEvent};
-use wren_bgp::message::{AddPath, Message, Notification, Open, Update};
+use wren_bgp::message::{AddPath, DecodeError, Message, Notification, Open, Update};
 use wren_bgp::rib::{BgpRib, RibEvent};
 use wren_bgp::rpki::{Roa, RoaTable, Validity};
 use wren_bgp::sr_policy::{SrPolicyEncoding, SrPolicyNlri, TunnelTlv, SAFI_SR_POLICY};
@@ -86,6 +86,9 @@ use announced::{Announced, RouteSource};
 // Splitting a session's byte stream into messages.
 mod reader;
 use reader::MessageReader;
+// What the log says about an UPDATE with an error.
+mod malformed;
+use malformed::hex;
 
 /// How long to wait for an outgoing TCP connection before retrying.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -990,7 +993,12 @@ enum PeerMsg {
     /// The session left Established / went down — flush the peer's routes, but only
     /// if `conn_id` is still the current connection (a stale loser's Down is
     /// ignored, so it can't evict the surviving session).
-    Down { peer: IpAddr, conn_id: u64 },
+    /// Without `retain`, a graceful-restart helper must not keep the peer's routes.
+    Down {
+        peer: IpAddr,
+        conn_id: u64,
+        retain: bool,
+    },
     /// The peer sent a ROUTE-REFRESH (RFC 2918): re-advertise our Adj-RIB-Out to it.
     /// `conn_id` guards against a stale connection (like [`PeerMsg::Down`]).
     RefreshRequest { peer: IpAddr, conn_id: u64 },
@@ -2998,7 +3006,11 @@ pub async fn run(
                     }
                 }
             }
-            PeerMsg::Down { peer: p, conn_id } => {
+            PeerMsg::Down {
+                peer: p,
+                conn_id,
+                retain,
+            } => {
                 // Ignore a Down from a connection that is no longer the current one
                 // (a loser of §6.8 collision resolution closing after a Cease) — it
                 // must not evict the surviving session or withdraw its routes.
@@ -3025,20 +3037,20 @@ pub async fn run(
                 // in service (and in the kernel FIB) as stale and its Restart Timer
                 // starts. The F flag is judged on the OPEN after the restart, not
                 // here. Routes of any other family are withdrawn as usual.
-                let (keep, drop) = gr_retention(gr_helper.get(&p), rib.prefixes_from(p));
-                let keep_vpn: BTreeSet<VpnKey> =
-                    if gr_helper.get(&p).is_some_and(|g| g.vpnv4.is_some()) {
-                        vpn.keys_from(p).into_iter().collect()
-                    } else {
-                        BTreeSet::new()
-                    };
+                let helped = gr_helper.get(&p).filter(|_| retain);
+                let (keep, drop) = gr_retention(helped, rib.prefixes_from(p));
+                let keep_vpn: BTreeSet<VpnKey> = if helped.is_some_and(|g| g.vpnv4.is_some()) {
+                    vpn.keys_from(p).into_iter().collect()
+                } else {
+                    BTreeSet::new()
+                };
                 // What is retained per family decides how the rest goes below: the
                 // unicast prefixes not kept one by one (or all at once), the VPN
                 // routes all together unless kept.
                 let retained_unicast = !keep.is_empty();
                 let retained_vpn = !keep_vpn.is_empty();
                 if retained_unicast || retained_vpn {
-                    let secs = gr_helper.get(&p).map_or(1, |g| g.restart_time.max(1)) as u64;
+                    let secs = helped.map_or(1, |g| g.restart_time.max(1)) as u64;
                     let s = StalePeer {
                         prefixes: keep,
                         vpn: keep_vpn,
@@ -3046,6 +3058,8 @@ pub async fn run(
                     };
                     info!(peer = %p, count = s.len(), seconds = secs, "BGP graceful restart: retaining peer routes (helper)");
                     stale.insert(p, s);
+                } else {
+                    stale.remove(&p);
                 }
                 // ADD-PATH (RFC 7911): stop tracking what we advertised to this peer
                 // (if it was an add-path-send peer), and remember its withdrawn
@@ -4503,13 +4517,7 @@ fn reachability_to_withdrawals(
     withdrawn_path_ids.resize(withdrawn.len(), 0);
     let attributes = attributes
         .into_iter()
-        .map(|a| {
-            if affected(&a) {
-                mp_reach_to_unreach(a)
-            } else {
-                a
-            }
-        })
+        .map(|a| if affected(&a) { a.into_withdrawal() } else { a })
         .collect();
     Update {
         withdrawn,
@@ -4517,37 +4525,6 @@ fn reachability_to_withdrawals(
         withdrawn_path_ids,
         malformed,
         ..Default::default()
-    }
-}
-
-/// The MP_UNREACH_NLRI for the routes of an MP_REACH_NLRI; any other attribute as is.
-fn mp_reach_to_unreach(attribute: PathAttribute) -> PathAttribute {
-    use PathAttribute as A;
-    match attribute {
-        A::MpReachNlri {
-            afi,
-            safi,
-            nlri,
-            path_ids,
-            ..
-        } => A::MpUnreachNlri {
-            afi,
-            safi,
-            withdrawn: nlri,
-            path_ids,
-        },
-        A::MpReachEvpn { nlri, .. } => A::MpUnreachEvpn { withdrawn: nlri },
-        A::MpReachFlowSpec { afi, nlri, .. } => A::MpUnreachFlowSpec {
-            afi,
-            withdrawn: nlri,
-        },
-        A::MpReachSrPolicy { afi, nlri, .. } => A::MpUnreachSrPolicy {
-            afi,
-            withdrawn: nlri,
-        },
-        A::MpReachLinkState { nlri, .. } => A::MpUnreachLinkState { withdrawn: nlri },
-        A::MpReachVpn { nlri, .. } => A::MpUnreachVpn { withdrawn: nlri },
-        other => other,
     }
 }
 
@@ -6394,10 +6371,21 @@ async fn drive_session(
                         Step::Handled
                     }
                 },
-                Err(e) => {
-                    debug!(peer = %sess.peer.addr, error = %e, "BGP read error");
-                    Step::ReadFailed
-                }
+                Err(e) => match e.downcast_ref().and_then(DecodeError::notification) {
+                    Some(notification) => {
+                        warn!(
+                            peer = %sess.peer.addr,
+                            error = %format!("{e:#}"),
+                            update = %hex(rd.last_message()),
+                            "resetting the BGP session: the routes in an UPDATE cannot be read"
+                        );
+                        Step::Unreadable(notification)
+                    }
+                    None => {
+                        debug!(peer = %sess.peer.addr, error = %format!("{e:#}"), "BGP read error");
+                        Step::ReadFailed
+                    }
+                },
             },
             () = &mut hold => Step::Event(Event::HoldTimerExpires),
             () = &mut ka => Step::Event(Event::KeepaliveTimerExpires),
@@ -6678,6 +6666,14 @@ async fn drive_session(
                 sess.report_down().await;
                 return Ok(());
             }
+            Step::Unreadable(notification) => {
+                // The routes that the UPDATE replaces or withdraws are not known, so none
+                // of this peer's may stay, not even as a graceful-restart helper: that is
+                // for sessions that end without a NOTIFICATION (RFC 4724 §4.2).
+                let _ = sess.send(&Message::Notification(notification)).await;
+                sess.report_down_with(false).await;
+                return Ok(());
+            }
             Step::ReadFailed => {
                 let acts = fsm.handle(Event::TcpConnectionFails);
                 let _ = sess.apply(&acts).await;
@@ -6724,6 +6720,8 @@ enum Step {
     /// The central task evicted this session by dropping its command Sender (its
     /// queue overflowed): reset the session so it resynchronises.
     Evicted,
+    /// An UPDATE whose routes cannot be read (RFC 7606 §3 j): send this and reset.
+    Unreadable(Notification),
     ReadFailed,
 }
 
@@ -7884,7 +7882,7 @@ impl Session<'_> {
             )]));
             attributes.push(PathAttribute::MpReachSrPolicy {
                 afi,
-                next_hop: vec![],
+                next_hop: self.local_ip.octets().to_vec(),
                 nlri: vec![*nlri],
             });
             self.send(&Message::Update(Update {
@@ -7995,12 +7993,18 @@ impl Session<'_> {
     /// peer's routes and the connector re-dials. A no-op before Established or after
     /// Down was already reported.
     async fn report_down(&mut self) {
+        self.report_down_with(true).await;
+    }
+
+    /// `retain`: see [`PeerMsg::Down`].
+    async fn report_down_with(&mut self, retain: bool) {
         if self.established {
             let _ = self
                 .tx
                 .send(PeerMsg::Down {
                     peer: self.peer.addr,
                     conn_id: self.conn_id,
+                    retain,
                 })
                 .await;
             self.established = false;
@@ -9830,6 +9834,41 @@ mod tests {
                 _ => continue, // KEEPALIVEs sent before the eviction
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_update_whose_routes_cannot_be_read_resets_the_session() {
+        // RFC 7606 §7.11: with a next hop of 5 octets nobody knows where the routes
+        // begin. The peer is told why, and gets no graceful-restart retention.
+        let (mut rd, mut wr, mut rx, _cmd_tx, conn_id, _) = quiet_established_session(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
+        let mp_reach = [0x80, 14, 12, 0, 1, 1, 5, 192, 0, 2, 7, 0, 0, 8, 10];
+        let mut wire = Message::Keepalive.encode(true, AddPath::ipv4(false));
+        wire.extend([0, 0, 0, mp_reach.len() as u8]);
+        wire.extend(mp_reach);
+        wire[17] = wire.len() as u8;
+        wire[18] = 2; // UPDATE
+        wr.write_all(&wire).await.unwrap();
+
+        let deadline = Duration::from_secs(2);
+        let down = timeout(deadline, rx.recv()).await.unwrap();
+        assert!(matches!(
+            down,
+            Some(PeerMsg::Down { conn_id: c, retain: false, .. }) if c == conn_id
+        ));
+        let sent = loop {
+            match rd.next(true, AddPath::ipv4(false)).await.unwrap() {
+                Message::Notification(n) => break n,
+                _ => continue,
+            }
+        };
+        // UPDATE Message Error, Optional Attribute Error (RFC 4760 §7).
+        assert_eq!((sent.code, sent.subcode), (3, 9));
+        assert_eq!(sent.data, mp_reach);
     }
 
     #[tokio::test]

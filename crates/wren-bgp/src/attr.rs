@@ -376,7 +376,7 @@ pub enum PathAttribute {
 /// "treat-as-withdraw": either the attribute is malformed in a way that could
 /// affect route selection, or the attribute block itself is unparseable (§4). The
 /// remaining two categories, "session reset" and "AFI/SAFI disable", are decided
-/// at the message level and never by an individual attribute.
+/// at the message level.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttrOutcome {
     /// The attribute decoded cleanly and takes part in the UPDATE.
@@ -385,11 +385,7 @@ pub enum AttrOutcome {
     /// attribute itself: drop it and process the rest of the UPDATE normally.
     /// Reserved for attributes that cannot affect route selection or installation
     /// (§2) — in practice ATOMIC_AGGREGATE (§7.6) and AGGREGATOR (§7.7).
-    Discard {
-        /// The discarded attribute's type code, so the caller can still enforce
-        /// the once-per-UPDATE rule of §3(g) against it.
-        type_code: u8,
-    },
+    Discard,
 }
 
 /// Classify a malformed-but-discardable attribute. RFC 7606 §3(c) escalates
@@ -397,12 +393,7 @@ pub enum AttrOutcome {
 /// attribute is, and §7.6/§7.7 prescribe discard only for a bad length — so an
 /// attribute qualifies for discard solely when its flags are canonical and it is
 /// the length that is wrong. `canonical` is the attribute's canonical flag byte.
-fn discard_or_withdraw(
-    flags: u8,
-    canonical: u8,
-    type_code: u8,
-    end: usize,
-) -> Option<(AttrOutcome, usize)> {
+fn discard_or_withdraw(flags: u8, canonical: u8, end: usize) -> Option<(AttrOutcome, usize)> {
     // Mirrors the flag validation applied to well-formed attributes below.
     let defining = FLAG_OPTIONAL | FLAG_TRANSITIVE;
     if flags & defining != canonical & defining {
@@ -411,7 +402,7 @@ fn discard_or_withdraw(
     if canonical & defining != FLAG_OPTIONAL | FLAG_TRANSITIVE && flags & FLAG_PARTIAL != 0 {
         return None;
     }
-    Some((AttrOutcome::Discard { type_code }, end))
+    Some((AttrOutcome::Discard, end))
 }
 
 impl PathAttribute {
@@ -736,63 +727,188 @@ impl PathAttribute {
         Some((type_code, buf.get(header..end)?, end))
     }
 
-    /// The MP_UNREACH_NLRI that withdraws the routes in the value of an MP_REACH_NLRI
-    /// (whatever its next hop) or an MP_UNREACH_NLRI. `None` for any other attribute, and
-    /// if the routes cannot be read.
-    pub(crate) fn withdrawal_of(
+    /// Whether attributes of this type carry routes of their own (RFC 4760).
+    pub(crate) fn is_multiprotocol(type_code: u8) -> bool {
+        matches!(type_code, Self::MP_REACH_NLRI | Self::MP_UNREACH_NLRI)
+    }
+
+    /// Read an MP_REACH_NLRI or MP_UNREACH_NLRI. `Ok(None)` if its routes are of a family
+    /// this speaker does not know. An error if it cannot be told which routes are meant:
+    /// a wrong next hop length moves where they begin (RFC 7606 §7.11), and §5.3 counts
+    /// wrong flags among these cases.
+    pub(crate) fn decode_multiprotocol(
+        flags: u8,
         type_code: u8,
         value: &[u8],
         add_path: AddPath,
-    ) -> Option<PathAttribute> {
-        let family = value.get(..3)?;
-        let nlri = match type_code {
-            Self::MP_UNREACH_NLRI => &value[3..],
-            // AFI(2) · SAFI(1) · NHLen(1) · NextHop(NHLen) · Reserved(1) · NLRI.
-            Self::MP_REACH_NLRI => value.get(4 + usize::from(*value.get(3)?) + 1..)?,
-            _ => return None,
+    ) -> Result<Option<PathAttribute>, String> {
+        if flags & (FLAG_OPTIONAL | FLAG_TRANSITIVE) != FLAG_OPTIONAL {
+            return Err(format!("attribute flags {flags:#04x}"));
+        }
+        let Some((&[afi_hi, afi_lo, safi], rest)) = value.split_first_chunk() else {
+            return Err("no address family".into());
         };
-        Self::decode_mp_unreach(&[family, nlri].concat(), add_path)
+        let afi = u16::from_be_bytes([afi_hi, afi_lo]);
+        if !known_family(afi, safi) {
+            return Ok(None);
+        }
+        let unreadable = || "a route that cannot be read".to_owned();
+        if type_code == Self::MP_UNREACH_NLRI {
+            let withdrawn = Self::decode_unreach(afi, safi, rest, add_path);
+            return withdrawn.map(Some).ok_or_else(unreadable);
+        }
+        // NHLen(1) · NextHop(NHLen) · Reserved(1) · NLRI.
+        let nh_len = rest.first().copied().map_or(0, usize::from);
+        let next_hop = rest.get(1..1 + nh_len);
+        let (Some(next_hop), Some(nlri)) = (next_hop, rest.get(2 + nh_len..)) else {
+            return Err("cut off before its routes".into());
+        };
+        if !valid_next_hop_len(afi, safi, nh_len) {
+            return Err(format!("a next hop of {nh_len} octets"));
+        }
+        Self::decode_reach(afi, safi, next_hop.to_vec(), nlri, add_path)
+            .map(Some)
+            .ok_or_else(unreadable)
     }
 
-    /// Decode the value of an MP_UNREACH_NLRI (RFC 4760 §4): AFI(2) · SAFI(1) · routes.
-    fn decode_mp_unreach(value: &[u8], add_path: AddPath) -> Option<PathAttribute> {
-        if value.len() < 3 {
-            return None;
-        }
-        let afi = u16::from_be_bytes([value[0], value[1]]);
-        let safi = value[2];
-        Some(if afi == AFI_L2VPN && safi == SAFI_EVPN {
-            let withdrawn = decode_evpn_nlris(&value[3..])?;
-            PathAttribute::MpUnreachEvpn { withdrawn }
-        } else if safi == SAFI_FLOWSPEC {
-            let withdrawn = decode_flowspec_nlris(&value[3..])?;
-            PathAttribute::MpUnreachFlowSpec { afi, withdrawn }
-        } else if safi == SAFI_SR_POLICY {
-            let withdrawn = decode_sr_policy_nlris(&value[3..], afi)?;
-            PathAttribute::MpUnreachSrPolicy { afi, withdrawn }
-        } else if afi == AFI_LINK_STATE && safi == SAFI_LINK_STATE {
-            let withdrawn = decode_ls_nlris(&value[3..])?;
-            PathAttribute::MpUnreachLinkState { withdrawn }
-        } else if afi == AFI_IPV4 && safi == SAFI_MPLS_VPN {
-            let withdrawn = decode_vpn_nlris(&value[3..])?;
-            PathAttribute::MpUnreachVpn { withdrawn }
-        } else {
-            // The same gate on the withdraw side. A withdraw for a
-            // family we never advertised support for cannot name a route
-            // we hold, and misparsing it would manufacture IPv4
-            // withdrawals out of somebody else's address format.
-            if !known_family(afi, safi) {
-                return None;
-            }
-            let (withdrawn, path_ids) =
-                decode_mp_prefixes(&value[3..], afi, add_path.covers(afi, safi))?;
-            PathAttribute::MpUnreachNlri {
+    /// The routes in an MP_UNREACH_NLRI of a [`known_family`].
+    fn decode_unreach(
+        afi: u16,
+        safi: u8,
+        routes: &[u8],
+        add_path: AddPath,
+    ) -> Option<PathAttribute> {
+        Some(match (afi, safi) {
+            (AFI_L2VPN, SAFI_EVPN) => PathAttribute::MpUnreachEvpn {
+                withdrawn: decode_evpn_nlris(routes)?,
+            },
+            (_, SAFI_FLOWSPEC) => PathAttribute::MpUnreachFlowSpec {
                 afi,
-                safi,
-                withdrawn,
-                path_ids,
+                withdrawn: decode_flowspec_nlris(routes)?,
+            },
+            (_, SAFI_SR_POLICY) => PathAttribute::MpUnreachSrPolicy {
+                afi,
+                withdrawn: decode_sr_policy_nlris(routes, afi)?,
+            },
+            (AFI_LINK_STATE, SAFI_LINK_STATE) => PathAttribute::MpUnreachLinkState {
+                withdrawn: decode_ls_nlris(routes)?,
+            },
+            (AFI_IPV4, SAFI_MPLS_VPN) => PathAttribute::MpUnreachVpn {
+                withdrawn: decode_vpn_nlris(routes)?,
+            },
+            _ => {
+                let with_ids = add_path.covers(afi, safi);
+                let (withdrawn, path_ids) = decode_mp_prefixes(routes, afi, with_ids)?;
+                PathAttribute::MpUnreachNlri {
+                    afi,
+                    safi,
+                    withdrawn,
+                    path_ids,
+                }
             }
         })
+    }
+
+    /// The routes in an MP_REACH_NLRI of a [`known_family`].
+    fn decode_reach(
+        afi: u16,
+        safi: u8,
+        next_hop: Vec<u8>,
+        routes: &[u8],
+        add_path: AddPath,
+    ) -> Option<PathAttribute> {
+        Some(match (afi, safi) {
+            (AFI_L2VPN, SAFI_EVPN) => PathAttribute::MpReachEvpn {
+                next_hop,
+                nlri: decode_evpn_nlris(routes)?,
+            },
+            (_, SAFI_FLOWSPEC) => PathAttribute::MpReachFlowSpec {
+                afi,
+                next_hop,
+                nlri: decode_flowspec_nlris(routes)?,
+            },
+            (_, SAFI_SR_POLICY) => PathAttribute::MpReachSrPolicy {
+                afi,
+                next_hop,
+                nlri: decode_sr_policy_nlris(routes, afi)?,
+            },
+            (AFI_LINK_STATE, SAFI_LINK_STATE) => PathAttribute::MpReachLinkState {
+                next_hop,
+                nlri: decode_ls_nlris(routes)?,
+            },
+            (AFI_IPV4, SAFI_MPLS_VPN) => PathAttribute::MpReachVpn {
+                next_hop,
+                nlri: decode_vpn_nlris(routes)?,
+            },
+            _ => {
+                let with_ids = add_path.covers(afi, safi);
+                let (nlri, path_ids) = decode_mp_prefixes(routes, afi, with_ids)?;
+                PathAttribute::MpReachNlri {
+                    afi,
+                    safi,
+                    next_hop,
+                    nlri,
+                    path_ids,
+                }
+            }
+        })
+    }
+
+    /// The number of routes in an MP_REACH_NLRI, and 0 for any other attribute.
+    pub(crate) fn announced(&self) -> usize {
+        match self {
+            PathAttribute::MpReachNlri { nlri, .. } => nlri.len(),
+            PathAttribute::MpReachEvpn { nlri, .. } => nlri.len(),
+            PathAttribute::MpReachFlowSpec { nlri, .. } => nlri.len(),
+            PathAttribute::MpReachSrPolicy { nlri, .. } => nlri.len(),
+            PathAttribute::MpReachLinkState { nlri, .. } => nlri.len(),
+            PathAttribute::MpReachVpn { nlri, .. } => nlri.len(),
+            _ => 0,
+        }
+    }
+
+    /// Whether this is an MP_UNREACH_NLRI without a route.
+    pub(crate) fn is_empty_withdrawal(&self) -> bool {
+        match self {
+            PathAttribute::MpUnreachNlri { withdrawn, .. } => withdrawn.is_empty(),
+            PathAttribute::MpUnreachEvpn { withdrawn } => withdrawn.is_empty(),
+            PathAttribute::MpUnreachFlowSpec { withdrawn, .. } => withdrawn.is_empty(),
+            PathAttribute::MpUnreachSrPolicy { withdrawn, .. } => withdrawn.is_empty(),
+            PathAttribute::MpUnreachLinkState { withdrawn } => withdrawn.is_empty(),
+            PathAttribute::MpUnreachVpn { withdrawn } => withdrawn.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// The MP_UNREACH_NLRI for the routes of an MP_REACH_NLRI; any other attribute as is.
+    pub fn into_withdrawal(self) -> PathAttribute {
+        use PathAttribute as A;
+        match self {
+            A::MpReachNlri {
+                afi,
+                safi,
+                nlri,
+                path_ids,
+                ..
+            } => A::MpUnreachNlri {
+                afi,
+                safi,
+                withdrawn: nlri,
+                path_ids,
+            },
+            A::MpReachEvpn { nlri, .. } => A::MpUnreachEvpn { withdrawn: nlri },
+            A::MpReachFlowSpec { afi, nlri, .. } => A::MpUnreachFlowSpec {
+                afi,
+                withdrawn: nlri,
+            },
+            A::MpReachSrPolicy { afi, nlri, .. } => A::MpUnreachSrPolicy {
+                afi,
+                withdrawn: nlri,
+            },
+            A::MpReachLinkState { nlri, .. } => A::MpUnreachLinkState { withdrawn: nlri },
+            A::MpReachVpn { nlri, .. } => A::MpUnreachVpn { withdrawn: nlri },
+            other => other,
+        }
     }
 
     /// Decode one attribute from the front of `buf`, returning it and the number
@@ -837,7 +953,7 @@ impl PathAttribute {
                 // affect route selection the prescribed handling is attribute
                 // discard rather than withdrawing the UPDATE's routes.
                 if !value.is_empty() {
-                    return discard_or_withdraw(flags, FLAG_TRANSITIVE, type_code, end);
+                    return discard_or_withdraw(flags, FLAG_TRANSITIVE, end);
                 }
                 PathAttribute::AtomicAggregate
             }
@@ -881,92 +997,9 @@ impl PathAttribute {
                     .collect();
                 PathAttribute::LargeCommunities(comms)
             }
-            Self::MP_REACH_NLRI => {
-                // AFI(2) · SAFI(1) · NHLen(1) · NextHop(NHLen) · Reserved(1) · NLRI.
-                if value.len() < 5 {
-                    return None;
-                }
-                let afi = u16::from_be_bytes([value[0], value[1]]);
-                let safi = value[2];
-                let nh_len = value[3] as usize;
-                let nh_end = 4 + nh_len;
-                if value.len() < nh_end + 1 {
-                    return None;
-                }
-                let next_hop = value[4..nh_end].to_vec();
-                // value[nh_end] is the Reserved octet.
-                if afi == AFI_L2VPN && safi == SAFI_EVPN {
-                    let nlri = decode_evpn_nlris(&value[nh_end + 1..])?;
-                    PathAttribute::MpReachEvpn { next_hop, nlri }
-                } else if safi == SAFI_FLOWSPEC {
-                    let nlri = decode_flowspec_nlris(&value[nh_end + 1..])?;
-                    PathAttribute::MpReachFlowSpec {
-                        afi,
-                        next_hop,
-                        nlri,
-                    }
-                } else if safi == SAFI_SR_POLICY {
-                    let nlri = decode_sr_policy_nlris(&value[nh_end + 1..], afi)?;
-                    PathAttribute::MpReachSrPolicy {
-                        afi,
-                        next_hop,
-                        nlri,
-                    }
-                } else if afi == AFI_LINK_STATE && safi == SAFI_LINK_STATE {
-                    let nlri = decode_ls_nlris(&value[nh_end + 1..])?;
-                    PathAttribute::MpReachLinkState { next_hop, nlri }
-                } else if afi == AFI_IPV4 && safi == SAFI_MPLS_VPN {
-                    // The next hop is a VPN address (RD + IP, RFC 4364 §4.3.2); a
-                    // bare 4-octet IPv4 or an empty field is malformed, exactly as
-                    // an unusable unicast next hop is below.
-                    if !valid_vpn_next_hop_len(nh_len) {
-                        return None;
-                    }
-                    let nlri = decode_vpn_nlris(&value[nh_end + 1..])?;
-                    PathAttribute::MpReachVpn { next_hop, nlri }
-                } else {
-                    // Only the families this speaker actually understands reach
-                    // the prefix decoder. `decode_mp_prefixes` treats every AFI
-                    // that is not IPv6 as IPv4, so an unrecognised pair used to
-                    // fall through and be *misparsed*: AFI 1234 / SAFI 77 came
-                    // back as a list of IPv4 prefixes, tagged with the AFI it
-                    // was not. Bytes that mean nothing to us must not become
-                    // routes that mean something.
-                    if !known_family(afi, safi) {
-                        return None;
-                    }
-                    // The Next Hop is not free-form here. RFC 4760 §3 fixes its
-                    // length by family, RFC 2545 §3 gives IPv6 either 16 octets
-                    // or 32 (a global address followed by a link-local one), and
-                    // RFC 8950 §3 lets an IPv6 next hop carry IPv4 routes at
-                    // those same two lengths. Nothing checked it, so `nh_len` of
-                    // 0 decoded happily and every route in the attribute arrived
-                    // pointing at an empty vector.
-                    //
-                    // Checked *here* rather than beside the AFI/SAFI, and that
-                    // placement is the whole subtlety: FlowSpec has no
-                    // meaningful next hop at all (RFC 8955 §4) and this crate's
-                    // own encoder emits length 0 for it, so a blanket rule in
-                    // the preamble refuses wren's own valid FlowSpec attribute —
-                    // the existing round-trip test says so. The families with
-                    // their own next-hop conventions keep them; this arm is
-                    // plain unicast, where the two RFCs above are the whole
-                    // contract.
-                    if !unicast_next_hop_len(afi, nh_len) {
-                        return None;
-                    }
-                    let with_ids = add_path.covers(afi, safi);
-                    let (nlri, path_ids) = decode_mp_prefixes(&value[nh_end + 1..], afi, with_ids)?;
-                    PathAttribute::MpReachNlri {
-                        afi,
-                        safi,
-                        next_hop,
-                        nlri,
-                        path_ids,
-                    }
-                }
+            Self::MP_REACH_NLRI | Self::MP_UNREACH_NLRI => {
+                Self::decode_multiprotocol(flags, type_code, value, add_path).ok()??
             }
-            Self::MP_UNREACH_NLRI => Self::decode_mp_unreach(value, add_path)?,
             Self::ORIGINATOR_ID => {
                 // RFC 7606 §5: ORIGINATOR_ID (RFC 4456) is exactly 4 octets — an
                 // over-long value is malformed, not truncated to its first four.
@@ -993,7 +1026,7 @@ impl PathAttribute {
                 // it to §8 rather than prescribing discard.)
                 None => {
                     let canonical = FLAG_OPTIONAL | FLAG_TRANSITIVE;
-                    return discard_or_withdraw(flags, canonical, type_code, end);
+                    return discard_or_withdraw(flags, canonical, end);
                 }
             },
             Self::AS4_AGGREGATOR => {
@@ -1067,34 +1100,37 @@ fn read_u32(b: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Whether a Next Hop of `nh_len` octets is a length **unicast** defines.
+/// Whether a Next Hop of `len` octets is one the family defines.
 ///
-/// * **IPv4** — 4 (RFC 4760 §3), or 16/32 when the peer negotiated RFC 8950 and
-///   carries IPv4 routes over an IPv6 next hop.
-/// * **IPv6** — 16, or 32 for a global address followed by a link-local one
-///   (RFC 2545 §3).
+/// * **IPv4 unicast**: 4 (RFC 4760 §3), or 16 and 32 for an IPv6 next hop (RFC 8950 §3).
+/// * **IPv6 unicast**: 16, or 32 for a global address and a link-local one (RFC 2545 §3).
+/// * **VPN-IPv4**: a Route Distinguisher before the address (RFC 4364 §4.3.2).
+/// * **FlowSpec**: any, since it has no next hop and the field is ignored (RFC 8955 §4).
+/// * the others: an IPv4 or IPv6 address, as above. SR Policy makes no use of it, and
+///   wren up to 0.6 sends none.
 ///
-/// Zero is valid for neither: a unicast route needs a next hop to resolve, and
-/// "no next hop" is what MP_UNREACH is for. Families that genuinely have no next
-/// hop do not come through here — see the call site.
-fn unicast_next_hop_len(afi: u16, nh_len: usize) -> bool {
-    match afi {
-        AFI_IPV4 => matches!(nh_len, 4 | 16 | 32),
-        AFI_IPV6 => matches!(nh_len, 16 | 32),
-        // Unreachable: `known_family` has already gated this to the two above.
-        _ => false,
+/// Zero is not among the others: a route needs a next hop, and "none" is what
+/// MP_UNREACH_NLRI is for.
+fn valid_next_hop_len(afi: u16, safi: u8, len: usize) -> bool {
+    match (afi, safi) {
+        (_, SAFI_FLOWSPEC) => true,
+        (AFI_IPV4, SAFI_MPLS_VPN) => valid_vpn_next_hop_len(len),
+        (AFI_IPV6, SAFI_UNICAST) => matches!(len, 16 | 32),
+        (_, SAFI_SR_POLICY) => matches!(len, 0 | 4 | 16 | 32),
+        _ => matches!(len, 4 | 16 | 32),
     }
 }
 
-/// Whether this speaker understands an (AFI, SAFI) pair well enough to parse its
-/// NLRI. The families with their own decoders are matched before this is
-/// reached; what is left is the plain prefix encoding, which only IPv4 and IPv6
-/// unicast use here.
+/// Whether this speaker reads the routes of an (AFI, SAFI) pair. The bytes of any other
+/// must not be taken for routes it knows.
 fn known_family(afi: u16, safi: u8) -> bool {
-    matches!(
-        (afi, safi),
-        (AFI_IPV4, SAFI_UNICAST) | (AFI_IPV6, SAFI_UNICAST)
-    )
+    match safi {
+        SAFI_UNICAST | SAFI_FLOWSPEC | SAFI_SR_POLICY => matches!(afi, AFI_IPV4 | AFI_IPV6),
+        SAFI_MPLS_VPN => afi == AFI_IPV4,
+        SAFI_EVPN => afi == AFI_L2VPN,
+        SAFI_LINK_STATE => afi == AFI_LINK_STATE,
+        _ => false,
+    }
 }
 
 /// Decode a run of prefixes: IPv6 for [`AFI_IPV6`], IPv4 otherwise. With `with_ids`, each
@@ -1276,8 +1312,8 @@ mod tests {
     fn decode_kept(buf: &[u8], four_octet: bool) -> Option<(PathAttribute, usize)> {
         match PathAttribute::decode(buf, four_octet)? {
             (AttrOutcome::Keep(a), used) => Some((a, used)),
-            (AttrOutcome::Discard { type_code }, _) => {
-                panic!("attribute type {type_code} was discarded, expected it to be kept")
+            (AttrOutcome::Discard, _) => {
+                panic!("the attribute was discarded, expected it to be kept")
             }
         }
     }
@@ -1713,7 +1749,7 @@ mod tests {
         raw.extend_from_slice(value);
         PathAttribute::decode(&raw, true).map(|(o, _)| match o {
             AttrOutcome::Keep(a) => a,
-            AttrOutcome::Discard { .. } => panic!("unexpected discard"),
+            AttrOutcome::Discard => panic!("unexpected discard"),
         })
     }
 
@@ -1919,7 +1955,7 @@ mod tests {
         assert!(decode_kept(&[FLAG_TRANSITIVE, 6, 0], true).is_some());
         assert_eq!(
             PathAttribute::decode(&[FLAG_TRANSITIVE, 6, 1, 0], true),
-            Some((AttrOutcome::Discard { type_code: 6 }, 4))
+            Some((AttrOutcome::Discard, 4))
         );
         // AGGREGATOR (type 7) is exactly asn_len + 4 (8 octets with a 4-octet AS);
         // the exact form decodes, a padded one is discarded (RFC 7606 §7.7).
@@ -1959,7 +1995,7 @@ mod tests {
                 ],
                 true
             ),
-            Some((AttrOutcome::Discard { type_code: 7 }, 13))
+            Some((AttrOutcome::Discard, 13))
         );
         // ORIGINATOR_ID (type 9, RFC 4456) is exactly 4 octets. RFC 7606 §7.9 keeps
         // a wrong-length one at treat-as-withdraw — discard applies there only to an
@@ -1978,7 +2014,7 @@ mod tests {
         let bad_len = |flags: u8| PathAttribute::decode(&[flags, 6, 1, 0], true);
         assert!(matches!(
             bad_len(FLAG_TRANSITIVE),
-            Some((AttrOutcome::Discard { .. }, _))
+            Some((AttrOutcome::Discard, _))
         ));
         // ATOMIC_AGGREGATE is well-known transitive: Optional or Partial is a conflict.
         assert!(bad_len(FLAG_OPTIONAL | FLAG_TRANSITIVE).is_none());
@@ -1989,13 +2025,10 @@ mod tests {
         let agg =
             |flags: u8| PathAttribute::decode(&[flags, 7, 10, 0, 0, 0, 1, 10, 0, 0, 1, 9, 9], true);
         let canonical = FLAG_OPTIONAL | FLAG_TRANSITIVE;
-        assert!(matches!(
-            agg(canonical),
-            Some((AttrOutcome::Discard { .. }, _))
-        ));
+        assert!(matches!(agg(canonical), Some((AttrOutcome::Discard, _))));
         assert!(matches!(
             agg(canonical | FLAG_PARTIAL),
-            Some((AttrOutcome::Discard { .. }, _))
+            Some((AttrOutcome::Discard, _))
         ));
         assert!(agg(FLAG_TRANSITIVE).is_none());
         assert!(agg(FLAG_OPTIONAL).is_none());

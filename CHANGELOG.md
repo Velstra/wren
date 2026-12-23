@@ -422,6 +422,19 @@ follows [Semantic Versioning](https://semver.org/).
   UPDATE could also pass for the IPv4 End-of-RIB marker and end a graceful restart
   early. A VPN-IPv4 UPDATE without ORIGIN or AS_PATH was accepted; it is now a
   withdrawal, as for the other families.
+- **BGP: an UPDATE whose routes cannot be read resets the session.** Without knowing
+  the routes, wren cannot withdraw them, and the ones announced before stayed in use.
+  RFC 7606 asks for a reset where MP_REACH_NLRI or MP_UNREACH_NLRI is repeated, cut off,
+  or has wrong flags, a next hop of a wrong length or a route that does not parse, and
+  where an UPDATE with an error names no route at all. The next hop length is now also
+  checked for EVPN, SR Policy and BGP-LS; wren itself announced SR policies without one
+  and now sends its address. The peer gets the NOTIFICATION for it, which
+  it did not before when the IPv4 fields were unreadable, the log shows the message, and
+  a graceful-restart helper keeps none of the peer's routes.
+- **BGP: fewer errors withdraw routes or end the session.** Of a repeated attribute,
+  the first one counts and the others are dropped (RFC 7606 §3 g). A BGP-LS NLRI of an
+  unknown type (§5.4), or a FlowSpec rule with an unknown component, no longer spoils
+  the others in the same UPDATE.
 - **BGP: an EVPN route is identified without its labels, ESI and gateway.** RFC 7432
   §7.1 and §7.2 and RFC 9136 §3.1 treat these fields as attributes of the route. wren
   took them for a part of its key, so a route announced again with another label or, for

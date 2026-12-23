@@ -711,7 +711,7 @@ fn update_of_every_family(as_path: Vec<u32>, otc: Option<u32>) -> Update {
         nlri: vec![pfx("10.1.0.0/16"), pfx("10.2.0.0/16")],
         nlri_path_ids: vec![4, 5],
         withdrawn_path_ids: vec![3],
-        malformed: false,
+        malformed: None,
     }
 }
 
@@ -837,8 +837,4 @@ fn ipv4_in_mp_reach_may_have_an_ipv4_next_hop() {
         .collect();
     assert_eq!(hops, [(next_hop, false)]);
     assert_eq!(reachable_unicast(&u).collect::<Vec<_>>(), [&prefix]);
-    // A length that fits no address: the routes are withdrawn.
-    let u = received(announce(vec![192, 0, 2, 7, 0]));
-    assert_eq!(mp_reach_unicast(&u).count(), 0);
-    assert_eq!(mp_unreach_unicast(&u).collect::<Vec<_>>(), [(0, &prefix)]);
 }

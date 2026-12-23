@@ -164,6 +164,12 @@ impl FlowSpec {
     /// Decode one FlowSpec NLRI from the front of `buf`, returning it and the number
     /// of bytes consumed.
     pub fn decode(buf: &[u8]) -> Option<(FlowSpec, usize)> {
+        let (body, used) = Self::split_first(buf)?;
+        Some((Self::decode_components(body)?, used))
+    }
+
+    /// The components of the first NLRI in `buf`, unread, and the octets it takes.
+    fn split_first(buf: &[u8]) -> Option<(&[u8], usize)> {
         let first = *buf.first()?;
         let (len, hdr) = if first & 0xf0 == 0xf0 {
             let lo = *buf.get(1)? as usize;
@@ -171,7 +177,10 @@ impl FlowSpec {
         } else {
             (first as usize, 1)
         };
-        let body = buf.get(hdr..hdr + len)?;
+        Some((buf.get(hdr..hdr + len)?, hdr + len))
+    }
+
+    fn decode_components(body: &[u8]) -> Option<FlowSpec> {
         let mut components = Vec::new();
         let mut off = 0;
         while off < body.len() {
@@ -179,19 +188,20 @@ impl FlowSpec {
             components.push(c);
             off += used;
         }
-        Some((FlowSpec { components }, hdr + len))
+        Some(FlowSpec { components })
     }
 }
 
 /// Decode a run of concatenated FlowSpec NLRI — the body of an MP_REACH_NLRI /
 /// MP_UNREACH_NLRI FlowSpec attribute (RFC 8955 §4), which carries one or more
-/// length-prefixed flow specifications back to back. Returns `None` on a truncated
-/// or malformed rule.
+/// length-prefixed flow specifications back to back. A rule with a component this
+/// speaker does not know, such as the IPv6 flow label (RFC 8956 §3.7), cannot be applied
+/// and is left out; the others still count. Returns `None` if a rule is cut off.
 pub fn decode_nlris(mut buf: &[u8]) -> Option<Vec<FlowSpec>> {
     let mut out = Vec::new();
     while !buf.is_empty() {
-        let (fs, used) = FlowSpec::decode(buf)?;
-        out.push(fs);
+        let (body, used) = FlowSpec::split_first(buf)?;
+        out.extend(FlowSpec::decode_components(body));
         buf = &buf[used..];
     }
     Some(out)

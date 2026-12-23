@@ -6,7 +6,8 @@ usage: peer.py WREN_ADDRESS OWN_ADDRESS WREN_BINARY CONTROL_SOCKET
 One eBGP session with the families IPv4 and IPv6 unicast, IPv4 with an IPv6 next hop,
 EVPN and VPN-IPv4. Each step announces a route, checks with `wren show` that wren has it,
 sends an UPDATE wren must not use for the same route, and checks that the route is gone
-and the session is not. A graceful restart at the end checks which routes are flushed.
+and the session is not, or that both are where the routes in the UPDATE cannot be read. A
+graceful restart in between checks which routes are flushed.
 """
 import socket
 import struct
@@ -31,6 +32,7 @@ ORIGIN = b"\x40\x01\x01\x00"
 AS_PATH = b"\x40\x02\x06\x02\x01" + struct.pack("!I", AS)
 PATH = ORIGIN + AS_PATH
 SHORT_MED = b"\x80\x04\x03\x00\x00\x00"  # three octets instead of four
+LONG_ATOMIC_AGGREGATE = b"\x40\x06\x01\x00"  # discarded, without harm to the routes
 
 
 def label(value):
@@ -160,7 +162,6 @@ def replace(session):
             ("a malformed MED behind the routes", good + PATH + SHORT_MED),
             ("a malformed MED before the routes", SHORT_MED + PATH + good),
             ("no ORIGIN and no AS_PATH", good),
-            ("an unusable next hop", family.reach(family.bad_next_hop) + PATH),
         ]:
             session.update(good + PATH)
             session.expect(f"{family.name}: announced", family, True)
@@ -168,7 +169,8 @@ def replace(session):
             session.expect(f"{family.name}: {what}: withdrawn", family, False)
         session.update(good + PATH)
         session.expect(f"{family.name}: announced", family, True)
-        session.update(SHORT_MED + family.unreach())
+        other = V6_UNICAST if family is V4_IN_MP else V4_IN_MP
+        session.update(SHORT_MED + family.unreach() + other.reach() + PATH)
         what = f"{family.name}: a withdrawal beside a malformed MED"
         session.expect(what, family, False)
 
@@ -181,6 +183,33 @@ def replace(session):
     session.expect("EVPN: announced", EVPN_MAC, True)
     session.update(EVPN_MAC.unreach(evpn_mac(0, 0)))
     session.expect("EVPN: withdrawn without its label and ESI", EVPN_MAC, False)
+
+
+def reset():
+    """What leaves open which routes are meant ends the session, and none of the peer's
+    routes stays, although it announced a graceful restart."""
+    for family in ALL:
+        good = family.reach()
+        cut_off = family.reach(nlri=family.nlri[:-1])
+        for what, bad, error in [
+            ("an unusable next hop", family.reach(family.bad_next_hop) + PATH, "3/9"),
+            ("a route that is cut off", cut_off + PATH, "3/9"),
+            ("a withdrawal that is cut off", family.unreach(family.nlri[:-1]), "3/9"),
+            ("MP_REACH_NLRI twice", good + good + PATH, "3/1"),
+            ("only a withdrawal and a malformed MED", family.unreach() + SHORT_MED, "3/1"),
+        ]:
+            session = Session()
+            session.update(good + PATH)
+            session.expect(f"{family.name}: announced", family, True)
+            session.update(bad)
+            deadline = time.monotonic() + TIMEOUT
+            while not session.ended or family.is_there():
+                if time.monotonic() > deadline:
+                    sys.exit(f"FAIL: {family.name}: {what}: {session.ended}, or a route stays")
+                time.sleep(0.05)
+            if session.ended != f"NOTIFICATION {error}":
+                sys.exit(f"FAIL: {family.name}: {what}: {session.ended}, not {error}")
+            print(f"ok: {family.name}: {what}: NOTIFICATION {error}", flush=True)
 
 
 def restart(session):
@@ -197,7 +226,7 @@ def restart(session):
     time.sleep(1)
     session = Session()
     session.update(kept.reach() + PATH)
-    session.update(SHORT_MED)
+    session.update(LONG_ATOMIC_AGGREGATE)
     # The next UPDATE overtakes nothing: once its route is there, wren has read all.
     session.update(EVPN_MAC.reach() + PATH)
     session.expect("announced after a malformed UPDATE", EVPN_MAC, True)
@@ -208,8 +237,11 @@ def restart(session):
     session.expect("of a family without an End-of-RIB yet", lost, True)
     session.update(lost.unreach(b""))
     session.expect("of the other family, after its End-of-RIB", lost, False)
+    session.socket.shutdown(socket.SHUT_RDWR)
+    time.sleep(1)
 
 
 first = Session()
 replace(first)
 restart(first)
+reset()
