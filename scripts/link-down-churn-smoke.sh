@@ -7,6 +7,7 @@
 # Checks, with 2000 links and four programs creating and deleting pairs of them:
 #   * RIP is running on lan0 within 10 seconds;
 #   * it gives lan0 up within a second each time that loses its carrier;
+#   * the BFD session of the BGP neighbour comes up within 10 seconds;
 #   * BGP ends the session over wan0 within a second each time that does;
 #   * `show bgp`, which BGP's central task answers, never takes longer than a second;
 #   * the log says once, not over and over, that the links cannot be listed.
@@ -32,7 +33,7 @@ trap 'rm -rf "$WORK"' EXIT
 config() { # config AS PEER_AS — on standard output
   printf 'router-id = "10.0.0.%s"\n[bgp]\nenabled = true\nlocal-as = 6500%s\n' "$1" "$1"
   printf 'ebgp-require-policy = false\nnetwork = ["198.51.%s.0/24"]\n' "$1"
-  printf '[[bgp.neighbor]]\naddress = "10.1.2.%s"\nremote-as = 6500%s\n' "$2" "$2"
+  printf '[[bgp.neighbor]]\naddress = "10.1.2.%s"\nremote-as = 6500%s\nbfd = true\n' "$2" "$2"
 }
 config 1 2 >"$WORK/a.toml"
 printf '[rip]\nenabled = true\ninterfaces = ["lan0"]\n' >>"$WORK/a.toml"
@@ -58,6 +59,7 @@ running() { (($(count "RIP listening on 224.0.0.9:520 interface=lan0") == $1)); 
 in_b() { nsenter -t "$BPID" -n "$@"; }
 sessions() { (($(count "BGP session established") >= $1)); }
 lost() { (($(count "peer's link went down") >= $1)); }
+bfd_up() { "$WREN" --socket "$WORK/a.sock" show bfd 2>/dev/null | grep -q '^10\.1\.2\.2 .* Up '; }
 slowest() { # the longest time in ms that `show bgp` took, in the file "slowest"
   local t0 took max=0
   while :; do
@@ -113,7 +115,10 @@ for i in 1 2 3; do
 done
 if await 30 sessions 1; then pass "the BGP session is established"
 else fail "no BGP session"; fi
+if await 10 bfd_up; then pass "the BFD session is up"
+else fail "no BFD session"; fi
 sleep 1
+echo 0 >"$WORK/slowest"
 slowest & SLOWEST=$!
 for i in 1 2 3; do
   ((bad == 0)) || break

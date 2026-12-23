@@ -891,6 +891,9 @@ follows [Semantic Versioning](https://semver.org/).
   `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
   took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
   the addresses as it follows the links, for BFD too.
+- **BFD sessions come up on a host that creates and deletes links all the time.** Every
+  packet was discarded as received on the wrong interface, because the list of VRFs was
+  thrown away whenever a link changed while it was read.
 - **`wren check` warns about a missing interface instead of refusing the file.**
 - **RIP ignores a datagram with the source address 0.0.0.0.** It installed
   routes with that address as their gateway.
