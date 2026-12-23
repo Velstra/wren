@@ -13,6 +13,7 @@
 //! * [`Throttle`] bounds what is logged about routes the kernel keeps refusing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
@@ -65,7 +66,7 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
             match subscription {
                 Ok(monitor) => match forward(monitor, &events, lost).await {
                     Some(error) => {
-                        links::publish(None);
+                        links::forget();
                         warn!(%error, "kernel change subscription failed; opening it again")
                     }
                     None => return,
@@ -88,9 +89,7 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
 /// Subscribe, and publish the state of the links for the engines.
 fn subscribe() -> anyhow::Result<AsyncFd<KernelMonitor>> {
     let mut monitor = KernelMonitor::open().map_err(|error| anyhow::anyhow!(error))?;
-    if let Some(links) = monitor.take_links() {
-        links::publish(Some(links));
-    }
+    links::publish(monitor.take_links());
     // SAFETY: KernelMonitor exclusively owns the open descriptor and keeps it
     // unchanged until AsyncFd deregisters it and drops the owner.
     Ok(unsafe { AsyncFd::register(monitor) }?)
@@ -104,30 +103,37 @@ async fn forward(
     mut lost: bool,
 ) -> Option<std::io::Error> {
     lost |= !hand_on(events, monitor.get_mut().take_early())?;
+    let mut reported = false;
     loop {
-        let ready = tokio::select! {
+        let next_listing = monitor.get_ref().next_listing();
+        if monitor.get_ref().knows_all_links() {
+            reported = false;
+        } else if next_listing.is_some() && !reported {
+            warn!("links change too often to list them all; trying again, and a link that goes down may be noticed late until then");
+            reported = true;
+        }
+        let batch = tokio::select! {
             room = events.reserve(), if lost => {
                 room.ok()?.send(vec![KernelEvent::Lost]);
                 lost = false;
                 continue;
             }
-            ready = monitor.readable_mut() => ready,
+            _ = links::reached(next_listing) => monitor.get_mut().read(),
+            ready = monitor.readable_mut() => match ready {
+                Ok(mut ready) => ready
+                    .try_io(|monitor| monitor.get_mut().read())
+                    .unwrap_or_else(|_| Err(ErrorKind::WouldBlock.into())),
+                Err(error) => return Some(error),
+            },
         };
-        let mut ready = match ready {
-            Ok(ready) => ready,
-            Err(error) => return Some(error),
-        };
-        let batch = ready.try_io(|monitor| monitor.get_mut().read());
         // The engines first: they do not wait for the router.
-        if let Some(links) = monitor.get_mut().take_links() {
-            links::publish(Some(links));
-        }
+        links::publish(monitor.get_mut().take_links());
         match batch {
             // As good as lost after others were.
-            Ok(Ok(_)) if lost => {}
-            Ok(Ok(batch)) => lost = !hand_on(events, batch)?,
-            Ok(Err(error)) => return Some(error),
-            Err(_would_block) => {}
+            Ok(_) if lost => {}
+            Ok(batch) => lost = !hand_on(events, batch)?,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Some(error),
         }
     }
 }

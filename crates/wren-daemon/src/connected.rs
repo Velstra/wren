@@ -115,7 +115,8 @@ fn has_loopback_flag(ifa: &libc::ifaddrs) -> bool {
 }
 
 /// The interface that has the address `local` and the neighbour `peer` on its link: in the
-/// subnet of that address, or as its point-to-point peer. `None` also if several have it, as
+/// subnet of that address, or at the other end it is configured with (`addr A peer B`), as
+/// is usual on a tunnel but possible on any interface. `None` also if several have it, as
 /// they may in different VRFs.
 pub fn link_between(local: IpAddr, peer: IpAddr) -> Option<String> {
     let mut found: Vec<(String, bool)> = Vec::new();
@@ -126,12 +127,16 @@ pub fn link_between(local: IpAddr, peer: IpAddr) -> Option<String> {
         let Some((_, len)) = addr_of(ifa.ifa_addr, ifa.ifa_netmask).filter(|a| a.0 == local) else {
             return;
         };
-        let in_subnet = Prefix::new(local, len).is_ok_and(|net| net.contains(peer));
-        // For a broadcast interface this is the broadcast address.
-        let point_to_point = !ifa.ifa_ifu.is_null()
-            && ifa.ifa_flags & libc::IFF_BROADCAST as libc::c_uint == 0
-            && addr_of(ifa.ifa_ifu, ifa.ifa_netmask).is_some_and(|a| a.0 == peer);
-        found.push((name.to_string(), in_subnet || point_to_point));
+        // Of an address without another end this is the address itself or the broadcast
+        // address, neither of which is a neighbour's.
+        let other_end = (!ifa.ifa_ifu.is_null())
+            .then(|| ip_of(ifa.ifa_ifu))
+            .flatten();
+        let on_link = |addr| Prefix::new(addr, len).is_ok_and(|net| net.contains(peer));
+        found.push((
+            name.to_string(),
+            on_link(local) || other_end.is_some_and(on_link),
+        ));
     })
     .ok()?;
     let (name, is_neighbour) = found.pop()?;

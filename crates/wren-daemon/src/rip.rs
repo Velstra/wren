@@ -272,7 +272,7 @@ pub async fn run(
         return Ok(());
     }
     let mut waiting = Waiting::new("RIP");
-    for name in interfaces {
+    for name in &interfaces {
         waiting.add(name, ());
     }
     let mut ifaces: Vec<Iface> = Vec::new();
@@ -293,7 +293,7 @@ pub async fn run(
     periodic.tick().await; // consume the immediate first tick
                            // The first tick, which is immediate, starts on the interfaces that are there.
     let housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
-    let mut housekeeping = Housekeeping::new(housekeeping);
+    let mut housekeeping = Housekeeping::new(housekeeping, &interfaces);
 
     // The peers we currently run a BFD session to (the gateways of our learned
     // routes). Kept in step with the table after every change; empty when off.

@@ -163,7 +163,8 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
     query_tick.reset();
     let mut housekeep = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut housekeep = Housekeeping::new(housekeep);
+    let used = cfg.querier_interfaces.iter().chain(&cfg.downstream);
+    let mut housekeep = Housekeeping::new(housekeep, used.chain(&cfg.upstream));
 
     loop {
         tokio::select! {

@@ -17,6 +17,9 @@
 //!   for less than [`STABLE`] before, it is held back for a second, and twice as long each
 //!   time, up to [`MAX_HOLD`].
 //! * An interface that is deleted, or created again under the same name, is another one.
+//! * If the kernel had to drop notifications, all links are listed again. What was known
+//!   stays valid until then, and a drop shows in the carrier counter. Only one without a
+//!   loss of carrier (set down and up again) goes unnoticed if both were dropped.
 //! * [`Changes::changed`] reports links only. An engine that depends on addresses reads
 //!   them on its housekeeping tick, so it follows them within a second.
 //!
@@ -40,12 +43,19 @@ const MAX_HOLD: Duration = Duration::from_secs(30);
 static LINKS: LazyLock<watch::Sender<LinkStates>> =
     LazyLock::new(|| watch::Sender::new(LinkStates::default()));
 
-/// Publish what the kernel says about all links; `None` if it can't be followed any more.
-pub(crate) fn publish(links: Option<Vec<Link>>) {
-    LINKS.send_modify(|states| match links {
-        Some(links) => states.update(links, Instant::now()),
-        None => *states = LinkStates::default(),
-    });
+/// Links that changed, by index; `None` for one that is gone.
+type Changed = Vec<(u32, Option<Link>)>;
+
+/// Publish what the kernel says about the links that changed.
+pub(crate) fn publish(links: Changed) {
+    if !links.is_empty() {
+        LINKS.send_modify(|states| states.update(links, Instant::now()));
+    }
+}
+
+/// The kernel can't be followed any more: nothing is known about any link.
+pub(crate) fn forget() {
+    LINKS.send_replace(LinkStates::default());
 }
 
 /// Tells an engine when to look at its interfaces.
@@ -65,24 +75,41 @@ impl Changes {
     }
 }
 
-/// An engine's housekeeping timer, which also fires as soon as any link changed.
+/// Returns at the time `at`, or never.
+pub(crate) async fn reached(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// An engine's housekeeping timer, which also fires as soon as one of its links changed.
+/// The links of a host with many containers change all the time.
 pub(crate) struct Housekeeping {
     interval: Interval,
     changes: Changes,
+    /// The interfaces of the engine, and what was known about each at the last look.
+    used: Vec<(String, Option<Seen>)>,
 }
 
 impl Housekeeping {
-    pub(crate) fn new(interval: Interval) -> Self {
+    pub(crate) fn new<'a>(interval: Interval, names: impl IntoIterator<Item = &'a String>) -> Self {
         Housekeeping {
             interval,
             changes: Changes::new(),
+            used: names.into_iter().map(|name| (name.clone(), None)).collect(),
         }
     }
 
     pub(crate) async fn tick(&mut self) {
-        tokio::select! {
-            _ = self.interval.tick() => {}
-            _ = self.changes.changed() => {}
+        loop {
+            tokio::select! {
+                _ = self.interval.tick() => return,
+                _ = self.changes.changed() => {}
+            }
+            if LINKS.borrow().differ(&mut self.used) {
+                return;
+            }
         }
     }
 }
@@ -97,9 +124,15 @@ pub(crate) fn usable(name: &str) -> anyhow::Result<()> {
     LINKS.borrow().usable(name, Instant::now())
 }
 
-/// What is known about the links, by name. A link that is not listed counts as up.
+/// What is known about the links. One that is not listed counts as up.
 #[derive(Debug, Default)]
-struct LinkStates(HashMap<String, LinkState>);
+struct LinkStates {
+    by_name: HashMap<String, LinkState>,
+    names: HashMap<u32, String>,
+}
+
+/// What an engine acts on: the index, whether it is up, and when it last went down.
+type Seen = (u32, bool, Option<Instant>);
 
 #[derive(Debug)]
 struct LinkState {
@@ -113,10 +146,22 @@ struct LinkState {
 }
 
 impl LinkStates {
-    fn update(&mut self, links: Vec<Link>, now: Instant) {
-        let mut before = std::mem::take(&mut self.0);
-        for link in links {
-            let known = before.remove(&link.name).filter(|s| s.index == link.index);
+    fn update(&mut self, links: Changed, now: Instant) {
+        // First those that are gone or have another name now, which another may have taken.
+        for (index, link) in &links {
+            let name = self.names.get(index);
+            let Some(name) = name.filter(|name| link.as_ref().is_none_or(|l| l.name != **name))
+            else {
+                continue;
+            };
+            if self.by_name.get(name).is_some_and(|s| s.index == *index) {
+                self.by_name.remove(name);
+            }
+            self.names.remove(index);
+        }
+        for link in links.into_iter().filter_map(|(_, link)| link) {
+            let known = self.by_name.remove(&link.name);
+            let known = known.filter(|s| s.index == link.index);
             let mut state = known.unwrap_or(LinkState {
                 index: link.index,
                 up: false,
@@ -137,17 +182,29 @@ impl LinkStates {
                 state.usable_from = now + state.hold;
             }
             state.up = link.up;
-            self.0.insert(link.name, state);
+            self.names.insert(link.index, link.name.clone());
+            self.by_name.insert(link.name, state);
         }
     }
 
+    /// Whether any of these links is not as it was at the last look, which this one is now.
+    fn differ(&self, used: &mut [(String, Option<Seen>)]) -> bool {
+        let mut differ = false;
+        for (name, before) in used {
+            let now = self.by_name.get(name).map(|s| (s.index, s.up, s.last_down));
+            differ |= *before != now;
+            *before = now;
+        }
+        differ
+    }
+
     fn went_down(&self, name: &str, since: Instant) -> bool {
-        let state = self.0.get(name);
+        let state = self.by_name.get(name);
         state.is_some_and(|s| !s.up || s.last_down.is_some_and(|down| down > since))
     }
 
     fn usable(&self, name: &str, now: Instant) -> anyhow::Result<()> {
-        let Some(state) = self.0.get(name) else {
+        let Some(state) = self.by_name.get(name) else {
             return Ok(());
         };
         anyhow::ensure!(state.up, "the link is down");
@@ -164,14 +221,18 @@ impl LinkStates {
 mod tests {
     use super::*;
 
-    fn link(index: u32, up: bool, dropped: bool) -> Vec<Link> {
-        let name = "wan0".into();
-        vec![Link {
+    fn named(name: &str, index: u32, up: bool, dropped: bool) -> (u32, Option<Link>) {
+        let link = Link {
             index,
-            name,
+            name: name.into(),
             up,
             dropped,
-        }]
+        };
+        (index, Some(link))
+    }
+
+    fn link(index: u32, up: bool, dropped: bool) -> Changed {
+        vec![named("wan0", index, up, dropped)]
     }
 
     #[test]
@@ -221,7 +282,7 @@ mod tests {
         for _ in 0..8 {
             states.update(link(7, false, true), now);
             states.update(link(7, true, false), now);
-            let hold = states.0["wan0"].hold;
+            let hold = states.by_name["wan0"].hold;
             assert_eq!(states.usable("wan0", now).is_ok(), hold.is_zero());
             assert!(states.usable("wan0", now + hold).is_ok());
             holds.push(hold.as_secs());
@@ -235,15 +296,52 @@ mod tests {
     }
 
     #[test]
+    fn an_engine_is_only_called_for_its_own_links() {
+        let now = Instant::now();
+        let mut used = vec![("wan0".to_string(), None), ("lan0".to_string(), None)];
+        let mut states = LinkStates::default();
+        let mut differ = |states: &LinkStates| states.differ(&mut used);
+        assert!(!differ(&states));
+        states.update(link(7, true, false), now);
+        assert!(differ(&states) && !differ(&states));
+        states.update(vec![named("veth0", 8, true, false)], now);
+        assert!(!differ(&states), "another link");
+        states.update(link(7, true, true), now);
+        assert!(differ(&states), "down and up again");
+        states.update(link(7, false, true), now);
+        assert!(differ(&states));
+        states.update(link(9, false, false), now);
+        assert!(differ(&states), "created again");
+        states.update(vec![(9, None)], now);
+        assert!(differ(&states), "deleted");
+    }
+
+    #[test]
     fn an_interface_created_again_starts_afresh() {
         let now = Instant::now();
         let mut states = LinkStates::default();
         for (index, up) in [(7, true), (7, false), (7, true), (7, false)] {
             states.update(link(index, up, false), now);
         }
+        // The old one may be reported as gone after the new one is there.
         states.update(link(9, true, false), now);
-        assert!(states.usable("wan0", now).is_ok());
-        states.update(Vec::new(), now);
-        assert!(states.0.is_empty());
+        states.update(vec![(7, None)], now);
+        assert!(states.usable("wan0", now).is_ok() && states.by_name.contains_key("wan0"));
+        states.update(vec![(9, None)], now);
+        assert!(states.by_name.is_empty() && states.names.is_empty());
+    }
+
+    #[test]
+    fn links_can_swap_their_names() {
+        let now = Instant::now();
+        let mut states = LinkStates::default();
+        let both = |a, b| vec![named(a, 7, true, false), named(b, 8, false, false)];
+        states.update(both("wan0", "lan0"), now);
+        states.update(both("lan0", "wan0"), now);
+        assert_eq!(states.by_name["lan0"].index, 7);
+        assert_eq!(states.by_name["wan0"].index, 8);
+        states.update(both("old0", "wan0"), now);
+        assert!(!states.by_name.contains_key("lan0"));
+        assert_eq!((states.by_name.len(), states.names.len()), (2, 2));
     }
 }

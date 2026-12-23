@@ -12,6 +12,8 @@
 #     set: ab goes down, and the session stays up over C;
 #   * the neighbour 10.1.2.2 on ab: an interruption of 200 ms ends the session, and it is
 #     back soon;
+#   * the same if the address on ab is configured with that of the neighbour (`peer`), and
+#     only A ends the session;
 #   * the same with `fast-external-failover = false` on both sides: the session survives.
 #
 # Usage:  bash scripts/bgp-link-down-smoke.sh
@@ -60,11 +62,13 @@ await() { # await SECONDS COMMAND...
     sleep 0.05
   done
 }
-start() { # start CASE
+start() { # start CASE [CASE_OF_B]
   "$WREN" -c "$WORK/$1.1" --backend kernel --socket "$WORK/a.sock" >"$WORK/a.log" 2>&1 & A=$!
-  nsenter -t "$BPID" -n "$WREN" -c "$WORK/$1.2" --backend kernel --socket "$WORK/b.sock" >"$WORK/b.log" 2>&1 & B=$!
+  nsenter -t "$BPID" -n "$WREN" -c "$WORK/${2:-$1}.2" --backend kernel --socket "$WORK/b.sock" >"$WORK/b.log" 2>&1 & B=$!
   await 30 route || fail "$1: no session"
   sleep 1
+  # Both may have connected at the same time, and then there were two.
+  before=$(established)
 }
 stop() {
   if ((bad)); then tail -n 25 "$WORK/a.log" "$WORK/b.log" | cut -c1-220; fi
@@ -105,7 +109,7 @@ start far
 in_b ip link set ba down
 # Longer than the hold time: it has to have moved to the other path.
 sleep 35
-if route && (($(established) == 1)); then pass "a neighbour further away: the session stays up over C"
+if route && (($(established) == before)); then pass "a neighbour further away: the session stays up over C"
 else fail "a neighbour further away: the session ended"; fi
 in_b ip link set ba up
 in_b ip route replace 10.1.2.1/32 dev ba metric 10
@@ -113,20 +117,29 @@ stop
 sleep 1
 
 blip() { in_b ip link set ba down; sleep 0.2; in_b ip link set ba up; in_b ip route replace 10.1.2.1/32 dev ba metric 10; }
-again() { (($(established) == 2)) && route; }
+again() { (($(established) == before + 1)) && route; }
 
 start near
 t0=$(smoke_now_ms)
 blip
 if await 20 again; then pass "directly connected, 200 ms: the session is new after $(($(smoke_now_ms) - t0)) ms"
-else fail "directly connected, 200 ms: $(established) session(s) so far"; fi
+else fail "directly connected, 200 ms: $(($(established) - before)) new session(s)"; fi
+stop
+sleep 1
+
+ip addr flush dev ab
+ip addr add 10.1.2.1 peer 10.1.2.2/32 dev ab
+start near slow
+blip
+if await 20 again; then pass "directly connected with a peer address, 200 ms: the session is new"
+else fail "directly connected with a peer address, 200 ms: $(($(established) - before)) new session(s)"; fi
 stop
 sleep 1
 
 start slow
 blip
 sleep 35
-if route && (($(established) == 1)); then pass "without fast failover, 200 ms: the session survives"
+if route && (($(established) == before)); then pass "without fast failover, 200 ms: the session survives"
 else fail "without fast failover, 200 ms: the session ended"; fi
 stop
 exit "$bad"

@@ -210,7 +210,7 @@ pub async fn run(
     jp_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut housekeep = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut housekeep = Housekeeping::new(housekeep);
+    let mut housekeep = Housekeeping::new(housekeep, &cfg.interfaces);
 
     loop {
         tokio::select! {
