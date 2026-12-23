@@ -24,7 +24,7 @@ fn kind(packet: &[u8]) -> u8 {
     packet[1]
 }
 
-fn sent() -> Vec<Vec<u8>> {
+pub(super) fn sent() -> Vec<Vec<u8>> {
     SENT.with(|s| s.take())
 }
 
@@ -762,6 +762,33 @@ async fn a_newer_copy_of_our_own_lsa_is_superseded() {
     }
 }
 
+/// After a restart, the neighbour returns our old Router-LSA, which has the link to it. The
+/// first new one has it, too: a second one within MinLSArrival would be dropped, and the
+/// neighbour without a route through us until the retransmission.
+#[tokio::test]
+async fn the_link_stays_announced_while_we_restart() {
+    let mut link = Link::new(1500, [0, 0]).await;
+    assert!(link.run(5, |_| 1).await, "{}", link.describe());
+    let link_known = |neighbour: &Ospf| {
+        let mut lsas = lsdbs(neighbour)[AREA_DB].iter();
+        lsas.any(|lsa| match &lsa.body {
+            LsaBody::Router(body) => {
+                let mut links = body.links.iter();
+                lsa.header.advertising_router == LOW
+                    && links.any(|l| l.link_type == RouterLinkType::PointToPoint)
+            }
+            _ => false,
+        })
+    };
+    assert!(link_known(&link.sides[1]));
+    link.restart(0).await;
+    while !link.wire.is_empty() {
+        link.step(1).await;
+        assert!(link_known(&link.sides[1]), "{}", link.describe());
+    }
+    assert!(link.converged(), "{}", link.describe());
+}
+
 /// The first instance after a restart has the number of the first one before it. If the
 /// content is another one, the checksum decides which is newer (RFC 2328 §13.1), and ours
 /// has to win in the end.
@@ -957,11 +984,12 @@ async fn a_summary_from_before_a_restart_is_aged_out() {
 
 impl Link {
     /// The second after its start in which `sides[0]` withdraws a summary from before. The
-    /// exchange is over in second 8.
+    /// exchange is over at once, in second 3.
     pub(super) async fn leftover_withdrawn_at(&mut self, third: Option<NeighborState>) -> u64 {
         self.now = 3;
         self.sides[1].lsa_installed_at.clear();
         assert!(self.run(2, |_| 1).await, "{}", self.describe());
+        assert_eq!(self.now, 3, "a retransmission was needed");
         assert_eq!(summaries(&self.sides[1]), 1);
         if let Some(state) = third {
             add_neighbor(&mut self.sides[0], Ipv4Addr::new(9, 9, 9, 9), state);
@@ -983,7 +1011,7 @@ impl Link {
 /// yet. On a broadcast link that takes until the wait timer is over (RFC 2328 §9.4).
 #[tokio::test]
 async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
-    for (other_link, expected) in [(false, 18), (true, 50)] {
+    for (other_link, expected) in [(false, 13), (true, 50)] {
         let mut link = Link::border_routers().await;
         link.restart(0).await;
         if other_link {
@@ -997,7 +1025,7 @@ async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
 #[tokio::test]
 async fn a_summary_from_before_a_restart_waits_for_a_slow_neighbour() {
     for (state, expected) in [
-        (NeighborState::TwoWay, 18), // as two routers that are not designated stay
+        (NeighborState::TwoWay, 13), // as two routers that are not designated stay
         (NeighborState::ExStart, 50),
         (NeighborState::Loading, 50),
     ] {
@@ -1243,6 +1271,7 @@ async fn an_asbr_is_announced_into_the_other_areas() {
         lsa.stamp();
         area_1.install(lsa);
     }
+    meet_in(first, AREA_1, HIGH);
     first.originate_summaries().await;
     assert_eq!(asbrs_announced_into(first, AREA_1), []);
     assert_eq!(asbrs_announced_into(first, BACKBONE), []);
@@ -1378,4 +1407,97 @@ async fn an_update_that_ends_in_a_bad_request_is_not_forgotten() {
     assert!(speaker.spf_due.is_some());
     let kinds: Vec<u8> = sent().iter().map(|p| kind(p)).collect();
     assert!(kinds.contains(&UPDATE) && kinds.contains(&ACK), "{kinds:?}");
+}
+
+/// Each of two links to the same router is a next hop of its own, as long as the neighbour
+/// there is Full. The LSAs of both ends still have both links: an SPF that comes before
+/// they are renewed must not use a link without a Full neighbour either.
+#[tokio::test]
+async fn a_link_is_a_next_hop_while_its_neighbour_is_full() {
+    use NeighborState::{Down, ExStart, Full, Loading};
+    let (mut speaker, network) = two_full_links().await;
+    for (states, expected) in [
+        ([Down, Full], vec![far_end(9)]),
+        ([Full, Full], vec![far_end(8), far_end(9)]),
+        ([Full, ExStart], vec![far_end(8)]),
+        ([Loading, Down], vec![]),
+    ] {
+        for (iface, state) in speaker.ifaces.iter_mut().zip(states) {
+            iface.neighbors.get_mut(&HIGH).unwrap().fsm.state = state;
+        }
+        let told = told_about(&mut speaker, network).await;
+        assert_eq!(told, Some(expected), "{states:?}");
+        assert_eq!(links_announced(&speaker), 2);
+    }
+}
+
+/// What an SPF tells the routing table about `network`: its gateways, none if it is
+/// withdrawn, and `None` if it says nothing.
+pub(super) async fn told_about(speaker: &mut Ospf, network: Prefix) -> Option<Vec<IpAddr>> {
+    let (tx, mut rx) = mpsc::channel(100);
+    speaker.updates = tx;
+    speaker.scheduled_spf().await;
+    let mut told = None;
+    while let Ok(update) = rx.try_recv() {
+        match update {
+            RouteUpdate::Announce(route) if route.prefix == network => {
+                let mut gateways: Vec<_> =
+                    route.nexthops.iter().filter_map(|n| n.gateway).collect();
+                gateways.sort();
+                told = Some(gateways);
+            }
+            RouteUpdate::Withdraw { prefix, .. } if prefix == network => told = Some(Vec::new()),
+            _ => {}
+        }
+    }
+    told
+}
+
+/// The point-to-point links in our Router-LSA for the backbone.
+pub(super) fn links_announced(speaker: &Ospf) -> usize {
+    let own = |l: &&Lsa| l.header.advertising_router == LOW;
+    let lsas = lsdbs(speaker)[AREA_DB].iter().filter(own);
+    let links = lsas.flat_map(|lsa| match &lsa.body {
+        LsaBody::Router(body) => body.links.as_slice(),
+        _ => &[],
+    });
+    links
+        .filter(|l| l.link_type == RouterLinkType::PointToPoint)
+        .count()
+}
+
+/// Two links to a Full neighbour, and an external network of its own.
+pub(super) async fn two_full_links() -> (Ospf, Prefix) {
+    let mut speaker = two_links().await;
+    let (network, external) = external_route_of(HIGH);
+    speaker.external_lsdb.install(external);
+    for iface in &mut speaker.ifaces {
+        iface.neighbors.get_mut(&HIGH).unwrap().fsm.state = NeighborState::Full;
+    }
+    speaker.reoriginate_and_flood().await;
+    assert_eq!(links_announced(&speaker), 2);
+    let told = told_about(&mut speaker, network).await;
+    assert_eq!(told, Some(vec![far_end(8), far_end(9)]));
+    (speaker, network)
+}
+
+/// A neighbour that does not list us any more, or that starts the exchange over, is not Full
+/// from then on. That changes our Router-LSA (RFC 2328 section 12.4) and the routes, and
+/// must not wait until the neighbour is Full again or its dead interval is over.
+#[tokio::test]
+async fn a_neighbour_that_is_no_longer_full_is_no_next_hop() {
+    use NeighborState::{ExStart, Init};
+    for expected in [Init, ExStart] {
+        let (mut speaker, network) = two_full_links().await;
+        if expected == Init {
+            one_way_hello(&mut speaker, 0, 5).await;
+        } else {
+            speaker.handle_dd(0, HIGH, &init_dd(1500, 77)).await;
+        }
+        assert_eq!(state(&speaker), expected);
+        assert_eq!(links_announced(&speaker), 1, "{expected:?}");
+        assert!(speaker.spf_due.is_some(), "{expected:?}");
+        let told = told_about(&mut speaker, network).await;
+        assert_eq!(told, Some(vec![far_end(9)]), "{expected:?}");
+    }
 }

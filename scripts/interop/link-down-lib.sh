@@ -36,7 +36,7 @@ THIRD_STUB_COST="${WREN_INTEROP_LINK_DOWN_COST-50}"
 LINK_DOWN_TIMER="${WREN_INTEROP_LINK_DOWN_TIMER:-}"
 if [[ "${WREN_INTEROP_LINK_DOWN_BFD:-0}" == 1 ]]; then IGP_BFD=1 OSPF_BFD=1; fi
 if [[ -n "$LINK_DOWN_TIMER" ]]; then OSPF_DEAD=$LINK_DOWN_TIMER OSPF_HELLO=$(( LINK_DOWN_TIMER / 4 )); fi
-LINK_DOWN_STAYS="Wren does not react when an interface goes down or loses the carrier: the neighbours on it stay until the hold time ends, and the traffic with them"
+LINK_DOWN_STAYS="The protocol does not react when an interface goes down or loses the carrier: the neighbours on it stay until the hold time ends, and the traffic with them"
 
 # As documented: the traffic did not move in time, for either way to lose the link.
 link_down_stays() { [[ "$(grep -c '=not moved after' "$CASE_DIR/timing.txt")" -ge 1 ]]; }

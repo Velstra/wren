@@ -116,6 +116,8 @@ pub const OPT_MC: u8 = 0x04;
 pub const OPT_NP: u8 = 0x08;
 /// `DC`-bit — demand-circuit support.
 pub const OPT_DC: u8 = 0x20;
+/// `O`-bit — opaque-capable (RFC 5250). Set in Database Descriptions only.
+pub const OPT_O: u8 = 0x40;
 
 // ===========================================================================
 // Checksums

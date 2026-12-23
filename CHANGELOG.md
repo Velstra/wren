@@ -18,6 +18,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`fast-external-failover` in `[bgp]`.** On by default: the session with a directly
+  connected external neighbour, or one with a link-local address, ends as soon as its
+  link goes down. `false` lets it survive a short interruption.
 - **The interoperability matrix covers the interior protocols, and runs in CI.**
   `scripts/interop-matrix.sh` has 50 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
   Babel, IS-IS and BFD against FRR and BIRD: exchange, withdrawal, link flaps
@@ -294,7 +297,9 @@ follows [Semantic Versioning](https://semver.org/).
   not affected.
 - **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
   `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
-  address up in, a source change for code embedding the crates.
+  address up in, a source change for code embedding the crates. `compute` and `routes`
+  there take the Full neighbors on point-to-point links (`P2pNeighbor`), and
+  `NeighborAction` in both crates has a new variant, `AdjacencyDown`.
 - **Routes to loopback, multicast and IPv6 link-local destinations are no longer
   learned.** Whatever protocol brings a route within `127.0.0.0/8`, `::1`,
   `224.0.0.0/4`, `ff00::/8`, `fe80::/10` or `::ffff:0:0/96` (IPv4-mapped), or a host
@@ -337,6 +342,15 @@ follows [Semantic Versioning](https://semver.org/).
   for the same prefix is used until the static one can be installed. This includes
   `redistribute-static` of OSPFv2 and OSPFv3, and a reload that changes static routes
   does not restart OSPFv2.
+- **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the
+  kernel's table back was limited to 8 MiB, and routes of other programs and tables
+  count as well. Beyond that wren changed no route in the kernel any more, although its
+  neighbours still got every change, and only a repeated warning in the log said so. With
+  such a table in the kernel, for example after a crash, wren did not start either. The
+  limit is now 256 MiB, and a readback asks for the name of an interface once instead of
+  for every route, which used up most of the 5 s it may take. Tested with 200,000 routes
+  from one neighbour, and with a start while they are in the kernel. Larger tables load
+  slowly, and a full Internet table is not tested.
 - **A reload says which BGP changes it does not take over.** A reload adds and removes
   neighbors. Every other change to BGP takes a restart of wren, and the log says so at
   each reload: a change to a neighbor that stays, with its filters, to the rest of
@@ -886,6 +900,37 @@ follows [Semantic Versioning](https://semver.org/).
   address of a type-7 LSA. Without one the border router does not translate the LSA, and
   the route was missing in all other areas. Now another address on a network of the
   interface is used.
+- **OSPFv2 and OSPFv3 use parallel links to the same router.** Of several point-to-point
+  links with the same cost only the first one was used. With OSPFv2, a route could also
+  have the neighbor's address on another link than the one it was calculated for.
+  Traffic is now spread over all of them, because `cost` applies to every interface. A
+  link cannot be kept as a backup; to take it out of use, remove it from `interfaces`.
+- **OSPFv2 and OSPFv3 give up the routes through a neighbor that no longer hears Wren.**
+  Such a neighbor says so in its Hellos, and Wren noted it but kept announcing and using
+  the link. If only one direction of a link had failed, the routes stayed for as long as
+  that lasted, because the neighbor's Hellos kept the dead interval from ending. The same
+  happened, for a few seconds, when a neighbor started the database exchange over. As the
+  helper in a graceful restart (RFC 3623), Wren now keeps the routes over a link until the
+  neighbor has restarted and is fully adjacent on it again; it used to stop at the first
+  Hello. A link that was not fully adjacent before the restart is not kept.
+  **Upgrading:** after a crash and quick restart of a neighbor its routes are now gone until
+  the exchange is complete, about five seconds. With OSPFv2 a graceful restart of the
+  neighbor avoids that. For OSPFv3 Wren has no helper.
+- **OSPFv2 helps FRR through a planned graceful restart.** FRR announces one only to
+  neighbors that set the O-bit (RFC 5250) in their Database Descriptions, which Wren did
+  not. Wren now sets it. It reads the announcement of a restart, and acknowledges other
+  opaque LSAs without keeping or forwarding them, as before. A designated router that
+  restarts keeps its role meanwhile, so the routes over the LAN stay too. During the grace
+  period, neither the dead interval nor BFD takes the routes through that neighbor away.
+  A backup designated router is not always helped yet: Wren can miss that a neighbor has
+  become the backup, and then has no adjacency with it.
+- **A quick or graceful restart of Wren no longer costs its only neighbor the routes for
+  about five seconds.** With several neighbors that can still happen. When the neighbor returned Wren's Router-LSA from before the restart,
+  Wren answered at once with one that did not have the link to it yet. The complete one
+  followed within a second, was therefore ignored (RFC 2328 MinLSArrival), and came again
+  only with the retransmission. OSPFv2 and OSPFv3 now wait until the exchange is complete.
+- **OSPFv3 uses parallel LANs to the same router.** Of two paths of the same cost over
+  different LANs, or over a LAN and a point-to-point link, one could be missing.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it
   receives.** Wren called itself a border router then and ignored them, so it had no route
   to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,
@@ -916,6 +961,24 @@ follows [Semantic Versioning](https://semver.org/).
   but VRRP stayed deaf on it until a restart. RIP and RIPng withdraw the routes and
   networks of a deleted interface at once, and follow addresses assigned or removed
   later. OSPFv2, OSPFv3, IS-IS and Babel still need their interfaces at startup.
+- **RIP, RIPng, PIM-SM and BGP react to a link that goes down at once.** They kept
+  their neighbours, and the routes through them, until a hold or route timeout: up to
+  three minutes. Now they drop them as soon as the interface is set down or loses its
+  carrier, also during a graceful restart, and start again when it is back. A link that
+  keeps going down is held back for up to 30 seconds. RIP and RIPng no longer advertise
+  the network of an interface without a carrier. BGP does this for neighbours that are
+  directly connected. OSPFv2, OSPFv3, IS-IS and Babel still wait for missing Hellos.
+- **RIP, RIPng, BGP and multicast no longer stall on a host that creates and deletes links
+  all the time**, as one with many containers does. They read the interface addresses with
+  `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
+  took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
+  the addresses as it follows the links, for BFD too.
+- **IS-IS announces a link-local address that appears after its start.** The kernel only
+  has one a second or two after the link came up. IS-IS did not look again, so its
+  neighbours had no IPv6 next hop over that link until it was restarted.
+- **BFD sessions come up on a host that creates and deletes links all the time.** Every
+  packet was discarded as received on the wrong interface, because the list of VRFs was
+  thrown away whenever a link changed while it was read.
 - **`wren check` warns about a missing interface instead of refusing the file.**
 - **RIP ignores a datagram with the source address 0.0.0.0.** It installed
   routes with that address as their gateway.

@@ -72,6 +72,5 @@ CONF
     } >"$CASE_DIR/bird.conf"
   fi
 }
-interop_known_fail "down-outage4 carrier-outage4" "$LINK_DOWN_STAYS" link_down_stays
 link_down_case 60
 interop_finish

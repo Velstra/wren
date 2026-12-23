@@ -17,14 +17,17 @@
 //!    (`connected::addresses`). A failure to read them is an error, never an empty list,
 //!    so an engine keeps what it has.
 //!
-//! These are states, not events: a change is seen one tick later at most, one that is
-//! undone within a tick is not seen, and none is reported twice. Whether the link is up
-//! is not part of it.
+//! These are states, not events: a change is seen one tick later at most, and none is
+//! reported twice. An address that is back within a tick was never gone. An interface
+//! whose link is down is lost as well, and is handed out again once it is up; so that
+//! this happens at once, an engine takes the same steps when [`links::Changes`] says so.
+//! See [`links`] for what is guaranteed about links.
 
 use std::collections::HashSet;
+use std::io;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, watch};
@@ -35,6 +38,7 @@ use wren_netlink::interface_index;
 use crate::bfd::{BfdCommand, BfdConsumer};
 use crate::bfd_bgp::Registration;
 use crate::bfd_path::Target;
+use crate::links;
 
 /// The configured interfaces an engine has no socket on, each with what the engine needs
 /// to know about it.
@@ -83,7 +87,16 @@ impl<T> Waiting<T> {
         &mut self,
         open: impl FnMut(&str, &T) -> Result<O>,
     ) -> Vec<(String, T, O)> {
-        self.poll_among(|name| Ok(interface_index(name)?.is_some()), open)
+        self.poll_among(
+            |name| {
+                let exists = interface_index(name)?.is_some();
+                if exists {
+                    links::usable(name)?;
+                }
+                Ok(exists)
+            },
+            open,
+        )
     }
 
     fn poll_among<O>(
@@ -116,16 +129,25 @@ impl<T> Waiting<T> {
 
 /// The task that receives on an interface's socket. It ends with this handle, so that it
 /// does not keep the socket of an interface the engine has let go.
-pub(crate) struct Receiver(JoinHandle<()>);
+pub(crate) struct Receiver {
+    task: JoinHandle<()>,
+    /// Since when the interface is in use.
+    since: Instant,
+}
 
 impl Receiver {
     pub(crate) fn new(task: JoinHandle<()>) -> Self {
-        Receiver(task)
+        Receiver {
+            task,
+            since: Instant::now(),
+        }
     }
 
     /// Whether the interface `name`, opened as `ifindex`, has to be opened again; logs why.
     pub(crate) fn is_lost(&self, engine: &str, name: &str, ifindex: u32) -> bool {
-        let Some(why) = link_stale(self.0.is_finished(), ifindex, index_or(name, ifindex)) else {
+        let stale = link_stale(self.task.is_finished(), ifindex, index_or(name, ifindex));
+        let down = links::went_down(name, self.since).then_some("the link went down");
+        let Some(why) = stale.or(down) else {
             return false;
         };
         info!(interface = %name, reason = why, "{engine} lets go of the interface");
@@ -135,7 +157,7 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -171,21 +193,26 @@ pub(crate) fn is_interface_name(name: &str) -> bool {
 
 /// Whether `ifname` is administratively up.
 pub(crate) fn is_up(ifname: &str) -> bool {
+    has_flag(ifname, libc::IFF_UP).unwrap_or(false)
+}
+
+/// Whether the interface `ifname` has the flag `flag`, one of `IFF_*`.
+pub(crate) fn has_flag(ifname: &str, flag: libc::c_int) -> io::Result<bool> {
     if !is_interface_name(ifname) {
-        return false;
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
     }
-    let Ok(sock) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else {
-        return false;
-    };
+    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
     // SAFETY: a zeroed ifreq is valid; the name fits with its NUL (checked above).
     let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
     for (to, from) in req.ifr_name.iter_mut().zip(ifname.bytes()) {
         *to = from as libc::c_char;
     }
     // SAFETY: SIOCGIFFLAGS reads the name from, and writes the flags to, `req`.
-    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS, &mut req) };
+    if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS, &mut req) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: the call succeeded, so the flags are the initialised member of the union.
-    rc == 0 && unsafe { req.ifr_ifru.ifru_flags } & libc::IFF_UP as libc::c_short != 0
+    Ok(unsafe { req.ifr_ifru.ifru_flags } & flag as libc::c_short != 0)
 }
 
 /// The interfaces with an IPv6 link-local address they can send from. One that was just

@@ -5,23 +5,26 @@
 //! pass (see [`crate::router`]). This module decides when such a pass is due besides
 //! the periodic one:
 //!
-//! * [`watch_kernel`] follows link, address and route changes;
+//! * [`watch_kernel`] follows link, address and route changes, for the engines as well
+//!   (see [`crate::links`]);
 //! * [`calls_for_pass`] drops those that cannot have cost or enabled a route, the
 //!   router's own writes among them;
 //! * [`Trigger`] folds a burst into one pass and bounds how often passes run;
 //! * [`Throttle`] bounds what is logged about routes the kernel keeps refusing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
 use wren_core::{NextHop, Prefix, Route};
-use wren_netlink::{same_kernel_route, KernelEvent, KernelMonitor, RouteChange};
+use wren_netlink::{same_kernel_route, KernelEvent, KernelMonitor, RouteChange, FIRST_LISTING};
 
+use crate::links;
 use crate::router::{ExportedRoutes, FIB_RECONCILE_INTERVAL};
 
 /// A pass waits until the kernel has been quiet this long. One link change is a
@@ -42,9 +45,9 @@ const SUSTAINED: Duration = Duration::from_secs(1);
 /// to the periodic interval, which then takes over.
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 
-/// Batches of kernel events that may wait for the router. When they do, the monitor
-/// stops reading and the kernel's own buffer takes over; if that overflows, the loss
-/// is reported and answered with a full pass.
+/// Batches of kernel events that may wait for the router, which does not read them during
+/// a pass. The engines depend on the links in between, so the monitor goes on reading: what
+/// no longer fits is dropped, and reported as lost, which is answered with a full pass.
 const EVENT_QUEUE: usize = 16;
 
 /// Subscribe to kernel changes and return the stream of them. The subscription is in
@@ -58,10 +61,12 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
     let first = subscribe();
     tokio::spawn(async move {
         let mut subscription = first;
+        let mut lost = false;
         loop {
             match subscription {
-                Ok(monitor) => match forward(monitor, &events).await {
+                Ok(monitor) => match forward(monitor, &events, lost).await {
                     Some(error) => {
+                        links::forget();
                         warn!(%error, "kernel change subscription failed; opening it again")
                     }
                     None => return,
@@ -74,38 +79,82 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
             subscription = subscribe();
             if subscription.is_ok() {
                 info!("kernel change subscription opened again");
-                if events.send(vec![KernelEvent::Lost]).await.is_err() {
-                    return;
-                }
+                lost = true;
             }
         }
     });
     receiver
 }
 
+/// Subscribe, and publish the links and addresses for the engines.
 fn subscribe() -> anyhow::Result<AsyncFd<KernelMonitor>> {
-    let monitor = KernelMonitor::open().map_err(|error| anyhow::anyhow!(error))?;
+    let mut monitor = KernelMonitor::open().map_err(|error| anyhow::anyhow!(error))?;
+    if !monitor.knows_all_links() && !monitor.listings_fail() {
+        info!(
+            "the kernel has not listed all links and addresses after {} s; starting with those known and going on in the background",
+            FIRST_LISTING.as_secs()
+        );
+    }
+    links::publish(monitor.take_links(), monitor.take_addresses());
     // SAFETY: KernelMonitor exclusively owns the open descriptor and keeps it
     // unchanged until AsyncFd deregisters it and drops the owner.
     Ok(unsafe { AsyncFd::register(monitor) }?)
 }
 
-/// Hand on events until the subscription fails (the error) or the router is gone.
+/// Hand on events until the subscription fails (the error) or the router is gone. `lost`
+/// tells whether there were changes before that nobody has reported.
 async fn forward(
     mut monitor: AsyncFd<KernelMonitor>,
     events: &mpsc::Sender<Vec<KernelEvent>>,
+    mut lost: bool,
 ) -> Option<std::io::Error> {
+    lost |= !hand_on(events, monitor.get_mut().take_early())?;
+    let mut reported = false;
     loop {
-        let mut ready = match monitor.readable_mut().await {
-            Ok(ready) => ready,
-            Err(error) => return Some(error),
-        };
-        match ready.try_io(|monitor| monitor.get_mut().read()) {
-            Ok(Ok(batch)) if batch.is_empty() => {}
-            Ok(Ok(batch)) => events.send(batch).await.ok()?,
-            Ok(Err(error)) => return Some(error),
-            Err(_would_block) => {}
+        let next_listing = monitor.get_ref().next_listing();
+        if monitor.get_ref().knows_all_links() {
+            reported = false;
+        } else if monitor.get_ref().listings_fail() && !reported {
+            warn!("links change too often for a complete list of them; trying again later, and following their changes meanwhile");
+            reported = true;
         }
+        let batch = tokio::select! {
+            room = events.reserve(), if lost => {
+                room.ok()?.send(vec![KernelEvent::Lost]);
+                lost = false;
+                continue;
+            }
+            _ = links::reached(next_listing) => monitor.get_mut().read(),
+            ready = monitor.readable_mut() => match ready {
+                Ok(mut ready) => ready
+                    .try_io(|monitor| monitor.get_mut().read())
+                    .unwrap_or_else(|_| Err(ErrorKind::WouldBlock.into())),
+                Err(error) => return Some(error),
+            },
+        };
+        // The engines first: they do not wait for the router.
+        let monitor = monitor.get_mut();
+        links::publish(monitor.take_links(), monitor.take_addresses());
+        match batch {
+            // As good as lost after others were.
+            Ok(_) if lost => {}
+            Ok(batch) => lost = !hand_on(events, batch)?,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Some(error),
+        }
+    }
+}
+
+/// Give the router `batch` if there is room for it: whether there was, or `None` if the
+/// router is gone.
+fn hand_on(events: &mpsc::Sender<Vec<KernelEvent>>, batch: Vec<KernelEvent>) -> Option<bool> {
+    if batch.is_empty() {
+        return Some(true);
+    }
+    match events.try_send(batch) {
+        Ok(()) => Some(true),
+        Err(TrySendError::Full(_)) => Some(false),
+        Err(TrySendError::Closed(_)) => None,
     }
 }
 

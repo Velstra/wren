@@ -5,8 +5,9 @@
 #
 # Topology: R (AS 65000) has one link each to A, B and C, all in AS 65001. The three
 # announce 10.99.0.0/24 and 2001:db8:99::/48 over an IPv4 session, and R installs both
-# with three next hops (`multipath = 3`). The sessions keep their default hold time of
-# 90 s, so R's RIB holds three paths throughout; only the kernel's view changes.
+# with three next hops (`multipath = 3`). As multihop sessions they do not depend on the
+# links and end after the default hold time of 90 s only, so R's RIB holds three paths
+# throughout; only the kernel's view changes.
 #
 # Checks, for both address families:
 #   * the interface to B is deleted: the paths via A and C are there within 1 s, and an
@@ -45,6 +46,7 @@ ebgp-require-policy = false
 address   = "10.0.$n.2"
 remote-as = 65000
 passive   = true
+ebgp-multihop = 2
 EOF
 done
 cat >"$WORK/r.toml" <<EOF
@@ -57,12 +59,15 @@ ebgp-require-policy = false
 [[bgp.neighbor]]
 address   = "10.0.1.1"
 remote-as = 65001
+ebgp-multihop = 2
 [[bgp.neighbor]]
 address   = "10.0.2.1"
 remote-as = 65001
+ebgp-multihop = 2
 [[bgp.neighbor]]
 address   = "10.0.3.1"
 remote-as = 65001
+ebgp-multihop = 2
 EOF
 
 cat >"$WORK/inner.sh" <<'EOF'

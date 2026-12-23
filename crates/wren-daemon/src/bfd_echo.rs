@@ -13,15 +13,17 @@
 //! link layer below IP. This needs `CAP_NET_RAW`, and the neighbour must have IP
 //! forwarding enabled for the loopback to happen at all. IPv4, single-hop only.
 
-use std::ffi::CStr;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
-use std::ptr;
 
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
+use wren_netlink::InterfaceAddress;
+
+use crate::bfd_rx::same_prefix;
+use crate::connected;
 
 /// The BFD Echo UDP port (RFC 5881 §4).
 pub const ECHO_PORT: u16 = 3785;
@@ -412,50 +414,18 @@ pub struct Egress {
 /// its index, name and our address on it, or `None` if no connected interface matches.
 /// Only interfaces in the peer's VRF, as told by `in_vrf`, count.
 pub fn egress_for(peer: Ipv4Addr, mut in_vrf: impl FnMut(u32) -> bool) -> Option<Egress> {
-    let target = u32::from(peer);
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`; checked and freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
-    }
-    let mut found: Option<Egress> = None;
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
-            continue;
-        }
-        // SAFETY: reading sa_family from a non-null sockaddr is always valid.
-        if unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int != libc::AF_INET {
-            continue;
-        }
-        // SAFETY: family is AF_INET, so both are sockaddr_in.
-        let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-        let mask = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
-        let ip = u32::from_be(addr.sin_addr.s_addr);
-        let m = u32::from_be(mask.sin_addr.s_addr);
-        if ip == 0 || m == 0 || (ip & m) != (target & m) {
-            continue;
-        }
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        let ifindex = name_to_index(&name);
-        if ifindex != 0 && in_vrf(ifindex) {
-            found = Some(Egress {
-                ifindex,
-                ifname: name,
-                our_ip: Ipv4Addr::from(ip),
-            });
-            break;
-        }
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-    found
+    let on_link = |a: InterfaceAddress| {
+        let IpAddr::V4(our_ip) = a.addr else {
+            return None;
+        };
+        let matches = same_prefix(a.addr, peer.into(), a.len.into());
+        (matches && in_vrf(a.index)).then_some(Egress {
+            ifindex: a.index,
+            ifname: a.interface,
+            our_ip,
+        })
+    };
+    connected::all().ok()?.into_iter().find_map(on_link)
 }
 
 /// The egress facts for reaching an IPv6 neighbour on a directly-connected link.
@@ -479,58 +449,24 @@ pub fn egress_for_v6(
     mut in_vrf: impl FnMut(u32) -> bool,
 ) -> Option<EgressV6> {
     let peer_ll = is_link_local_v6(&peer);
-    let target = u128::from(peer);
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`; checked and freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
-    }
-    let mut found: Option<EgressV6> = None;
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
-            continue;
-        }
-        // SAFETY: reading sa_family from a non-null sockaddr is always valid.
-        if unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int != libc::AF_INET6 {
-            continue;
-        }
-        // SAFETY: family is AF_INET6, so both are sockaddr_in6.
-        let addr = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-        let mask = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in6) };
-        let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
-        let addr_ll = is_link_local_v6(&ip);
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        let ifindex = name_to_index(&name);
-        if ifindex == 0 || !in_vrf(ifindex) {
-            continue;
-        }
-        let matches = if peer_ll {
-            // Match the scoped interface, sourcing from our link-local there.
-            addr_ll && (scope == 0 || ifindex == scope)
-        } else {
-            // Match by prefix, sourcing from a routable (non-link-local) address.
-            let m = u128::from(Ipv6Addr::from(mask.sin6_addr.s6_addr));
-            !addr_ll && m != 0 && (u128::from(ip) & m) == (target & m)
+    let on_link = |a: InterfaceAddress| {
+        let IpAddr::V6(our_ip) = a.addr else {
+            return None;
         };
-        if matches {
-            found = Some(EgressV6 {
-                ifindex,
-                ifname: name,
-                our_ip: ip,
-            });
-            break;
-        }
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-    found
+        let matches = match (peer_ll, is_link_local_v6(&our_ip)) {
+            // The scoped interface, sourcing from our link-local there.
+            (true, true) => scope == 0 || a.index == scope,
+            // By prefix, sourcing from a routable address.
+            (false, false) => same_prefix(a.addr, peer.into(), a.len.into()),
+            _ => false,
+        };
+        (matches && in_vrf(a.index)).then_some(EgressV6 {
+            ifindex: a.index,
+            ifname: a.interface,
+            our_ip,
+        })
+    };
+    connected::all().ok()?.into_iter().find_map(on_link)
 }
 
 /// Whether an IPv6 address is link-local (`fe80::/10`).
