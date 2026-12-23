@@ -234,9 +234,21 @@ impl LinkTable {
         self.sequence
     }
 
+    /// Notifications were lost. A listing under way has failed with that: it starts again,
+    /// as nobody knows whether it has what they said.
+    fn notifications_lost(&mut self) {
+        if !self.complete && self.due.is_none() {
+            self.failures = self.failures.saturating_add(1);
+        }
+        self.due = Some(Instant::now());
+    }
+
     /// The listing failed. The next follows at once, or after a pause if several did.
     fn listing_failed(&mut self) {
-        self.failures = self.failures.saturating_add(1);
+        // Otherwise that was counted when notifications were lost.
+        if self.due.is_none() {
+            self.failures = self.failures.saturating_add(1);
+        }
         self.due = Some(Instant::now() + pause_after(self.failures));
     }
 
@@ -274,7 +286,10 @@ impl LinkTable {
             self.missing.clear();
             self.complete = true;
             self.listed = true;
-            self.failures = 0;
+            // Not if another has to follow because notifications were lost.
+            if self.due.is_none() {
+                self.failures = 0;
+            }
         }
     }
 
@@ -437,8 +452,8 @@ impl KernelMonitor {
         self.links.complete && self.links.due.is_none()
     }
 
-    /// Whether several listings in a row failed since then, because something changed during
-    /// each.
+    /// Whether several listings in a row failed since then, because something changed or
+    /// notifications were lost during each.
     pub fn listings_fail(&self) -> bool {
         self.links.failures >= LISTINGS
     }
@@ -515,7 +530,7 @@ impl KernelMonitor {
                     // The socket stays usable: what no longer fitted is gone, the
                     // rest is still queued. The link states may be outdated.
                     Some(libc::ENOBUFS) => {
-                        self.links.due = Some(Instant::now());
+                        self.links.notifications_lost();
                         events.push(KernelEvent::Lost);
                     }
                     _ if error.kind() == io::ErrorKind::WouldBlock
@@ -943,6 +958,33 @@ mod tests {
             }
         }
         assert!(links.known.contains_key(&7));
+    }
+
+    #[test]
+    fn a_listing_cut_short_by_a_loss_has_failed() {
+        let mut links = LinkTable::default();
+        links.list_again();
+        listed(&[], &mut links);
+        links.notifications_lost();
+        assert_eq!(links.failures, 0, "none was under way");
+        for failures in 1..=LISTINGS {
+            links.list_again();
+            links.notifications_lost();
+            // Before it has started again.
+            links.notifications_lost();
+            assert_eq!(links.failures, failures);
+            // The kernel still sends the rest, disturbed or not. That is no other listing.
+            if failures == 2 {
+                interrupted(&[link(0, 7, UP, "wan0", &[])], &mut links);
+            } else {
+                end(&mut links);
+            }
+            assert_eq!(links.failures, failures);
+            assert!(links.due.is_some(), "another one follows");
+        }
+        links.list_again();
+        listed(&[], &mut links);
+        assert!(links.complete && links.due.is_none() && links.failures == 0);
     }
 
     #[test]
