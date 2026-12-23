@@ -405,7 +405,8 @@ follows [Semantic Versioning](https://semver.org/).
   - A peer that exceeds `max-prefix` loses its EVPN, FlowSpec, SR Policy and BGP-LS
     routes as well.
   - The end of a learned route no longer withdraws a route wren originates for the
-    same prefix.
+    same prefix, provided that ours was announced last. If the learned one was, the
+    peer is sent a withdrawal, and ours only when it changes or the session starts anew.
   - Withdrawals of many prefixes are split to the 4096-octet message size.
 - **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
   UPDATE replaces what the peer announced for the same prefix. When the new version
