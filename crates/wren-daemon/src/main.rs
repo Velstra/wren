@@ -349,6 +349,7 @@ async fn main() -> Result<()> {
 
     let cfg = wren_config::Config::load(&args.config)
         .with_context(|| format!("loading {}", args.config.display()))?;
+    validate_bfd_auth(&cfg).with_context(|| format!("loading {}", args.config.display()))?;
     info!(router_id = ?cfg.router_id, "configuration loaded");
 
     // Pick the forwarding plane. `--dry-run` forces the in-memory backend.
@@ -1009,17 +1010,7 @@ async fn main() -> Result<()> {
                     // A per-neighbour key overrides the global `[bfd]` one, so distinct
                     // peers can authenticate with distinct passwords; `None` inherits
                     // the global key (applied in the BFD engine).
-                    let auth = match resolve_bfd_auth(
-                        n.bfd_auth_type.as_deref(),
-                        n.bfd_auth_key_id,
-                        n.bfd_auth_key.as_deref(),
-                    ) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            warn!(neighbor = %n.address, error = %e, "ignoring per-neighbour BFD auth; using the global key");
-                            None
-                        }
-                    };
+                    let auth = neighbor_bfd_auth(n)?;
                     match parse_neighbor_addr(&n.address) {
                         Ok((peer, Some(ifname))) => {
                             proto_handles.push(tokio::spawn(waiting::follow_bfd_peer(
@@ -1995,16 +1986,10 @@ fn parse_bgp_role(s: &str) -> Result<wren_bgp::capability::BgpRole> {
 }
 
 /// Resolve the `[bfd]` section into the BFD engine's configuration (logged as the
-/// engine starts). A misconfigured key runs BFD without authentication.
+/// engine starts), which [`validate_bfd_auth`] has admitted.
 fn bfd_engine_config(bfd: Option<&wren_config::Bfd>) -> bfd::BfdConfig {
     let session = bfd_session_config(bfd);
-    let auth = match bfd_auth_config(bfd) {
-        Ok(a) => a,
-        Err(e) => {
-            error!(error = %e, "BFD authentication misconfigured; running without it");
-            None
-        }
-    };
+    let auth = bfd_auth_config(bfd).expect("an admitted BFD key");
     let echo = bfd_echo_config(bfd);
     info!(
         auth = auth.is_some(),
@@ -2393,6 +2378,7 @@ fn validate_protocol_sections(
         build_redist_target(protocol, sources, export.map(String::as_str), by_name, tx).map(|_| ())
     };
     let export = cfg.export.clone().unwrap_or_default();
+    validate_bfd_auth(cfg)?;
     #[cfg(feature = "ospf")]
     if let Some(o) = cfg.ospf.as_ref().filter(|o| o.enabled) {
         build_ospf_config(cfg, o)?;
@@ -2661,16 +2647,41 @@ fn bfd_auth_config(bfd: Option<&wren_config::Bfd>) -> Result<Option<wren_bfd::Au
     )
 }
 
+/// Refuse a BFD key that is not usable as configured, in `[bfd]` or on a neighbour: the
+/// sessions would run without authentication, or with another key.
+fn validate_bfd_auth(cfg: &wren_config::Config) -> Result<()> {
+    bfd_auth_config(cfg.bfd.as_ref()).context("resolving [bfd]")?;
+    for n in cfg.bgp.iter().flat_map(|b| &b.neighbor) {
+        neighbor_bfd_auth(n)?;
+    }
+    Ok(())
+}
+
+/// The BFD key of a BGP neighbour, `None` to use the one of `[bfd]`.
+fn neighbor_bfd_auth(n: &wren_config::BgpNeighbor) -> Result<Option<wren_bfd::AuthConfig>> {
+    resolve_bfd_auth(
+        n.bfd_auth_type.as_deref(),
+        n.bfd_auth_key_id,
+        n.bfd_auth_key.as_deref(),
+    )
+    .with_context(|| format!("resolving the BFD key of bgp neighbor {}", n.address))
+}
+
 /// Resolve a BFD authentication block from its three fields, shared by the global
 /// `[bfd]` key and any per-neighbour override (so different sessions can use different
-/// keys). `None` type → no authentication; a type without a key, or an unknown type,
-/// is an error.
+/// keys). No type and no key → no authentication; one without the other, or an unknown
+/// type, is an error.
 fn resolve_bfd_auth(
     auth_type: Option<&str>,
     key_id: Option<u8>,
     key: Option<&str>,
 ) -> Result<Option<wren_bfd::AuthConfig>> {
-    let Some(ty) = auth_type else { return Ok(None) };
+    let Some(ty) = auth_type else {
+        if key.is_some() || key_id.is_some() {
+            anyhow::bail!("bfd auth-key or auth-key-id is set but auth-type is missing");
+        }
+        return Ok(None);
+    };
     let auth_type = match ty {
         "simple" => wren_bfd::AuthType::SimplePassword,
         "keyed-md5" => wren_bfd::AuthType::KeyedMd5,
@@ -2678,7 +2689,7 @@ fn resolve_bfd_auth(
         "keyed-sha1" => wren_bfd::AuthType::KeyedSha1,
         "meticulous-sha1" => wren_bfd::AuthType::MeticulousKeyedSha1,
         other => anyhow::bail!(
-            "bfd auth-type {other:?} (expected one of simple, keyed-md5, meticulous-md5, keyed-sha1, meticulous-sha1)"
+            "unknown bfd auth-type {other:?} (expected one of simple, keyed-md5, meticulous-md5, keyed-sha1, meticulous-sha1)"
         ),
     };
     let key = key.context("bfd auth-type is set but auth-key is missing")?;
@@ -4753,6 +4764,39 @@ default = "reject"
         };
         assert!(check("point-to-point").is_ok());
         assert!(check("token-ring").is_err());
+    }
+
+    /// A BFD key that cannot be used refuses the configuration, at the start as well: the
+    /// sessions would run without the protection it asks for.
+    #[test]
+    fn an_unusable_bfd_key_is_refused() {
+        let check = |bfd: &str, neighbor: &str| {
+            let cfg = wren_config::Config::from_toml(&format!(
+                "[bfd]\n{bfd}\n[bgp]\nenabled = true\nlocal-as = 65001\n[[bgp.neighbor]]\naddress = \"192.0.2.2\"\nremote-as = 65002\nbfd = true\n{neighbor}\n"
+            ))
+            .expect("valid toml");
+            let admitted = validate_bfd_auth(&cfg).is_ok();
+            let reload = validate_protocol_sections(&cfg, &std::collections::HashMap::new());
+            assert_eq!(reload.is_ok(), admitted);
+            admitted
+        };
+        for (fields, admitted) in [
+            ("", true),
+            ("auth-type = \"keyed-sha1\"\nauth-key = \"k\"", true),
+            (
+                "auth-type = \"keyed-sha1\"\nauth-key-id = 9\nauth-key = \"k\"",
+                true,
+            ),
+            ("auth-type = \"keyed-sha\"\nauth-key = \"k\"", false),
+            ("auth-type = \"keyed-sha1\"", false),
+            ("auth-type = \"keyed-sha1\"\nauth-key = \"\"", false),
+            ("auth-key = \"k\"", false),
+            ("auth-key-id = 9", false),
+        ] {
+            assert_eq!(check(fields, ""), admitted, "[bfd] {fields}");
+            let own = fields.replace("auth-", "bfd-auth-");
+            assert_eq!(check("", &own), admitted, "neighbor {own}");
+        }
     }
 
     /// Issue #34: redistribution follows the engine generation that is running. A

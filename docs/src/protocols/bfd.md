@@ -91,4 +91,6 @@ The [VRF test](https://github.com/Velstra/wren/blob/main/scripts/bfd-vrf-smoke.s
 
 ## Authentication and echo {#authentication-rfc-5880-67}
 
+Set `auth-type` and `auth-key` in `[bfd]` for all sessions, or `bfd-auth-type` and `bfd-auth-key` on a BGP neighbor for its own. The types are `simple`, `keyed-md5`, `meticulous-md5`, `keyed-sha1` and `meticulous-sha1`. Wren refuses a configuration with an unknown type, an empty or missing key, or a key without a type; it does not run without authentication instead.
+
 The [per-session authentication test](https://github.com/Velstra/wren/blob/main/scripts/bfd-auth-per-session-smoke.sh) configures peers independently. To check packet return on the data path, start with the [IPv4 echo](https://github.com/Velstra/wren/blob/main/scripts/bfd-echo-smoke.sh) or [IPv6 echo](https://github.com/Velstra/wren/blob/main/scripts/bfd-echo-v6-smoke.sh) example.

@@ -332,6 +332,11 @@ follows [Semantic Versioning](https://semver.org/).
   (3 × `detect-mult` packets) was refused until wren restarted. The number is now
   forgotten after twice the detection time (RFC 5880 §6.8.1). wren's own numbers start
   at a random value instead of 1, so packets from before a restart do not fit again.
+- **An unusable BFD key refuses the configuration.** With an unknown `auth-type`, or
+  without a key, `[bfd]` ran without authentication and a BGP neighbour with the key of
+  `[bfd]`; an error or a warning in the log was all. Now wren does not start with it, a
+  reload keeps the running configuration, and `wren check` reports it. A key or a key ID
+  without a type is refused as well. **Upgrading:** run `wren check` first.
 - **BFD used a whole CPU when Echo was configured but not possible.** Without
   `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
   a session was Up. Such sessions now run without Echo, and `show bfd` says so.
