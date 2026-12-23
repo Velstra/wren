@@ -384,6 +384,8 @@ follows [Semantic Versioning](https://semver.org/).
   (3 × `detect-mult` packets) was refused until wren restarted. The number is now
   forgotten after twice the detection time (RFC 5880 §6.8.1). wren's own numbers start
   at a random value instead of 1, so packets from before a restart do not fit again.
+  A session that fails goes on with another discriminator, so that recorded packets
+  cannot bring it up again.
 - **An unusable BFD key refuses the configuration.** With an unknown `auth-type`, or
   without a key, `[bfd]` ran without authentication and a BGP neighbour with the key of
   `[bfd]`; an error or a warning in the log was all. Now wren does not start with it, a

@@ -701,6 +701,26 @@ fn new_discriminator(sessions: &HashMap<SessionKey, PeerSession>) -> u32 {
     }
 }
 
+/// Give each session whose detection time is over at `now` another discriminator. Its sequence
+/// number is forgotten soon after, and then a recording of the neighbour's packets could be
+/// played back to bring the session Up again if they still named it.
+fn renew_discriminators(sessions: &mut HashMap<SessionKey, PeerSession>, now: Instant) {
+    let is_over = |s: &PeerSession| s.detect_deadline.is_some_and(|end| now >= end);
+    let mut over = Vec::new();
+    over.extend(
+        sessions
+            .iter()
+            .filter(|(_, s)| is_over(s))
+            .map(|(key, _)| *key),
+    );
+    for key in over {
+        let discr = new_discriminator(sessions);
+        if let Some(s) = sessions.get_mut(&key) {
+            s.sess.set_local_discr(discr);
+        }
+    }
+}
+
 fn random_u32() -> u32 {
     match wren_ha::random::<4>() {
         Ok(bytes) => u32::from_ne_bytes(bytes),
@@ -1315,6 +1335,7 @@ fn service(
     open: &mut dyn FnMut(SessionKey, Source) -> Result<Opened>,
 ) {
     let now = Instant::now();
+    renew_discriminators(sessions, now);
     for (key, s) in sessions.iter_mut() {
         if !s.pending_down.is_empty() {
             deliver_pending_down(key.to, s);
@@ -2734,6 +2755,44 @@ mod tests {
         tokio::time::advance(Duration::from_millis(100)).await;
         assert!(accepted(&packet(&mut restarted)), "after 1800 ms");
         assert!(!recorded.iter().any(|p| accepted(p)), "a replay");
+    }
+
+    /// Once the sequence number is forgotten a recording is fresh again. It must not bring
+    /// the session Up: the packets name a session that has ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_recording_does_not_bring_a_failed_session_up() {
+        let auth = AuthConfig {
+            auth_type: wren_bfd::AuthType::MeticulousKeyedSha1,
+            key_id: 1,
+            secret: b"secret".to_vec(),
+        };
+        let key = at("10.0.0.2".parse().unwrap());
+        let (notify, _rx) = mpsc::channel(1);
+        let mut session = session_for(key.to.peer, 7, notify).await;
+        session.auth = Some(auth_state(&auth, 3));
+        let mut sessions = HashMap::from([(key, session)]);
+        let mut peer = auth.new_state(3).starting_at(5_000_000);
+        let recording = [(State::Down, 0), (State::Init, 7), (State::Up, 7)].map(|(state, to)| {
+            let mandatory = peer_packet(state, false, to, 300);
+            peer.append(mandatory[..].try_into().unwrap())
+        });
+        let play = |sessions: &mut HashMap<_, _>| {
+            for packet in &recording {
+                on_receive(sessions, packet, key);
+            }
+            sessions[&key].sess.state()
+        };
+        assert_eq!(play(&mut sessions), State::Up);
+        tokio::time::advance(Duration::from_millis(900)).await;
+        service(&mut sessions, &mut |_, _| bail!("no socket"));
+        assert_eq!(sessions[&key].sess.state(), State::Down);
+        assert_ne!(sessions[&key].sess.local_discr(), 7);
+        tokio::time::advance(Duration::from_millis(900)).await;
+        assert_eq!(
+            play(&mut sessions),
+            State::Init,
+            "the first one names nobody"
+        );
     }
 
     /// RFC 5880 §6.8.1: bfd.XmitAuthSeq starts at a random value.

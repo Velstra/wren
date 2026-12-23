@@ -99,6 +99,12 @@ impl Session {
         self.local_discr
     }
 
+    /// Go on with another discriminator, unique among the sessions here. Only for a session
+    /// the neighbour is not to be heard on any more, as its packets still name the old one.
+    pub fn set_local_discr(&mut self, discr: u32) {
+        self.local_discr = discr;
+    }
+
     /// The neighbour's discriminator as last learned (0 if not yet heard / down).
     pub fn remote_discr(&self) -> u32 {
         self.remote_discr
