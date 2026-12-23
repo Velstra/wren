@@ -277,6 +277,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Changing or removing many IPv4 routes took minutes and cut the traffic
+  meanwhile.** Before it removed a route with metric 0, wren read all routes back
+  from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,
+  and of 10,000 not a tenth was removed after 90 s. Removals in a row now share what
+  was read for 0.1 s, or longer if reading takes long, and 10,000 routes take a few
+  seconds. As before, wren does not remove a route of the same prefix with another
+  metric by mistake.
 - **A reload by `SIGHUP` is no longer lost while wren is busy.** While routes were
   written to the kernel the signal was refused with a line in the log, and a changed
   file never took effect. It is now remembered: one reload follows, however many signals
