@@ -366,6 +366,82 @@ async fn a_dd_out_of_sequence_restarts_the_exchange() {
     sent();
 }
 
+/// Only a router that hears us sends a Database Description, so it takes the place of the
+/// Hello that says so, and is answered itself (section 10.6). Otherwise the exchange waits
+/// until the neighbour repeats it.
+#[tokio::test]
+async fn a_dd_from_a_neighbour_in_init_starts_the_exchange() {
+    // The neighbour is the master: we take its number and describe what we have.
+    let mut low = speaker(LOW, HIGH, 1500, 3).await;
+    one_way_hello(&mut low, 0, 1).await;
+    assert_eq!(state(&low), NeighborState::Init);
+    sent();
+    low.handle_dd(0, HIGH, &init_dd(1500, 7)).await;
+    assert_eq!(state(&low), NeighborState::Exchange);
+    assert_eq!(last_dd(&low).dd_sequence, 7);
+    assert_eq!(last_dd(&low).lsa_headers.len(), 3);
+
+    // We are: our own first one goes out at once.
+    let mut high = speaker(HIGH, LOW, 1500, 3).await;
+    let neighbor = high.ifaces[0].neighbors.get_mut(&LOW).unwrap();
+    neighbor.fsm.state = NeighborState::Init;
+    sent();
+    high.handle_dd(0, LOW, &init_dd(1500, 7)).await;
+    assert_eq!(state(&high), NeighborState::ExStart);
+    assert_eq!(sent().len(), 1);
+}
+
+/// One that we reject says nothing, and a Hello that still does not list us has the last word:
+/// the Database Description was from before the neighbour restarted.
+#[tokio::test]
+async fn a_neighbour_stays_in_init_without_a_valid_dd() {
+    let mut low = speaker(LOW, HIGH, 1500, 3).await;
+    one_way_hello(&mut low, 0, 1).await;
+    low.handle_dd(0, HIGH, &init_dd(9000, 7)).await;
+    assert_eq!(state(&low), NeighborState::Init);
+    low.handle_dd(0, HIGH, &init_dd(1500, 7)).await;
+    assert_ne!(state(&low), NeighborState::Init);
+    one_way_hello(&mut low, 0, 2).await;
+    assert_eq!(state(&low), NeighborState::Init);
+    assert!(neighbor(&low).last_dd.is_none());
+    sent();
+}
+
+/// On a LAN the Database Description makes no adjacency that is not due, and the router that
+/// sent it has a say in the election again.
+#[tokio::test]
+async fn a_dd_from_a_neighbour_in_init_on_a_lan() {
+    const FOURTH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 4);
+    let deaf = |from, dr, bdr| LanHello {
+        hears: &[],
+        ..says(from, 5, dr, bdr)
+    };
+    // Neither the designated router nor the backup, and nor are we.
+    let mut speaker = full_with_dr_and_backup().await;
+    lan_hello(&mut speaker, deaf(FOURTH, THIRD, HIGH)).await;
+    sent();
+    lan_dd(&mut speaker, FOURTH).await;
+    let fourth = lan_neighbor(&mut speaker, FOURTH).fsm.state;
+    assert_eq!(fourth, NeighborState::TwoWay);
+    assert!(sent().is_empty());
+
+    lan_hello(&mut speaker, deaf(THIRD, THIRD, HIGH)).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, HIGH);
+    lan_dd(&mut speaker, THIRD).await;
+    assert_eq!(elected(&speaker), (THIRD, HIGH));
+    let third = lan_neighbor(&mut speaker, THIRD).fsm.state;
+    assert_eq!(third, NeighborState::Exchange);
+
+    // Before the first election nobody is adjacent.
+    let mut speaker = lan_speaker().await;
+    lan_hello(&mut speaker, deaf(HIGH, NONE, NONE)).await;
+    lan_dd(&mut speaker, HIGH).await;
+    let high = lan_neighbor(&mut speaker, HIGH).fsm.state;
+    assert_eq!(high, NeighborState::TwoWay);
+    assert_eq!(speaker.ifaces[0].fsm.state, InterfaceState::Waiting);
+    sent();
+}
+
 /// What the database holds is what the wire carries, also after an LSA was changed:
 /// flushed, or originated again with a new sequence number.
 #[tokio::test]

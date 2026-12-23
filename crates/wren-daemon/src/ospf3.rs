@@ -950,11 +950,33 @@ impl Ospf {
 
         self.act_on_neighbor(idx, nbr_id, acts).await;
         if election_changed {
-            self.reeval_adjacencies(idx).await;
-            // Another DR, with all adjacencies as before: the link in our Router-LSA leads to
-            // it now, and a Network-LSA of ours comes or goes.
-            self.reoriginate_and_flood().await;
-            self.schedule_spf();
+            self.after_election(idx).await;
+        }
+    }
+
+    /// Another DR, with all adjacencies as before: the link in our Router-LSA leads to it
+    /// now, and a Network-LSA of ours comes or goes.
+    async fn after_election(&mut self, idx: usize) {
+        self.reeval_adjacencies(idx).await;
+        self.reoriginate_and_flood().await;
+        self.schedule_spf();
+    }
+
+    /// A neighbour in Init sent a Database Description, so it hears us, although its last
+    /// Hello did not say so (RFC 2328 §10.6).
+    async fn two_way_by_dd(&mut self, idx: usize, nbr_id: Ipv4Addr) {
+        let ctx = NeighborContext {
+            adjacency_ok: self.adjacency_ok(idx, nbr_id),
+            request_list_empty: true,
+        };
+        let iface = &mut self.ifaces[idx];
+        let n = iface.neighbors.get_mut(&nbr_id).unwrap();
+        let acts = n.fsm.handle(NeighborEvent::TwoWayReceived, ctx);
+        info!(interface = %iface.name, neighbor = %nbr_id, from = ?NeighborState::Init, to = ?n.fsm.state, "OSPFv3 neighbour state change");
+        let election_changed = self.run_interface_event(idx, InterfaceEvent::NeighborChange);
+        self.act_on_neighbor(idx, nbr_id, acts).await;
+        if election_changed {
+            self.after_election(idx).await;
         }
     }
 
@@ -1074,7 +1096,6 @@ impl Ospf {
         let Some(n) = iface.neighbors.get_mut(&nbr_id) else {
             return;
         };
-        let state = n.fsm.state;
         // RFC 2328 §10.6 (applied by RFC 5340): reject a DD that names a larger
         // Interface MTU than ours — the neighbour could send packets that this
         // interface cannot receive.
@@ -1087,12 +1108,16 @@ impl Ospf {
         ) {
             return;
         }
+        if n.fsm.state == NeighborState::Init {
+            self.two_way_by_dd(idx, nbr_id).await;
+        }
+        let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
         let is_init = dd.flags & DD_FLAG_INIT != 0
             && dd.flags & DD_FLAG_MORE != 0
             && dd.flags & DD_FLAG_MASTER != 0
             && dd.lsa_headers.is_empty();
 
-        match state {
+        match n.fsm.state {
             NeighborState::ExStart => {
                 if is_init && u32::from(nbr_id) > u32::from(self_id) {
                     n.last_received_dd = Some(dd_identity(dd));
@@ -1114,6 +1139,7 @@ impl Ospf {
             NeighborState::Exchange | NeighborState::Loading | NeighborState::Full => {
                 self.exchange_dd(idx, nbr_id, dd).await;
             }
+            // In 2-Way no adjacency is due.
             _ => {}
         }
     }
@@ -3840,6 +3866,11 @@ mod tests {
         };
         let src = "fe80::7".parse().unwrap();
         speaker.handle_hello(0, said.from, src, &hello, 0).await;
+    }
+
+    /// The first Database Description of the router `from` on the LAN.
+    pub(super) async fn lan_dd(speaker: &mut Ospf, from: Ipv4Addr) {
+        speaker.handle_dd(0, from, &init_dd(1500, 7)).await;
     }
 
     pub(super) fn lan_neighbor(speaker: &mut Ospf, id: Ipv4Addr) -> &mut Ospf3Neighbor {
