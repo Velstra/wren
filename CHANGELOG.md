@@ -290,8 +290,9 @@ follows [Semantic Versioning](https://semver.org/).
   not affected.
 - **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
   `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
-  address up in, a source change for code embedding the crates. `NeighborAction` in both
-  crates has a new variant, `AdjacencyDown`.
+  address up in, a source change for code embedding the crates. `compute` and `routes`
+  there take the Full neighbors on point-to-point links (`P2pNeighbor`), and
+  `NeighborAction` in both crates has a new variant, `AdjacencyDown`.
 - **Routes to loopback, multicast and IPv6 link-local destinations are no longer
   learned.** Whatever protocol brings a route within `127.0.0.0/8`, `::1`,
   `224.0.0.0/4`, `ff00::/8`, `fe80::/10` or `::ffff:0:0/96` (IPv4-mapped), or a host
@@ -850,7 +851,8 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv2 and OSPFv3 use parallel links to the same router.** Of several point-to-point
   links with the same cost only the first one was used. With OSPFv2, a route could also
   have the neighbor's address on another link than the one it was calculated for.
-  Traffic is now spread over all of them, because `cost` applies to every interface.
+  Traffic is now spread over all of them, because `cost` applies to every interface. A
+  link cannot be kept as a backup; to take it out of use, remove it from `interfaces`.
 - **OSPFv2 and OSPFv3 give up the routes through a neighbor that no longer hears Wren.**
   Such a neighbor says so in its Hellos, and Wren noted it but kept announcing and using
   the link. If only one direction of a link had failed, the routes stayed for as long as

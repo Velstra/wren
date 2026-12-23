@@ -57,7 +57,7 @@ use wren_ospfv3::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE, OPTION_AT_BIT,
 };
-use wren_ospfv3::spf::{self, AsbrPath, ForwardingPaths, SpfRoute};
+use wren_ospfv3::spf::{self, AsbrPath, ForwardingPaths, P2pNeighbor, SpfResult, SpfRoute};
 use wren_ospfv3::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
     LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_R, OPT_V6,
@@ -2049,10 +2049,7 @@ impl Ospf {
         let links = self.link_union();
         let intra: BTreeMap<Ipv4Addr, spf::SpfResult> = areas
             .iter()
-            .map(|a| {
-                let result = spf::compute(&self.areas[a].lsdb, &links, self.cfg.router_id);
-                (*a, result)
-            })
+            .map(|a| (*a, self.intra_area(*a, &links)))
             .collect();
         // What other border routers announce into the backbone, and is not inside an area of
         // ours.
@@ -2415,6 +2412,27 @@ impl Ospf {
         }
     }
 
+    /// The SPF of one area, with the Link-LSAs `links`.
+    fn intra_area(&self, area: Ipv4Addr, links: &Lsdb) -> SpfResult {
+        let ifaces = self.ifaces.iter().filter(|i| i.area == area);
+        let neighbors: Vec<P2pNeighbor> = ifaces
+            .flat_map(|i| {
+                let all = i.neighbors.values();
+                let full = all.filter(|n| n.fsm.state == NeighborState::Full);
+                full.map(|n| P2pNeighbor {
+                    router_id: n.fsm.router_id,
+                    iface_id: i.interface_id,
+                })
+            })
+            .collect();
+        spf::compute(
+            &self.areas[&area].lsdb,
+            links,
+            self.cfg.router_id,
+            &neighbors,
+        )
+    }
+
     /// Run an SPF per area, fold in the inter-area and AS-external routes, and
     /// reconcile the announced routes with the router. Intra-area beats inter-area
     /// beats external (§4.8 preference).
@@ -2431,7 +2449,7 @@ impl Ospf {
 
         // Intra-area routes (best by cost across areas).
         for area in &areas {
-            let res = spf::compute(&self.areas[area].lsdb, &links, self.cfg.router_id);
+            let res = self.intra_area(*area, &links);
             for (rid, cost) in &res.routers {
                 match merged.routers.get(rid) {
                     Some(c) if *c <= *cost => {}
@@ -2464,7 +2482,7 @@ impl Ospf {
             areas.clone()
         };
         for area in sources {
-            let res = spf::compute(&self.areas[&area].lsdb, &links, self.cfg.router_id);
+            let res = self.intra_area(area, &links);
             for (id, path) in
                 spf::inter_area_asbrs(&self.areas[&area].lsdb, &res, self.cfg.router_id)
             {
@@ -3275,6 +3293,8 @@ mod tests {
         let neighbour = ip("fe80::2");
         let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
         speaker.ifaces[0].prefixes = vec![(ip("2001:db8:1::"), 64)];
+        let high = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        high.fsm.state = NeighborState::Full;
         let lsa = |ls_type, router, body| {
             let mut lsa = router_lsa([0, 0, 0, 1], router, 1);
             lsa.header.ls_type = ls_type;
@@ -3800,7 +3820,17 @@ mod tests {
         speaker.handle_hello(idx, HIGH, addr, &hello, now).await;
     }
 
-    pub(super) fn meet_in(_: &mut Ospf, _: Ipv4Addr, _: Ipv4Addr) {}
+    /// `id` is a Full neighbour in `area` as well, over an interface with the ID that the
+    /// links in the Router-LSAs have.
+    pub(super) fn meet_in(speaker: &mut Ospf, area: Ipv4Addr, id: Ipv4Addr) {
+        let interface_id = speaker.ifaces[0].interface_id;
+        let mut others = speaker.ifaces.iter_mut().skip(1);
+        let iface = others.find(|i| i.area == area).unwrap();
+        iface.interface_id = interface_id;
+        let mut neighbor = Ospf3Neighbor::new(id, "fe80::9".parse().unwrap(), 0);
+        neighbor.fsm.state = NeighborState::Full;
+        iface.neighbors.insert(id, neighbor);
+    }
 
     pub(super) fn add_neighbor(speaker: &mut Ospf, id: Ipv4Addr, state: NeighborState) {
         let mut neighbor = Ospf3Neighbor::new(id, Ipv6Addr::UNSPECIFIED, 0);

@@ -148,10 +148,27 @@ pub struct SpfResult {
     pub router_nexthops: BTreeMap<Ipv4Addr, Vec<SpfNextHop>>,
 }
 
+/// A neighbour on a point-to-point interface of the root, with which it is Full. The LSAs
+/// of both ends can still have a link on which that is no longer so.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct P2pNeighbor {
+    /// Its Router ID.
+    pub router_id: Ipv4Addr,
+    /// The Interface ID of the root's interface.
+    pub iface_id: u32,
+}
+
 /// Run the intra-area SPF over the area database `area`, using `links` (the
-/// link-local Link-LSA database) to resolve next-hop addresses, rooted at `root`.
-pub fn compute(area: &Lsdb, links: &Lsdb, root: Ipv4Addr) -> SpfResult {
-    Spf { area, links, root }.run()
+/// link-local Link-LSA database) to resolve next-hop addresses, rooted at `root`. A
+/// point-to-point link of the root counts only with a neighbour in `neighbors`.
+pub fn compute(area: &Lsdb, links: &Lsdb, root: Ipv4Addr, neighbors: &[P2pNeighbor]) -> SpfResult {
+    Spf {
+        area,
+        links,
+        root,
+        neighbors,
+    }
+    .run()
 }
 
 /// Convenience: run the SPF and hand back ready-to-announce [`wren_core::Route`]s,
@@ -161,9 +178,10 @@ pub fn routes(
     area: &Lsdb,
     links: &Lsdb,
     root: Ipv4Addr,
+    neighbors: &[P2pNeighbor],
     resolve_iface: impl Fn(u32) -> Option<String> + Copy,
 ) -> Vec<Route> {
-    compute(area, links, root)
+    compute(area, links, root, neighbors)
         .routes
         .iter()
         .filter_map(|r| r.to_route(resolve_iface))
@@ -389,6 +407,7 @@ struct Spf<'a> {
     area: &'a Lsdb,
     links: &'a Lsdb,
     root: Ipv4Addr,
+    neighbors: &'a [P2pNeighbor],
 }
 
 impl Spf<'_> {
@@ -459,7 +478,14 @@ impl Spf<'_> {
                     match l.link_type {
                         RouterLinkType::PointToPoint | RouterLinkType::Virtual => {
                             let w = l.neighbor_router_id;
-                            if self.router_alive(w) && self.router_links_to_router(w, rid) {
+                            let used = P2pNeighbor {
+                                router_id: w,
+                                iface_id: l.interface_id,
+                            };
+                            if (rid != self.root || self.neighbors.contains(&used))
+                                && self.router_alive(w)
+                                && self.router_links_to_router(w, rid)
+                            {
                                 out.push(edge(Vertex::Router(w)));
                             }
                         }
@@ -781,6 +807,35 @@ mod tests {
 
     fn rid(o: [u8; 4]) -> Ipv4Addr {
         Ipv4Addr::from(o)
+    }
+
+    /// A Full neighbour on every point-to-point link of the root.
+    fn neighbors(area: &Lsdb, root: Ipv4Addr) -> Vec<P2pNeighbor> {
+        area.iter_type(LsType::Router)
+            .filter(|lsa| lsa.header.advertising_router == root)
+            .flat_map(|lsa| match &lsa.body {
+                LsaBody::Router(router) => router.links.clone(),
+                _ => vec![],
+            })
+            .filter(|l| l.link_type == RouterLinkType::PointToPoint)
+            .map(|l| P2pNeighbor {
+                router_id: l.neighbor_router_id,
+                iface_id: l.interface_id,
+            })
+            .collect()
+    }
+
+    fn compute(area: &Lsdb, links: &Lsdb, root: Ipv4Addr) -> SpfResult {
+        super::compute(area, links, root, &neighbors(area, root))
+    }
+
+    fn routes(
+        area: &Lsdb,
+        links: &Lsdb,
+        root: Ipv4Addr,
+        resolve_iface: impl Fn(u32) -> Option<String> + Copy,
+    ) -> Vec<Route> {
+        super::routes(area, links, root, &neighbors(area, root), resolve_iface)
     }
 
     fn hdr(ls_type: LsType, lsid: Ipv4Addr, adv: Ipv4Addr, age: u16) -> LsaHeader {

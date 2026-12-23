@@ -1382,15 +1382,13 @@ async fn an_update_that_ends_in_a_bad_request_is_not_forgotten() {
 }
 
 /// Each of two links to the same router is a next hop of its own, as long as the neighbour
-/// there is Full. The other end still has both in its LSA.
+/// there is Full. The LSAs of both ends still have both links: an SPF that comes before
+/// they are renewed must not use a link without a Full neighbour either.
 #[tokio::test]
 async fn a_link_is_a_next_hop_while_its_neighbour_is_full() {
     use NeighborState::{Down, ExStart, Full, Loading};
-    let mut speaker = two_links().await;
-    let (network, external) = external_route_of(HIGH);
-    speaker.external_lsdb.install(external);
+    let (mut speaker, network) = two_full_links().await;
     for (states, expected) in [
-        ([Full, Full], vec![far_end(8), far_end(9)]),
         ([Down, Full], vec![far_end(9)]),
         ([Full, Full], vec![far_end(8), far_end(9)]),
         ([Full, ExStart], vec![far_end(8)]),
@@ -1399,9 +1397,9 @@ async fn a_link_is_a_next_hop_while_its_neighbour_is_full() {
         for (iface, state) in speaker.ifaces.iter_mut().zip(states) {
             iface.neighbors.get_mut(&HIGH).unwrap().fsm.state = state;
         }
-        speaker.reoriginate_and_flood().await;
         let told = told_about(&mut speaker, network).await;
         assert_eq!(told, Some(expected), "{states:?}");
+        assert_eq!(links_announced(&speaker), 2);
     }
 }
 
