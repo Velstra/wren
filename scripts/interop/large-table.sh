@@ -12,7 +12,8 @@
 #   2. the peer withdraws its routes: all of them leave Wren's RIB and FIB, Wren's own
 #      stay at the peer, no session reset.
 #
-# LARGE_TABLE is the number of routes per family and direction (default 25000).
+# LARGE_TABLE is the number of routes per family and direction (default 10000; the
+# time the kernel routes take grows with the square of it).
 #
 # Usage: bash scripts/interop/large-table.sh frr|bird
 set -euo pipefail
@@ -20,7 +21,7 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 interop_main large-table "$@"
 interop_require_peer
-N="${LARGE_TABLE:-25000}"
+N="${LARGE_TABLE:-10000}"
 
 # The first N prefixes behind <v4 first octet> and <v6 first group>, one per line, each
 # between <before> and <after>.
