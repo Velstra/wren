@@ -86,10 +86,10 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
     receiver
 }
 
-/// Subscribe, and publish the state of the links for the engines.
+/// Subscribe, and publish the links and addresses for the engines.
 fn subscribe() -> anyhow::Result<AsyncFd<KernelMonitor>> {
     let mut monitor = KernelMonitor::open().map_err(|error| anyhow::anyhow!(error))?;
-    links::publish(monitor.take_links());
+    links::publish(monitor.take_links(), monitor.take_addresses());
     // SAFETY: KernelMonitor exclusively owns the open descriptor and keeps it
     // unchanged until AsyncFd deregisters it and drops the owner.
     Ok(unsafe { AsyncFd::register(monitor) }?)
@@ -109,7 +109,7 @@ async fn forward(
         if monitor.get_ref().knows_all_links() {
             reported = false;
         } else if next_listing.is_some() && !reported {
-            warn!("links change too often to list them all; trying again, and a link that goes down may be noticed late until then");
+            warn!("links change too often for a complete list of them; trying again later, and following their changes meanwhile");
             reported = true;
         }
         let batch = tokio::select! {
@@ -127,7 +127,8 @@ async fn forward(
             },
         };
         // The engines first: they do not wait for the router.
-        links::publish(monitor.get_mut().take_links());
+        let monitor = monitor.get_mut();
+        links::publish(monitor.take_links(), monitor.take_addresses());
         match batch {
             // As good as lost after others were.
             Ok(_) if lost => {}

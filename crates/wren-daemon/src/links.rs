@@ -1,4 +1,4 @@
-//! The state of the links, for the engines.
+//! The state of the links, and their addresses, for the engines.
 //!
 //! One listener ([`crate::fibwatch::watch_kernel`]) follows the kernel for the router and
 //! for all engines, and publishes here what it knows about every link. An engine asks
@@ -22,9 +22,11 @@
 //!   loss of carrier (set down and up again) goes unnoticed if both were dropped.
 //! * [`Changes::changed`] reports links only. An engine that depends on addresses reads
 //!   them on its housekeeping tick, so it follows them within a second.
+//! * **No engine waits for the kernel to list addresses**: [`addresses`] has them.
 //!
 //! Where nothing listens to the kernel (the in-memory backend, or a failed subscription)
-//! every link counts as up, and deleted interfaces are found by polling.
+//! every link counts as up, deleted interfaces are found by polling, and the addresses have
+//! to be listed ([`crate::connected::all`]).
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -32,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tokio::time::Interval;
-use wren_netlink::Link;
+use wren_netlink::{interface_name, Address, InterfaceAddress, Link};
 
 /// How long a link has to stay up to be trusted again.
 const STABLE: Duration = Duration::from_secs(30);
@@ -46,11 +48,27 @@ static LINKS: LazyLock<watch::Sender<LinkStates>> =
 /// Links that changed, by index; `None` for one that is gone.
 type Changed = Vec<(u32, Option<Link>)>;
 
-/// Publish what the kernel says about the links that changed.
-pub(crate) fn publish(links: Changed) {
-    if !links.is_empty() {
-        LINKS.send_modify(|states| states.update(links, Instant::now()));
-    }
+/// Publish what the kernel says about the links that changed, and all addresses of each
+/// interface where any changed.
+pub(crate) fn publish(links: Changed, addresses: Vec<(u32, Vec<Address>)>) {
+    LINKS.send_if_modified(|states| {
+        // Nobody has to be woken for the addresses.
+        let wake = !links.is_empty();
+        states.update(links, Instant::now());
+        states.update_addresses(addresses);
+        wake
+    });
+}
+
+/// The addresses of all interfaces, or `None` if nothing listens to the kernel.
+pub(crate) fn addresses() -> Option<Vec<InterfaceAddress>> {
+    LINKS.borrow().addresses()
+}
+
+/// Whether the interface `name` is a loopback, if that is known.
+#[cfg(feature = "_ifaddr")]
+pub(crate) fn is_loopback(name: &str) -> Option<bool> {
+    LINKS.borrow().by_name.get(name).map(|link| link.loopback)
 }
 
 /// The kernel can't be followed any more: nothing is known about any link.
@@ -129,6 +147,8 @@ pub(crate) fn usable(name: &str) -> anyhow::Result<()> {
 struct LinkStates {
     by_name: HashMap<String, LinkState>,
     names: HashMap<u32, String>,
+    /// The addresses by the index of their interface; `None` until they were published.
+    addresses: Option<HashMap<u32, Vec<Address>>>,
 }
 
 /// What an engine acts on: the index, whether it is up, and when it last went down.
@@ -137,6 +157,8 @@ type Seen = (u32, bool, Option<Instant>);
 #[derive(Debug)]
 struct LinkState {
     index: u32,
+    #[cfg_attr(not(feature = "_ifaddr"), allow(dead_code))]
+    loopback: bool,
     up: bool,
     last_down: Option<Instant>,
     /// When it can be used, after it last came up.
@@ -164,6 +186,7 @@ impl LinkStates {
             let known = known.filter(|s| s.index == link.index);
             let mut state = known.unwrap_or(LinkState {
                 index: link.index,
+                loopback: link.loopback,
                 up: false,
                 last_down: None,
                 usable_from: now,
@@ -185,6 +208,33 @@ impl LinkStates {
             self.names.insert(link.index, link.name.clone());
             self.by_name.insert(link.name, state);
         }
+    }
+
+    fn update_addresses(&mut self, changed: Vec<(u32, Vec<Address>)>) {
+        let known = self.addresses.get_or_insert_default();
+        for (index, addresses) in changed {
+            if addresses.is_empty() {
+                known.remove(&index);
+            } else {
+                known.insert(index, addresses);
+            }
+        }
+    }
+
+    fn addresses(&self) -> Option<Vec<InterfaceAddress>> {
+        let mut all = Vec::new();
+        for (index, addresses) in self.addresses.as_ref()? {
+            // An incomplete listing may lack the link. If the name is not to be had at all,
+            // the interface was just deleted.
+            let name = self.names.get(index).cloned();
+            let Some(name) = name.or_else(|| interface_name(*index)) else {
+                continue;
+            };
+            all.extend(addresses.iter().map(|a| a.clone().on(name.clone(), *index)));
+        }
+        // In the order the interfaces were created, as the kernel lists them.
+        all.sort_by_key(|address| address.index);
+        Some(all)
     }
 
     /// Whether any of these links is not as it was at the last look, which this one is now.
@@ -227,6 +277,7 @@ mod tests {
             name: name.into(),
             up,
             dropped,
+            loopback: name == "lo",
         };
         (index, Some(link))
     }
@@ -329,6 +380,36 @@ mod tests {
         assert!(states.usable("wan0", now).is_ok() && states.by_name.contains_key("wan0"));
         states.update(vec![(9, None)], now);
         assert!(states.by_name.is_empty() && states.names.is_empty());
+    }
+
+    #[test]
+    fn addresses_are_known_by_the_present_name_of_their_interface() {
+        let address = |addr: &str| Address {
+            addr: addr.parse().unwrap(),
+            other_end: None,
+            len: 24,
+            secondary: false,
+        };
+        let shown = |states: &LinkStates| -> Vec<String> {
+            let all = states.addresses().expect("known").into_iter();
+            all.map(|a| format!("{} {}", a.interface, a.addr)).collect()
+        };
+        let mut states = LinkStates::default();
+        assert_eq!(states.addresses(), None, "nobody listens");
+        states.update_addresses(Vec::new());
+        assert_eq!(states.addresses(), Some(Vec::new()), "there are none");
+
+        let (a, b) = (address("192.0.2.1"), address("192.0.2.2"));
+        // No interface has this index, and none is listed with it.
+        let nowhere = (u32::MAX / 2, vec![a.clone()]);
+        states.update(vec![named("wan0", 7, true, false)], Instant::now());
+        states.update_addresses(vec![(7, vec![b.clone(), a]), nowhere]);
+        assert_eq!(shown(&states), ["wan0 192.0.2.2", "wan0 192.0.2.1"]);
+        states.update(vec![named("wan1", 7, true, false)], Instant::now());
+        states.update_addresses(vec![(7, vec![b])]);
+        assert_eq!(shown(&states), ["wan1 192.0.2.2"]);
+        states.update_addresses(vec![(7, Vec::new())]);
+        assert!(shown(&states).is_empty());
     }
 
     #[test]

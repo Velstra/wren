@@ -366,7 +366,8 @@ impl Links {
     }
 }
 
-fn same_prefix(a: IpAddr, b: IpAddr, len: u32) -> bool {
+/// Whether both are in the same prefix of the length `len`, which is not 0.
+pub fn same_prefix(a: IpAddr, b: IpAddr, len: u32) -> bool {
     match (a, b) {
         _ if len == 0 => false,
         (IpAddr::V4(a), IpAddr::V4(b)) if len <= 32 => {
@@ -379,70 +380,18 @@ fn same_prefix(a: IpAddr, b: IpAddr, len: u32) -> bool {
     }
 }
 
-/// Every address configured in this network namespace.
+/// Every address configured in this network namespace, and those at the other ends.
 fn link_addrs() -> io::Result<Vec<LinkAddr>> {
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`; checked here and freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut out = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node of the list, whose pointers are either null or
-        // valid for as long as the list is; `ifa_name` is NUL-terminated.
-        unsafe {
-            let ifa = &*cur;
-            cur = ifa.ifa_next;
-            let Some(mask) = ip_of(ifa.ifa_netmask) else {
-                continue;
-            };
-            let prefix_len = match mask {
-                IpAddr::V4(m) => u32::from(m).count_ones(),
-                IpAddr::V6(m) => u128::from(m).count_ones(),
-            };
-            let ifindex = libc::if_nametoindex(ifa.ifa_name);
-            if ifindex == 0 {
-                continue;
-            }
-            // The second is the far end of a point-to-point address, or the broadcast
-            // address, which is in the same prefix anyway.
-            for addr in [ip_of(ifa.ifa_addr), ip_of(ifa.ifa_ifu)]
-                .into_iter()
-                .flatten()
-            {
-                out.push(LinkAddr {
-                    ifindex,
-                    addr,
-                    prefix_len,
-                });
-            }
-        }
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-    Ok(out)
-}
-
-/// The IP address in `sa`, if it is one.
-///
-/// # Safety
-/// `sa` must be null or point to a socket address valid for its family.
-unsafe fn ip_of(sa: *const libc::sockaddr) -> Option<IpAddr> {
-    // SAFETY: the caller guarantees validity; the family selects the type read.
-    unsafe {
-        match i32::from(sa.as_ref()?.sa_family) {
-            libc::AF_INET => {
-                let a = &*sa.cast::<libc::sockaddr_in>();
-                Some(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)).into())
-            }
-            libc::AF_INET6 => {
-                let a = &*sa.cast::<libc::sockaddr_in6>();
-                Some(Ipv6Addr::from(a.sin6_addr.s6_addr).into())
-            }
-            _ => None,
-        }
-    }
+    let all = crate::connected::all()?.into_iter();
+    let both = all.flat_map(|a| {
+        let link_addr = move |addr| LinkAddr {
+            ifindex: a.index,
+            addr,
+            prefix_len: a.len.into(),
+        };
+        std::iter::once(a.addr).chain(a.other_end).map(link_addr)
+    });
+    Ok(both.collect())
 }
 
 #[cfg(test)]

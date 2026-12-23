@@ -886,6 +886,11 @@ follows [Semantic Versioning](https://semver.org/).
   keeps going down is held back for up to 30 seconds. RIP and RIPng no longer advertise
   the network of an interface without a carrier. BGP does this for neighbours that are
   directly connected. OSPFv2, OSPFv3, IS-IS and Babel still wait for missing Hellos.
+- **RIP, RIPng, BGP and multicast no longer stall on a host that creates and deletes links
+  all the time**, as one with many containers does. They read the interface addresses with
+  `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
+  took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
+  the addresses as it follows the links, for BFD too.
 - **`wren check` warns about a missing interface instead of refusing the file.**
 - **RIP ignores a datagram with the source address 0.0.0.0.** It installed
   routes with that address as their gateway.

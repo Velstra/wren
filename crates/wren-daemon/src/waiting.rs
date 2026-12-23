@@ -24,6 +24,7 @@
 //! See [`links`] for what is guaranteed about links.
 
 use std::collections::HashSet;
+use std::io;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
@@ -192,21 +193,26 @@ pub(crate) fn is_interface_name(name: &str) -> bool {
 
 /// Whether `ifname` is administratively up.
 pub(crate) fn is_up(ifname: &str) -> bool {
+    has_flag(ifname, libc::IFF_UP).unwrap_or(false)
+}
+
+/// Whether the interface `ifname` has the flag `flag`, one of `IFF_*`.
+pub(crate) fn has_flag(ifname: &str, flag: libc::c_int) -> io::Result<bool> {
     if !is_interface_name(ifname) {
-        return false;
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
     }
-    let Ok(sock) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else {
-        return false;
-    };
+    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
     // SAFETY: a zeroed ifreq is valid; the name fits with its NUL (checked above).
     let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
     for (to, from) in req.ifr_name.iter_mut().zip(ifname.bytes()) {
         *to = from as libc::c_char;
     }
     // SAFETY: SIOCGIFFLAGS reads the name from, and writes the flags to, `req`.
-    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS, &mut req) };
+    if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS, &mut req) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: the call succeeded, so the flags are the initialised member of the union.
-    rc == 0 && unsafe { req.ifr_ifru.ifru_flags } & libc::IFF_UP as libc::c_short != 0
+    Ok(unsafe { req.ifr_ifru.ifru_flags } & flag as libc::c_short != 0)
 }
 
 /// The interfaces with an IPv6 link-local address they can send from. One that was just

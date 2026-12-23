@@ -9,8 +9,9 @@
 //! a replacement for reading it back, so anything lost or unreadable is reported as
 //! a wider hint instead of being dropped.
 //!
-//! It also keeps a table of all links, complete from the start, for those who have to
-//! act on the state of a link itself: see [`KernelMonitor::take_links`].
+//! It also keeps a table of all links and addresses, complete from the start, for those who
+//! have to act on them: see [`KernelMonitor::take_links`] and
+//! [`KernelMonitor::take_addresses`].
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use wren_core::{FibError, Prefix, Protocol, Route};
 
+use crate::addresses::{Address, AddressTable, IFADDRMSG_LEN, RTM_GETADDR};
 use crate::{
     align4, ip_from_octets, owned_protocol, parse_owned_route, NLMSGHDR_LEN, RTA_DST, RTA_GATEWAY,
     RTA_MULTIPATH, RTA_TABLE, RTA_VIA, RTMSG_LEN, RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR,
@@ -55,8 +57,8 @@ const RECEIVE_BUFFER: libc::c_int = 4 * 1024 * 1024;
 const DATAGRAM: usize = 64 * 1024;
 /// Datagrams handled per [`KernelMonitor::read`], so a flood cannot hold its caller.
 const MAX_DATAGRAMS: usize = 256;
-/// Listings of the links that may fail one after the other before there is a pause. On a
-/// host that creates and deletes links all the time each one may.
+/// Listings of the links and addresses that may fail one after the other before there is a
+/// pause. On a host that creates and deletes links all the time each one may.
 const LISTINGS: u32 = 3;
 /// The longest pause between two listings.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
@@ -130,13 +132,23 @@ pub struct Link {
     pub up: bool,
     /// Whether it went down since the last report, however briefly.
     pub dropped: bool,
+    /// Whether it is a loopback.
+    pub loopback: bool,
 }
 
 /// The links the kernel has. The first listing and every one after a loss is requested
 /// (a dump); notifications keep it up to date. What is known stays in use until a listing
 /// corrects it.
+///
+/// The addresses are part of each listing. They have a dump of their own, which follows
+/// that of the links: a socket has one at a time.
 #[derive(Debug, Default)]
 struct LinkTable {
+    addresses: AddressTable,
+    /// Whether the dump of the addresses has to be requested, that of the links being over.
+    addresses_next: bool,
+    /// Whether the dump under way is that of the addresses.
+    lists_addresses: bool,
     known: HashMap<i32, LinkState>,
     /// Links that a notification or the listing told about since that listing began.
     confirmed: HashSet<i32>,
@@ -144,13 +156,13 @@ struct LinkTable {
     dropped: HashSet<i32>,
     /// The sequence number of the last dump requested.
     sequence: u32,
-    /// Whether that dump has ended, and nothing was missing.
+    /// Whether the listing has ended, and nothing was missing.
     complete: bool,
     /// When to request the next one, if one is needed.
     due: Option<Instant>,
     /// How many failed since the last complete one.
     failures: u32,
-    /// Whether links changed during the dump under way, so that some may be missing.
+    /// Whether something changed during the listing, so that some may be missing.
     interrupted: bool,
     /// Why the kernel refuses to list them.
     refused: Option<i32>,
@@ -175,6 +187,7 @@ impl LinkTable {
     }
 
     fn remove(&mut self, index: i32) {
+        self.addresses.remove_interface(index as u32);
         self.confirm(index);
         if self.known.remove(&index).is_some() {
             self.changed.insert(index);
@@ -187,13 +200,27 @@ impl LinkTable {
         }
     }
 
-    /// Another listing begins; returns its number.
+    /// Another listing begins; returns the number of its first dump, that of the links.
     fn list_again(&mut self) -> u32 {
-        self.sequence = self.sequence.wrapping_add(1);
         self.complete = false;
         self.interrupted = false;
         self.due = None;
         self.confirmed.clear();
+        self.addresses.listing_begins();
+        self.addresses_next = false;
+        self.lists_addresses = false;
+        self.next_dump()
+    }
+
+    /// The dump of the addresses begins; returns its number.
+    fn list_addresses(&mut self) -> u32 {
+        self.addresses_next = false;
+        self.lists_addresses = true;
+        self.next_dump()
+    }
+
+    fn next_dump(&mut self) -> u32 {
+        self.sequence = self.sequence.wrapping_add(1);
         self.sequence
     }
 
@@ -210,9 +237,12 @@ impl LinkTable {
         }
         if errno != 0 {
             self.refused = Some(errno);
+        } else if !self.lists_addresses {
+            self.addresses_next = true;
         } else if self.interrupted {
             self.listing_failed();
         } else {
+            self.addresses.listing_ends();
             // What it did not contain is gone.
             let confirmed = mem::take(&mut self.confirmed);
             let gone = self.known.keys().filter(|index| !confirmed.contains(index));
@@ -309,8 +339,8 @@ impl KernelMonitor {
             early: Vec::new(),
         };
         // The answer is there at once. If not, it is read along with the changes.
-        let failed = |error| FibError::new(format!("listing the links: {error}"));
-        monitor.request_links().map_err(failed)?;
+        let failed = |error| FibError::new(format!("listing the links and addresses: {error}"));
+        monitor.links.due = Some(Instant::now());
         while !monitor.links.complete && monitor.links.failures < LISTINGS {
             match monitor.read() {
                 Ok(events) => monitor.early.extend(events),
@@ -335,12 +365,20 @@ impl KernelMonitor {
                 name: String::from_utf8_lossy(name).into_owned(),
                 up: state.is_up(),
                 dropped: dropped.contains(&index),
+                loopback: state.flags & libc::IFF_LOOPBACK as u32 != 0,
             })
         };
         changed.map(|index| (index as u32, link(index))).collect()
     }
 
-    /// Whether the links were listed completely since changes were last lost.
+    /// The interfaces whose addresses changed since the last call, by index, each with all
+    /// it has: those that were there first come first. At first all there are. After
+    /// changes were lost, they may be late like the links.
+    pub fn take_addresses(&mut self) -> Vec<(u32, Vec<Address>)> {
+        self.links.addresses.take_changed()
+    }
+
+    /// Whether links and addresses were listed completely since changes were last lost.
     pub fn knows_all_links(&self) -> bool {
         self.links.complete && self.links.due.is_none()
     }
@@ -356,15 +394,21 @@ impl KernelMonitor {
         mem::take(&mut self.early)
     }
 
-    /// Ask for all links. Only when the queue is empty: what is still in it is older than
-    /// the answer, and after a loss the kernel drops further changes, without saying so
-    /// again, until everything has been read.
-    fn request_links(&mut self) -> io::Result<()> {
-        let sequence = self.links.list_again();
-        let mut request = [0u8; NLMSGHDR_LEN + IFINFOMSG_LEN];
+    /// Ask for all links or addresses if that is due. Returns whether it was. Only when the
+    /// queue is empty: what is still in it is older than the answer, and after a loss the
+    /// kernel drops further changes, without saying so again, until everything has been read.
+    fn request_what_is_due(&mut self) -> io::Result<bool> {
+        let (kind, body, sequence) = if self.links.due.is_some_and(|due| due <= Instant::now()) {
+            (RTM_GETLINK, IFINFOMSG_LEN, self.links.list_again())
+        } else if self.links.addresses_next {
+            (RTM_GETADDR, IFADDRMSG_LEN, self.links.list_addresses())
+        } else {
+            return Ok(false);
+        };
+        let mut request = vec![0u8; NLMSGHDR_LEN + body];
         let length = request.len() as u32;
         request[0..4].copy_from_slice(&length.to_ne_bytes());
-        request[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
+        request[4..6].copy_from_slice(&kind.to_ne_bytes());
         request[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
         request[8..12].copy_from_slice(&sequence.to_ne_bytes());
         // SAFETY: the request is readable for its length; an unconnected netlink socket
@@ -380,7 +424,7 @@ impl KernelMonitor {
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Take the queued changes. `WouldBlock` means there are none; any other error
@@ -407,10 +451,7 @@ impl KernelMonitor {
                         events.push(KernelEvent::Lost);
                     }
                     _ if error.kind() == io::ErrorKind::WouldBlock
-                        && self.links.due.is_some_and(|due| due <= Instant::now()) =>
-                    {
-                        self.request_links()?;
-                    }
+                        && self.request_what_is_due()? => {}
                     _ if error.kind() == io::ErrorKind::WouldBlock && received > 0 => break,
                     _ => return Err(error),
                 },
@@ -467,7 +508,15 @@ fn decode(mut bytes: &[u8], links: &mut LinkTable, events: &mut Vec<KernelEvent>
         links.interrupted |= message[6..8] == (NLM_F_MULTI | NLM_F_DUMP_INTR).to_ne_bytes();
         let event = match u16::from_ne_bytes(message[4..6].try_into().unwrap()) {
             kind @ (RTM_NEWLINK | RTM_DELLINK) => link_event(message, kind == RTM_DELLINK, links),
-            RTM_NEWADDR | RTM_DELADDR => Some(KernelEvent::Address),
+            kind @ (RTM_NEWADDR | RTM_DELADDR) => {
+                let listed = is_multi(message);
+                let body = &message[NLMSGHDR_LEN..];
+                let removed = kind == RTM_DELADDR;
+                match links.addresses.take_over(body, removed, listed) {
+                    None => Some(KernelEvent::Lost),
+                    Some(()) => (!listed).then_some(KernelEvent::Address),
+                }
+            }
             kind @ (RTM_NEWROUTE | RTM_DELROUTE) => route_event(message, kind == RTM_DELROUTE),
             kind @ (NLMSG_DONE | NLMSG_ERROR) => {
                 let word = |at: usize| Some(message.get(at..at + 4)?.try_into().unwrap());
@@ -489,10 +538,15 @@ fn decode(mut bytes: &[u8], links: &mut LinkTable, events: &mut Vec<KernelEvent>
     }
 }
 
+/// Whether a message is part of a dump.
+fn is_multi(message: &[u8]) -> bool {
+    u16::from_ne_bytes([message[6], message[7]]) & NLM_F_MULTI != 0
+}
+
 /// The attributes of a notification, or `None` if they are malformed. More lenient
 /// than the inventory parser on purpose: links carry nested attributes this module
 /// does not know, and nothing is deleted on the strength of an event.
-fn attributes(mut bytes: &[u8]) -> Option<Vec<(u16, &[u8])>> {
+pub(crate) fn attributes(mut bytes: &[u8]) -> Option<Vec<(u16, &[u8])>> {
     let mut found = Vec::new();
     while bytes.len() >= 4 {
         let length = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
@@ -531,7 +585,7 @@ fn link_event(message: &[u8], removed: bool, links: &mut LinkTable) -> Option<Ke
             .map(|(_, value)| value.to_vec())
             .unwrap_or_default()
     };
-    let relevant = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_LOWER_UP) as u32;
+    let relevant = libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_LOWER_UP | libc::IFF_LOOPBACK;
     let known = links.known.get(&index);
     let carrier_losses = value(IFLA_CARRIER_DOWN_COUNT).try_into().ok();
     let state = LinkState {
@@ -539,11 +593,11 @@ fn link_event(message: &[u8], removed: bool, links: &mut LinkTable) -> Option<Ke
         carrier_losses: carrier_losses
             .map(u32::from_ne_bytes)
             .or(known.and_then(|known| known.carrier_losses)),
-        flags: u32::from_ne_bytes(header[8..12].try_into().unwrap()) & relevant,
+        flags: u32::from_ne_bytes(header[8..12].try_into().unwrap()) & relevant as u32,
         name: value(IFLA_IFNAME),
         master: value(IFLA_MASTER),
     };
-    if u16::from_ne_bytes([message[6], message[7]]) & NLM_F_MULTI != 0 {
+    if is_multi(message) {
         // A listing is no change, and a notification since its start is newer.
         if !links.confirmed.contains(&index) {
             links.set(index, state);
@@ -692,7 +746,7 @@ mod tests {
 
         decoded(&dumped(message(NLMSG_DONE, &[0; 4]), 9), &mut links);
         assert!(!links.complete, "another listing's end");
-        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), 0), &mut links);
+        end(&mut links);
         assert!(links.complete);
     }
 
@@ -709,6 +763,17 @@ mod tests {
         }
     }
 
+    /// Both dumps of a listing end, that of the links and that of the addresses.
+    fn end(links: &mut LinkTable) {
+        for _ in 0..2 {
+            assert!(!links.complete);
+            decoded(&dumped(message(NLMSG_DONE, &[0; 4]), links.sequence), links);
+            if mem::take(&mut links.addresses_next) {
+                links.list_addresses();
+            }
+        }
+    }
+
     /// A listing of `messages` during which other links changed.
     fn interrupted(messages: &[Vec<u8>], links: &mut LinkTable) {
         for message in messages {
@@ -716,14 +781,14 @@ mod tests {
             listed[6..8].copy_from_slice(&(NLM_F_MULTI | NLM_F_DUMP_INTR).to_ne_bytes());
             decoded(&listed, links);
         }
-        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), links.sequence), links);
+        end(links);
     }
 
     fn listed(messages: &[Vec<u8>], links: &mut LinkTable) {
         for message in messages {
             decoded(&dumped(message.clone(), links.sequence), links);
         }
-        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), links.sequence), links);
+        end(links);
     }
 
     #[test]
@@ -814,6 +879,11 @@ mod tests {
         let lo = links.find(|link| link.name == "lo").unwrap();
         assert_eq!(Some(lo.index), crate::interface_index("lo").unwrap());
         assert_eq!(monitor.take_links(), [], "nothing changed");
+        let addresses = monitor.take_addresses();
+        let of_lo = addresses.iter().find(|(index, _)| *index == lo.index);
+        let is_loopback = |a: &Address| a.addr.to_string() == "127.0.0.1" && a.len == 8;
+        assert!(of_lo.unwrap().1.iter().any(is_loopback), "{of_lo:?}");
+        assert_eq!(monitor.take_addresses(), []);
     }
 
     #[test]
@@ -960,6 +1030,12 @@ mod tests {
         crate::del_address("lo", address, 32).unwrap();
     }
 
+    fn ip(arguments: &str) {
+        let mut ip = std::process::Command::new("ip");
+        let status = ip.args(arguments.split(' ')).status().unwrap();
+        assert!(status.success(), "ip {arguments}");
+    }
+
     fn limit_buffer(monitor: &KernelMonitor, size: libc::c_int) {
         // SAFETY: a c_int option value that outlives the call.
         let set = unsafe {
@@ -997,21 +1073,22 @@ mod tests {
     /// until that has been read.
     #[test]
     #[ignore = "needs a disposable network namespace; run scripts/netlink-kernel-smoke.sh"]
-    fn after_a_loss_the_links_are_as_the_kernel_has_them() {
+    fn after_a_loss_links_and_addresses_are_as_the_kernel_has_them() {
         // The other tests need the interfaces that are there.
-        let ip = |arguments: &str| {
-            let mut ip = std::process::Command::new("ip");
-            let status = ip.args(arguments.split(' ')).status().unwrap();
-            assert!(status.success(), "ip {arguments}");
-        };
         ip("link add lost0 type dummy");
         ip("link set lost0 up");
         let mut monitor = KernelMonitor::open().unwrap();
         monitor.take_links();
         limit_buffer(&monitor, 32 * 1024);
+        ip("address add 192.0.2.77/24 dev lost0");
+        read_all(&mut monitor);
+        monitor.take_addresses();
         ip("link set lost0 down");
+        ip("address add 192.0.2.78/24 dev lost0");
         flood("203.0.113.78".parse().unwrap());
         ip("link set lost0 up");
+        ip("address delete 192.0.2.78/24 dev lost0");
+        ip("address add 192.0.2.79/24 dev lost0");
         let seen = read_all(&mut monitor);
         assert!(seen.contains(&KernelEvent::Lost), "{seen:?}");
         assert!(monitor.knows_all_links());
@@ -1019,5 +1096,37 @@ mod tests {
         let mut links = links.iter().flat_map(|(_, link)| link);
         let link = links.find(|link| link.name == "lost0").unwrap();
         assert!(link.up && link.dropped, "{link:?}");
+        let addresses = monitor.take_addresses();
+        let (_, addresses) = addresses.iter().find(|(i, _)| *i == link.index).unwrap();
+        let ipv4 = addresses.iter().filter(|a| a.addr.is_ipv4());
+        let ipv4: Vec<String> = ipv4.map(|a| a.addr.to_string()).collect();
+        assert_eq!(ipv4, ["192.0.2.77", "192.0.2.79"]);
+    }
+
+    #[test]
+    #[ignore = "needs a disposable network namespace; run scripts/netlink-kernel-smoke.sh"]
+    fn the_addresses_are_in_the_order_of_the_kernel() {
+        ip("link add order0 type dummy");
+        std::fs::write("/proc/sys/net/ipv4/conf/order0/promote_secondaries", "1").unwrap();
+        let mut monitor = KernelMonitor::open().unwrap();
+        for (change, addr) in [
+            ("add", "192.0.2.81"),
+            ("add", "192.0.2.82"),
+            ("add", "198.51.100.81"),
+            ("add", "192.0.2.83"),
+            // The next one in the subnet becomes the primary address.
+            ("delete", "192.0.2.81"),
+        ] {
+            ip(&format!("address {change} {addr}/24 dev order0"));
+            read_all(&mut monitor);
+        }
+        let all = crate::interface_addresses().unwrap().into_iter();
+        let all: Vec<_> = all.filter(|a| a.interface == "order0").collect();
+        let kernel: Vec<_> = all.iter().map(|a| a.addr).collect();
+        assert_eq!(kernel.len(), 3, "{kernel:?}");
+        let followed = monitor.take_addresses();
+        let (_, followed) = followed.iter().find(|(i, _)| *i == all[0].index).unwrap();
+        let followed: Vec<_> = followed.iter().map(|a| a.addr).collect();
+        assert_eq!(followed, kernel);
     }
 }

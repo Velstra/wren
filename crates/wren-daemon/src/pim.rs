@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
 use std::mem;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
@@ -841,37 +841,12 @@ fn all_local_ipv4() -> Vec<Ipv4Addr> {
 
 /// `(ifname, ipv4)` for every non-loopback, non-unspecified IPv4 interface address.
 fn all_ifaddrs() -> Vec<(String, Ipv4Addr)> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let node = unsafe { &*cur };
-        if !node.ifa_addr.is_null() {
-            // SAFETY: ifa_addr points at a sockaddr; ifa_name is a valid C string.
-            let fam = unsafe { (*node.ifa_addr).sa_family } as i32;
-            if fam == libc::AF_INET {
-                // SAFETY: an AF_INET sockaddr is a sockaddr_in.
-                let sin = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                if !ip.is_loopback() && !ip.is_unspecified() {
-                    // SAFETY: ifa_name is a valid C string.
-                    let name = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) }
-                        .to_string_lossy()
-                        .into_owned();
-                    out.push((name, ip));
-                }
-            }
-        }
-        cur = node.ifa_next;
-    }
-    // SAFETY: freeing the list getifaddrs allocated.
-    unsafe { libc::freeifaddrs(head) };
-    out
+    let addrs = crate::connected::all().unwrap_or_default();
+    let usable = addrs.into_iter().filter_map(|a| match a.addr {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some((a.interface, ip)),
+        _ => None,
+    });
+    usable.collect()
 }
 
 /// A longest-prefix-match lookup of `dest` in the kernel IPv4 main route table via
