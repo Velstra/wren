@@ -304,8 +304,17 @@ impl Session {
     /// receive interval (the greater of our Required Min RX and the neighbour's
     /// Desired Min TX).
     pub fn detection_time_us(&self) -> u64 {
-        let interval = (self.cfg.required_min_rx_us as u64).max(self.remote_desired_tx_us as u64);
-        self.remote_detect_mult as u64 * interval
+        self.remote_detect_mult as u64 * self.receive_interval_us()
+    }
+
+    /// The longest time between two packets of the neighbour, in microseconds, as negotiated.
+    pub fn receive_interval_us(&self) -> u64 {
+        (self.cfg.required_min_rx_us as u64).max(self.remote_desired_tx_us as u64)
+    }
+
+    /// Our Detect Mult: after how many missing packets the neighbour declares us gone.
+    pub fn detect_mult(&self) -> u8 {
+        self.cfg.detect_mult
     }
 }
 

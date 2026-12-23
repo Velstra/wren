@@ -677,10 +677,10 @@ fn handle_command(
 
 /// What is left to do for a session that was removed while its protocol goes on: tell the
 /// peer (RFC 5880 §6.8.16), which would find out by its detection time otherwise and take it
-/// for a failure of the path. Only if the session was Up, so that a failure the peer does not
-/// know about yet is not taken back.
+/// for a failure of the path. Only if the session was Up and the peer not overdue, so that a
+/// failure is not taken back which the protocol has noticed first and the peer not yet.
 fn leave(mut s: PeerSession) -> Option<Leaving> {
-    if s.sess.state() != State::Up {
+    if s.sess.state() != State::Up || is_overdue(&s) {
         return None;
     }
     // Before it is disabled, as that slows it down.
@@ -688,10 +688,19 @@ fn leave(mut s: PeerSession) -> Option<Leaving> {
     s.sess.disable();
     s.next_tx = Instant::now();
     Some(Leaving {
+        // As many as the peer has to miss to take us for gone.
+        left: GOODBYES.max(s.sess.detect_mult()),
         s,
-        left: GOODBYES,
         interval,
     })
+}
+
+/// Whether nothing came from the peer for two of its intervals.
+fn is_overdue(s: &PeerSession) -> bool {
+    let detection_time = Duration::from_micros(s.sess.detection_time_us());
+    let allowed = 2 * Duration::from_micros(s.sess.receive_interval_us());
+    s.detect_deadline
+        .is_none_or(|end| Instant::now() + detection_time > end + allowed)
 }
 
 /// Send the packets that are due to the peers of removed sessions, and forget those that got
@@ -1029,7 +1038,7 @@ fn transmit(
         if !s.tx_opened.is_some_and(recent) {
             s.tx = None;
             s.tx_opened = Some(now);
-        } else if s.tx_failed {
+        } else if s.tx.is_none() {
             return;
         }
     }
@@ -1192,6 +1201,7 @@ fn diag_label(d: Diag) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV6};
+    use std::os::fd::AsRawFd;
 
     use anyhow::bail;
 
@@ -1351,7 +1361,13 @@ mod tests {
     async fn a_peer_that_polls_does_not_have_the_socket_opened_for_each_answer() {
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let key = at(peer);
-        for reachable in [true, false] {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Path {
+            Works,
+            NoSocket,
+            SendFails,
+        }
+        for path in [Path::Works, Path::NoSocket, Path::SendFails] {
             let (notify, _rx) = mpsc::channel(1);
             let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
             let far = receiver();
@@ -1360,16 +1376,21 @@ mod tests {
                 on_receive(&mut sessions, &peer_packet(State::Down, true, 0, 300), key);
                 service(&mut sessions, &mut |_, _| {
                     opened += 1;
-                    match reachable {
-                        true => connected(&far),
-                        false => bail!("no route"),
+                    if path == Path::NoSocket {
+                        bail!("no route");
                     }
+                    let opened = connected(&far)?;
+                    if path == Path::SendFails {
+                        // SAFETY: the descriptor is open.
+                        unsafe { libc::shutdown(opened.tx.as_raw_fd(), libc::SHUT_WR) };
+                    }
+                    Ok(opened)
                 });
                 tokio::time::advance(Duration::from_millis(10)).await;
             }
-            assert_eq!(opened, 3, "in two seconds, reachable: {reachable}");
+            assert_eq!(opened, 3, "in two seconds, {path:?}");
             let answers = std::iter::from_fn(|| far.recv(&mut [0; 64]).ok()).count();
-            assert_eq!(answers, if reachable { 200 } else { 0 });
+            assert_eq!(answers, if path == Path::Works { 200 } else { 0 });
         }
     }
 
@@ -2308,16 +2329,26 @@ mod tests {
             table: RT_TABLE_MAIN,
             consumer: BfdConsumer::Bgp,
         };
-        for (state, again, expected) in [
-            (State::Up, false, 3),
+        for (state, again, silent_ms, detect_mult, expected) in [
+            (State::Up, false, 0, 3, 3),
+            (State::Up, false, 590, 3, 3),
+            // As many as the peer has to miss.
+            (State::Up, false, 0, 5, 5),
             // It has failed, which the peer may not know yet.
-            (State::Down, false, 0),
+            (State::Down, false, 0, 3, 0),
+            // It seems to fail right now, with an interval of 300 ms.
+            (State::Up, false, 610, 3, 0),
             // A new session with the peer began after the first packet.
-            (State::Up, true, 1),
+            (State::Up, true, 0, 3, 1),
         ] {
             let far = receiver();
             let (notify, _rx) = mpsc::channel(1);
             let mut session = session_for(peer, 1, notify.clone()).await;
+            let timing = SessionConfig {
+                detect_mult,
+                ..cfg.session
+            };
+            session.sess = Session::new(1, timing);
             session.next_tx = Instant::now();
             let mut sessions = HashMap::from([(key, session)]);
             bring_up(&mut sessions, key);
@@ -2326,6 +2357,7 @@ mod tests {
                 on_receive(&mut sessions, &peer_packet(State::Down, false, 1, 300), key);
             }
             while far.recv(&mut [0; 64]).is_ok() {}
+            tokio::time::advance(Duration::from_millis(silent_ms)).await;
 
             let removed = handle_command(&mut sessions, &mut 2, &cfg, |t| t, deregister());
             assert!(sessions.is_empty());
@@ -2342,7 +2374,8 @@ mod tests {
                 tokio::time::advance(next - Instant::now()).await;
                 say_goodbye(&mut leaving, &sessions);
             }
-            assert!(start.elapsed() < Duration::from_millis(600), "{state:?}");
+            let most = Duration::from_millis(300) * (detect_mult - 1).into();
+            assert!(start.elapsed() < most, "{state:?}");
             let mut buf = [0; 64];
             let mut count = 0;
             while let Ok(len) = far.recv(&mut buf) {
@@ -2352,7 +2385,10 @@ mod tests {
                 assert_ne!(pkt.your_discr, 0, "or the peer discards it");
                 count += 1;
             }
-            assert_eq!(count, expected, "{state:?}, again: {again}");
+            assert_eq!(
+                count, expected,
+                "{state:?} {again} {silent_ms} {detect_mult}"
+            );
         }
     }
 }
