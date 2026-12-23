@@ -139,6 +139,15 @@ impl LocalAddrs {
         self.state.addrs.contains(&addr.into())
     }
 
+    /// The IPv4 addresses, in ascending order.
+    #[cfg_attr(not(feature = "ospf"), allow(dead_code))]
+    pub(crate) fn ipv4(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        self.state.addrs.iter().filter_map(|addr| match addr {
+            IpAddr::V4(addr) => Some(*addr),
+            IpAddr::V6(_) => None,
+        })
+    }
+
     /// Whether the interface `ifname` can carry traffic.
     #[cfg_attr(not(feature = "ospf"), allow(dead_code))]
     pub(crate) fn is_up(&self, ifname: &str) -> bool {

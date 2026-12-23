@@ -47,6 +47,8 @@ mod ospf;
 #[cfg(feature = "ospf3")]
 mod ospf3;
 #[cfg(any(feature = "ospf", feature = "ospf3"))]
+mod ospf_exchange;
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 mod ospf_mtu;
 #[cfg(feature = "pim")]
 mod pim;
@@ -1095,6 +1097,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "igmp")]
     if let Some(mccfg) = cfg.multicast.as_ref().filter(|m| m.enabled) {
         match build_querier_config(mccfg) {
+            #[cfg_attr(not(feature = "pim"), allow(unused_mut))]
             Ok(mut run_cfg) => {
                 // When PIM-SM is enabled, the IGMP querier feeds membership changes to
                 // the PIM runner so it can build the multicast trees.

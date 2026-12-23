@@ -66,6 +66,8 @@ use wren_ospfv3::{
 use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
 use crate::local_addrs::LocalAddrs;
+
+use crate::ospf_exchange::dd_seqnum_mismatch;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -1142,7 +1144,7 @@ impl Ospf {
         // part of the neighbour's database.
         if n.fsm.state != NeighborState::Exchange
             || dd.dd_sequence != expected
-            || crate::ospf::dd_seqnum_mismatch(recv_init, recv_master, master)
+            || dd_seqnum_mismatch(recv_init, recv_master, master)
         {
             let acts = n
                 .fsm
@@ -1382,6 +1384,11 @@ impl Ospf {
                                 continue;
                             }
                             // Link-LSAs are single-hop: install, ack, never reflood.
+                            // But the others on the link have described it as well, and
+                            // this answers what we asked them (§13.3 step 1b).
+                            for n in self.ifaces[idx].neighbors.values_mut() {
+                                n.takes_flooded(&lsa.header);
+                            }
                             self.ifaces[idx].link_lsdb.install(lsa);
                         }
                         wren_ospfv3::lsa::Scope::As => {
@@ -1448,21 +1455,13 @@ impl Ospf {
                 FloodDecision::SendBack => send_back.push(lsa.key()),
                 // §13 step 6: an LSA on the request list that is not newer than our
                 // copy is a Database Exchange error — restart the adjacency (below)
-                // rather than process the rest of this update.
-                FloodDecision::BadLsReq => bad_ls_req = true,
+                // and leave the rest of this update alone.
+                FloodDecision::BadLsReq => {
+                    bad_ls_req = true;
+                    break;
+                }
                 _ => {}
             }
-        }
-
-        if bad_ls_req {
-            let acts = self.ifaces[idx]
-                .neighbors
-                .get_mut(&nbr_id)
-                .unwrap()
-                .fsm
-                .handle(NeighborEvent::BadLsReq, NeighborContext::default());
-            self.act_on_neighbor(idx, nbr_id, acts).await;
-            return;
         }
 
         if !implied_acks.is_empty() {
@@ -1499,6 +1498,17 @@ impl Ospf {
 
         if installed {
             self.schedule_spf();
+        }
+
+        // Last, so that what was installed before the bad LSA has been acknowledged and
+        // flooded: from now on it counts as known, and nothing would do it later.
+        if bad_ls_req {
+            if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
+                let acts = n
+                    .fsm
+                    .handle(NeighborEvent::BadLsReq, NeighborContext::default());
+                self.act_on_neighbor(idx, nbr_id, acts).await;
+            }
         }
     }
 
@@ -3749,6 +3759,14 @@ mod tests {
         speaker.ifaces[0].neighbors.values().next().unwrap()
     }
 
+    /// Give a speaker a second neighbour, in Loading and still asking for `wanted`.
+    pub(super) fn second_neighbor(speaker: &mut Ospf, id: Ipv4Addr, wanted: &[LsaHeader]) {
+        let mut n = Ospf3Neighbor::new(id, "::2".parse().unwrap(), 0);
+        n.fsm.state = NeighborState::Loading;
+        n.request_list = wanted.iter().map(|h| (h.key(), *h)).collect();
+        speaker.ifaces[0].neighbors.insert(id, n);
+    }
+
     pub(super) fn last_dd(speaker: &Ospf) -> DatabaseDescription {
         neighbor(speaker).last_dd.clone().unwrap()
     }
@@ -3820,6 +3838,46 @@ mod tests {
         low.handle_dd(0, HIGH, &init_dd(9100, 7)).await;
         assert_eq!(neighbor(&low).fsm.state, NeighborState::Exchange);
         assert_eq!(last_dd(&low).interface_mtu, 1500);
+    }
+
+    /// A Link-LSA is not flooded on, but every neighbour on the link describes it, and
+    /// the first copy answers all of them (§13.3 step 1b). A request left over would
+    /// make the next copy a BadLSReq and start that exchange over.
+    #[tokio::test]
+    async fn a_link_lsa_answers_the_requests_to_all_neighbours_on_the_link() {
+        const LOW: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+        const HIGH: Ipv4Addr = Ipv4Addr::new(2, 2, 2, 2);
+        const THIRD: Ipv4Addr = Ipv4Addr::new(3, 3, 3, 3);
+        let mut lsa = router_lsa([0, 0, 0, 7], [3, 3, 3, 3], 5);
+        lsa.header.ls_type = LsType::Link;
+        lsa.body = LsaBody::Link(wren_ospfv3::lsa::LinkLsa {
+            router_priority: 1,
+            options: SELF_OPTIONS,
+            link_local_address: "fe80::3".parse().unwrap(),
+            prefixes: Vec::new(),
+        });
+        lsa.stamp();
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        second_neighbor(&mut speaker, THIRD, &[lsa.header]);
+        let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        n.fsm.state = NeighborState::Loading;
+        n.request_list.insert(lsa.key(), lsa.header);
+
+        for from in [HIGH, THIRD] {
+            let update = LinkStateUpdate {
+                lsas: vec![lsa.clone()],
+            };
+            speaker.handle_lsu(0, from, update, 100).await;
+            speaker.advance_loading().await;
+            for (id, n) in &speaker.ifaces[0].neighbors {
+                assert_eq!(n.fsm.state, NeighborState::Full, "{id} after {from}");
+                assert!(
+                    !n.retransmit_list.contains_key(&lsa.key()),
+                    "sent on to {id}"
+                );
+            }
+        }
+        assert!(speaker.ifaces[0].link_lsdb.get(&lsa.key()).is_some());
     }
 
     #[tokio::test]

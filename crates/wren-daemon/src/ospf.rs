@@ -63,6 +63,8 @@ use wren_ospf::{
 use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
 use crate::local_addrs::LocalAddrs;
+
+use crate::ospf_exchange::dd_seqnum_mismatch;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -1376,6 +1378,7 @@ impl Ospf {
     async fn handle_dd(&mut self, idx: usize, nbr_id: Ipv4Addr, dd: &DatabaseDescription) {
         let self_id = self.cfg.router_id;
         let mtu_ignore = self.cfg.mtu_ignore;
+        let foreign = self.describes_foreign_lsas(idx, dd);
         let iface = &mut self.ifaces[idx];
         let Some(n) = iface.neighbors.get_mut(&nbr_id) else {
             return;
@@ -1412,7 +1415,9 @@ impl Ospf {
                     && u32::from(nbr_router_id) < u32::from(self_id)
                 {
                     let our_seq = n.dd_seq;
-                    if dd.dd_sequence == our_seq {
+                    // One with LSAs that do not belong here is not an answer: our
+                    // first DD is repeated until a right one arrives.
+                    if dd.dd_sequence == our_seq && !foreign {
                         n.last_received_dd = Some(dd_identity(dd));
                         self.process_dd_headers(idx, nbr_id, &dd.lsa_headers);
                         self.negotiation_done(idx, nbr_id, true, our_seq.wrapping_add(1))
@@ -1446,6 +1451,7 @@ impl Ospf {
     /// to a duplicate, take the next one in sequence, and start over on any other.
     async fn exchange_dd(&mut self, idx: usize, nbr_id: Ipv4Addr, dd: &DatabaseDescription) {
         let recv_more = dd.flags & DD_FLAG_MORE != 0;
+        let foreign = self.describes_foreign_lsas(idx, dd);
         let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
         let master = n.master;
         // Before anything else: a repeat of the master's first DD still has the Init
@@ -1468,15 +1474,17 @@ impl Ospf {
         // Generate SeqNumberMismatch to drop straight back to ExStart and
         // resynchronise now; ignoring the packet would leave the adjacency stuck
         // until the inactivity timer expires, and taking a stale one would skip
-        // part of the neighbour's database.
+        // part of the neighbour's database. An AS-external LSA described in a stub
+        // area counts as one too.
         if n.fsm.state != NeighborState::Exchange
             || dd.dd_sequence != expected
             || dd_seqnum_mismatch(recv_init, recv_master, master)
+            || foreign
         {
             let acts = n
                 .fsm
                 .handle(NeighborEvent::SeqNumberMismatch, NeighborContext::default());
-            debug!(neighbor = %nbr_id, sequence = dd.dd_sequence, expected, flags = dd.flags, "OSPF Database Description out of sequence: starting the exchange over");
+            debug!(neighbor = %nbr_id, sequence = dd.dd_sequence, expected, flags = dd.flags, foreign, "OSPF Database Description out of sequence or with LSAs foreign to the area: starting the exchange over");
             self.act_on_neighbor(idx, nbr_id, acts).await;
             return;
         }
@@ -1533,6 +1541,16 @@ impl Ospf {
             let bytes = self.dd_packet(iface, dd);
             send(&iface.sock, n.addr, &bytes).await;
         }
+    }
+
+    /// Whether a Database Description lists AS-external LSAs in an area that has none
+    /// (§10.6). We would ask for them and drop the answers, for ever.
+    fn describes_foreign_lsas(&self, idx: usize, dd: &DatabaseDescription) -> bool {
+        self.no_externals(self.ifaces[idx].area)
+            && dd
+                .lsa_headers
+                .iter()
+                .any(|h| h.ls_type == LsType::AsExternal)
     }
 
     /// Note which of the neighbour's advertised LSAs we need (§10.6 / §10.9).
@@ -1847,22 +1865,14 @@ impl Ospf {
                 FloodDecision::SendBack => send_back.push(lsa.key()),
                 // §13 step 6: the neighbour sent an LSA that is on its request list
                 // yet is not newer than our copy — a Database Exchange error. The
-                // adjacency is inconsistent; restart it (below) rather than process
-                // the rest of this update.
-                FloodDecision::BadLsReq => bad_ls_req = true,
+                // adjacency is inconsistent; restart it (below) and leave the rest of
+                // this update alone.
+                FloodDecision::BadLsReq => {
+                    bad_ls_req = true;
+                    break;
+                }
                 _ => {}
             }
-        }
-
-        if bad_ls_req {
-            let acts = self.ifaces[idx]
-                .neighbors
-                .get_mut(&nbr_id)
-                .unwrap()
-                .fsm
-                .handle(NeighborEvent::BadLsReq, NeighborContext::default());
-            self.act_on_neighbor(idx, nbr_id, acts).await;
-            return;
         }
 
         if !send_back.is_empty() {
@@ -1901,6 +1911,17 @@ impl Ospf {
 
         if installed {
             self.schedule_spf();
+        }
+
+        // Last, so that what was installed before the bad LSA has been acknowledged and
+        // flooded: from now on it counts as known, and nothing would do it later.
+        if bad_ls_req {
+            if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
+                let acts = n
+                    .fsm
+                    .handle(NeighborEvent::BadLsReq, NeighborContext::default());
+                self.act_on_neighbor(idx, nbr_id, acts).await;
+            }
         }
     }
 
@@ -2178,6 +2199,13 @@ impl Ospf {
                     .filter(|i| is_local(&i.addr))
                     .min_by_key(|i| i.mask_len != 32)
                     .map(|i| i.addr)
+            })
+            .or_else(|| {
+                // The first address of the interface was removed while we run.
+                ifaces().flat_map(Iface::subnets).find_map(|(net, len)| {
+                    let mut addrs = self.local.ipv4();
+                    addrs.find(|addr| on_same_subnet(*addr, net, len))
+                })
             })
     }
 
@@ -3774,17 +3802,6 @@ fn dd_identity(dd: &DatabaseDescription) -> DdIdentity {
     (flags, dd.options, dd.dd_sequence)
 }
 
-/// Whether a Database Description received in an adjacency-forming state past
-/// ExStart is a SeqNumberMismatch per RFC 2328 §10.6: the Init bit is set (the
-/// neighbour restarted its exchange), or its Master/Slave bit contradicts the
-/// negotiated roles (`we_are_master` ⇒ the neighbour must be slave, and vice
-/// versa). Either means we must drop back to ExStart and resynchronise rather than
-/// wait out the inactivity timer. The caller has dealt with duplicates before, and
-/// checks the DD sequence number itself.
-pub(crate) fn dd_seqnum_mismatch(recv_init: bool, recv_master: bool, we_are_master: bool) -> bool {
-    recv_init || recv_master == we_are_master
-}
-
 // ---------------------------------------------------------------------------
 // Socket + interface-address setup (libc, like the RIP runner).
 // ---------------------------------------------------------------------------
@@ -4064,23 +4081,6 @@ mod tests {
     }
 
     #[test]
-    fn dd_seqnum_mismatch_detects_restart_and_role_desync() {
-        // Consistent roles, no Init bit: normal exchange, not a mismatch.
-        // We are master → neighbour slave (MS=0).
-        assert!(!dd_seqnum_mismatch(false, false, true));
-        // We are slave → neighbour master (MS=1).
-        assert!(!dd_seqnum_mismatch(false, true, false));
-
-        // The Init bit set past ExStart means the neighbour restarted its exchange.
-        assert!(dd_seqnum_mismatch(true, false, true));
-        assert!(dd_seqnum_mismatch(true, true, false));
-
-        // Role desync: both claim master, or both claim slave.
-        assert!(dd_seqnum_mismatch(false, true, true)); // we master, neighbour master
-        assert!(dd_seqnum_mismatch(false, false, false)); // we slave, neighbour slave
-    }
-
-    #[test]
     fn strip_ip_header_skips_by_ihl() {
         let mut pkt = vec![0x45u8; 20];
         pkt[0] = 0x45;
@@ -4342,6 +4342,14 @@ mod tests {
         speaker.ifaces[0].neighbors.values().next().unwrap()
     }
 
+    /// Give a speaker a second neighbour, in Loading and still asking for `wanted`.
+    pub(super) fn second_neighbor(speaker: &mut Ospf, id: Ipv4Addr, wanted: &[LsaHeader]) {
+        let mut n = OspfNeighbor::new(id, Ipv4Addr::new(127, 0, 0, 2), 0);
+        n.fsm.state = NeighborState::Loading;
+        n.request_list = wanted.iter().map(|h| (h.key(), *h)).collect();
+        speaker.ifaces[0].neighbors.insert(id, n);
+    }
+
     pub(super) fn last_dd(speaker: &Ospf) -> DatabaseDescription {
         neighbor(speaker).last_dd.clone().unwrap()
     }
@@ -4440,6 +4448,56 @@ mod tests {
             speaker.ifaces[0].neighbors.insert(address, n);
             speaker.handle_dd(0, address, &init_dd(1500, 7)).await;
             assert_eq!(neighbor(&speaker).fsm.state, state);
+        }
+    }
+
+    /// AS-external LSAs do not exist in a stub area: a neighbour that describes one
+    /// there is not believed (§10.6). Asking for it, and then dropping the answer,
+    /// would keep the adjacency in Loading.
+    #[tokio::test]
+    async fn an_external_lsa_described_in_a_stub_area_restarts_the_exchange() {
+        const LOW: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+        const HIGH: Ipv4Addr = Ipv4Addr::new(2, 2, 2, 2);
+        let mut external = router_lsa([198, 51, 100, 0], [9, 9, 9, 9], 5).header;
+        external.ls_type = LsType::AsExternal;
+        for kind in ["normal", "stub", "nssa"] {
+            let set_up = |cfg: &mut OspfConfig| {
+                match kind {
+                    "stub" => cfg.stub_areas.insert(BACKBONE),
+                    "nssa" => cfg.nssa_areas.insert(BACKBONE),
+                    _ => false,
+                };
+            };
+            let expected = if kind == "normal" {
+                (NeighborState::Exchange, 1)
+            } else {
+                (NeighborState::ExStart, 0)
+            };
+            let outcome = |s: &Ospf| (neighbor(s).fsm.state, neighbor(s).request_list.len());
+
+            let mut slave = speaker(LOW, HIGH, 1500, 0).await;
+            set_up(&mut slave.cfg);
+            slave.handle_dd(0, HIGH, &init_dd(1500, 7)).await;
+            let dd = DatabaseDescription {
+                flags: DD_FLAG_MASTER | DD_FLAG_MORE,
+                dd_sequence: 8,
+                lsa_headers: vec![external],
+                ..init_dd(1500, 0)
+            };
+            slave.handle_dd(0, HIGH, &dd).await;
+            assert_eq!(outcome(&slave), expected, "slave, {kind} area");
+
+            // The master gets the first headers with the answer that ends ExStart.
+            let mut master = speaker(HIGH, LOW, 1500, 0).await;
+            set_up(&mut master.cfg);
+            master.ifaces[0].neighbors.get_mut(&LOW).unwrap().dd_seq = 5;
+            let dd = DatabaseDescription {
+                flags: DD_FLAG_MORE,
+                dd_sequence: 5,
+                ..dd
+            };
+            master.handle_dd(0, LOW, &dd).await;
+            assert_eq!(outcome(&master), expected, "master, {kind} area");
         }
     }
 
@@ -4902,6 +4960,20 @@ mod tests {
         for next_hop in ["172.16.0.1", "10.1.0.9"] {
             let own = own_type_7(&mut speaker, via(next_hop)).await;
             assert_eq!(own, (0, "0.0.0.0".into()), "{next_hop}");
+        }
+
+        // The first address of the interface is gone, but another one of its networks is
+        // there. The one outside of them is not known in the area.
+        for (local, expected) in [
+            (["10.0.9.1", "10.1.0.77"], (OPT_NP, "10.1.0.77")),
+            (["10.0.9.1", "10.2.0.77"], (OPT_NP, "10.2.0.77")),
+            (["10.0.9.1", "172.16.0.9"], (0, "0.0.0.0")),
+        ] {
+            let mut speaker = beside_a_router(NSSA).await;
+            speaker.ifaces[0].more_subnets = vec![(ip("10.2.0.0"), 24)];
+            speaker.local = LocalAddrs::fixed(&local, &["test0"]);
+            let own = own_type_7(&mut speaker, via("172.16.0.1")).await;
+            assert_eq!(own, (expected.0, expected.1.into()));
         }
 
         // A border router originates the type 5 itself: no P-bit (§2.4).
