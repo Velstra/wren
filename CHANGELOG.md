@@ -62,6 +62,8 @@ follows [Semantic Versioning](https://semver.org/).
   came, with the file as it is then. It also gets its turn when protocols send updates
   without a pause, which held up the protocol part of an accepted reload as well.
   `wren reload` still answers `busy`.
+- **`SIGHUP` during startup no longer ends the daemon.** Until all static routes were
+  installed there was no handler for the signal. It now leads to a reload once wren runs.
 - **A two-node member no longer drops its VIPs for one late agent report.**
   This corrects the 0.5.0 entry below that says that in two-node mode "the
   election refuses an ineligible request and zeroes the deadline, so the VIPs
