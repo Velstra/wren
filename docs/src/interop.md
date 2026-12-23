@@ -179,7 +179,7 @@ These limits come from what the matrix does, not from what Wren can do. Do not r
 - **Authentication is limited to what Wren has:** passwords and MD5 for OSPFv2, HMAC-SHA-256 for OSPFv3. Wren has no authentication for RIPv2, RIPng and Babel, so there is nothing to test there. FRR has no RFC 5310, so HMAC-SHA-256 for IS-IS is not covered.
 - **IS-IS has no life cycle at level 1.** Only `isis-attached` uses that level.
 - **OSPFv3 has no stub or NSSA case,** because Wren does not support these areas in OSPFv3.
-- **Not every interior protocol gets every event.** `babel` and `babel-quick-restart` do not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes. A case stops at its open defect, so on this version the later phases of the OSPF parallel-link cases do not run.
+- **Not every interior protocol gets every event.** `babel` and `babel-quick-restart` do not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes.
 - **Not in the matrix:** ADD-PATH, route reflection, communities, RPKI, FlowSpec, BGP-LS, Shortest Path Bridging, VRRP and multicast. Most of these have smoke tests against Wren itself; see [Coverage and release status](roadmap.md). There is no vendor appliance and no scale or throughput measurement.
 
 ## Open defects {#open}
@@ -188,7 +188,6 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 
 | Defect | Cases |
 | --- | --- |
-| OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
 | No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: about ten seconds for Babel, up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
 
 ## Defects the matrix found {#found}

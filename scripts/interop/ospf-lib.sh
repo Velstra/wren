@@ -341,15 +341,10 @@ in_peer_lsdb_127() {
   fi
 }
 
-# Known: of two parallel links to the same neighbour Wren uses only one, and it does not
-# notice that an interface is down (RFC 2328 sections 9.2 and 10.2).
-OSPF_ONE_LINK="Wren is fully adjacent on both links and installs only one next hop; and when the interface goes down, the neighbour stays Full until the dead interval ends (OSPFv3: 40 s without traffic)"
-ospf_one_link() {  # as it was when the check failed
-  local d="$CASE_DIR/snap-both" t=ip6
-  if [[ "$IGP" == ospf ]]; then t=ip; fi
-  [[ "$(grep -c 'state Full' "$d/wren-show-$IGP-neighbors.txt")" == 2 ]] \
-    && [[ "$(awk -v net="${PEER_NET[$FAMS]}" '/^[^\t ]/ { mine = $1 == net } mine' "$d/wren-$t-route.txt" \
-      | grep -o 'dev wren[01]' | wc -l)" == 1 ]]
+# Known: Wren does not notice that an interface is down (RFC 2328 sections 9.2 and 10.2).
+OSPF_LINK_DOWN="Wren does not react when an interface goes down: the neighbour on it stays Full until the dead interval ends (OSPFv3: 40 s)"
+ospf_link_down_stays() {  # both neighbours are still Full 5 s after the link went down
+  [[ "$(grep -c 'state Full' "$CASE_DIR/down-wren-neighbors.txt")" == 2 ]]
 }
 
 # Wren restarts right after a crash with other external metrics and without its second
