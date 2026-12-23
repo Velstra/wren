@@ -1092,7 +1092,7 @@ async fn a_returned_copy_with_the_last_sequence_number_is_withdrawn() {
 const AREA_2: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 2);
 
 /// The networks that `speaker` announces into `area` in summaries, with the metric.
-fn announced_into(speaker: &Ospf, area: Ipv4Addr) -> HashMap<Prefix, u32> {
+pub(super) fn announced_into(speaker: &Ospf, area: Ipv4Addr) -> HashMap<Prefix, u32> {
     speaker.areas[&area]
         .lsdb
         .iter()
@@ -1184,4 +1184,84 @@ async fn a_summary_follows_the_best_path() {
     assert_eq!(into(first, AREA_1), None);
     assert_eq!(into(first, BACKBONE), Some(50));
     assert_eq!(into(first, AREA_2), None);
+}
+
+/// The AS boundary routers that `speaker` announces into `area`, with the metric.
+pub(super) fn asbrs_announced_into(speaker: &Ospf, area: Ipv4Addr) -> Vec<(Ipv4Addr, u32)> {
+    speaker.areas[&area]
+        .lsdb
+        .iter()
+        .filter(|l| l.header.advertising_router == speaker.cfg.router_id)
+        .filter(|l| l.header.ls_age < MAX_AGE)
+        .filter_map(summary_asbr)
+        .collect()
+}
+
+/// A border router names the ASBRs of one area in the others, or their external routes
+/// could not be used there (RFC 2328 §12.4.3, §16.4).
+#[tokio::test]
+async fn an_asbr_is_announced_into_the_other_areas() {
+    let mut link = Link::border_routers().await;
+    assert_eq!(asbrs_announced_into(&link.sides[0], AREA_1), []);
+    become_asbr(&mut link.sides[1]);
+    link.now += 2; // past MinLSArrival
+    link.sides[1].reoriginate_and_flood().await;
+    link.collect(1);
+    link.run_spf().await;
+    assert_eq!(asbrs_announced_into(&link.sides[0], AREA_1), [(HIGH, 10)]);
+    assert_eq!(asbrs_announced_into(&link.sides[0], BACKBONE), []);
+    // The ASBR is a border router as well. It does not announce itself.
+    assert_eq!(asbrs_announced_into(&link.sides[1], AREA_1), []);
+
+    // Now it is in area 1 too, where everybody finds it without help.
+    let first = &mut link.sides[0];
+    attach(first, AREA_2, 4);
+    first.reoriginate_and_flood().await;
+    let mut routers: Vec<Lsa> = first.areas[&BACKBONE].lsdb.iter().cloned().collect();
+    routers.retain(|l| l.header.ls_type == LsType::Router);
+    let area_1 = &mut first.areas.get_mut(&AREA_1).unwrap().lsdb;
+    for mut lsa in routers {
+        lsa.header.ls_seq += 10; // newer than our own one there
+        lsa.stamp();
+        area_1.install(lsa);
+    }
+    first.originate_summaries().await;
+    assert_eq!(asbrs_announced_into(first, AREA_1), []);
+    assert_eq!(asbrs_announced_into(first, BACKBONE), []);
+    assert_eq!(asbrs_announced_into(first, AREA_2), [(HIGH, 10)]);
+}
+
+/// An ASBR in an area behind another border router: its external route is used, and it is
+/// announced into our area, until the other border router withdraws it.
+#[tokio::test]
+async fn an_asbr_behind_another_border_router_is_used_and_announced() {
+    let asbr = Ipv4Addr::new(9, 9, 9, 9);
+    let mut link = Link::border_routers().await;
+    learn_link_lsa(&mut link.sides[0], HIGH);
+    let (network, external) = external_route_of(asbr);
+    let mut lsas = vec![external, asbr_summary_of(HIGH, asbr, 7)];
+    link.now += 2;
+    for (age, announced) in [(1, vec![(asbr, 17)]), (MAX_AGE, vec![])] {
+        lsas[1].header.ls_age = age;
+        lsas[1].header.ls_seq += 1;
+        lsas[1].stamp();
+        let update = LinkStateUpdate { lsas: lsas.clone() };
+        let speaker = &mut link.sides[0];
+        speaker.handle_lsu(0, HIGH, update, link.now).await;
+        speaker.scheduled_spf().await;
+        assert_eq!(asbrs_announced_into(speaker, AREA_1), announced);
+        assert_eq!(asbrs_announced_into(speaker, BACKBONE), []);
+        let is_used = speaker.announced.contains(&network);
+        assert_eq!(is_used, !announced.is_empty());
+        link.now += 2;
+    }
+
+    // At LSInfinity it is unreachable.
+    let mut far = asbr_summary_of(HIGH, asbr, LS_INFINITY - 1);
+    far.header.ls_seq = lsas[1].header.ls_seq + 1;
+    far.stamp();
+    let update = LinkStateUpdate { lsas: vec![far] };
+    link.sides[0].handle_lsu(0, HIGH, update, link.now).await;
+    link.sides[0].scheduled_spf().await;
+    assert_eq!(asbrs_announced_into(&link.sides[0], AREA_1), []);
 }

@@ -54,7 +54,7 @@ use wren_ospf::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE,
 };
-use wren_ospf::spf::{self, ForwardingPaths, SpfRoute};
+use wren_ospf::spf::{self, AsbrPath, ForwardingPaths, SpfRoute};
 use wren_ospf::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
     LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_NP,
@@ -2532,6 +2532,12 @@ impl Ospf {
             .flat_map(|res| res.routes.iter().map(|r| r.prefix))
             .collect();
         beyond.retain(|r| !inside.contains(&r.prefix));
+        let mut asbrs_beyond = backbone.map_or_else(BTreeMap::new, |res| {
+            spf::inter_area_asbrs(&self.areas[&BACKBONE].lsdb, res, self.cfg.router_id)
+        });
+        // A path through an area without type-5 LSAs does not count for them.
+        let with_externals = || intra.iter().filter(|(area, _)| !self.no_externals(**area));
+        asbrs_beyond.retain(|id, _| with_externals().all(|(_, res)| !res.routers.contains_key(id)));
 
         for &dest in &areas {
             // Nothing leads from one area to another without the backbone (§3.1). It gets only
@@ -2581,11 +2587,57 @@ impl Ospf {
                 .collect();
             self.originate_networks(dest, LsType::SummaryNetwork, want)
                 .await;
+            let asbrs = self.asbr_summaries(dest, &intra, &asbrs_beyond);
+            self.originate_networks(dest, LsType::SummaryAsbr, asbrs)
+                .await;
         }
         // As an ABR, inject the type-7 default into any totally-NSSA area, and
         // translate any NSSA type-7 LSAs to type-5 for the rest of the AS.
         self.originate_nssa().await;
         self.translate_nssa(&intra).await;
+    }
+
+    /// The ASBR-summaries (type 4) for the area `dest`: the AS boundary routers of the other
+    /// areas (`intra`) and, outside the backbone, those `beyond` other border routers
+    /// (§12.4.3). An area without type-5 LSAs needs none, and those in an NSSA announce
+    /// type 7 only. Their Link State ID is the Router ID, like that of a host route.
+    fn asbr_summaries(
+        &self,
+        dest: Ipv4Addr,
+        intra: &BTreeMap<Ipv4Addr, spf::SpfResult>,
+        beyond: &BTreeMap<Ipv4Addr, AsbrPath>,
+    ) -> BTreeMap<Prefix, (u8, LsaBody)> {
+        let mut costs: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
+        if self.no_externals(dest) || !intra.contains_key(&BACKBONE) {
+            return BTreeMap::new();
+        }
+        for (area, res) in intra {
+            if *area == dest || self.no_externals(*area) {
+                continue;
+            }
+            for (id, path) in spf::asbrs(&self.areas[area].lsdb, res, self.cfg.router_id) {
+                let slot = costs.entry(id).or_insert(path.cost);
+                *slot = (*slot).min(path.cost);
+            }
+        }
+        if dest != BACKBONE {
+            costs.extend(beyond.iter().map(|(id, path)| (*id, path.cost)));
+        }
+        let options = self.area_options(dest);
+        costs
+            .into_iter()
+            // The area needs no help with a router inside it.
+            .filter(|(id, _)| !intra[&dest].routers.contains_key(id))
+            .filter(|(_, metric)| *metric < LS_INFINITY)
+            .filter_map(|(id, metric)| {
+                let network_mask = Ipv4Addr::UNSPECIFIED;
+                let body = LsaBody::Summary(SummaryLsa {
+                    network_mask,
+                    metric,
+                });
+                Some((Prefix::new(id.into(), 32).ok()?, (options, body)))
+            })
+            .collect()
     }
 
     /// The type-7 default route (`0.0.0.0/0`) for an NSSA that wants one from its area
@@ -2941,6 +2993,7 @@ impl Ospf {
             }
         }
         let intra_prefixes: HashSet<Prefix> = chosen.keys().copied().collect();
+        let routers = merged.routers.len();
 
         // Inter-area routes: an ABR examines only the backbone; a non-ABR its area.
         let inter_src = if self.is_abr() {
@@ -2950,6 +3003,13 @@ impl Ospf {
         };
         if let Some(area) = inter_src {
             let res = spf::compute(&self.areas[&area].lsdb, self.cfg.router_id);
+            let mut asbrs =
+                spf::inter_area_asbrs(&self.areas[&area].lsdb, &res, self.cfg.router_id);
+            asbrs.retain(|id, _| !merged.routers.contains_key(id)); // intra-area wins
+            for (id, path) in asbrs {
+                merged.routers.insert(id, path.cost);
+                merged.router_nexthops.insert(id, path.gateways);
+            }
             for r in spf::inter_area_routes(&self.areas[&area].lsdb, &res, self.cfg.router_id) {
                 if intra_prefixes.contains(&r.prefix) {
                     continue; // intra-area wins
@@ -2998,7 +3058,7 @@ impl Ospf {
         // One line per run at info — the counts say whether the tree reached
         // anybody; the routes themselves are debug.
         info!(
-            routers = merged.routers.len(),
+            routers,
             externals = self.external_lsdb.iter_type(LsType::AsExternal).count(),
             routes = chosen.len(),
             "OSPF SPF done"
@@ -3838,9 +3898,13 @@ fn shutdown_lsas<'a>(router_id: Ipv4Addr, lsas: impl Iterator<Item = &'a Lsa>) -
         .collect()
 }
 
-/// Whether LSAs of this type describe a network and are flooded in one area.
+/// Whether LSAs of this type get their Link State ID from [`NetworkIds`] and are flooded in
+/// one area.
 fn is_area_network(ls_type: LsType) -> bool {
-    matches!(ls_type, LsType::SummaryNetwork | LsType::Nssa)
+    matches!(
+        ls_type,
+        LsType::SummaryNetwork | LsType::SummaryAsbr | LsType::Nssa
+    )
 }
 
 fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Option<Lsa> {
@@ -3880,6 +3944,7 @@ mod tests {
         assert!(on_same_subnet(me, me, 32));
     }
 
+    use super::exchange_tests::{announced_into, asbrs_announced_into, Link};
     use super::*;
 
     #[test]
@@ -4205,6 +4270,46 @@ mod tests {
         body.metric = metric;
     }
 
+    /// The AS boundary router that an LSA describes, and its cost.
+    pub(super) fn summary_asbr(lsa: &Lsa) -> Option<(Ipv4Addr, u32)> {
+        match &lsa.body {
+            LsaBody::Summary(body) if lsa.header.ls_type == LsType::SummaryAsbr => {
+                Some((lsa.header.link_state_id, body.metric))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn asbr_summary_of(abr: Ipv4Addr, asbr: Ipv4Addr, metric: u32) -> Lsa {
+        let mut lsa = external_lsa(LsType::SummaryAsbr, OPT_E, "0.0.0.0");
+        lsa.header.link_state_id = asbr;
+        lsa.header.advertising_router = abr;
+        lsa.body = LsaBody::Summary(SummaryLsa {
+            network_mask: Ipv4Addr::UNSPECIFIED,
+            metric,
+        });
+        lsa
+    }
+
+    pub(super) fn external_route_of(asbr: Ipv4Addr) -> (Prefix, Lsa) {
+        let mut lsa = external_lsa(LsType::AsExternal, OPT_E, "0.0.0.0");
+        lsa.header.advertising_router = asbr;
+        lsa.stamp();
+        ("203.0.113.0/24".parse().unwrap(), lsa)
+    }
+
+    /// OSPFv2 finds the next hop in the Router-LSA.
+    pub(super) fn learn_link_lsa(_: &mut Ospf, _: Ipv4Addr) {}
+
+    pub(super) fn become_asbr(speaker: &mut Ospf) {
+        let external = External {
+            metric: 20,
+            next_hop: None,
+        };
+        let network = "198.51.100.0/24".parse().unwrap();
+        speaker.externals.insert(network, external);
+    }
+
     pub(super) const SUMMARY: LsType = LsType::SummaryNetwork;
 
     /// The place of the backbone in `lsdbs`.
@@ -4456,6 +4561,82 @@ mod tests {
         }
         speaker.areas = BTreeMap::from([(area, db)]);
         speaker
+    }
+
+    /// A stub area and an NSSA get no ASBRs, because they have no type-5 LSAs, and without
+    /// summaries they get no networks either, only the default route (RFC 2328 §3.6).
+    #[tokio::test]
+    async fn an_area_without_externals_gets_no_asbrs() {
+        for (is_nssa, no_summary) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut link = Link::border_routers().await;
+            become_asbr(&mut link.sides[1]);
+            link.now += 2;
+            link.sides[1].reoriginate_and_flood().await;
+            link.collect(1);
+            link.run_spf().await;
+            let speaker = &mut link.sides[0];
+            assert_eq!(asbrs_announced_into(speaker, NSSA), [(HIGH, 10)]);
+
+            let cfg = &mut speaker.cfg;
+            let (areas, no_summary_areas) = match is_nssa {
+                true => (&mut cfg.nssa_areas, &mut cfg.totally_nssa_areas),
+                false => (&mut cfg.stub_areas, &mut cfg.totally_stubby_areas),
+            };
+            areas.insert(NSSA);
+            no_summary_areas.extend(no_summary.then_some(NSSA));
+            speaker.originate_summaries().await;
+            assert_eq!(asbrs_announced_into(speaker, NSSA), []);
+            let mut networks = announced_into(speaker, NSSA);
+            assert_eq!(networks.remove(&default_route()).is_some(), !is_nssa);
+            assert_eq!(networks.is_empty(), no_summary, "{networks:?}");
+        }
+    }
+
+    /// An ASBR in an NSSA announces type 7 only, so nobody outside needs the way to it. What
+    /// another border router says about the way to it still counts.
+    #[tokio::test]
+    async fn an_asbr_in_an_nssa_is_announced_only_for_another_area() {
+        let (area_2, abr) = (ip("0.0.0.2"), ip("9.9.9.9"));
+        let mut speaker = beside_a_router(NSSA).await;
+        attach(&mut speaker, area_2, 5);
+        let backbone = beside_a_router(BACKBONE)
+            .await
+            .areas
+            .remove(&BACKBONE)
+            .unwrap();
+        let mut area = Area::new();
+        for lsa in backbone.lsdb.iter() {
+            let mut lsa = lsa.clone();
+            let LsaBody::Router(body) = &mut lsa.body else {
+                unreachable!()
+            };
+            body.flags = RTR_FLAG_B;
+            let link_id = &mut body.links[0].link_id;
+            for id in [
+                link_id,
+                &mut lsa.header.link_state_id,
+                &mut lsa.header.advertising_router,
+            ] {
+                *id = if *id == HIGH { abr } else { *id };
+            }
+            area.lsdb.install(lsa);
+        }
+        speaker.areas.insert(BACKBONE, area);
+        let announced = |speaker: &Ospf, area| -> Vec<_> {
+            let own = |l: &&Lsa| l.header.advertising_router == LOW && l.header.ls_age < MAX_AGE;
+            let lsdb = &speaker.areas[&area].lsdb;
+            lsdb.iter().filter(own).filter_map(summary_asbr).collect()
+        };
+        speaker.originate_summaries().await;
+        assert_eq!(announced(&speaker, area_2), []);
+        assert_eq!(announced(&speaker, BACKBONE), []);
+
+        let lsdb = &mut speaker.areas.get_mut(&BACKBONE).unwrap().lsdb;
+        lsdb.install(asbr_summary_of(abr, HIGH, 7));
+        speaker.originate_summaries().await;
+        assert_eq!(announced(&speaker, area_2), [(HIGH, 17)]);
+        assert_eq!(announced(&speaker, BACKBONE), []);
+        assert_eq!(announced(&speaker, NSSA), []);
     }
 
     /// Make `speaker` a border router, with 10.0.0.1/24 in the backbone.

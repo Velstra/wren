@@ -159,5 +159,4 @@ If networks have the same address and different masks, such as 10.0.0.0/8 and 10
 
 ## Limits {#limits}
 
-- Wren neither originates nor uses ASBR-summary LSAs (type 4). An external route from an ASBR in another area is therefore only found if its LSA has a forwarding address that the router can reach. This concerns Wren behind any border router, and any router behind Wren as the border router.
 - Every Wren border router of an NSSA translates type-7 LSAs to type 5. RFC 3101 has the border routers elect one of them. The routes are the same, but the backbone carries an LSA from each.
