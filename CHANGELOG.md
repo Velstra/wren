@@ -406,11 +406,12 @@ follows [Semantic Versioning](https://semver.org/).
   same address.
 - **IS-IS gives IPv4 routes over unnumbered point-to-point links.** If the neighbour's
   address is on no network of the link, wren installs the route with the interface and
-  the `onlink` flag, so nobody has to add a route to the neighbour by hand. An
-  interface without an IPv4 address announces the router's own `/32`, from the first
-  of its IS-IS interfaces that has one. BFD uses the link-local IPv6 address there, so
-  that parallel links do not share a session. `wren show routes` marks these next hops with
-  `onlink`. For programs that use `wren-core`: `NextHop` has a new field, `onlink`.
+  the `onlink` flag, so nobody has to add a route to the neighbour by hand. An interface
+  without an IPv4 address announces the router's own `/32`, from the first of its IS-IS
+  interfaces that has one. If both ends have a link-local IPv6 address there, BFD uses
+  it, so that parallel links do not share a session. `wren show routes` marks these next
+  hops with `onlink`. For programs that use `wren-core`: `NextHop` has a new field,
+  `onlink`.
 - **IS-IS: IPv6 routes through wren reach the kernel of an FRR router.** Wren listed
   all IPv6 addresses of an interface in its Hellos, a global one first. FRR took that
   one as next hop and did not install the route. A Hello now lists the link-local

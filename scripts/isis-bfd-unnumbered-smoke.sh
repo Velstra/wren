@@ -14,7 +14,8 @@
 #   * the kernel of A uses both links to the dummy of B;
 #   * one link breaks: A drops the neighbour on it long before its holding time of 30 s,
 #     keeps the one on the other link, and gets answers from B over that.
-# Then the same with the other link.
+# Then the same with the other link. Last, B comes back without IPv6 on the links: both
+# ends have to use IPv4 for BFD then, with one session for the two links.
 #
 # Usage:  bash scripts/isis-bfd-unnumbered-smoke.sh
 set -euo pipefail
@@ -52,10 +53,10 @@ CONF
 done
 
 export WREN WORK
-smoke_ns --timeout 170 bash -c '
+smoke_ns --timeout 230 bash -c '
   set -euo pipefail
   NS=("")
-  for n in 1 2; do setsid unshare -n -- sleep 160 & NS+=($!); done
+  for n in 1 2; do setsid unshare -n -- sleep 220 & NS+=($!); done
   smoke_wait_netns "${NS[@]:1}"
   in_r() { local n=$1; shift; nsenter -t "${NS[$n]}" -n "$@"; }
   sysctl -qw net.ipv6.conf.default.disable_ipv6=1
@@ -76,10 +77,12 @@ smoke_ns --timeout 170 bash -c '
     done
   done
   sleep 2
-  for n in 1 2; do
-    nsenter -t "${NS[$n]}" -n "$WREN" --config "$WORK/$n.toml" --backend kernel \
-      --socket "$WORK/$n.sock" >"$WORK/$n.log" 2>&1 &
-  done
+  start() {
+    nsenter -t "${NS[$1]}" -n "$WREN" --config "$WORK/$1.toml" --backend kernel \
+      --socket "$WORK/$1.sock" >"$WORK/$1.log" 2>&1 &
+  }
+  start 1
+  start 2; B=$!
 
   show() { "$WREN" --socket "$WORK/1.sock" show "$@" 2>/dev/null || true; }
   fail() {
@@ -112,5 +115,13 @@ smoke_ns --timeout 170 bash -c '
     ip link set br$broken up
     echo "link $broken broken: OK"
   done
+
+  kill $B; wait $B || true
+  for link in link1 link2; do in_r 2 sysctl -qw net.ipv6.conf.$link.disable_ipv6=1; done
+  within 40 nbr_gone 1 && within 40 nbr_gone 2 || fail "B stopped, and its neighbours stay"
+  start 2
+  over_v4() { grep -q "^10.255.0.2 .*Up" <<<"$(show bfd)"; }
+  within 40 over_v4 || fail "B has no IPv6, and there is no BFD session over IPv4"
+  echo "IPv6 at one end only: OK"
 '
 echo "isis BFD on parallel unnumbered links smoke test: OK"

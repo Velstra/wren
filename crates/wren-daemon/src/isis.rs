@@ -195,23 +195,27 @@ struct NbrAddrs {
     /// Whether `v4` is on no network of ours here, as on an unnumbered link.
     v4_onlink: bool,
     v6: Option<Ipv6Addr>,
+    /// Whether we announce an IPv6 address on the link too, so that the neighbour can
+    /// open a BFD session over IPv6 as well.
+    v6_mutual: bool,
     /// The family it has addresses of, but none that we can use as a next hop.
     off_link: Option<&'static str>,
 }
 
 impl NbrAddrs {
     /// The address for a BFD session, IPv4 first, with the interface scope an IPv6
-    /// link-local one needs. On an unnumbered link IPv6 goes first: the IPv4 address is
-    /// the neighbour's on all such links, and a session with it is on none in
-    /// particular, so parallel links would share one.
+    /// link-local one needs. On an unnumbered link IPv6 goes first if both ends have it:
+    /// the IPv4 address is the neighbour's on all such links, and a session with it is on
+    /// none in particular, so parallel links would share one.
     fn bfd(&self, ifindex: u32) -> Option<(IpAddr, u32)> {
         let v6 = |a: Ipv6Addr| {
             let scope = if is_link_local(&a) { ifindex } else { 0 };
             (IpAddr::V6(a), scope)
         };
-        let shared = self.v4_onlink && self.v6.is_some_and(|a| is_link_local(&a));
+        let v6_first =
+            self.v4_onlink && self.v6_mutual && self.v6.is_some_and(|a| is_link_local(&a));
         self.v4
-            .filter(|_| !shared)
+            .filter(|_| !v6_first)
             .map(|a| (IpAddr::V4(a), 0))
             .or_else(|| self.v6.map(v6))
     }
@@ -388,6 +392,7 @@ impl Iface {
             v4: on_v4.or(unnumbered),
             v4_onlink: unnumbered.is_some(),
             v6: on_v6,
+            v6_mutual: self.v6.iter().any(is_link_local),
             off_link,
         }
     }
@@ -3225,6 +3230,7 @@ mod tests {
             v4: Some(Ipv4Addr::new(10, 0, 0, 2)),
             v4_onlink: false,
             v6: Some(v6),
+            v6_mutual: true,
         };
         assert_eq!(both.bfd(7), Some(("10.0.0.2".parse().unwrap(), 0)));
         let only_v6 = NbrAddrs { v4: None, ..both };
@@ -3243,6 +3249,35 @@ mod tests {
         assert_eq!(only_v4.bfd(7), Some(("10.0.0.2".parse().unwrap(), 0)));
     }
 
+    /// If only one end of an unnumbered link has IPv6, both have to choose IPv4.
+    #[tokio::test]
+    async fn bfd_uses_the_same_family_at_both_ends_of_an_unnumbered_link() {
+        let mut isis = linked_instance(IsLevel::L2).0;
+        let mut session = |own: [&str; 2], other: [&str; 2]| {
+            let mut hello = |[v4, v6]: [&str; 2]| {
+                let iface = &mut isis.ifaces[0];
+                iface.iface_type = IfaceType::PointToPoint;
+                iface.networks.clear();
+                iface.v4 = vec![v4.parse().unwrap()];
+                iface.v6 = v6.split_whitespace().map(|a| a.parse().unwrap()).collect();
+                isis.hello_tlvs(&isis.ifaces[0])
+            };
+            let heard = hello(other);
+            hello(own);
+            let addrs = isis.ifaces[0].neighbor_addrs(&heard);
+            addrs.bfd(7).unwrap().0.is_ipv6()
+        };
+        for (a, b, over_v6) in [
+            ("fe80::1", "fe80::2", true),
+            ("fe80::1", "", false),
+            ("fe80::1", "2001:db8::2", false),
+            ("", "", false),
+        ] {
+            let (a, b) = (["10.255.0.1", a], ["10.255.0.2", b]);
+            assert_eq!((session(a, b), session(b, a)), (over_v6, over_v6));
+        }
+    }
+
     /// Two unnumbered links to one router, which has the same IPv4 address on both, and
     /// here the same link-local one too: each link has its own session.
     #[tokio::test]
@@ -3255,6 +3290,7 @@ mod tests {
             iface.ifindex = ifindex;
             let nbr = iface.neighbors.get_mut(&lan_router(2)).unwrap();
             nbr.addrs.v4_onlink = true;
+            nbr.addrs.v6_mutual = true;
             sessions.push(nbr.addrs.bfd(ifindex).unwrap());
         }
         assert_ne!(sessions[0], sessions[1]);
