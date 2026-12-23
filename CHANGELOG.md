@@ -371,8 +371,8 @@ follows [Semantic Versioning](https://semver.org/).
   - such options on a neighbour with `bfd = false`, or while `[bgp]` is disabled.
 - **The log says why a reload was refused.** It had only "invalid configuration".
 - **Errors in the configuration do not repeat what may be a key.** They have the position
-  in the file, and for an unknown `auth-type` the allowed values. `wren check` on a
-  terminal still shows the line.
+  in the file, the name of a missing option, and for an unknown option or `auth-type` what
+  is allowed. `wren check` on a terminal still shows the line.
 - **BFD used a whole CPU when Echo was configured but not possible.** Without
   `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
   a session was Up. Such sessions now run without Echo, and `show bfd` says so.

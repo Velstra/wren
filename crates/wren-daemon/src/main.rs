@@ -4854,6 +4854,7 @@ default = "reject"
             "auth-key = \"5550123\" x",
             "auth-key = [\"5550123\"]",
             "auth-kye = \"5550123\"",
+            "5550123 = \"\"",
         ] {
             let toml = format!("[bfd]\nauth-type = \"keyed-sha1\"\n{line}\n");
             let logged = format!("{:#}", refused(&toml));

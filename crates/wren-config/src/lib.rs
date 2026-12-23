@@ -1560,9 +1560,10 @@ pub enum ConfigError {
     /// The file could not be read.
     Io(String),
     /// The TOML did not parse / had unknown keys. The parser's message quotes the line it is
-    /// about, and that can hold a key or a password: this error prints its position only.
-    /// `quoted` is the whole message, for whoever has the file open anyway.
-    Toml { position: String, quoted: Secret },
+    /// about, and that can hold a key or a password. This error prints `summary`: the position
+    /// and what is known not to come from the file. `quoted` is the whole message, for whoever
+    /// has the file open anyway.
+    Toml { summary: String, quoted: Secret },
     /// A field held an invalid value (e.g. an unparsable prefix).
     Invalid(String),
 }
@@ -1571,9 +1572,9 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigError::Io(e) => write!(f, "reading config: {e}"),
-            ConfigError::Toml { position, .. } => write!(
+            ConfigError::Toml { summary, .. } => write!(
                 f,
-                "parsing config: {position} (`wren check` on a terminal shows the line)"
+                "parsing config: {summary} (`wren check` on a terminal shows the line)"
             ),
             ConfigError::Invalid(e) => write!(f, "invalid config: {e}"),
         }
@@ -1590,11 +1591,31 @@ impl From<toml::de::Error> for ConfigError {
             .next()
             .filter(|l| l.starts_with("TOML parse error at"))
             .unwrap_or("TOML parse error");
+        let summary = match without_input(e.message()) {
+            Some(reason) => format!("{position}: {reason}"),
+            None => position.to_string(),
+        };
         ConfigError::Toml {
-            position: position.to_string(),
+            summary,
             quoted: quoted.into(),
         }
     }
+}
+
+/// What can be told of a TOML error without repeating anything from the file. The name of a
+/// missing field and the list of the expected ones are ours. The name of an unknown field is
+/// not: a key pasted on a line of its own may end in `=`. Other messages quote values.
+fn without_input(message: &str) -> Option<String> {
+    let is_ours = |text: &str| !text.contains(['\n', '\r']);
+    if message.starts_with("missing field `") && is_ours(message) {
+        return Some(message.to_string());
+    }
+    if message.starts_with("unknown field `") {
+        // The last one: the name before it may contain the same words.
+        let (_, expected) = message.rsplit_once("`, expected ")?;
+        return is_ours(expected).then(|| format!("unknown field, expected {expected}"));
+    }
+    None
 }
 
 impl Config {
@@ -1911,6 +1932,45 @@ mod tests {
     #[test]
     fn rejects_unknown_keys() {
         assert!(Config::from_toml("bogus = true").is_err());
+    }
+
+    fn toml_error(text: &str) -> String {
+        Config::from_toml(text).expect_err("refused").to_string()
+    }
+
+    #[test]
+    fn a_missing_field_is_named() {
+        let error = toml_error("[[static]]\nvia = \"192.0.2.1\"");
+        assert!(
+            error.contains("line 1, column 1: missing field `prefix` ("),
+            "{error}"
+        );
+    }
+
+    /// The name may be a key that was pasted on a line of its own.
+    #[test]
+    fn an_unknown_field_is_not_named() {
+        for name in ["c2VjcmV0", "\"c2VjcmV0`, expected one of `c2VjcmV0\""] {
+            let error = toml_error(&format!("[bfd]\n{name} = \"\""));
+            let known = "line 2, column 1: unknown field, expected one of `min-tx`, `min-rx`";
+            assert!(error.contains(known), "{error}");
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
+    }
+
+    #[test]
+    fn another_toml_error_has_its_position_only() {
+        for (text, position) in [
+            ("[bfd]\nauth-key = 5550123", "line 2, column 12"),
+            ("[bfd]\nauth-key = \"5550123", "line 2, column 20"),
+            ("[bfd]\nmin-tx = \"5550123\"", "line 2, column 10"),
+            ("[spb]\nmcid-check = \"5550123\"", "line 2, column 14"),
+        ] {
+            let error = toml_error(text);
+            let at = format!("TOML parse error at {position} (`wren check`");
+            assert!(error.contains(&at), "{error}");
+            assert!(!error.contains("5550123"), "{error}");
+        }
     }
 
     #[test]
