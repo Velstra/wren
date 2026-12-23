@@ -35,6 +35,11 @@ follows [Semantic Versioning](https://semver.org/).
   refused any static route, a reload waited 30 s and failed, whatever it changed. It now
   fails only for a static route that it adds or changes itself, also when it is
   repeated. Otherwise it ends as `degraded` and names the missing routes.
+- **A withdrawn IPv4 route with an IPv6 next hop goes away.** A peer that announces IPv4
+  with an IPv6 next hop (`extended-nexthop`, RFC 8950) also withdraws it in
+  MP_UNREACH_NLRI. Wren ignored that, so the route stayed in the kernel until the
+  session ended. After a graceful restart such routes were also removed although the peer
+  had announced them again.
 - **OSPFv3 reaches Full with FRR.** The LSA headers in Wren's Database
   Description packets had length and checksum 0 for its own LSAs. FRR rejects
   such a packet as malformed, so no OSPFv3 adjacency with it reached Full. Both

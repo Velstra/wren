@@ -2944,22 +2944,22 @@ pub async fn run(
                     for prefix in &update.nlri {
                         s.prefixes.remove(prefix);
                     }
-                    if let Some((_, nlri, _)) = mp_reach_v6(&update) {
-                        for prefix in nlri {
-                            s.prefixes.remove(prefix);
-                        }
+                    let v6 = mp_reach_v6(&update).map(|(_, nlri, _)| nlri);
+                    let v4_over_v6 = mp_reach_v4_over_v6(&update).map(|(_, nlri, _)| nlri);
+                    for prefix in v6.into_iter().chain(v4_over_v6).flatten() {
+                        s.prefixes.remove(prefix);
                     }
                 }
                 // Withdrawals: base-NLRI IPv4 (the Withdrawn Routes field, carrying a
-                // per-route ADD-PATH Path Identifier when negotiated) and IPv6
-                // (MP_UNREACH_NLRI, RFC 4760 §4, never ADD-PATH here → path-id 0).
+                // per-route ADD-PATH Path Identifier when negotiated) and MP_UNREACH_NLRI
+                // (RFC 4760 §4, never ADD-PATH here → path-id 0).
                 for (i, w) in update.withdrawn.iter().enumerate() {
                     let path_id = update.withdrawn_path_ids.get(i).copied().unwrap_or(0);
                     if let Some(ev) = rib.withdraw_with_id(peer, path_id, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
                     }
                 }
-                for w in mp_unreach_v6(&update) {
+                for w in mp_unreach_unicast(&update) {
                     if let Some(ev) = rib.withdraw(peer, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown_tx).await;
                     }
@@ -4040,18 +4040,21 @@ fn mp_reach_v4_over_v6(update: &Update) -> Option<(Ipv6Addr, &[Prefix], bool)> {
     })
 }
 
-/// The MP_UNREACH_NLRI (IPv6 unicast) withdrawals of an UPDATE (RFC 4760 §4).
-fn mp_unreach_v6(update: &Update) -> &[Prefix] {
+/// The MP_UNREACH_NLRI unicast withdrawals of an UPDATE (RFC 4760 §4): IPv6, and IPv4
+/// from a peer that announces it with an IPv6 next hop (RFC 8950).
+fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
     update
         .attributes
         .iter()
-        .find_map(|a| match a {
-            PathAttribute::MpUnreachNlri { afi, withdrawn, .. } if *afi == AFI_IPV6 => {
-                Some(withdrawn.as_slice())
-            }
+        .filter_map(|a| match a {
+            PathAttribute::MpUnreachNlri {
+                afi,
+                safi,
+                withdrawn,
+            } if *afi == AFI_IPV6 || (*afi == AFI_IPV4 && *safi == SAFI_UNICAST) => Some(withdrawn),
             _ => None,
         })
-        .unwrap_or(&[])
+        .flatten()
 }
 
 /// The MP_REACH_NLRI carrying EVPN routes (AFI 25 / SAFI 70, RFC 7432 §7): the raw
@@ -8402,6 +8405,24 @@ mod split_updates_tests {
     /// message holds fewer and the split kicks in sooner — and where the NLRI
     /// lives inside the MP_REACH attribute, the case the length-field margin is
     /// for.
+    /// A peer that announces IPv4 with an IPv6 next hop withdraws it the same way.
+    #[test]
+    fn an_ipv4_withdrawal_in_mp_unreach_counts() {
+        let v4: Prefix = "10.1.3.0/24".parse().unwrap();
+        let v6: Prefix = "2001:db8:1::/48".parse().unwrap();
+        let unreach = |afi, prefix| PathAttribute::MpUnreachNlri {
+            afi,
+            safi: SAFI_UNICAST,
+            withdrawn: vec![prefix],
+        };
+        let update = Update {
+            attributes: vec![unreach(AFI_IPV4, v4), unreach(AFI_IPV6, v6)],
+            ..Default::default()
+        };
+        let withdrawn: Vec<_> = mp_unreach_unicast(&update).copied().collect();
+        assert_eq!(withdrawn, vec![v4, v6]);
+    }
+
     #[test]
     fn ipv6_mp_reach_splits_within_the_limit() {
         let base = 0x2001_0db8_0000_0000_0000_0000_0000_0000u128;
