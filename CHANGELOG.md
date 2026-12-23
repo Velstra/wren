@@ -93,6 +93,20 @@ follows [Semantic Versioning](https://semver.org/).
   an unknown LSP with zero lifetime, checksum or sequence number was answered
   with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
   purge back into the database and kept it circulating between neighbours.
+- **A BGP neighbour could keep an incomplete or outdated table while its session stayed
+  up.** When more than 256 changes waited for a neighbour, as with a few hundred routes
+  from another one, Wren stopped sending it any, logged that it was resetting the session,
+  and did not. The neighbour kept what it had until the session ended for another reason:
+  routes were missing, and withdrawn ones stayed. Now 65,536 changes may wait. A neighbour
+  that falls further behind is really reset and gets the whole table again. It waits 5 s
+  for its next session, twice as long each further time and at most 5 minutes; the log
+  names it and the wait.
+- **A BGP neighbour that is slow to read keeps its session, and one that reads nothing no
+  longer holds up the others.** While Wren wrote a long table, it neither read nor sent
+  KEEPALIVEs, so the hold timer could end the session. A neighbour that had stopped
+  reading could also bring all of BGP to a halt. Wren now does all of this side by side
+  and resets a neighbour that takes nothing for as long as the hold time. A session could
+  also end with "bad BGP marker" when a message arrived in two parts.
 - **BFD works after a boot that brings the addresses late.** When the way to a
   BGP neighbour was missing at the moment Wren started, BFD logged "could not
   open transmit socket; not tracking" and gave the neighbour up until the next

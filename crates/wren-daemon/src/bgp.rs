@@ -72,6 +72,9 @@ use crate::router::{Redistribution, RouteUpdate};
 // A session's byte stream: splitting it into messages, and writing them.
 mod reader;
 mod writer;
+// Neighbours that have to wait for their next session.
+mod held_back;
+use held_back::HeldBack;
 use reader::MessageReader;
 use writer::MessageWriter;
 
@@ -117,8 +120,16 @@ const PEER_QUEUE: usize = 256;
 /// How often a session that is writing to a slow peer looks whether the central task has
 /// evicted it or sent a last command: a BFD Down must not wait for the peer to read.
 const LET_GO_POLL: Duration = Duration::from_millis(100);
-/// Bound on the central→session origination command queue.
-const CMD_QUEUE: usize = 256;
+/// Bound on the central→session command queue. A changed route is one command, so this
+/// is how many changes a peer may be behind before it is reset and gets the whole table
+/// again. The central task hands over the changes of a large UPDATE faster than any
+/// session can take them, so it has to hold a good part of a real table. The queue takes
+/// memory only for what is in it: a small command and its prefix; the route itself is
+/// shared by all peers.
+const CMD_QUEUE: usize = 65_536;
+/// How many routes of a whole table go into one command: a session encodes a command at
+/// once, and this bounds what it holds encoded for a peer slow to read.
+const TABLE_PORTION: usize = 1000;
 
 /// The resolved BGP configuration for a run.
 pub struct BgpConfig {
@@ -502,6 +513,8 @@ struct Local {
     /// Shared (not copied) across the `Local` rebuilds of a live reload, so every
     /// connector sees the central task's current view.
     established: Arc<EstablishedPeers>,
+    /// The peers that were too slow and wait for their next session; shared likewise.
+    held_back: Arc<HeldBack>,
 }
 
 /// The set of peers with an Established session, written by the central task and
@@ -614,7 +627,7 @@ enum SessionCmd {
     /// applying the eBGP / iBGP propagation rules. The session decides per route
     /// whether and how to send it. ADD-PATH (RFC 7911) sessions ignore this — they
     /// are driven only by [`SessionCmd::AdvertiseAddPath`] / [`Self::WithdrawAddPath`].
-    Propagate(Vec<PropRoute>),
+    Propagate(Arc<Vec<PropRoute>>),
     /// Withdraw these learned prefixes whose best path disappeared. ADD-PATH sessions
     /// ignore this (see [`Self::WithdrawAddPath`]).
     WithdrawPropagated(Vec<Prefix>),
@@ -2056,6 +2069,7 @@ pub async fn run(
             .collect(),
         vrf_device: cfg.vrf_device.clone(),
         established: Arc::default(),
+        held_back: Arc::default(),
     });
 
     let (tx, mut rx) = mpsc::channel::<PeerMsg>(PEER_QUEUE);
@@ -2171,8 +2185,14 @@ pub async fn run(
         // superseded one. Done before anything else is handled, so a teardown never
         // lands on a newer session for the same peer.
         for addr in teardown.take() {
-            if sessions.remove(&addr).is_some() {
-                warn!(peer = %addr, "BGP peer command queue full; tearing the session down to resync");
+            // A closed queue is a session that has ended by itself; its Down is on the way.
+            if sessions.remove(&addr).is_some_and(|tx| !tx.is_closed()) {
+                let wait = local.held_back.hold(addr, Instant::now());
+                warn!(
+                    peer = %addr,
+                    wait_seconds = wait.as_secs(),
+                    "BGP peer command queue full: this neighbour takes our route changes too slowly; resetting its session, which may come back after the wait"
+                );
             }
         }
         // The nearest Restart Timer deadline across all restarting peers (RFC 4724);
@@ -2406,6 +2426,7 @@ pub async fn run(
                     }
                     // Forget every scrap of this peer's state.
                     local.established.remove(addr);
+                    local.held_back.forget(addr);
                     neighbors.remove(&addr);
                     est_inbound.remove(&addr);
                     current_conn.remove(&addr);
@@ -2561,6 +2582,13 @@ pub async fn run(
                     let _ = cmd_tx.try_send(SessionCmd::CeaseOverLimit);
                     continue;
                 }
+                // One that was reset for being too slow waits, also when another of its
+                // connections was just being opened.
+                if local.held_back.is_held(p, Instant::now()) {
+                    debug!(peer = %p, "BGP peer has to wait after its reset; closing its connection");
+                    let _ = cmd_tx.try_send(SessionCmd::Shutdown);
+                    continue;
+                }
                 // §6.8 connection-collision detection: if a session already exists
                 // for this peer, two connections raced to Established. Keep the one
                 // opened by the speaker with the higher BGP Identifier (RFC 4271
@@ -2656,16 +2684,7 @@ pub async fn run(
                 // Also push the current Loc-RIB best paths so the new peer learns
                 // the routes we already have (the session applies the propagation
                 // rules — it drops anything it taught us, and iBGP→iBGP routes).
-                let prop: Vec<PropRoute> = rib
-                    .iter_best()
-                    .map(|(prefix, path)| PropRoute {
-                        prefix: *prefix,
-                        path: path.clone(),
-                    })
-                    .collect();
-                if !prop.is_empty() {
-                    fanout(&cmd_tx, p, SessionCmd::Propagate(prop), &teardown);
-                }
+                queue_table(&rib, &cmd_tx, p, &teardown);
                 // default-originate: advertise 0.0.0.0/0 to this peer unconditionally
                 // (next-hop-self), without installing it locally or sending it to any
                 // other peer.
@@ -2888,16 +2907,7 @@ pub async fn run(
                     if !snapshot.is_empty() {
                         fanout(cmd_tx, p, SessionCmd::Advertise(snapshot), &teardown);
                     }
-                    let prop: Vec<PropRoute> = rib
-                        .iter_best()
-                        .map(|(prefix, path)| PropRoute {
-                            prefix: *prefix,
-                            path: path.clone(),
-                        })
-                        .collect();
-                    if !prop.is_empty() {
-                        fanout(cmd_tx, p, SessionCmd::Propagate(prop), &teardown);
-                    }
+                    queue_table(&rib, cmd_tx, p, &teardown);
                 }
             }
             PeerMsg::EndOfRib { peer: p, conn_id } => {
@@ -3372,6 +3382,28 @@ fn fanout(
     true
 }
 
+/// Queue the best path of every prefix for one session, in portions (see
+/// [`TABLE_PORTION`]).
+fn queue_table(
+    rib: &BgpRib,
+    tx: &mpsc::Sender<SessionCmd>,
+    addr: IpAddr,
+    teardown: &PendingTeardown,
+) {
+    let mut best = rib.iter_best().map(|(prefix, path)| PropRoute {
+        prefix: *prefix,
+        path: path.clone(),
+    });
+    loop {
+        let portion: Vec<PropRoute> = best.by_ref().take(TABLE_PORTION).collect();
+        if portion.is_empty()
+            || !fanout(tx, addr, SessionCmd::Propagate(Arc::new(portion)), teardown)
+        {
+            return;
+        }
+    }
+}
+
 /// Fold a redistribution change from the central router into the origination set,
 /// recompute the effective advertised set (origination transformed by the configured
 /// aggregates), and push the delta to every established session. BGP carries both
@@ -3581,12 +3613,12 @@ async fn propagate(
 ) {
     match ev {
         RibEvent::Best { prefix, path, .. } => {
-            let pr = PropRoute {
+            let route = Arc::new(vec![PropRoute {
                 prefix: *prefix,
                 path: path.clone(),
-            };
+            }]);
             for (addr, tx) in sessions {
-                fanout(tx, *addr, SessionCmd::Propagate(vec![pr.clone()]), teardown);
+                fanout(tx, *addr, SessionCmd::Propagate(route.clone()), teardown);
             }
         }
         RibEvent::Withdrawn(prefix) => {
@@ -4604,9 +4636,10 @@ async fn connector(
 }
 
 /// Whether the connector may open a connection to `peer`: not while the peer has an
-/// Established session, whichever side opened it (see [`EstablishedPeers`]).
+/// Established session, whichever side opened it (see [`EstablishedPeers`]), nor while it
+/// waits after a reset (see [`HeldBack`]).
 fn may_dial(local: &Local, peer: IpAddr) -> bool {
-    !local.established.contains(peer)
+    !local.established.contains(peer) && !local.held_back.is_held(peer, Instant::now())
 }
 
 /// Spawn an active connector for `peer` and return the [`watch::Sender`](tokio::sync::watch)
@@ -4667,6 +4700,7 @@ fn local_with_peers(
         exports,
         vrf_device: base.vrf_device.clone(),
         established: base.established.clone(),
+        held_back: base.held_back.clone(),
     }
 }
 
@@ -4701,6 +4735,10 @@ async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<
                 // connections just as it never initiates one; drop the socket.
                 if props.shutdown {
                     debug!(peer = %ip, "inbound BGP from admin-shutdown peer; dropping");
+                    continue;
+                }
+                if local.held_back.is_held(ip, Instant::now()) {
+                    debug!(peer = %ip, "inbound BGP from a peer that was too slow; it has to wait");
                     continue;
                 }
                 let peer = PeerInfo {
@@ -7812,6 +7850,7 @@ mod tests {
             exports: HashMap::new(),
             vrf_device: None,
             established: Arc::default(),
+            held_back: Arc::default(),
         }
     }
 
@@ -8420,6 +8459,29 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "reset within the hold time"
         );
+    }
+
+    #[test]
+    fn a_queued_command_is_small() {
+        // `CMD_QUEUE` of them may wait for each peer.
+        assert!(
+            std::mem::size_of::<SessionCmd>() <= 64,
+            "{}",
+            std::mem::size_of::<SessionCmd>()
+        );
+    }
+
+    #[test]
+    fn a_peer_that_waits_after_a_reset_is_not_dialled() {
+        let local = test_local();
+        let p = ip([10, 0, 0, 2]);
+        local.held_back.hold(p, Instant::now());
+        // A live reload rebuilds `Local`, and the wait goes on.
+        let reloaded = local_with_peers(&local, HashMap::new(), HashMap::new());
+        assert!(!may_dial(&reloaded, p));
+        assert!(may_dial(&reloaded, ip([10, 0, 0, 3])));
+        reloaded.held_back.forget(p);
+        assert!(may_dial(&local, p));
     }
 
     const ROUTES: u32 = 64 * 1024;
