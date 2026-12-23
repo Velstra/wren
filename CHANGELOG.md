@@ -201,6 +201,10 @@ follows [Semantic Versioning](https://semver.org/).
   If the filter is there to hold a route back, let it reject the route instead. Only a
   community the route has before the export filter runs holds it back, also if the
   filter removes it.
+- **`wren-bgp`: the RIB shares a path between the prefixes that carry it.** The
+  prefixes of one UPDATE have the same attributes, but every table kept a copy per
+  prefix. `BgpRib` stores `Arc<Path>`: `RibEvent::Best` and the accessors hand it out,
+  and the `update` methods take a `Path` or an `Arc<Path>`.
 - **Upgrade both ends of an OSPF link together if its MTU is not 1500.** Wren 0.6
   and older names an MTU of 1500 on every link and rejects a neighbour that names
   more; this release names the real one (see *Fixed*). With only one end upgraded
@@ -449,7 +453,7 @@ follows [Semantic Versioning](https://semver.org/).
   - A peer that exceeds `max-prefix` loses its EVPN, FlowSpec, SR Policy and BGP-LS
     routes as well.
   - The end of a learned route no longer withdraws a route wren originates for the
-    same prefix, which one was announced last does not matter (see below).
+    same prefix.
   - Withdrawals of many prefixes are split to the 4096-octet message size.
 - **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
   UPDATE replaces what the peer announced for the same prefix. When the new version
