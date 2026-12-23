@@ -51,6 +51,10 @@ The next hop of an IS-IS route is the address the neighbour announces in its Hel
 
 A point-to-point link needs no network of its own. Give its interface the router's address (`ip addr add 10.255.0.1/32 dev tun0`), or none: Wren then announces the first `/32` it finds on the interfaces listed under `[isis]`, so list the loopback or dummy that has it. Routes over such a link carry the `onlink` flag, in `wren show routes` as in `ip route`. [Test](https://github.com/Velstra/wren/blob/main/scripts/isis-unnumbered-smoke.sh)
 
+- The neighbour must answer ARP on the link for the address it announces. If `net.ipv4.conf.*.arp_ignore` is 1 there, the address has to be on the link's interface itself; with 2 it never answers. The routes are installed all the same, but no packet gets through.
+- A neighbour with Wren 0.6 or older announces nothing on an interface without an IPv4 address, so there are no IPv4 routes over it. Upgrade both ends, or give the link a subnet.
+- BFD runs over IPv6 on such a link, so that each of several parallel links has a session of its own. Without IPv6 they share one, which runs over any of them: if that link fails, the neighbour goes down on all links, and if another one fails, only the holding time notices. Both ends must use the same address family, so do not configure one end with a subnet that contains the other's `/32`. [Test](https://github.com/Velstra/wren/blob/main/scripts/isis-bfd-unnumbered-smoke.sh)
+
 Several links with the same neighbour, or several neighbours at the same distance, give one next hop each. The [next-hop test](https://github.com/Velstra/wren/blob/main/scripts/isis-nexthop-smoke.sh) checks this in the kernel with two parallel links.
 
 ## Change of the designated router on a LAN {#dis-change}

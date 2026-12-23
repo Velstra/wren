@@ -202,13 +202,17 @@ struct NbrAddrs {
 
 impl NbrAddrs {
     /// The address for a BFD session, IPv4 first, with the interface scope an IPv6
-    /// link-local one needs.
+    /// link-local one needs. On an unnumbered link IPv6 goes first: the IPv4 address is
+    /// the neighbour's on all such links, and a session with it is on none in
+    /// particular, so parallel links would share one.
     fn bfd(&self, ifindex: u32) -> Option<(IpAddr, u32)> {
         let v6 = |a: Ipv6Addr| {
             let scope = if is_link_local(&a) { ifindex } else { 0 };
             (IpAddr::V6(a), scope)
         };
+        let shared = self.v4_onlink && self.v6.is_some_and(|a| is_link_local(&a));
         self.v4
+            .filter(|_| !shared)
             .map(|a| (IpAddr::V4(a), 0))
             .or_else(|| self.v6.map(v6))
     }
@@ -3060,6 +3064,43 @@ mod tests {
         let only_v6 = NbrAddrs { v4: None, ..both };
         assert_eq!(only_v6.bfd(7), Some((IpAddr::V6(v6), 7)));
         assert_eq!(NbrAddrs::default().bfd(7), None);
+        // Unnumbered: IPv4 only if there is nothing else.
+        let unnumbered = NbrAddrs {
+            v4_onlink: true,
+            ..both
+        };
+        assert_eq!(unnumbered.bfd(7), Some((IpAddr::V6(v6), 7)));
+        let only_v4 = NbrAddrs {
+            v6: None,
+            ..unnumbered
+        };
+        assert_eq!(only_v4.bfd(7), Some(("10.0.0.2".parse().unwrap(), 0)));
+    }
+
+    /// Two unnumbered links to one router, which has the same IPv4 address on both, and
+    /// here the same link-local one too: each link has its own session.
+    #[tokio::test]
+    async fn bfd_tells_parallel_unnumbered_links_apart() {
+        let mut isis = linked_instance(IsLevel::L2).0;
+        isis.ifaces
+            .push(linked_instance(IsLevel::L2).0.ifaces.remove(0));
+        let mut sessions = Vec::new();
+        for (iface, ifindex) in isis.ifaces.iter_mut().zip(1..) {
+            iface.ifindex = ifindex;
+            let nbr = iface.neighbors.get_mut(&lan_router(2)).unwrap();
+            nbr.addrs.v4_onlink = true;
+            sessions.push(nbr.addrs.bfd(ifindex).unwrap());
+        }
+        assert_ne!(sessions[0], sessions[1]);
+        let (peer, scope) = sessions[1];
+        isis.force_neighbor_down(crate::bfd_net::Target {
+            peer,
+            scope,
+            table: wren_core::RT_TABLE_MAIN,
+        })
+        .await;
+        let lost = isis.ifaces.iter().map(|i| i.neighbors.is_empty());
+        assert_eq!(lost.collect::<Vec<_>>(), [false, true]);
     }
 
     /// Router `n` of a LAN, with the MAC address that ends in `n`.

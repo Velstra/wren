@@ -377,14 +377,16 @@ follows [Semantic Versioning](https://semver.org/).
   address is on no network of the link, wren installs the route with the interface and
   the `onlink` flag, so nobody has to add a route to the neighbour by hand. An
   interface without an IPv4 address announces the router's own `/32`, from the first
-  of its IS-IS interfaces that has one. `wren show routes` marks these next hops with
+  of its IS-IS interfaces that has one. BFD uses the link-local IPv6 address there, so
+  that parallel links do not share a session. `wren show routes` marks these next hops with
   `onlink`. For programs that use `wren-core`: `NextHop` has a new field, `onlink`.
 - **IS-IS: IPv6 routes through wren reach the kernel of an FRR router.** Wren listed
   all IPv6 addresses of an interface in its Hellos, a global one first. FRR took that
   one as next hop and did not install the route. A Hello now lists the link-local
   addresses only, and an LSP all others (RFC 5308 §3). Older wren versions still take
-  their next hop from the LSP: give an upgraded router a global IPv6 address on one of
-  its IS-IS interfaces, or an older neighbour has no IPv6 routes through it.
+  their next hop from the LSP: give an upgraded router a global IPv6 address on each
+  link to an older neighbour, or that one has no IPv6 routes through it. An address on
+  a loopback is not enough.
 - **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
   designated router names the LAN in its Hellos only after it has elected itself.
   A neighbour whose adjacency came up before that took the empty ID and never
