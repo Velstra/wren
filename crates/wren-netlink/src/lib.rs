@@ -668,7 +668,12 @@ impl Inventory {
 }
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
-const EXCHANGE_BYTES: usize = 8 * 1024 * 1024;
+/// Octets one exchange may take, so that an endless reply cannot hold the daemon or fill
+/// its memory. A readback of the kernel table counts in full, with the routes of other
+/// tables, address families and owners, because they are told apart only after receipt.
+/// A plain IPv4 route takes about 68 octets, one with several next hops more. Beyond the
+/// limit no readback succeeds, and wren then changes no route in the kernel at all.
+const EXCHANGE_BYTES: usize = 256 * 1024 * 1024;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLM_F_CAPPED: u16 = 0x100;
@@ -2167,6 +2172,17 @@ mod tests {
         );
         let msg = build_route_msg(RTM_NEWROUTE, 0, 1, &route.prefix, route.table, Some(&route));
         assert_eq!(msg[24..28], [0; 4]);
+    }
+
+    #[test]
+    fn a_readback_of_a_full_internet_table_fits_in_the_byte_budget() {
+        const ROUTE: usize = 68;
+        const ROUTES_PER_DATAGRAM: usize = 400;
+        let mut budget = ExchangeBudget::new();
+        budget.deadline = Instant::now() + Duration::from_secs(3600);
+        for _ in 0..1_500_000 / ROUTES_PER_DATAGRAM {
+            budget.charge(ROUTES_PER_DATAGRAM * ROUTE).unwrap();
+        }
     }
 
     #[test]
