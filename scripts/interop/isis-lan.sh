@@ -22,7 +22,6 @@ ISIS_TYPE=broadcast WREN_PRIO=90 PEER_PRIO=100 THIRD_PRIO=50
 # Who is DIS, as Wren sees it. The DIS names the LAN: its LSP of the LAN lists us all.
 isis_dis() { out_has "^$WREN_IF .* dis-l2 $(isis_sysid "$1")\\." wren_cli show isis interfaces; }
 lan_start
-interop_known_fail up "$ISIS_NEXTHOP" isis_no_nexthop
 require_within 40 up "three routers: Wren has the routes of both and forwards" lan_complete
 check_within 5 up-dis "the peer is DIS" isis_dis "$PEER_RID"
 igp_snapshot up

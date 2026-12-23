@@ -19,7 +19,5 @@ source "$INTEROP_LIB_DIR/isis-lib.sh"
 IGP=isis FAMS=6
 
 isis_start
-interop_known_fail up-rib6 "Wren takes the next hop from the interface addresses in the neighbour's LSP, where FRR puts no IPv6 address, and not from its Hellos: there is no route" \
-  out_has "0000.0000.0002" wren_cli show isis database
 igp_lifecycle 40
 interop_finish

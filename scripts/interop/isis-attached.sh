@@ -26,8 +26,6 @@ peer_default() { out_has "via 10\\.0\\.0\\.1 dev $PEER_IF" in_peer ip -4 route s
 WREN_AREA=49.0001 PEER_AREA=49.0001 THIRD_AREA=49.0002
 WREN_LEVEL=l1l2 PEER_LEVEL=level-1 THIRD_LEVEL=level-2-only
 lan_start
-interop_known_fail "wren-l12 wren-l12-l1 wren-l12-l2 wren-l12-far wren-l12-gone wren-l12-back wren-l1 wren-l1-far" \
-  "$ISIS_NEXTHOP; and the attached bit does not follow the reachability of the other area" isis_no_nexthop
 require_within 40 wren-l12 "the level-1 peer has a default route to Wren" peer_default
 require_within 20 wren-l12-l1 "Wren: the peer's network in the FIB" in_wren_fib 4 "${PEER_NET[4]}"
 require_within 20 wren-l12-l2 "Wren: the third router's network in the FIB" in_wren_fib 4 "${THIRD_NET[4]}"
