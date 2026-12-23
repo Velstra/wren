@@ -6,6 +6,16 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **BGP with TCP-AO: update both ends together.** Between a wren with the `ao-key`
+  correction below and one without it, a session with an `ao-key` stays down until
+  both are updated. Sessions with a TCP-MD5 `password` are not affected.
+  Check the keys before the update. Two ends whose keys differ only in the last four
+  characters used to connect and no longer do. A key of four characters or fewer was
+  as good as none, because only its length counted. When the keys do not match, the
+  kernel drops the segments: the session stays down, and wren's log does not say why.
+
 ### Added
 
 - **The interoperability matrix covers the interior protocols, and runs in CI.**
@@ -277,6 +287,15 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **BGP with TCP-AO did not use the last four characters of the `ao-key`.** Wren
+  handed the key to the kernel four bytes late, so the kernel read four zero bytes and
+  then the key without its end. Two keys that differed only there were the same key, a
+  key of more than 76 characters was refused, and a session with another
+  implementation did not come up. The kernel now gets the whole key.
+- **BGP did not listen when an IPv4 neighbour had a key and another neighbour an IPv6
+  address.** The kernel refused the `password` or `ao-key` of the IPv4 neighbour on
+  the socket for both address families, and wren went on without that socket. No
+  neighbour could connect, and sessions came up only where wren connected itself.
 - **A reload by `SIGHUP` is no longer lost while wren is busy.** While routes were
   written to the kernel the signal was refused with a line in the log, and a changed
   file never took effect. It is now remembered: one reload follows, however many signals
