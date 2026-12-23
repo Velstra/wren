@@ -290,12 +290,19 @@ impl Session<'_> {
         group
     }
 
+    /// Whether this peer gets routes of an address family other than unicast. Its export
+    /// filter matches unicast only, but RFC 8212 asks for one in every family.
+    fn sends(&self, negotiated: bool) -> bool {
+        negotiated && !self.export_deny_all()
+    }
+
     fn send_evpn(&mut self, changes: Changes<EvpnKey, EvpnRoute>) {
+        let sends = self.sends(self.mp_evpn);
         let mut packer = self.packer();
         let mut held = std::mem::take(&mut self.adj_rib_out.evpn);
         for (key, route) in changes {
             let announced = match route {
-                _ if !self.mp_evpn => None,
+                _ if !sends => None,
                 None => None,
                 Some(EvpnRoute::Originated(route)) => {
                     let attributes = self.evpn_origin_attrs(&route);
@@ -369,10 +376,9 @@ impl Session<'_> {
     fn send_vpnv4(&mut self, changes: Changes<VpnKey, Arc<VpnAdvert>>) {
         let mut packer = self.packer();
         let mut held = std::mem::take(&mut self.adj_rib_out.vpnv4);
-        let denied = !self.mp_vpnv4 || self.export_deny_all();
+        let sends = self.sends(self.mp_vpnv4);
         for (key, route) in changes {
-            let route =
-                route.filter(|r| !denied && should_advertise(&r.communities, self.peer_type));
+            let route = route.filter(|r| sends && should_advertise(&r.communities, self.peer_type));
             let group = route.as_ref().and_then(|r| {
                 let mut attributes = self.base_path_attrs();
                 push_tags(
@@ -398,10 +404,11 @@ impl Session<'_> {
 
     /// Flow rules (RFC 8955), each with its action as an extended community (§7).
     fn send_flowspec(&mut self, changes: Changes<FlowSpecNlri, Arc<FlowSpecRuleCfg>>) {
+        let sends = self.sends(self.mp_flowspec);
         let mut packer = self.packer();
         let mut held = std::mem::take(&mut self.adj_rib_out.flowspec);
         for (nlri, rule) in changes {
-            let group = rule.filter(|_| self.mp_flowspec).and_then(|rule| {
+            let group = rule.filter(|_| sends).and_then(|rule| {
                 let mut attributes = self.base_path_attrs();
                 push_tags(&mut attributes, &[], &[], &[rule.action.encode()]);
                 self.group(&mut packer, attributes, nlri.afi)
@@ -415,10 +422,11 @@ impl Session<'_> {
     /// SR Policies (RFC 9256), each with its contents in the Tunnel Encapsulation
     /// attribute.
     fn send_sr_policy(&mut self, changes: Changes<SrPolicyNlri, Arc<SrPolicyEncoding>>) {
+        let sends = self.sends(self.mp_srpolicy);
         let mut packer = self.packer();
         let mut held = std::mem::take(&mut self.adj_rib_out.sr_policy);
         for (nlri, policy) in changes {
-            let group = policy.filter(|_| self.mp_srpolicy).and_then(|policy| {
+            let group = policy.filter(|_| sends).and_then(|policy| {
                 let mut attributes = self.base_path_attrs();
                 let tunnel = TunnelTlv::SrPolicy(SrPolicyEncoding::clone(&policy));
                 attributes.push(PathAttribute::TunnelEncap(vec![tunnel]));
@@ -433,10 +441,11 @@ impl Session<'_> {
 
     /// BGP-LS objects (RFC 7752), each with its attribute TLVs.
     fn send_link_state(&mut self, changes: Changes<LinkStateNlri, Arc<BgpLsAttribute>>) {
+        let sends = self.sends(self.mp_link_state);
         let mut packer = self.packer();
         let mut held = std::mem::take(&mut self.adj_rib_out.link_state);
         for (nlri, attribute) in changes {
-            let group = attribute.filter(|_| self.mp_link_state).and_then(|attr| {
+            let group = attribute.filter(|_| sends).and_then(|attr| {
                 let mut attributes = self.base_path_attrs();
                 if !attr.tlvs.is_empty() {
                     attributes.push(PathAttribute::BgpLs(BgpLsAttribute::clone(&attr)));

@@ -76,9 +76,26 @@ For a directly connected peer the next hop may be link-local. Check the egress i
 
 ## Filter what an eBGP peer can exchange {#default-deny-without-policy-rfc-8212}
 
-The default eBGP policy requires explicit filters for each direction. The [configuration example](../configuration.md#route-filters--filter-and-import) admits one prefix per direction. Run `bash scripts/bgp-default-deny-smoke.sh` to compare the four cases: neither filter, import only, export only, and both. A peer can remain Established throughout while its usable route set changes.
+The default eBGP policy requires explicit filters for each direction. The [configuration example](../configuration.md#route-filters--filter-and-import) admits one prefix per direction. Run `bash scripts/bgp-default-deny-smoke.sh` to compare the cases: neither filter, import only, export only, both, and both with `default = "reject"`. A peer can remain Established throughout while its usable route set changes.
 
-Without an `import` filter, wren takes no route of any address family from an eBGP peer. The filter itself matches unicast routes; EVPN, FlowSpec, SR Policy, BGP-LS and VPN-IPv4 routes of a peer that has one are all taken.
+Without an `import` filter, wren takes no route of any address family from an eBGP peer, and without an `export` filter it sends none. One filter per direction is enough for all families the session carries. FRR asks for a policy in each address family instead.
+
+The filter itself matches unicast routes only. EVPN, FlowSpec, SR Policy, BGP-LS and VPN-IPv4 routes all pass, whatever its prefixes and its `default` say. So a filter with `default = "reject"` is the policy for a session that carries only these families: unicast routes stay out, and the others cross.
+
+```toml
+[[filter]]
+name    = "no-unicast"
+default = "reject"
+
+[[bgp.neighbor]]
+address   = "192.0.2.2"
+remote-as = 65002
+evpn      = true
+import    = "no-unicast"
+export    = "no-unicast"
+```
+
+To keep a family from a peer, leave its key (`evpn`, `flowspec`, `srpolicy`, `link-state`, `vpnv4`) out of that neighbor. `require-policy = false` opens every family in both directions, unicast included.
 
 A route that carries `no-export`, `no-advertise` or `no-export-subconfed` (RFC 1997) is held back from the peers these name, whatever the export filter does with it. The community counts if the route has it before the export filter runs: from the peer it was learned from, from `community`, or from the filter it was redistributed through. When the export filter of a neighbor sets `no-export`, the route is sent with it, which asks that neighbor to keep the route in its own AS. To hold a route back from one neighbor, reject it in the export filter.
 

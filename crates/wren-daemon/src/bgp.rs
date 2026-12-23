@@ -5080,7 +5080,10 @@ impl Listener {
             return false;
         }
         self.keys.insert(peer.addr, auth);
-        self.drop_waiting();
+        if let Err(e) = self.drop_waiting() {
+            warn!(peer = %peer.addr, error = %e, "BGP cannot close connections older than the key of this neighbour; its connections are refused");
+            return false;
+        }
         true
     }
 
@@ -5100,9 +5103,8 @@ impl Listener {
 
     /// Close the connections that wait to be accepted. They can be older than the key just
     /// installed, and the kernel checks a key only while it opens a connection. The other
-    /// peers among them connect again.
-    fn drop_waiting(&self) {
-        use std::io::ErrorKind::{ConnectionAborted, Interrupted};
+    /// peers among them connect again. An error means that some may still wait.
+    fn drop_waiting(&self) -> std::io::Result<()> {
         use std::os::fd::{FromRawFd, OwnedFd};
         for _ in 0..MAX_WAITING {
             let (none, flags) = (std::ptr::null_mut(), libc::SOCK_CLOEXEC);
@@ -5114,11 +5116,25 @@ impl Listener {
                 drop(unsafe { OwnedFd::from_raw_fd(fd) });
                 continue;
             }
-            let error = std::io::Error::last_os_error().kind();
-            if !matches!(error, ConnectionAborted | Interrupted) {
-                return;
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EAGAIN) => return Ok(()),
+                Some(libc::EINTR | libc::ECONNABORTED) => {}
+                // An error of the connection itself, which is gone with it: accept(2).
+                Some(
+                    libc::ENETDOWN
+                    | libc::EPROTO
+                    | libc::ENOPROTOOPT
+                    | libc::EHOSTDOWN
+                    | libc::ENONET
+                    | libc::EHOSTUNREACH
+                    | libc::EOPNOTSUPP
+                    | libc::ENETUNREACH,
+                ) => {}
+                _ => return Err(error),
             }
         }
+        Err(std::io::Error::other("more connections wait than expected"))
     }
 }
 

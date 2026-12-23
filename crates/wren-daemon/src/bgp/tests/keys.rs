@@ -180,6 +180,14 @@ async fn a_connection_older_than_the_key_is_closed() {
     assert!(read.expect("closed").is_err());
 }
 
+#[tokio::test]
+async fn a_peer_is_refused_if_older_connections_could_not_be_closed() {
+    let mut listener = Listener::new(ipv4_socket().listen(8).unwrap(), &[]);
+    // SAFETY: the socket is open. It no longer listens after this, so accept fails.
+    assert_eq!(unsafe { libc::shutdown(listener.fd(), libc::SHUT_RD) }, 0);
+    assert!(!listener.add(&with_password("one")));
+}
+
 #[test]
 fn a_session_follows_one_configuration_of_its_peer() {
     let peer = configured_peer("");

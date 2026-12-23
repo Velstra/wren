@@ -11,7 +11,7 @@
 # Topology: A (AS 65001, 10.0.0.1) originates 10.60.1.0/24 with `network` and peers
 # eBGP with B (AS 65002, 10.0.0.2) over a direct veth.
 #
-# Six phases (each restarts both daemons fresh, proto-bgp flushed between). The two
+# Seven phases (each restarts both daemons fresh, proto-bgp flushed between). The two
 # middle phases give exactly one side a policy, so each gate is proved on its own
 # rather than by a single "nothing happened" that either gate could explain:
 #   * deny       — nothing configured at all: the /24 does not cross. Both routers say
@@ -23,13 +23,16 @@
 #                  B discards it, which is the phase where B's per-neighbour
 #                  `policy-denied` counter has to move.
 #   * policy     — both sides have a policy: the /24 crosses and is installed.
+#   * reject     — both sides have a filter that rejects everything: the /24 stays out,
+#                  and the other address families cross, which filters do not match.
 #   * optout     — no policy anywhere, but both neighbours set `require-policy = false`:
 #                  the deliberate permit-all a lab or route server wants.
 #   * global     — the same permit-all said speaker-wide with `[bgp]
 #                  ebgp-require-policy = false` instead of per neighbour.
 #
-# A also announces a FlowSpec rule. B takes it in the last three phases and discards it
-# in the two without an import policy: the import side covers every address family.
+# A also announces an EVPN route, a FlowSpec rule, an SR Policy and a BGP-LS node. None of
+# them crosses in the first three phases, all of them do in the others: the policy is
+# required in every address family.
 #
 # Usage:  bash scripts/bgp-default-deny-smoke.sh
 set -euo pipefail
@@ -53,7 +56,15 @@ allow_all='
 [[filter]]
 name    = "allow-all"
 default = "accept"
+[[filter]]
+name    = "no-unicast"
+default = "reject"
 '
+
+families='evpn       = true
+flowspec   = true
+srpolicy   = true
+link-state = true'
 
 # A — originates the /24 in every phase. `export = "allow-all"` is what changes.
 write_a() { # write_a <tag> <extra neighbour lines> [extra [bgp] lines]
@@ -69,12 +80,30 @@ ${3-}
 [[bgp.neighbor]]
 address   = "10.0.0.2"
 remote-as = 65002
-flowspec  = true
+$families
 $2
+
+[bgp.evpn]
+vtep-ip = "10.0.0.1"
+[[bgp.evpn.instance]]
+evi = 100
+vni = 10100
+advertise-mac = ["02:00:5e:00:00:01/10.100.0.1"]
 
 [[bgp.flowspec.rule]]
 dest   = "10.61.0.0/24"
 action = "discard"
+
+[[bgp.srpolicy]]
+color        = 100
+endpoint     = "10.0.0.9"
+name         = "blue-te"
+segment-list = ["2001:db8:1::1"]
+
+[[bgp.link-state]]
+type      = "node"
+router-id = "10.0.0.1"
+name      = "node-a"
 EOF
 }
 
@@ -91,7 +120,7 @@ ${3-}
 [[bgp.neighbor]]
 address   = "10.0.0.1"
 remote-as = 65001
-flowspec  = true
+$families
 $2
 EOF
 }
@@ -104,6 +133,8 @@ write_a importgate 'export = "allow-all"'
 write_b importgate ""
 write_a policy     'export = "allow-all"'
 write_b policy     'import = "allow-all"'
+write_a reject     'export = "no-unicast"'
+write_b reject     'import = "no-unicast"'
 write_a optout     "require-policy = false"
 write_b optout     "require-policy = false"
 # The speaker-wide key instead of the per-neighbour one. It shares a code path with
@@ -133,7 +164,9 @@ smoke_ns bash -c '
     sleep 16
     nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show bgp routes >"$WORK/${tag}_b_bgp.txt" 2>&1 || true
     nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show bgp neighbors >"$WORK/${tag}_b_nbr.txt" 2>&1 || true
-    nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show bgp flowspec >"$WORK/${tag}_b_flow.txt" 2>&1 || true
+    for family in evpn flowspec sr-policy link-state; do
+      nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show bgp $family >"$WORK/${tag}_b_$family.txt" 2>&1 || true
+    done
     nsenter -t $BPID -n ip route show proto bgp >"$WORK/${tag}_b_kernel.txt" 2>&1 || true
     pkill -f "$WORK/a.sock" 2>/dev/null || true
     nsenter -t $BPID -n pkill -f "$WORK/b.sock" 2>/dev/null || true
@@ -142,21 +175,21 @@ smoke_ns bash -c '
     nsenter -t $BPID -n ip route flush proto bgp 2>/dev/null || true
   }
 
-  for phase in deny exportgate importgate policy optout global; do
+  for phase in deny exportgate importgate policy reject optout global; do
     run_phase $phase
   done
   kill $BPID 2>/dev/null || true
 '
 
 ok=1
-for tag in deny exportgate importgate policy optout global; do
+for tag in deny exportgate importgate policy reject optout global; do
   echo "=== phase $tag: B routes ==="; cat "$WORK/${tag}_b_bgp.txt"
   echo "=== phase $tag: B neighbors ==="; cat "$WORK/${tag}_b_nbr.txt"
 done
 
 # The session must come up in every phase — RFC 8212 discards routes, it does not
 # refuse the peer. A test that passed because BGP never connected would prove nothing.
-for tag in deny exportgate importgate policy optout global; do
+for tag in deny exportgate importgate policy reject optout global; do
   grep -q "Established" "$WORK/${tag}_b_nbr.txt" \
     || { echo "FAIL: $tag — the BGP session is not Established (8212 must not reset it)"; ok=0; }
 done
@@ -211,15 +244,23 @@ if grep -q "RFC 8212" "$WORK/b_global.log"; then
   echo "FAIL: global — B warned despite the speaker-wide opt-out"; ok=0
 fi
 
-# The FlowSpec rule follows the import policy like the prefix does.
-for tag in deny importgate; do
-  if grep -q "10.61.0.0/24" "$WORK/${tag}_b_flow.txt"; then
-    echo "FAIL: $tag — B took a FlowSpec rule with no import policy (RFC 8212)"; ok=0
-  fi
-done
-for tag in policy optout global; do
-  grep -q "10.61.0.0/24" "$WORK/${tag}_b_flow.txt" \
-    || { echo "FAIL: $tag — B did not take the FlowSpec rule"; ok=0; }
+# phase reject — the filters keep the prefix out.
+if grep -q "10.60.1.0/24" "$WORK/reject_b_bgp.txt"; then
+  echo "FAIL: reject — B learned 10.60.1.0/24 through a filter that rejects it"; ok=0
+fi
+
+# The other address families need a policy too, and any filter is one.
+declare -A mark=([evpn]="02:00:5e:00:00:01" [flowspec]="10.61.0.0/24" [sr-policy]="blue-te" [link-state]="node-a")
+for family in "${!mark[@]}"; do
+  for tag in deny exportgate importgate; do
+    if grep -q "${mark[$family]}" "$WORK/${tag}_b_$family.txt"; then
+      echo "FAIL: $tag — the $family route crossed without a policy (RFC 8212)"; ok=0
+    fi
+  done
+  for tag in policy reject optout global; do
+    grep -q "${mark[$family]}" "$WORK/${tag}_b_$family.txt" \
+      || { echo "FAIL: $tag — B did not get the $family route"; cat "$WORK/${tag}_b_$family.txt"; ok=0; }
+  done
 done
 
 [[ $ok -eq 1 ]] || { echo "--- logs ---"; tail -8 "$WORK"/a_*.log "$WORK"/b_*.log 2>/dev/null; exit 1; }

@@ -15,14 +15,32 @@ follows [Semantic Versioning](https://semver.org/).
   characters used to connect and no longer do. A key of four characters or fewer was
   as good as none, because only its length counted. When the keys do not match, the
   kernel drops the segments: the session stays down, and wren's log does not say why.
-- **BGP: an eBGP neighbor needs an import policy in every address family. Check your
-  eBGP neighbors with `evpn`, `flowspec`, `srpolicy` or `link-state`.** RFC 8212 has
-  applied to unicast and VPN-IPv4 routes; it now applies to EVPN, FlowSpec, SR Policy
-  and BGP-LS routes as well. Set `import` on such a neighbor, or `require-policy = false`
-  to take everything. A filter with `default = "accept"` is enough: filters match
-  unicast routes only. The log names the neighbors without a policy when their session
-  comes up, and `policy-denied` in `show bgp neighbors` counts the routes of every
-  family. iBGP is not affected.
+- **BGP: an eBGP neighbor needs a policy in every address family, in both directions.
+  Before the update, give each eBGP neighbor with `evpn`, `flowspec`, `srpolicy` or
+  `link-state` an `import` and an `export` filter.** RFC 8212 has applied to unicast and
+  VPN-IPv4 routes; it now applies to EVPN, FlowSpec, SR Policy and BGP-LS routes as well,
+  and without a filter none of them is taken or sent. One filter per direction counts for
+  every family. A neighbor that has both needs no change. For one without filters, this
+  keeps the other families going and unicast routes out:
+
+  ```toml
+  [[filter]]
+  name    = "no-unicast"
+  default = "reject"
+
+  [[bgp.neighbor]]
+  address   = "192.0.2.2"
+  remote-as = 65002
+  evpn      = true
+  import    = "no-unicast"
+  export    = "no-unicast"
+  ```
+
+  Filters match unicast routes only: this one rejects those, and the routes of the other
+  families pass. `require-policy = false` on the neighbor lets the other families pass
+  too, but it also starts to exchange all unicast routes in both directions. The log names
+  the neighbors without a policy when their session comes up, and `policy-denied` in
+  `show bgp neighbors` counts the routes not taken. iBGP is not affected.
 
 ### Added
 
