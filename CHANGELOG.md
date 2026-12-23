@@ -695,10 +695,6 @@ follows [Semantic Versioning](https://semver.org/).
   networks of a deleted interface at once, and follow addresses assigned or removed
   later. OSPFv2, OSPFv3, IS-IS and Babel still need their interfaces at startup.
 - **`wren check` warns about a missing interface instead of refusing the file.**
-- **BGP keeps the IPv4 routes of an unnumbered neighbour over a graceful
-  restart.** Routes with an IPv6 next hop (RFC 8950) were not recognised as sent
-  again and were removed as soon as the session was back, until the neighbour
-  announced them for another reason.
 - **RIP ignores a datagram with the source address 0.0.0.0.** It installed
   routes with that address as their gateway.
 
