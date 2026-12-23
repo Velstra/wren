@@ -51,6 +51,7 @@ mod ospf_mtu;
 mod pim;
 mod query;
 mod redist;
+mod refuse;
 mod reload;
 mod reload_queue;
 #[cfg(feature = "rip")]

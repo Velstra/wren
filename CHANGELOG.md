@@ -251,6 +251,14 @@ follows [Semantic Versioning](https://semver.org/).
 - **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
   `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
   address up in, a source change for code embedding the crates.
+- **Routes to loopback, multicast and IPv6 link-local destinations are no longer
+  learned.** Whatever protocol brings a route within `127.0.0.0/8`, `::1`,
+  `224.0.0.0/4`, `ff00::/8`, `fe80::/10` or `::ffff:0:0/96` (IPv4-mapped), or a host
+  route to the unspecified address, wren keeps it out of the routing table and logs one
+  warning per source and hour. An EVPN type-5 route to them does not enter an IP-VRF.
+  Before, a neighbour that announced `127.0.0.1/32` got it into the routing table.
+  FlowSpec rules are not checked. Static routes to them stay possible, and
+  `169.254.0.0/16` is learned as before.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -398,11 +406,12 @@ follows [Semantic Versioning](https://semver.org/).
   same address.
 - **IS-IS gives IPv4 routes over unnumbered point-to-point links.** If the neighbour's
   address is on no network of the link, wren installs the route with the interface and
-  the `onlink` flag, so nobody has to add a route to the neighbour by hand. An
-  interface without an IPv4 address announces the router's own `/32`, from the first
-  of its IS-IS interfaces that has one. BFD uses the link-local IPv6 address there, so
-  that parallel links do not share a session. `wren show routes` marks these next hops with
-  `onlink`. For programs that use `wren-core`: `NextHop` has a new field, `onlink`.
+  the `onlink` flag, so nobody has to add a route to the neighbour by hand. An interface
+  without an IPv4 address announces the router's own `/32`, from the first of its IS-IS
+  interfaces that has one. If both ends have a link-local IPv6 address there, BFD uses
+  it, so that parallel links do not share a session. `wren show routes` marks these next
+  hops with `onlink`. For programs that use `wren-core`: `NextHop` has a new field,
+  `onlink`.
 - **IS-IS: IPv6 routes through wren reach the kernel of an FRR router.** Wren listed
   all IPv6 addresses of an interface in its Hellos, a global one first. FRR took that
   one as next hop and did not install the route. A Hello now lists the link-local

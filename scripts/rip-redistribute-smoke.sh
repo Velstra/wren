@@ -48,11 +48,19 @@ enabled = true
 interfaces = ["veth0"]
 EOF
 
-# A phase 2: the same static, now redistributed into RIP.
+# A phase 2: the same static, now redistributed into RIP, and two more: one to a network
+# as tunnels have it, and one to a loopback destination. A may have the latter, as its
+# operator says so; B must not take it.
 cat >"$WORK/a2.toml" <<EOF
 router-id = "10.0.0.1"
 [[static]]
 prefix = "10.99.0.0/24"
+via    = "10.0.0.2"
+[[static]]
+prefix = "127.9.0.0/24"
+via    = "10.0.0.2"
+[[static]]
+prefix = "169.254.9.0/24"
 via    = "10.0.0.2"
 [rip]
 enabled      = true
@@ -82,6 +90,8 @@ smoke_ns bash -c '
     nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show routes rip || true
     echo "=== phase $label: ip route proto rip (on B) ==="
     nsenter -t $BPID -n ip route show proto rip || true
+    ip route show proto static >"$WORK/a.routes"
+    nsenter -t $BPID -n "$WREN" --socket "$WORK/b.sock" show rip >"$WORK/b.rip" || true
     pkill -f "$WORK/a.sock" 2>/dev/null || true
     nsenter -t $BPID -n pkill -f "$WORK/b.sock" 2>/dev/null || true
     sleep 1
@@ -101,6 +111,15 @@ smoke_ns bash -c '
   cat "$WORK/p2.out"
   grep -q "10.99.0.0/24" "$WORK/p2.out"                  || { echo "FAIL: B missing redistributed route"; ok=0; }
   grep -q "10.99.0.0/24 via 10.0.0.1 dev" "$WORK/p2.out" || { echo "FAIL: route not installed proto rip on B"; ok=0; }
+  for net in 127.9.0.0/24 169.254.9.0/24; do
+    grep -qF "$net" "$WORK/a.routes" || { echo "FAIL: the static route to $net is not installed on A"; ok=0; }
+  done
+  if grep -qF 127.9.0.0/24 "$WORK/p2.out"; then echo "FAIL: B took a route to 127.9.0.0/24"; ok=0; fi
+  grep -q "169.254.9.0/24 via 10.0.0.1 dev" "$WORK/p2.out" || { echo "FAIL: B has no route to 169.254.9.0/24"; ok=0; }
+  echo "=== wren show rip (on B) ==="; cat "$WORK/b.rip"
+  grep -qF 127.9.0.0/24 "$WORK/b.rip" || { echo "FAIL: show rip does not list the refused route"; ok=0; }
+  [[ "$(grep -c "WARN.*refused a learned route" "$WORK/b.log")" == 1 ]] \
+    || { echo "FAIL: B does not report the refused routes exactly once"; ok=0; }
 
   if [[ $ok -ne 1 ]]; then echo "--- A log ---"; cat "$WORK/a.log"; echo "--- B log ---"; cat "$WORK/b.log"; fi
   kill $BPID 2>/dev/null || true
