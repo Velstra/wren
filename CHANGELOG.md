@@ -858,15 +858,18 @@ follows [Semantic Versioning](https://semver.org/).
   the link. If only one direction of a link had failed, the routes stayed for as long as
   that lasted, because the neighbor's Hellos kept the dead interval from ending. The same
   happened, for a few seconds, when a neighbor started the database exchange over. As the
-  helper in a graceful restart (RFC 3623), Wren now keeps the routes until the neighbor has
-  restarted and is fully adjacent again on every link; it used to stop at the first Hello.
+  helper in a graceful restart (RFC 3623), Wren now keeps the routes over a link until the
+  neighbor has restarted and is fully adjacent on it again; it used to stop at the first
+  Hello. A link that was not fully adjacent before the restart is not kept.
   **Upgrading:** after a crash and quick restart of a neighbor its routes are now gone until
   the exchange is complete, about five seconds. With OSPFv2 a graceful restart of the
   neighbor avoids that. For OSPFv3 Wren has no helper.
 - **OSPFv2 helps FRR through a planned graceful restart.** FRR announces one only to
   neighbors that set the O-bit (RFC 5250) in their Database Descriptions, which Wren did
   not. Wren now sets it. It reads the announcement of a restart, and acknowledges other
-  opaque LSAs without keeping or forwarding them, as before.
+  opaque LSAs without keeping or forwarding them, as before. A designated router that
+  restarts keeps its role meanwhile, so the routes over the LAN stay too. During the grace
+  period, neither the dead interval nor BFD takes the routes through that neighbor away.
 - **A quick or graceful restart of Wren no longer costs its only neighbor the routes for
   about five seconds.** With several neighbors that can still happen. When the neighbor returned Wren's Router-LSA from before the restart,
   Wren answered at once with one that did not have the link to it yet. The complete one

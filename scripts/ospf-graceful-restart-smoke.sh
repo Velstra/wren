@@ -26,6 +26,9 @@
 # The discriminator is B's "OSPF neighbour dead (inactivity)" event: absent under GR
 # (the helper suppresses it), present without GR.
 #
+#   * phases lan-dr and lan-backup — as gr, on a broadcast link, where A is the designated
+#     router and the backup.
+#
 # Usage:  bash scripts/ospf-graceful-restart-smoke.sh
 set -euo pipefail
 
@@ -42,12 +45,14 @@ fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-write_a() {  # $1 = extra ospf lines, $2 = tag
+# The router IDs are not the addresses: on a LAN a neighbour is known by its address, a
+# Grace-LSA by its router ID, and to mix them up would go unnoticed.
+write_a() {  # $1 = extra ospf lines, $2 = tag, $3 = network type
   cat >"$WORK/a_$2.toml" <<EOF
-router-id = "10.0.0.1"
+router-id = "192.0.2.1"
 [ospf]
 enabled            = true
-network-type       = "point-to-point"
+network-type       = "${3:-point-to-point}"
 area               = "0.0.0.0"
 interfaces         = ["veth0", "dummy0"]
 passive-interfaces = ["dummy0"]
@@ -56,25 +61,31 @@ dead-interval      = 4
 $1
 EOF
 }
-cat >"$WORK/b.toml" <<EOF
-router-id = "10.0.0.2"
+write_b() {  # $1 = tag, $2 = network type, $3 = extra ospf line
+  cat >"$WORK/b_$1.toml" <<EOF
+router-id = "192.0.2.2"
 [ospf]
 enabled        = true
-network-type   = "point-to-point"
+network-type   = "${2:-point-to-point}"
 area           = "0.0.0.0"
 interfaces     = ["veth1"]
 hello-interval = 1
 dead-interval  = 4
+${3:-}
 EOF
-write_a 'graceful-restart        = true
-graceful-restart-period = 30' gr
-write_a '' nogr
+}
+gr='graceful-restart        = true
+graceful-restart-period = 30'
+write_a "$gr" gr;                                    write_b gr
+write_a "$gr"$'\nrouter-priority = 9' lan-dr broadcast;     write_b lan-dr broadcast
+write_a "$gr" lan-backup broadcast;                  write_b lan-backup broadcast 'router-priority = 9'
+write_a '' nogr;                                     write_b nogr
 
 export WREN WORK
-smoke_ns --timeout 120 bash -c '
+smoke_ns --timeout 240 bash -c '
   set -e
   ip link set lo up
-  setsid unshare -n -- sleep 110 & BPID=$!
+  setsid unshare -n -- sleep 230 & BPID=$!
   sleep 0.3
   ip link add veth0 type veth peer name veth1
   ip link set veth1 netns $BPID
@@ -87,7 +98,7 @@ smoke_ns --timeout 120 bash -c '
   run_phase() {
     tag="$1"
     # B (the helper) runs the whole phase; A is (re)started per phase.
-    RUST_LOG=wren=info nsenter -t $BPID -n "$WREN" --config "$WORK/b.toml" --backend kernel --socket "$WORK/b_$tag.sock" >"$WORK/b_$tag.log" 2>&1 &
+    RUST_LOG=wren=info nsenter -t $BPID -n "$WREN" --config "$WORK/b_$tag.toml" --backend kernel --socket "$WORK/b_$tag.sock" >"$WORK/b_$tag.log" 2>&1 &
     BW=$!
     RUST_LOG=wren=info "$WREN" --config "$WORK/a_$tag.toml" --backend kernel --socket "$WORK/a_$tag.sock" >"$WORK/a_$tag.log" 2>&1 &
 
@@ -117,16 +128,16 @@ smoke_ns --timeout 120 bash -c '
     done
     echo "phase $tag: missing=$missing/$samples" >>"$WORK/summary.txt"
 
-    if [[ "$tag" == gr ]]; then
-      RUST_LOG=wren=info "$WREN" --config "$WORK/a_gr.toml" --backend kernel --socket "$WORK/a_gr.sock" >"$WORK/a_gr2.log" 2>&1 &
+    if [[ "$tag" != nogr ]]; then
+      RUST_LOG=wren=info "$WREN" --config "$WORK/a_$tag.toml" --backend kernel --socket "$WORK/a_$tag.sock" >"$WORK/a_${tag}2.log" 2>&1 &
       back=0
       for _ in $(seq 1 40); do   # up to 20 s, the grace period is 30 s
-        if grep -q "neighbour restart complete" "$WORK/b_gr.log"; then back=1; break; fi
+        if grep -q "neighbour restart complete" "$WORK/b_$tag.log"; then back=1; break; fi
         sleep 0.5
       done
       sleep 2
       echo "phase $tag: back=$back" >>"$WORK/summary.txt"
-      pkill -KILL -f "$WORK/a_gr.sock" 2>/dev/null || true
+      pkill -KILL -f "$WORK/a_$tag.sock" 2>/dev/null || true
     fi
     kill -INT $PING; wait $PING || true
     kill $MON
@@ -136,46 +147,44 @@ smoke_ns --timeout 120 bash -c '
   }
 
   run_phase gr
+  run_phase lan-dr
+  run_phase lan-backup
   run_phase nogr
   kill $BPID 2>/dev/null || true
 '
 
 echo "=== summary ==="
 cat "$WORK/summary.txt" 2>/dev/null || { echo "FAIL: no summary produced"; exit 1; }
-echo "=== B helper log (gr) ==="
-sed -r 's/\x1b\[[0-9;]*m//g' "$WORK/b_gr.log" | grep -i "graceful-restart helper" || echo "(no helper log)"
-
 ok=1
+fail() { echo "FAIL: $*"; ok=0; }
 get() { grep "phase $1: $2=" "$WORK/summary.txt" | sed "s/.*$2=//"; }
-b_gr="$(sed -r 's/\x1b\[[0-9;]*m//g' "$WORK/b_gr.log")"
-b_nogr="$(sed -r 's/\x1b\[[0-9;]*m//g' "$WORK/b_nogr.log")"
-
-# Both phases must have installed the route to begin with.
-[[ "$(get gr route-installed)" == 1 ]]   || { echo "FAIL: gr phase never installed the stub route"; ok=0; }
-[[ "$(get nogr route-installed)" == 1 ]] || { echo "FAIL: nogr phase never installed the stub route"; ok=0; }
-
-# GR phase: B enters helper mode on the Grace-LSA...
-grep -q "entering helper mode" <<<"$b_gr" \
-  || { echo "FAIL: B never entered graceful-restart helper mode"; ok=0; }
-# ...holds the adjacency (no inactivity teardown of A during the window)...
-if grep -q "neighbour dead (inactivity).*neighbor=10.0.0.1" <<<"$b_gr"; then
-  echo "FAIL: graceful restart still tore the adjacency down (inactivity) — helper did not hold"; ok=0
-fi
-# ...and so the route to A's stub stays installed the whole 8s window.
-gr_missing="$(get gr missing | cut -d/ -f1)"
-[[ "$gr_missing" == 0 ]] \
-  || { echo "FAIL: graceful restart flapped the route ($gr_missing missing samples)"; ok=0; }
-
-# A is back within the grace period: nothing changed at B, and nothing got lost.
-[[ "$(get gr back)" == 1 ]] || { echo "FAIL: B did not see the end of the restart"; ok=0; }
-if grep -q "10.99.0.0/24" "$WORK/monitor_gr.txt"; then
-  echo "FAIL: B changed the route during the graceful restart:"; cat "$WORK/monitor_gr.txt"; ok=0
-fi
-grep -q " 0% packet loss" "$WORK/ping_gr.txt" \
-  || { echo "FAIL: packets got lost during the graceful restart"; tail -3 "$WORK/ping_gr.txt"; ok=0; }
+plain() { sed -r 's/\x1b\[[0-9;]*m//g' "$1"; }
+for tag in gr lan-dr lan-backup; do
+  echo "=== B helper log ($tag) ==="
+  log="$(plain "$WORK/b_$tag.log")"
+  grep -i "graceful-restart helper" <<<"$log" || echo "(no helper log)"
+  [[ "$(get "$tag" route-installed)" == 1 ]] || { fail "$tag: the stub route was never installed"; continue; }
+  # B enters helper mode on the Grace-LSA...
+  grep -q "entering helper mode" <<<"$log" || fail "$tag: B never entered graceful-restart helper mode"
+  # ...holds the adjacency (no inactivity teardown of A during the window)...
+  if grep -q "neighbour dead (inactivity).*neighbor=10.0.0.1\|neighbour dead (inactivity).*neighbor=192.0.2.1" <<<"$log"; then
+    fail "$tag: graceful restart still tore the adjacency down (inactivity) — helper did not hold"
+  fi
+  # ...and so the route to A's stub stays installed the whole 8s window.
+  [[ "$(get "$tag" missing)" == 0/* ]] || fail "$tag: graceful restart flapped the route ($(get "$tag" missing) samples missing)"
+  # A is back within the grace period: nothing changed at B, and nothing got lost.
+  [[ "$(get "$tag" back)" == 1 ]] || fail "$tag: B did not see the end of the restart"
+  if grep -q "10.99.0.0/24" "$WORK/monitor_$tag.txt"; then
+    fail "$tag: B changed the route during the graceful restart:"; cat "$WORK/monitor_$tag.txt"
+  fi
+  grep -q " 0% packet loss" "$WORK/ping_$tag.txt" \
+    || { fail "$tag: packets got lost during the graceful restart"; tail -3 "$WORK/ping_$tag.txt"; }
+done
+b_nogr="$(plain "$WORK/b_nogr.log")"
+[[ "$(get nogr route-installed)" == 1 ]] || fail "nogr: the stub route was never installed"
 
 # Control phase: without a Grace-LSA, B expires A on the dead interval — the discriminator.
-grep -q "neighbour dead (inactivity).*neighbor=10.0.0.1" <<<"$b_nogr" \
+grep -q "neighbour dead (inactivity).*neighbor=192.0.2.1" <<<"$b_nogr" \
   || { echo "FAIL: control (no GR) did not expire the adjacency — test not discriminating"; ok=0; }
 # And the control must NOT have entered helper mode (no Grace-LSA was sent).
 if grep -q "entering helper mode" <<<"$b_nogr"; then
@@ -183,8 +192,7 @@ if grep -q "entering helper mode" <<<"$b_nogr"; then
 fi
 
 if [[ $ok -ne 1 ]]; then
-  echo "--- A gr log ---"; sed -r 's/\x1b\[[0-9;]*m//g' "$WORK/a_gr.log" | tail -20
-  echo "--- B gr log ---"; sed -r 's/\x1b\[[0-9;]*m//g' "$WORK/b_gr.log" | tail -20
+  for f in "$WORK"/[ab]_*.log; do echo "--- ${f##*/} ---"; plain "$f" | tail -20; done
 fi
 [[ $ok -eq 1 ]] || exit 1
 echo "ospf graceful restart (RFC 3623) smoke test: OK"

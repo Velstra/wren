@@ -163,4 +163,5 @@ An LSA whose sequence number has reached the last one, `0x7fffffff`, is withdraw
 
 ## Limits {#limits}
 
+- While a neighbor restarts gracefully (RFC 3623), Wren keeps the routes through it for the grace period the neighbor asks for, at most 30 minutes. During that time neither the dead interval nor BFD takes them away, so if the neighbor does not come back, its traffic is lost until the period ends. Wren does not end the help early when the topology changes (RFC 3623 §3.2). Wren always helps; there is no setting to turn it off.
 - Every Wren border router of an NSSA translates type-7 LSAs to type 5. RFC 3101 has the border routers elect one of them. The routes are the same, but the backbone carries an LSA from each.

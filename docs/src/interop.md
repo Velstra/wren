@@ -54,6 +54,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-parallel-one-way`, `ospf3-parallel-one-way` | The same on one of two parallel links, the one that carries the traffic: both sides use only the other one, no traffic is lost, and both links are used again when the link works. | PASS | PASS |
 | `ospf-quick-restart`, `ospf3-quick-restart` | The peer, then Wren, crashes, is back within a second and announces another external prefix than before. The old one has to go. | PASS | PASS |
 | `ospf-planned-restart` | FRR announces a graceful restart, goes on for a few seconds, stops, and comes back. Wren helps (RFC 3623) and does not touch the routes. FRR also has an opaque LSA. BIRD is not covered. | PASS | N/A |
+| `ospf-planned-lan-dr`, `ospf-planned-lan-other` | The same with three routers on one LAN. FRR is the designated router, or neither that nor the backup. The routes over the LAN stay, and so does the designated router. | PASS | N/A |
 | `ospf-ids` | External networks with the same address and up to four masks come and go one by one, and the others keep their routes. Then Wren restarts with other networks while the peer has the old LSAs. | PASS | PASS |
 | `ospf-ids-area` | The same for summaries, with a restart, and for type-7 LSAs that the peer or Wren translates. | PASS | PASS |
 | `ospf-restart-changed`, `ospf3-restart-changed` | Wren crashes and is back at once with another external metric and one network less. The peer replaces its old copies, which have the same sequence number. | PASS | PASS |
