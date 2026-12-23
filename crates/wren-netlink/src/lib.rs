@@ -649,7 +649,9 @@ impl Inventory {
         for route in routes {
             if route.prefix.addr().is_ipv4() {
                 let key = (route.table, route.prefix);
-                by_prefix.entry(key).or_default().push(route);
+                // Nearly every prefix has one route; an empty `Vec` would make room for four.
+                let held = by_prefix.entry(key);
+                held.or_insert_with(|| Vec::with_capacity(1)).push(route);
             }
         }
         // Reading a large table must not take more time than using what was read.
