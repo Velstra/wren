@@ -123,6 +123,8 @@ Stub areas suppress external LSAs. An NSSA may originate local externals as type
 
 A type-7 LSA names a forwarding address, the router in the NSSA that traffic is sent to: the next hop of the redistributed route if it is on a network of the NSSA, or else an address of the ASBR there. A border router translates a type-7 LSA to type 5 only if it can reach that address in the NSSA. If an external route is missing although its LSA is in the database, run Wren with `RUST_LOG=wren=debug`: it names every external LSA whose forwarding address has no internal route or is an address of the router itself. The latter is normal on the router of a VRRP pair that holds the virtual address, if another router has a route via that address. The route is installed as soon as the address moves away.
 
+Give a router with several areas an interface in the backbone, area `0.0.0.0`. Only then is it an area border router that leads traffic from one area to the other (RFC 3509). A loopback interface is enough for the role, but the areas reach the rest of the network only over a backbone that is connected.
+
 ### Upgrade an NSSA from Wren 0.6 or older {#nssa-upgrade}
 
 Wren 0.6 and older ignores external routes with a forwarding address, and its own type-7 LSAs have none, so a new border router does not translate them. Upgrade in this order:

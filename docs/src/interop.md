@@ -51,6 +51,9 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-ids` | External networks with the same address and up to four masks come and go one by one, and the others keep their routes. Then Wren restarts with other networks while the peer has the old LSAs. | PASS | PASS |
 | `ospf-ids-area` | The same for summaries, with a restart, and for type-7 LSAs that the peer or Wren translates. | PASS | PASS |
 | `ospf-restart-changed`, `ospf3-restart-changed` | Wren crashes and is back at once with another external metric and one network less. The peer replaces its old copies, which have the same sequence number. | PASS | PASS |
+| `ospf-areas-border`, `ospf3-areas-border` | Three routers in a row and four areas, with Wren as the border router in the middle. Each router gets the networks of the other areas and the external ones of an ASBR in another area. | PASS | PASS |
+| `ospf-areas-inside`, `ospf3-areas-inside` | The same with the peer in the middle and Wren behind it. | PASS | PASS |
+| `ospf-areas-ring`, `ospf3-areas-ring` | Wren and the peer are both border routers between the backbone and area 1. One of them loses its link in area 1, and its traffic runs over the backbone. Then the router in area 1 crashes: its networks go and do not come back. | PASS | PASS |
 | `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | PASS | PASS |
 | `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
 | `ospf3-lan`, `ospf3-lan-split` | OSPFv3 with three routers on one LAN: the crash and return of the designated router, and the LAN with two of them. | PASS | PASS |

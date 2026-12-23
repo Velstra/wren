@@ -51,9 +51,10 @@ ALL_CASES=(
   ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
   ospf-stub ospf-nssa ospf-forward-addr ospf-loopback ospf-bfd
   ospf-lan ospf-parallel ospf-quick-restart ospf-restart-changed ospf-same-address
-  ospf-ids ospf-ids-area
+  ospf-ids ospf-ids-area ospf-areas-border ospf-areas-inside ospf-areas-ring
   ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-forward-addr ospf3-loopback ospf3-bfd
   ospf3-lan ospf3-lan-split ospf3-parallel ospf3-quick-restart ospf3-restart-changed
+  ospf3-areas-border ospf3-areas-inside ospf3-areas-ring
   rip ripng babel babel-dual babel-withdraw babel-flap babel-quick-restart
   isis isis-v6 isis-lan isis-attached isis-auth isis-parallel reinstall
   link-down-ospf link-down-ospf3 link-down-ospf3-bfd link-down-isis
