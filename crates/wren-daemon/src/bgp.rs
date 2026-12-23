@@ -8794,6 +8794,37 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_announced_with_an_ipv6_next_hop_counts_as_announced() {
+        // An unnumbered session carries its IPv4 routes in MP_REACH_NLRI (RFC 8950).
+        // Missing them here left every one of them stale after a graceful restart, and
+        // the End-of-RIB marker then flushed routes the peer had just sent again.
+        let v4: Prefix = "10.22.0.0/24".parse().unwrap();
+        let v4_over_v6: Prefix = "10.91.0.0/16".parse().unwrap();
+        let v6: Prefix = "2001:db8:22::/48".parse().unwrap();
+        let next_hop = "fe80::2".parse::<Ipv6Addr>().unwrap().octets().to_vec();
+        let mp_reach = |afi, prefix| PathAttribute::MpReachNlri {
+            afi,
+            safi: SAFI_UNICAST,
+            next_hop: next_hop.clone(),
+            nlri: vec![prefix],
+        };
+        let announced = |nlri, attributes| {
+            let update = Update {
+                attributes,
+                nlri,
+                ..Default::default()
+            };
+            reachable_unicast(&update).copied().collect::<Vec<_>>()
+        };
+        assert_eq!(announced(vec![v4], vec![]), [v4]);
+        assert_eq!(
+            announced(vec![], vec![mp_reach(AFI_IPV4, v4_over_v6)]),
+            [v4_over_v6]
+        );
+        assert_eq!(announced(vec![v4], vec![mp_reach(AFI_IPV6, v6)]), [v4, v6]);
+    }
+
+    #[test]
     fn evpn_listed_in_graceful_restart_is_not_retained() {
         // wren helps only the unicast and VPN-IPv4 families. EVPN routes of every type
         // (MAC/IP, IMET, IP prefix and the multihoming A-D and ES routes) are withdrawn
