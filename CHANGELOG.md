@@ -23,7 +23,10 @@ follows [Semantic Versioning](https://semver.org/).
   count as well. Beyond that wren changed no route in the kernel any more, although its
   neighbours still got every change, and only a repeated warning in the log said so. With
   such a table in the kernel, for example after a crash, wren did not start either. The
-  limit is now 256 MiB.
+  limit is now 256 MiB, and a readback asks for the name of an interface once instead of
+  for every route, which used up most of the 5 s it may take. Tested with 200,000 routes
+  from one neighbour, and with a start while they are in the kernel. Larger tables load
+  slowly, and a full Internet table is not tested.
 - **A link without carrier no longer stops all route changes.** When a cable is
   pulled, Linux keeps the routes of that link and marks them `linkdown`. Wren
   took the mark for an unsupported route and discarded the whole readback. Until

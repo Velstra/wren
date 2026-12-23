@@ -18,6 +18,7 @@
 //!
 //! Requires `CAP_NET_ADMIN` (real root, or root inside a user+network namespace).
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem;
@@ -136,6 +137,15 @@ fn if_name(idx: u32) -> Option<String> {
     // SAFETY: on success `p` points at a NUL-terminated name within `buf`.
     let c = unsafe { CStr::from_ptr(p) };
     c.to_str().ok().map(|s| s.to_string())
+}
+
+/// `lookup`, asked only once for each interface index. For the length of one readback only:
+/// an interface can be renamed, and its index can go to another one.
+fn once_per_interface(
+    mut lookup: impl FnMut(u32) -> Option<String>,
+) -> impl FnMut(u32) -> Option<String> {
+    let mut names = HashMap::new();
+    move |index| names.entry(index).or_insert_with(|| lookup(index)).clone()
 }
 
 /// Reassemble an [`IpAddr`] from a route attribute's raw octets. A missing
@@ -866,6 +876,7 @@ fn checked_multipath(
 /// Foreign protocols are explicitly outside our inventory. An owned route is
 /// different: malformed/unsupported identity must fail the whole dump, never
 /// turn into apparent absence and authorize a destructive reconciliation.
+#[cfg(test)]
 fn parse_owned_route(message: &[u8]) -> Result<Option<Route>, NetlinkFailure> {
     parse_owned_route_with(message, &mut if_name)
 }
@@ -1327,6 +1338,7 @@ impl KernelFib {
         request[8..12].copy_from_slice(&sequence.to_ne_bytes());
         self.send_to_kernel(&request, budget)?;
         let mut routes = Vec::new();
+        let mut interface = once_per_interface(if_name);
         loop {
             let bytes = self.receive(budget)?;
             let messages = checked_messages(&bytes, sequence, self.port)?;
@@ -1350,7 +1362,7 @@ impl KernelFib {
                         if flags != NLM_F_MULTI {
                             return Err(invalid("non-multipart route dump response"));
                         }
-                        if let Some(route) = parse_owned_route(message)? {
+                        if let Some(route) = parse_owned_route_with(message, &mut interface)? {
                             routes.push(route);
                         }
                         budget.remaining()?;
@@ -1844,6 +1856,34 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(hops[0].iface.as_deref(), Some("original-name"));
         assert!(checked_multipath(libc::AF_INET as u8, &hop, &mut |_| None).is_err());
+    }
+
+    #[test]
+    fn a_readback_asks_for_the_name_of_each_interface_once() {
+        let message = |prefix: &str, index: u32| {
+            let hop = NextHop::via("192.0.2.1".parse().unwrap());
+            let route = Route::new(p(prefix), Protocol::Bgp, vec![hop], 20);
+            let mut message =
+                build_route_msg(RTM_NEWROUTE, 0, 7, &route.prefix, route.table, Some(&route));
+            push_attr(&mut message, RTA_OIF, &index.to_ne_bytes());
+            message
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut interface = once_per_interface(|index| {
+            asked.borrow_mut().push(index);
+            (index != 44).then(|| format!("port{index}"))
+        });
+        let mut name = |message: &[u8]| {
+            parse_owned_route_with(message, &mut interface)
+                .map(|route| route.unwrap().nexthops[0].iface.clone().unwrap())
+        };
+        assert_eq!(name(&message("198.18.1.0/24", 42)).unwrap(), "port42");
+        assert_eq!(name(&message("198.18.2.0/24", 42)).unwrap(), "port42");
+        assert_eq!(name(&message("198.18.3.0/24", 43)).unwrap(), "port43");
+        // One that is gone stays an error for every route over it.
+        assert!(name(&message("198.18.4.0/24", 44)).is_err());
+        assert!(name(&message("198.18.5.0/24", 44)).is_err());
+        assert_eq!(*asked.borrow(), [42, 43, 44]);
     }
 
     #[test]
