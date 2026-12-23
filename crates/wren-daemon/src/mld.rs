@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
 use std::mem;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
@@ -48,6 +48,7 @@ use wren_igmp::{
 };
 
 use crate::igmp::QuerierConfig;
+use crate::links::Housekeeping;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 use crate::waiting::{index_or, is_up, Receiver, Waiting};
 
@@ -162,6 +163,8 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
     query_tick.reset();
     let mut housekeep = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let used = cfg.querier_interfaces.iter().chain(&cfg.downstream);
+    let mut housekeep = Housekeeping::new(housekeep, used.chain(&cfg.upstream));
 
     loop {
         tokio::select! {
@@ -458,38 +461,17 @@ fn spawn_reader(sock: Arc<UdpSocket>, ifindex: u32, tx: mpsc::Sender<Packet>) ->
 }
 
 /// The first link-local (`fe80::/10`) IPv6 address of every interface that has one (the
-/// source querier election compares), via `getifaddrs`.
+/// source querier election compares).
 fn iface_linklocal_v6s() -> HashMap<String, Ipv6Addr> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return HashMap::new();
-    }
     let mut found = HashMap::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let node = unsafe { &*cur };
-        if !node.ifa_addr.is_null() {
-            // SAFETY: ifa_name is a valid C string; ifa_addr points at a sockaddr.
-            let name = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) };
-            let fam = unsafe { (*node.ifa_addr).sa_family } as i32;
-            if fam == libc::AF_INET6 {
-                // SAFETY: an AF_INET6 sockaddr is a sockaddr_in6.
-                let sin6 = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in6) };
-                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                let o = ip.octets();
-                if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
-                    found
-                        .entry(name.to_string_lossy().into_owned())
-                        .or_insert(ip);
-                }
+    for a in crate::connected::all().unwrap_or_default() {
+        match a.addr {
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => {
+                found.entry(a.interface).or_insert(ip);
             }
+            _ => {}
         }
-        cur = node.ifa_next;
     }
-    // SAFETY: freeing the list getifaddrs allocated.
-    unsafe { libc::freeifaddrs(head) };
     found
 }
 

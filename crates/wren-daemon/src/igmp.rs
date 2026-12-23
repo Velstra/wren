@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
 use std::io;
 use std::mem;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
@@ -46,6 +46,7 @@ use wren_igmp::proxy::{ForwardingEntry, IgmpProxy, ProxyAction};
 use wren_igmp::wire::{encode_float, GroupRecord, Message, Query, RecordType};
 use wren_igmp::{is_link_local_control, ALL_HOSTS, IGMPV3_ALL_ROUTERS, IGMP_PROTO};
 
+use crate::links::Housekeeping;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 use crate::waiting::{index_or, is_up, Receiver, Waiting};
 
@@ -205,6 +206,8 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
     query_tick.reset(); // the immediate first tick is the startup query above
     let mut housekeep = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let used = cfg.querier_interfaces.iter().chain(&cfg.downstream);
+    let mut housekeep = Housekeeping::new(housekeep, used.chain(&cfg.upstream));
 
     loop {
         tokio::select! {
@@ -613,37 +616,17 @@ fn ipv4_parse(buf: &[u8]) -> Option<(Ipv4Addr, &[u8])> {
 }
 
 /// The first usable IPv4 address of every interface that has one (the source querier
-/// election compares), via `getifaddrs`.
+/// election compares).
 fn iface_ipv4s() -> HashMap<String, Ipv4Addr> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return HashMap::new();
-    }
     let mut found = HashMap::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let node = unsafe { &*cur };
-        if !node.ifa_addr.is_null() {
-            // SAFETY: ifa_name is a valid C string; ifa_addr points at a sockaddr.
-            let name = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) };
-            let fam = unsafe { (*node.ifa_addr).sa_family } as i32;
-            if fam == libc::AF_INET {
-                // SAFETY: an AF_INET sockaddr is a sockaddr_in.
-                let sin = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                if !ip.is_loopback() && !ip.is_unspecified() {
-                    found
-                        .entry(name.to_string_lossy().into_owned())
-                        .or_insert(ip);
-                }
+    for a in crate::connected::all().unwrap_or_default() {
+        match a.addr {
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+                found.entry(a.interface).or_insert(ip);
             }
+            _ => {}
         }
-        cur = node.ifa_next;
     }
-    // SAFETY: freeing the list getifaddrs allocated.
-    unsafe { libc::freeifaddrs(head) };
     found
 }
 

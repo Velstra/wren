@@ -21,6 +21,5 @@ source "$INTEROP_LIB_DIR/parallel-lib.sh"
 source "$INTEROP_LIB_DIR/link-down-lib.sh"
 
 IGP=rip FAMS=4 IGP_EXT=0
-interop_known_fail "down-outage4 carrier-outage4" "$LINK_DOWN_STAYS" link_down_stays
 link_down_case 60
 interop_finish

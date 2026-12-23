@@ -81,6 +81,26 @@ The default eBGP policy requires explicit filters for each direction. The [confi
 A route that carries `no-export`, `no-advertise` or `no-export-subconfed` (RFC 1997) is held back from the peers these name, whatever the export filter does with it. The community counts if the route has it before the export filter runs: from the peer it was learned from, from `community`, or from the filter it was redistributed through. When the export filter of a neighbor sets `no-export`, the route is sent with it, which asks that neighbor to keep the route in its own AS. To hold a route back from one neighbor, reject it in the export filter.
 
 
+## Keep a session over a short link failure {#fast-external-failover}
+
+When the link to a directly connected external neighbor goes down, or the one to a neighbor with a link-local address, Wren ends the session at once and removes its routes. FRR and most other routers do the same. An interruption of a fraction of a second is enough: the session has to be set up again and the routes exchanged once more.
+
+If traffic has no other path anyway, it can be better to let the session wait:
+
+```toml
+[bgp]
+enabled                = true
+local-as               = 65001
+fast-external-failover = false   # default: true
+```
+
+It then survives an interruption shorter than the hold time, if the neighbor keeps it as well. The other side of this: a neighbor that is really gone is only noticed when the hold time ends, or by [BFD](bfd.md).
+
+A link that goes down also ends the graceful restart of the neighbor behind it, and the routes kept for it are removed. A neighbor whose link drops when it restarts therefore gains nothing from graceful restart, unless `fast-external-failover = false` keeps the routes.
+
+The setting applies to all neighbors of a `[bgp]` section. It takes effect when Wren starts. A SIGHUP reload does not change it.
+
+
 ## Carry VRF routes between PEs with VPNv4 {#vpnv4-l3vpn-rfc-4364}
 
 BGP/MPLS IP VPNs (RFC 4364) let two provider-edge routers exchange the routes of many [VRFs](../vrf.md) over one BGP session. Each route travels as a VPN-IPv4 route (AFI 1 / SAFI 128): its VRF's route distinguisher (RD) makes overlapping customer prefixes unique, its route targets (RTs) decide which VRFs on the far side import it, and an MPLS label names the VRF it came from.

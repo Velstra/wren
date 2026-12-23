@@ -31,9 +31,11 @@ use std::time::{Duration, Instant};
 
 use wren_core::{Fib, FibChange, FibError, FibErrorKind, NextHop, Prefix, Protocol, Route};
 
+mod addresses;
 mod monitor;
 
-pub use monitor::{KernelEvent, KernelMonitor, RouteChange};
+pub use addresses::{interface_addresses, Address, InterfaceAddress};
+pub use monitor::{KernelEvent, KernelMonitor, Link, RouteChange, FIRST_LISTING};
 
 // --- rtnetlink constants (stable kernel ABI; not all are in `libc`) ----------
 
@@ -135,6 +137,11 @@ fn owned_protocol(rtprot: u8) -> Option<Protocol> {
         RTPROT_BGP => Protocol::Bgp,
         _ => return None,
     })
+}
+
+/// The name of the interface with this index, or `None` if it is gone.
+pub fn interface_name(index: u32) -> Option<String> {
+    if_name(index)
 }
 
 /// Resolve an interface index back to its name, or `None` if it is gone.

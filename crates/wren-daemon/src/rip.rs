@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::links::Housekeeping;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 use crate::waiting::{Receiver, Waiting};
 use tokio::net::UdpSocket;
@@ -271,7 +272,7 @@ pub async fn run(
         return Ok(());
     }
     let mut waiting = Waiting::new("RIP");
-    for name in interfaces {
+    for name in &interfaces {
         waiting.add(name, ());
     }
     let mut ifaces: Vec<Iface> = Vec::new();
@@ -291,7 +292,8 @@ pub async fn run(
     periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
     periodic.tick().await; // consume the immediate first tick
                            // The first tick, which is immediate, starts on the interfaces that are there.
-    let mut housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
+    let housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
+    let mut housekeeping = Housekeeping::new(housekeeping, &interfaces);
 
     // The peers we currently run a BFD session to (the gateways of our learned
     // routes). Kept in step with the table after every change; empty when off.
@@ -345,6 +347,10 @@ pub async fn run(
                     .into_iter()
                     .partition(|i| !i.receiver.is_lost("RIP", &i.name, i.ifindex));
                 ifaces = kept;
+                if !lost.is_empty() {
+                    // Only the best route is kept, so ask the others for theirs.
+                    ifaces.iter_mut().for_each(|i| i.greeted = Greeted::No);
+                }
                 for iface in lost {
                     events.extend(table.expire_interface(iface.ifindex, now));
                     waiting.add(iface.name, ());

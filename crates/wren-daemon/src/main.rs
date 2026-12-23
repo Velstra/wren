@@ -35,6 +35,8 @@ mod fibwatch;
 mod igmp;
 #[cfg(feature = "isis")]
 mod isis;
+#[cfg_attr(not(feature = "rip"), allow(dead_code))]
+mod links;
 #[cfg(any(feature = "ospf", feature = "ospf3"))]
 mod local_addrs;
 mod loglimit;
@@ -2981,6 +2983,7 @@ fn build_bgp_config(
         local_as: bgp.local_as,
         router_id,
         hold_time,
+        fast_external_failover: bgp.fast_external_failover,
         peers,
         originate,
         next_hop6,

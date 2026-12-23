@@ -18,6 +18,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`fast-external-failover` in `[bgp]`.** On by default: the session with a directly
+  connected external neighbour, or one with a link-local address, ends as soon as its
+  link goes down. `false` lets it survive a short interruption.
 - **The interoperability matrix covers the interior protocols, and runs in CI.**
   `scripts/interop-matrix.sh` has 50 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
   Babel, IS-IS and BFD against FRR and BIRD: exchange, withdrawal, link flaps
@@ -944,6 +947,24 @@ follows [Semantic Versioning](https://semver.org/).
   but VRRP stayed deaf on it until a restart. RIP and RIPng withdraw the routes and
   networks of a deleted interface at once, and follow addresses assigned or removed
   later. OSPFv2, OSPFv3, IS-IS and Babel still need their interfaces at startup.
+- **RIP, RIPng, PIM-SM and BGP react to a link that goes down at once.** They kept
+  their neighbours, and the routes through them, until a hold or route timeout: up to
+  three minutes. Now they drop them as soon as the interface is set down or loses its
+  carrier, also during a graceful restart, and start again when it is back. A link that
+  keeps going down is held back for up to 30 seconds. RIP and RIPng no longer advertise
+  the network of an interface without a carrier. BGP does this for neighbours that are
+  directly connected. OSPFv2, OSPFv3, IS-IS and Babel still wait for missing Hellos.
+- **RIP, RIPng, BGP and multicast no longer stall on a host that creates and deletes links
+  all the time**, as one with many containers does. They read the interface addresses with
+  `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
+  took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
+  the addresses as it follows the links, for BFD too.
+- **IS-IS announces a link-local address that appears after its start.** The kernel only
+  has one a second or two after the link came up. IS-IS did not look again, so its
+  neighbours had no IPv6 next hop over that link until it was restarted.
+- **BFD sessions come up on a host that creates and deletes links all the time.** Every
+  packet was discarded as received on the wrong interface, because the list of VRFs was
+  thrown away whenever a link changed while it was read.
 - **`wren check` warns about a missing interface instead of refusing the file.**
 - **RIP ignores a datagram with the source address 0.0.0.0.** It installed
   routes with that address as their gateway.
