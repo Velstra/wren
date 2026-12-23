@@ -957,11 +957,14 @@ async fn a_summary_from_before_a_restart_is_aged_out() {
 impl Link {
     /// The second after its start in which `sides[0]` withdraws a summary from before. The
     /// exchange is over in second 8.
-    pub(super) async fn leftover_withdrawn_at(&mut self) -> u64 {
+    pub(super) async fn leftover_withdrawn_at(&mut self, third: Option<NeighborState>) -> u64 {
         self.now = 3;
         self.sides[1].lsa_installed_at.clear();
         assert!(self.run(2, |_| 1).await, "{}", self.describe());
         assert_eq!(summaries(&self.sides[1]), 1);
+        if let Some(state) = third {
+            add_neighbor(&mut self.sides[0], Ipv4Addr::new(9, 9, 9, 9), state);
+        }
         for now in self.now..300 {
             self.sides[0].flush_leftovers(now).await;
             self.collect(0);
@@ -985,7 +988,21 @@ async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
         if other_link {
             attach(&mut link.sides[0], BACKBONE, 7);
         }
-        assert_eq!(link.leftover_withdrawn_at().await, expected);
+        assert_eq!(link.leftover_withdrawn_at(None).await, expected);
+    }
+}
+
+/// The same for a second neighbour on a link that is not done with the exchange yet.
+#[tokio::test]
+async fn a_summary_from_before_a_restart_waits_for_a_slow_neighbour() {
+    for (state, expected) in [
+        (NeighborState::TwoWay, 18), // as two routers that are not designated stay
+        (NeighborState::ExStart, 50),
+        (NeighborState::Loading, 50),
+    ] {
+        let mut link = Link::border_routers().await;
+        link.restart(0).await;
+        assert_eq!(link.leftover_withdrawn_at(Some(state)).await, expected);
     }
 }
 

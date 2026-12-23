@@ -2451,7 +2451,7 @@ impl Ospf {
     }
 
     /// Since when, after our start, the neighbours have told us what they know: every link
-    /// has a Full one, or the time to find one is over. In a graceful restart it is the end
+    /// has a Full one and none is still in the exchange, or the time for it is over. In a graceful restart it is the end
     /// of the grace period, because a change of our LSAs before ends it (RFC 3623 §3.2).
     fn routes_known_since(&mut self, now: u64) -> Option<u64> {
         let wait = u64::from(self.cfg.dead_interval);
@@ -2459,8 +2459,16 @@ impl Ospf {
             (false, wait.max(self.cfg.grace_period.into()))
         } else {
             let is_full = |n: &OspfNeighbor| n.fsm.state == NeighborState::Full;
+            let in_exchange = |n: &OspfNeighbor| {
+                use NeighborState::{ExStart, Exchange, Loading};
+                matches!(n.fsm.state, ExStart | Exchange | Loading)
+            };
             let mut links = self.ifaces.iter().filter(|i| !i.passive);
-            (links.all(|i| i.neighbors.values().any(is_full)), wait)
+            let known = links.all(|i| {
+                let mut neighbors = i.neighbors.values();
+                neighbors.clone().any(is_full) && !neighbors.any(in_exchange)
+            });
+            (known, wait)
         };
         if self.routes_known_at.is_none() && (all_full || now >= latest) {
             self.routes_known_at = Some(now.min(latest));
@@ -4298,6 +4306,12 @@ mod tests {
 
     /// OSPFv2 finds the next hop in the Router-LSA.
     pub(super) fn learn_link_lsa(_: &mut Ospf, _: Ipv4Addr) {}
+
+    pub(super) fn add_neighbor(speaker: &mut Ospf, id: Ipv4Addr, state: NeighborState) {
+        let mut neighbor = OspfNeighbor::new(id, Ipv4Addr::UNSPECIFIED, 0);
+        neighbor.fsm.state = state;
+        speaker.ifaces[0].neighbors.insert(id, neighbor);
+    }
 
     pub(super) fn become_asbr(speaker: &mut Ospf) {
         let external = External {
