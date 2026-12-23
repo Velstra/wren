@@ -46,6 +46,27 @@ fn ipv4_socket() -> TcpSocket {
     socket
 }
 
+/// The kind of socket wren listens on when one of its peers has an IPv6 address.
+fn dual_stack_socket() -> TcpSocket {
+    let socket = TcpSocket::new_v6().unwrap();
+    setsockopt_i32(socket.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0).unwrap();
+    socket.bind((Ipv6Addr::UNSPECIFIED, 0).into()).unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn an_ipv4_peer_has_its_key_on_a_dual_stack_listener() {
+    let md5 = |password: &str| TcpAuth::Md5(password.into());
+    assert!(connects(dual_stack_socket(), &md5("one"), &md5("one")).await);
+    assert!(!connects(dual_stack_socket(), &md5("one"), &md5("two")).await);
+    assert!(!connects(dual_stack_socket(), &md5("one"), &TcpAuth::None).await);
+    if has_tcp_ao() {
+        assert!(connects(dual_stack_socket(), &ao("one"), &ao("one")).await);
+        assert!(!connects(dual_stack_socket(), &ao("one"), &ao("two")).await);
+        assert!(!connects(dual_stack_socket(), &ao("one"), &TcpAuth::None).await);
+    }
+}
+
 #[tokio::test]
 async fn the_whole_tcp_ao_key_counts() {
     if !has_tcp_ao() {

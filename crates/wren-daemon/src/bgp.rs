@@ -492,8 +492,7 @@ impl TcpAuth {
     }
 
     /// Install this scheme's key for `peer` on socket `fd`, before the handshake.
-    /// `peer` may be IPv4 or IPv6 — the key is installed with a matching-family
-    /// sockaddr (host `/32` or `/128`).
+    /// `peer` may be IPv4 or IPv6, and `fd` a socket of either family that can reach it.
     fn install(&self, fd: i32, peer: IpAddr) -> std::io::Result<()> {
         match self {
             TcpAuth::None => Ok(()),
@@ -5580,10 +5579,10 @@ fn set_tcp_md5(fd: i32, peer: IpAddr, password: &str) -> std::io::Result<()> {
         ));
     }
     let mut sig: TcpMd5Sig = unsafe { std::mem::zeroed() };
-    // The peer address (v4 or v6) goes into the sockaddr_storage `tcpm_addr` field;
+    // The peer address goes into the sockaddr_storage `tcpm_addr` field;
     // `tcpm_flags == 0` means an exact (non-prefix) host match, so `tcpm_prefixlen`
     // stays zero for both families.
-    (sig.tcpm_addr, _) = peer_storage(peer);
+    sig.tcpm_addr = key_address(fd, peer)?;
     sig.tcpm_keylen = key.len() as u16;
     sig.tcpm_key[..key.len()].copy_from_slice(key);
     let rc = unsafe {
@@ -5599,6 +5598,32 @@ fn set_tcp_md5(fd: i32, peer: IpAddr, password: &str) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The address of `peer` as the kernel wants it for a key on socket `fd`: an IPv6 socket
+/// takes only IPv6 addresses, so that of an IPv4 peer has to be v4-mapped there.
+fn key_address(fd: i32, peer: IpAddr) -> std::io::Result<libc::sockaddr_storage> {
+    let mut domain: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `domain` and `len` live until the call returns, and `len` is the size of
+    // `domain`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            std::ptr::addr_of_mut!(domain).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let address = match peer {
+        IpAddr::V4(v4) if domain == libc::AF_INET6 => IpAddr::V6(v4.to_ipv6_mapped()),
+        peer => peer,
+    };
+    Ok(peer_storage(address).0)
 }
 
 /// Linux `struct tcp_ao_add` (the argument to the `TCP_AO_ADD_KEY` setsockopt,
@@ -5647,8 +5672,7 @@ fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8) -> std::io::Result<(
         ));
     }
     let mut ao: TcpAoAdd = unsafe { std::mem::zeroed() };
-    // The peer address (v4 or v6) goes into the sockaddr_storage `addr` field.
-    (ao.addr, _) = peer_storage(peer);
+    ao.addr = key_address(fd, peer)?;
     let alg = b"hmac(sha1)";
     ao.alg_name[..alg.len()].copy_from_slice(alg);
     ao.set_flags = 0b11; // set_current | set_rnext: use this key right away
@@ -5904,8 +5928,8 @@ async fn connect_bound(
 /// The socket family follows the authenticated peers: an all-IPv4 auth set keeps a
 /// plain `AF_INET` listener, while any IPv6-transport authenticated peer promotes it to
 /// an `AF_INET6` dual-stack socket (`IPV6_V6ONLY` off) so it accepts both IPv6 peers and
-/// IPv4 peers (delivered v4-mapped). Each peer's key is installed with its own address
-/// family (`set_tcp_*` builds a `/32` or `/128` sockaddr accordingly).
+/// IPv4 peers (delivered v4-mapped). Each key is installed with the peer's address in
+/// the family of the socket (see [`key_address`]).
 fn bind_listener_authed(
     peers: &[BgpPeerCfg],
     vrf_device: Option<&str>,
@@ -5927,9 +5951,8 @@ fn bind_listener_authed(
         for p in peers {
             let auth = p.tcp_auth();
             if auth.is_enabled() {
-                // Installed with the peer's own family — a v4 key as a sockaddr_in, a v6
-                // key as a sockaddr_in6. On the dual-stack socket the kernel folds a
-                // v4-mapped inbound connection back to its IPv4 key.
+                // On the dual-stack socket the kernel takes the key of an IPv4 peer
+                // under its v4-mapped address, and finds it for the peer's connections.
                 auth.install(fd, p.addr)?;
             }
         }
