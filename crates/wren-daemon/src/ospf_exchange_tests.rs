@@ -1265,3 +1265,44 @@ async fn an_asbr_behind_another_border_router_is_used_and_announced() {
     link.sides[0].scheduled_spf().await;
     assert_eq!(asbrs_announced_into(&link.sides[0], AREA_1), []);
 }
+
+/// A router in several areas without the backbone is no border router (RFC 3509 §2.1). It
+/// does not say it is one, and it uses what the border routers announce into its areas.
+#[tokio::test]
+async fn a_router_without_the_backbone_uses_the_summaries_of_all_its_areas() {
+    let asbr = Ipv4Addr::new(9, 9, 9, 9);
+    let mut link = Link::border_routers().await;
+    learn_link_lsa(&mut link.sides[0], HIGH);
+    let (external, lsa) = external_route_of(asbr);
+    let mut lsas = vec![lsa, asbr_summary_of(HIGH, asbr, 7)];
+    lsas[1].stamp();
+    link.now += 2;
+    let speaker = &mut link.sides[0];
+    speaker
+        .handle_lsu(0, HIGH, LinkStateUpdate { lsas }, link.now)
+        .await;
+
+    // The link to the border router is in area 2 now, not in the backbone.
+    speaker.ifaces[0].area = AREA_2;
+    let area = speaker.areas.remove(&BACKBONE).unwrap();
+    speaker.areas.insert(AREA_2, area);
+    speaker.reoriginate_and_flood().await;
+    speaker.run_spf_and_announce().await;
+    assert!(
+        speaker.announced.contains(&attached(2)),
+        "{:?}",
+        speaker.announced
+    );
+    assert!(
+        speaker.announced.contains(&external),
+        "{:?}",
+        speaker.announced
+    );
+    let own = speaker.areas[&AREA_1].lsdb.iter();
+    let own = own.filter(|l| l.header.advertising_router == LOW);
+    let mut flags = own.filter_map(|l| match &l.body {
+        LsaBody::Router(router) => Some(router.flags),
+        _ => None,
+    });
+    assert_eq!(flags.next().unwrap() & RTR_FLAG_B, 0);
+}

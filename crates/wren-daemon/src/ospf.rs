@@ -2523,26 +2523,22 @@ impl Ospf {
 
         // What other border routers announce into the backbone, and is not inside an area of
         // ours.
-        let backbone = intra.get(&BACKBONE);
-        let mut beyond = backbone.map_or_else(Vec::new, |res| {
-            spf::inter_area_routes(&self.areas[&BACKBONE].lsdb, res, self.cfg.router_id)
-        });
+        let backbone = &self.areas[&BACKBONE].lsdb;
+        let mut beyond = spf::inter_area_routes(backbone, &intra[&BACKBONE], self.cfg.router_id);
         let inside: HashSet<Prefix> = intra
             .values()
             .flat_map(|res| res.routes.iter().map(|r| r.prefix))
             .collect();
         beyond.retain(|r| !inside.contains(&r.prefix));
-        let mut asbrs_beyond = backbone.map_or_else(BTreeMap::new, |res| {
-            spf::inter_area_asbrs(&self.areas[&BACKBONE].lsdb, res, self.cfg.router_id)
-        });
+        let mut asbrs_beyond =
+            spf::inter_area_asbrs(backbone, &intra[&BACKBONE], self.cfg.router_id);
         // A path through an area without type-5 LSAs does not count for them.
         let with_externals = || intra.iter().filter(|(area, _)| !self.no_externals(**area));
         asbrs_beyond.retain(|id, _| with_externals().all(|(_, res)| !res.routers.contains_key(id)));
 
         for &dest in &areas {
-            // Nothing leads from one area to another without the backbone (§3.1). It gets only
-            // what is inside our areas, or the summaries would go round.
-            let sources = areas.iter().filter(|a| **a != dest && backbone.is_some());
+            // The backbone gets only what is inside our areas, or the summaries would go round.
+            let sources = areas.iter().filter(|a| **a != dest);
             let routes = sources
                 .flat_map(|a| &intra[a].routes)
                 .chain(beyond.iter().filter(|_| dest != BACKBONE))
@@ -2608,7 +2604,7 @@ impl Ospf {
         beyond: &BTreeMap<Ipv4Addr, AsbrPath>,
     ) -> BTreeMap<Prefix, (u8, LsaBody)> {
         let mut costs: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
-        if self.no_externals(dest) || !intra.contains_key(&BACKBONE) {
+        if self.no_externals(dest) {
             return BTreeMap::new();
         }
         for (area, res) in intra {
@@ -2995,20 +2991,26 @@ impl Ospf {
         let intra_prefixes: HashSet<Prefix> = chosen.keys().copied().collect();
         let routers = merged.routers.len();
 
-        // Inter-area routes: an ABR examines only the backbone; a non-ABR its area.
-        let inter_src = if self.is_abr() {
-            self.areas.contains_key(&BACKBONE).then_some(BACKBONE)
+        // Inter-area routes: an ABR examines only the backbone; a non-ABR all its areas (RFC
+        // 3509 §2.2).
+        let inside: HashSet<Ipv4Addr> = merged.routers.keys().copied().collect();
+        let sources = if self.is_abr() {
+            vec![BACKBONE]
         } else {
-            areas.first().copied()
+            areas.clone()
         };
-        if let Some(area) = inter_src {
+        for area in sources {
             let res = spf::compute(&self.areas[&area].lsdb, self.cfg.router_id);
-            let mut asbrs =
-                spf::inter_area_asbrs(&self.areas[&area].lsdb, &res, self.cfg.router_id);
-            asbrs.retain(|id, _| !merged.routers.contains_key(id)); // intra-area wins
-            for (id, path) in asbrs {
-                merged.routers.insert(id, path.cost);
-                merged.router_nexthops.insert(id, path.gateways);
+            for (id, path) in
+                spf::inter_area_asbrs(&self.areas[&area].lsdb, &res, self.cfg.router_id)
+            {
+                if inside.contains(&id) {
+                    continue; // intra-area wins
+                }
+                if merged.routers.get(&id).is_none_or(|cost| path.cost < *cost) {
+                    merged.routers.insert(id, path.cost);
+                    merged.router_nexthops.insert(id, path.gateways);
+                }
             }
             for r in spf::inter_area_routes(&self.areas[&area].lsdb, &res, self.cfg.router_id) {
                 if intra_prefixes.contains(&r.prefix) {
@@ -3480,18 +3482,14 @@ impl Ospf {
         }
     }
 
-    /// Whether this router has interfaces in more than one area.
+    /// Whether this router is an area border router: it has interfaces in several areas, and
+    /// one of them is the backbone (RFC 3509 §2.1). Without the backbone it leads no traffic
+    /// from one area to the other.
     fn is_abr(&self) -> bool {
-        let mut seen: Option<Ipv4Addr> = None;
         let loopbacks = self.loopbacks.iter().map(|lo| lo.area);
-        for area in self.ifaces.iter().map(|i| i.area).chain(loopbacks) {
-            match seen {
-                None => seen = Some(area),
-                Some(a) if a != area => return true,
-                _ => {}
-            }
-        }
-        false
+        let ifaces = self.ifaces.iter().map(|i| i.area);
+        let areas: HashSet<Ipv4Addr> = ifaces.chain(loopbacks).collect();
+        areas.len() > 1 && areas.contains(&BACKBONE)
     }
 
     fn alloc_dd_seq(&mut self) -> u32 {
@@ -4599,6 +4597,7 @@ mod tests {
         let (area_2, abr) = (ip("0.0.0.2"), ip("9.9.9.9"));
         let mut speaker = beside_a_router(NSSA).await;
         attach(&mut speaker, area_2, 5);
+        attach(&mut speaker, BACKBONE, 6);
         let backbone = beside_a_router(BACKBONE)
             .await
             .areas

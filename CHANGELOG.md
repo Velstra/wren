@@ -739,6 +739,10 @@ follows [Semantic Versioning](https://semver.org/).
   an LSA of ours with MaxSequenceNumber, for example a forged one, the two routers sent
   their copies to each other without end. Wren now withdraws the LSA and originates it
   again with the first number once the neighbours have acknowledged that.
+- **A router in several OSPF areas, none of them the backbone, uses the summaries it
+  receives.** Wren called itself a border router then and ignored them, so it had no route
+  to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,
+  it leads no traffic between its areas. This concerned OSPFv2 and OSPFv3.
 - **External routes of a router in another area work in OSPFv2 and OSPFv3.** Wren neither
   announced nor used the LSAs that lead to such a router (ASBR-summary, type 4, and
   Inter-Area-Router-LSA). The routes were missing on Wren behind any border router, and on
