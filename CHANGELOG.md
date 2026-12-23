@@ -11,6 +11,10 @@ follows [Semantic Versioning](https://semver.org/).
 - **BGP with TCP-AO: update both ends together.** Between a wren with the `ao-key`
   correction below and one without it, a session with an `ao-key` stays down until
   both are updated. Sessions with a TCP-MD5 `password` are not affected.
+  Check the keys before the update. Two ends whose keys differ only in the last four
+  characters used to connect and no longer do. A key of four characters or fewer was
+  as good as none, because only its length counted. When the keys do not match, the
+  kernel drops the segments: the session stays down, and wren's log does not say why.
 
 ### Fixed
 
