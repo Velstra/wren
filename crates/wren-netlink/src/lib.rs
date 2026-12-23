@@ -2934,6 +2934,13 @@ mod tests {
                     .any(|line| connected.lines().any(|original| original == line)),
                 "connected route changed: before={connected}; after={after}"
             );
+            // It wins over the connected route, so the gateways of other tests would
+            // stay unreachable.
+            let other = remaining
+                .iter()
+                .find(|r| r.prefix == p(prefix) && r.metric == 21)
+                .unwrap();
+            fib.remove_owned(other).unwrap();
         }
     }
 
