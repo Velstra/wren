@@ -713,27 +713,77 @@ impl PathAttribute {
         out.extend_from_slice(&value);
     }
 
+    /// Split the first attribute off `buf` without reading its value: the type code, the
+    /// value and the number of octets it takes. `None` if it does not fit into `buf`.
+    pub(crate) fn split_first(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
+        let (&flags, &type_code) = (buf.first()?, buf.get(1)?);
+        let (len, header) = if flags & FLAG_EXTENDED_LEN != 0 {
+            (u16::from_be_bytes([*buf.get(2)?, *buf.get(3)?]) as usize, 4)
+        } else {
+            (*buf.get(2)? as usize, 3)
+        };
+        let end = header + len;
+        Some((type_code, buf.get(header..end)?, end))
+    }
+
+    /// The MP_UNREACH_NLRI that withdraws the routes in the value of an MP_REACH_NLRI
+    /// (whatever its next hop) or an MP_UNREACH_NLRI. `None` for any other attribute, and
+    /// if the routes cannot be read.
+    pub(crate) fn withdrawal_of(type_code: u8, value: &[u8]) -> Option<PathAttribute> {
+        let family = value.get(..3)?;
+        let nlri = match type_code {
+            Self::MP_UNREACH_NLRI => &value[3..],
+            // AFI(2) · SAFI(1) · NHLen(1) · NextHop(NHLen) · Reserved(1) · NLRI.
+            Self::MP_REACH_NLRI => value.get(4 + usize::from(*value.get(3)?) + 1..)?,
+            _ => return None,
+        };
+        Self::decode_mp_unreach(&[family, nlri].concat())
+    }
+
+    /// Decode the value of an MP_UNREACH_NLRI (RFC 4760 §4): AFI(2) · SAFI(1) · routes.
+    fn decode_mp_unreach(value: &[u8]) -> Option<PathAttribute> {
+        if value.len() < 3 {
+            return None;
+        }
+        let afi = u16::from_be_bytes([value[0], value[1]]);
+        let safi = value[2];
+        Some(if afi == AFI_L2VPN && safi == SAFI_EVPN {
+            let withdrawn = decode_evpn_nlris(&value[3..])?;
+            PathAttribute::MpUnreachEvpn { withdrawn }
+        } else if safi == SAFI_FLOWSPEC {
+            let withdrawn = decode_flowspec_nlris(&value[3..])?;
+            PathAttribute::MpUnreachFlowSpec { afi, withdrawn }
+        } else if safi == SAFI_SR_POLICY {
+            let withdrawn = decode_sr_policy_nlris(&value[3..], afi)?;
+            PathAttribute::MpUnreachSrPolicy { afi, withdrawn }
+        } else if afi == AFI_LINK_STATE && safi == SAFI_LINK_STATE {
+            let withdrawn = decode_ls_nlris(&value[3..])?;
+            PathAttribute::MpUnreachLinkState { withdrawn }
+        } else if afi == AFI_IPV4 && safi == SAFI_MPLS_VPN {
+            let withdrawn = decode_vpn_nlris(&value[3..])?;
+            PathAttribute::MpUnreachVpn { withdrawn }
+        } else {
+            // The same gate on the withdraw side. A withdraw for a
+            // family we never advertised support for cannot name a route
+            // we hold, and misparsing it would manufacture IPv4
+            // withdrawals out of somebody else's address format.
+            if !known_family(afi, safi) {
+                return None;
+            }
+            let withdrawn = decode_mp_prefixes(&value[3..], afi)?;
+            PathAttribute::MpUnreachNlri {
+                afi,
+                safi,
+                withdrawn,
+            }
+        })
+    }
+
     /// Decode one attribute from the front of `buf`, returning it and the number
     /// of bytes consumed. `four_octet` chooses the AS_PATH / AGGREGATOR width.
     pub fn decode(buf: &[u8], four_octet: bool) -> Option<(AttrOutcome, usize)> {
-        if buf.len() < 3 {
-            return None;
-        }
+        let (type_code, value, end) = Self::split_first(buf)?;
         let flags = buf[0];
-        let type_code = buf[1];
-        let (len, header) = if flags & FLAG_EXTENDED_LEN != 0 {
-            if buf.len() < 4 {
-                return None;
-            }
-            (u16::from_be_bytes([buf[2], buf[3]]) as usize, 4)
-        } else {
-            (buf[2] as usize, 3)
-        };
-        let end = header + len;
-        if buf.len() < end {
-            return None;
-        }
-        let value = &buf[header..end];
         let attr = match type_code {
             Self::ORIGIN => {
                 // RFC 4271 §4.3 / RFC 7606 §5: ORIGIN is a fixed 1-octet attribute.
@@ -888,43 +938,7 @@ impl PathAttribute {
                     }
                 }
             }
-            Self::MP_UNREACH_NLRI => {
-                if value.len() < 3 {
-                    return None;
-                }
-                let afi = u16::from_be_bytes([value[0], value[1]]);
-                let safi = value[2];
-                if afi == AFI_L2VPN && safi == SAFI_EVPN {
-                    let withdrawn = decode_evpn_nlris(&value[3..])?;
-                    PathAttribute::MpUnreachEvpn { withdrawn }
-                } else if safi == SAFI_FLOWSPEC {
-                    let withdrawn = decode_flowspec_nlris(&value[3..])?;
-                    PathAttribute::MpUnreachFlowSpec { afi, withdrawn }
-                } else if safi == SAFI_SR_POLICY {
-                    let withdrawn = decode_sr_policy_nlris(&value[3..], afi)?;
-                    PathAttribute::MpUnreachSrPolicy { afi, withdrawn }
-                } else if afi == AFI_LINK_STATE && safi == SAFI_LINK_STATE {
-                    let withdrawn = decode_ls_nlris(&value[3..])?;
-                    PathAttribute::MpUnreachLinkState { withdrawn }
-                } else if afi == AFI_IPV4 && safi == SAFI_MPLS_VPN {
-                    let withdrawn = decode_vpn_nlris(&value[3..])?;
-                    PathAttribute::MpUnreachVpn { withdrawn }
-                } else {
-                    // The same gate on the withdraw side. A withdraw for a
-                    // family we never advertised support for cannot name a route
-                    // we hold, and misparsing it would manufacture IPv4
-                    // withdrawals out of somebody else's address format.
-                    if !known_family(afi, safi) {
-                        return None;
-                    }
-                    let withdrawn = decode_mp_prefixes(&value[3..], afi)?;
-                    PathAttribute::MpUnreachNlri {
-                        afi,
-                        safi,
-                        withdrawn,
-                    }
-                }
-            }
+            Self::MP_UNREACH_NLRI => Self::decode_mp_unreach(value)?,
             Self::ORIGINATOR_ID => {
                 // RFC 7606 §5: ORIGINATOR_ID (RFC 4456) is exactly 4 octets — an
                 // over-long value is malformed, not truncated to its first four.

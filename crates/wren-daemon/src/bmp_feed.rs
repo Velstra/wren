@@ -306,11 +306,9 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
         }
     }
     announces.then_some(Update {
-        withdrawn: Vec::new(),
         attributes,
         nlri,
-        nlri_path_ids: Vec::new(),
-        withdrawn_path_ids: Vec::new(),
+        ..Default::default()
     })
 }
 

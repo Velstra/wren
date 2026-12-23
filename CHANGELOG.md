@@ -408,6 +408,14 @@ follows [Semantic Versioning](https://semver.org/).
   a route leak by RFC 9234, wren ignored it and kept forwarding along the old one,
   which the peer no longer offered. The same went for an EVPN or VPN-IPv4 route
   whose new next hop cannot be used.
+- **BGP: a malformed UPDATE withdraws all routes it names, not only the IPv4 ones.**
+  When an attribute was malformed or a mandatory one was missing, wren withdrew the
+  routes in the IPv4 NLRI field and forgot those in MP_REACH_NLRI and
+  MP_UNREACH_NLRI: IPv6, IPv4 with an IPv6 next hop, EVPN, VPN-IPv4, FlowSpec,
+  SR Policy and BGP-LS routes stayed in use (RFC 7606 §2). What was left of such an
+  UPDATE could also pass for the IPv4 End-of-RIB marker and end a graceful restart
+  early. A VPN-IPv4 UPDATE without ORIGIN or AS_PATH was accepted; it is now a
+  withdrawal, as for the other families.
 - **BGP: IPv4 routes with an IPv6 next hop (RFC 8950) can be withdrawn in
   MP_UNREACH_NLRI.** wren ignored such a withdrawal and kept the route. After a
   graceful restart it also flushed these routes at End-of-RIB although the peer had

@@ -666,6 +666,7 @@ fn update_of_every_family(as_path: Vec<u32>, otc: Option<u32>) -> Update {
         nlri: vec![pfx("10.1.0.0/16"), pfx("10.2.0.0/16")],
         nlri_path_ids: vec![4, 5],
         withdrawn_path_ids: vec![3],
+        malformed: false,
     }
 }
 

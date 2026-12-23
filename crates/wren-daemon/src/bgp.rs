@@ -4526,6 +4526,7 @@ fn reachability_to_withdrawals(
         nlri,
         nlri_path_ids,
         mut withdrawn_path_ids,
+        malformed,
     } = update;
     withdrawn_path_ids.resize(withdrawn.len(), 0);
     withdrawn_path_ids.extend(nlri_path_ids);
@@ -4545,6 +4546,7 @@ fn reachability_to_withdrawals(
         withdrawn,
         attributes,
         withdrawn_path_ids,
+        malformed,
         ..Default::default()
     }
 }
@@ -7659,9 +7661,7 @@ impl Session<'_> {
         self.send(&Message::Update(Update {
             withdrawn: vec![prefix; ids.len()],
             withdrawn_path_ids: ids.to_vec(),
-            attributes: vec![],
-            nlri: vec![],
-            nlri_path_ids: vec![],
+            ..Default::default()
         }))
         .await?;
         Ok(())
@@ -9562,7 +9562,7 @@ mod tests {
 
     /// The next UPDATE the session sends (skipping KEEPALIVEs), or the first other
     /// non-KEEPALIVE message as `Err`.
-    async fn next_update(rd: &mut PeerReader) -> std::result::Result<Update, Message> {
+    async fn next_update(rd: &mut PeerReader) -> std::result::Result<Update, Box<Message>> {
         loop {
             let msg = timeout(Duration::from_secs(5), rd.next(true, AddPath::ipv4(false)))
                 .await
@@ -9571,7 +9571,7 @@ mod tests {
             match msg {
                 Message::Keepalive => continue,
                 Message::Update(u) => return Ok(u),
-                other => return Err(other),
+                other => return Err(Box::new(other)),
             }
         }
     }
@@ -9671,7 +9671,7 @@ mod tests {
         loop {
             match next_update(&mut rd).await {
                 Ok(update) => markers.push(update.end_of_rib().expect("only End-of-RIB markers")),
-                Err(Message::RouteRefresh { .. }) => break,
+                Err(m) if matches!(*m, Message::RouteRefresh { .. }) => break,
                 Err(other) => panic!("unexpected {other:?}"),
             }
         }
@@ -9701,10 +9701,14 @@ mod tests {
             })
             .collect();
         let msgs = split_vpn_updates(&nlris, true, |chunk| Update {
-            attributes: vec![PathAttribute::MpReachVpn {
-                next_hop: encode_vpn_next_hop(Ipv4Addr::LOCALHOST),
-                nlri: chunk,
-            }],
+            attributes: vec![
+                PathAttribute::MpReachVpn {
+                    next_hop: encode_vpn_next_hop(Ipv4Addr::LOCALHOST),
+                    nlri: chunk,
+                },
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(vec![]),
+            ],
             ..Default::default()
         });
         assert!(msgs.len() > 1);
