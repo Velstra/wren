@@ -70,6 +70,13 @@ follows [Semantic Versioning](https://semver.org/).
   an unknown LSP with zero lifetime, checksum or sequence number was answered
   with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
   purge back into the database and kept it circulating between neighbours.
+- **BFD works after a boot that brings the addresses late.** When the way to a
+  BGP neighbour was missing at the moment Wren started, BFD logged "could not
+  open transmit socket; not tracking" and gave the neighbour up until the next
+  restart. BGP itself came up, so a failure was noticed only by its hold time.
+  BFD now tries again with every packet. It also looks up its own address again
+  until the session is Up, so one taken from an early default route no longer
+  sticks.
 - **BFD: a session no longer drops 0.9 s after coming Up against a peer that
   polls.** wren answered a Poll with its next periodic packet instead of at once
   (RFC 5880 §6.8.7), and kept the 1 s interval of the peer's Down state for that

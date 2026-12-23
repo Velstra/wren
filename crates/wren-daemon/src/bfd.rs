@@ -33,7 +33,7 @@ use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, FromRawFd};
-use std::{io, mem};
+use std::{io, mem, net};
 
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
@@ -52,6 +52,11 @@ const CONTROL_PORT: u16 = 3784;
 /// The IP TTL / IPv6 hop limit single-hop BFD transmits with, so the receiver can
 /// apply the GTSM check that the neighbour is exactly one hop away (RFC 5881 §5).
 const SINGLE_HOP_TTL: u32 = 255;
+
+/// How long a transmit socket is kept while its session is not Up. Just below the time
+/// between two packets then, 750 to 1000 ms, so that an answer sent in between does not open
+/// another one.
+const REOPEN_AFTER: Duration = Duration::from_millis(700);
 
 /// How a session is keyed and demultiplexed: the peer's address plus a scope. The
 /// scope is the interface index for an IPv6 **link-local** peer (two links can reuse
@@ -170,7 +175,14 @@ struct PeerSession {
     /// Until when the neighbour's last sequence number counts, see
     /// [`AuthState::forget_sequence`].
     auth_seq_until: Option<Instant>,
-    tx: UdpSocket,
+    /// `None` until the peer can be reached, see [`open_transmit`].
+    tx: Option<net::UdpSocket>,
+    /// When `tx` was opened last, or was tried to be.
+    tx_opened: Option<Instant>,
+    /// The source port, the same for every `tx` of the session (RFC 5881 §4). 0 before the first.
+    tx_port: u16,
+    /// Whether the last attempt to open `tx` failed, to log it only once.
+    tx_failed: bool,
     /// When to transmit the next Control packet.
     next_tx: Instant,
     /// When the last Control packet was transmitted; a changed transmit interval counts
@@ -182,8 +194,10 @@ struct PeerSession {
     /// The protocols to notify when this session goes down, by consumer.
     subscribers: HashMap<BfdConsumer, mpsc::Sender<IpAddr>>,
     /// The Echo function state (RFC 5880 §6.4), `None` unless Echo is enabled and the
-    /// peer is IPv4 with a resolvable egress interface.
+    /// peer has a resolvable egress interface.
     echo: Option<EchoState>,
+    /// The Echo timing if Echo is enabled.
+    echo_params: Option<EchoParams>,
 }
 
 /// Per-session BFD Echo state: where to send the looped packets, the sequence, and
@@ -345,7 +359,7 @@ pub async fn run(
             }
             () = &mut timer => {}
             Some(cmd) = register.recv() => {
-                handle_command(&mut sessions, &mut next_discr, cfg.session, cfg.auth.as_ref(), cfg.echo, cmd).await;
+                handle_command(&mut sessions, &mut next_discr, cfg.session, cfg.auth.as_ref(), cfg.echo, cmd);
             }
             Some(req) = queries.recv() => {
                 let resp = match req.query {
@@ -516,7 +530,7 @@ fn key_of(src: SocketAddr) -> PeerKey {
 
 /// Apply a registration command: create or extend a session on Register, shrink or
 /// remove it on Deregister.
-async fn handle_command(
+fn handle_command(
     sessions: &mut HashMap<PeerKey, PeerSession>,
     next_discr: &mut u32,
     session_cfg: SessionConfig,
@@ -540,42 +554,11 @@ async fn handle_command(
             }
             // A per-session key wins over the global `[bfd]` default.
             let effective_auth = auth.or_else(|| auth_cfg.cloned());
-            let tx = match build_tx_socket(peer, scope_id).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(%peer, error = %e, "BFD could not open transmit socket; not tracking");
-                    return;
-                }
-            };
             let discr = *next_discr;
             *next_discr += 1;
             let mut subscribers = HashMap::new();
             subscribers.insert(consumer, notify);
-            // Set up Echo (RFC 5880 §6.4) for a peer (v4 or v6) with a resolvable egress
-            // interface; the neighbour MAC is resolved lazily once Echo starts.
-            let echo = echo_cfg.and_then(|params| {
-                let (ifindex, ifname, our_ip) = match peer {
-                    IpAddr::V4(v4) => {
-                        let e = bfd_echo::egress_for(v4)?;
-                        (e.ifindex, e.ifname, IpAddr::V4(e.our_ip))
-                    }
-                    IpAddr::V6(v6) => {
-                        let e = bfd_echo::egress_for_v6(v6, scope_id)?;
-                        (e.ifindex, e.ifname, IpAddr::V6(e.our_ip))
-                    }
-                };
-                Some(EchoState {
-                    ifindex,
-                    ifname,
-                    our_ip,
-                    dst_mac: None,
-                    seq: 0,
-                    next_tx: Instant::now(),
-                    last_rx: None,
-                    params,
-                })
-            });
-            info!(%peer, ?consumer, auth = effective_auth.is_some(), echo = echo.is_some(), "BFD session started");
+            info!(%peer, ?consumer, auth = effective_auth.is_some(), echo = echo_cfg.is_some(), "BFD session started");
             sessions.insert(
                 key,
                 PeerSession {
@@ -583,12 +566,16 @@ async fn handle_command(
                     sess: Session::new(discr, session_cfg),
                     auth: effective_auth.map(|a| auth_state(&a, session_cfg.detect_mult)),
                     auth_seq_until: None,
-                    tx,
+                    tx: None,
+                    tx_opened: None,
+                    tx_port: 0,
+                    tx_failed: false,
                     next_tx: Instant::now(), // begin the handshake immediately
                     last_tx: None,
                     detect_deadline: None,
                     subscribers,
-                    echo,
+                    echo: None,
+                    echo_params: echo_cfg,
                 },
             );
         }
@@ -659,23 +646,21 @@ fn bind_rx_v6() -> Result<UdpSocket> {
 /// Open a connected transmit socket for `peer`: an ephemeral local port (RFC 5881
 /// §4 requires the source port be ephemeral) connected to the peer's 3784, sending
 /// with TTL / hop limit 255. For an IPv6 link-local peer the `scope_id` (interface
-/// index) pins the source interface.
-async fn build_tx_socket(peer: IpAddr, scope_id: u32) -> Result<UdpSocket> {
-    match peer {
+/// index) pins the source interface. `port` is the source port of the session if it has one;
+/// another is taken should it be in use by now.
+fn build_tx_socket(peer: IpAddr, scope_id: u32, port: u16) -> Result<net::UdpSocket> {
+    let bind =
+        |any: IpAddr| net::UdpSocket::bind((any, port)).or_else(|_| net::UdpSocket::bind((any, 0)));
+    let sock = match peer {
         IpAddr::V4(v4) => {
-            let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                .await
-                .context("binding tx socket")?;
+            let sock = bind(Ipv4Addr::UNSPECIFIED.into()).context("binding tx socket")?;
             sock.set_ttl(SINGLE_HOP_TTL).context("setting TTL 255")?;
             sock.connect((v4, CONTROL_PORT))
-                .await
                 .context("connecting tx socket")?;
-            Ok(sock)
+            sock
         }
         IpAddr::V6(v6) => {
-            let sock = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-                .await
-                .context("binding v6 tx socket")?;
+            let sock = bind(Ipv6Addr::UNSPECIFIED.into()).context("binding v6 tx socket")?;
             setsockopt_int(
                 sock.as_raw_fd(),
                 libc::IPPROTO_IPV6,
@@ -684,8 +669,66 @@ async fn build_tx_socket(peer: IpAddr, scope_id: u32) -> Result<UdpSocket> {
             )
             .context("setting IPV6_UNICAST_HOPS 255")?;
             let dst = SocketAddrV6::new(v6, CONTROL_PORT, 0, scope_id);
-            sock.connect(dst).await.context("connecting v6 tx socket")?;
-            Ok(sock)
+            sock.connect(dst).context("connecting v6 tx socket")?;
+            sock
+        }
+    };
+    sock.set_nonblocking(true)
+        .context("making the tx socket non-blocking")?;
+    Ok(sock)
+}
+
+/// Set up Echo (RFC 5880 §6.4) for a peer with a resolvable egress interface; the neighbour
+/// MAC is resolved once Echo starts.
+fn echo_state(params: EchoParams, peer: IpAddr, scope_id: u32) -> Option<EchoState> {
+    let (ifindex, ifname, our_ip) = match peer {
+        IpAddr::V4(v4) => {
+            let e = bfd_echo::egress_for(v4)?;
+            (e.ifindex, e.ifname, IpAddr::V4(e.our_ip))
+        }
+        IpAddr::V6(v6) => {
+            let e = bfd_echo::egress_for_v6(v6, scope_id)?;
+            (e.ifindex, e.ifname, IpAddr::V6(e.our_ip))
+        }
+    };
+    Some(EchoState {
+        ifindex,
+        ifname,
+        our_ip,
+        dst_mac: None,
+        seq: 0,
+        next_tx: Instant::now(),
+        last_rx: None,
+        params,
+    })
+}
+
+/// Open the transmit socket of a session that is not Up, again with every packet. At boot the
+/// address or the route to the peer can come after the session, and a default route that is
+/// there first gives the socket a source address that the peer does not know.
+fn open_transmit(s: &mut PeerSession, scope_id: u32) {
+    let now = Instant::now();
+    let recent = |t| now.duration_since(t) < REOPEN_AFTER;
+    if s.sess.state() == State::Up || s.tx_opened.is_some_and(recent) {
+        return;
+    }
+    s.tx_opened = Some(now);
+    // The old one first, or its port is still taken.
+    s.tx = None;
+    let peer = s.peer;
+    match build_tx_socket(peer, scope_id, s.tx_port) {
+        Ok(sock) => {
+            s.tx_port = sock.local_addr().map_or(0, |a| a.port());
+            s.tx = Some(sock);
+            s.echo = s.echo_params.and_then(|p| echo_state(p, peer, scope_id));
+            if mem::take(&mut s.tx_failed) {
+                info!(%peer, "BFD can send to the peer now");
+            }
+        }
+        Err(e) => {
+            if !mem::replace(&mut s.tx_failed, true) {
+                warn!(%peer, error = %format!("{e:#}"), "BFD cannot send to the peer yet; trying again");
+            }
         }
     }
 }
@@ -766,7 +809,7 @@ fn on_receive(sessions: &mut HashMap<PeerKey, PeerSession>, buf: &[u8], key: Pee
 /// session. A detection timeout on a session that had been up notifies subscribers.
 fn service(sessions: &mut HashMap<PeerKey, PeerSession>) {
     let now = Instant::now();
-    for s in sessions.values_mut() {
+    for (key, s) in sessions.iter_mut() {
         if let Some(d) = s.detect_deadline {
             if now >= d {
                 s.detect_deadline = None; // disarm until the neighbour is heard again
@@ -780,16 +823,15 @@ fn service(sessions: &mut HashMap<PeerKey, PeerSession>) {
             }
         }
         if now >= s.next_tx {
-            let mand = s.sess.build_control().encode();
-            // Append the Authentication Section (and set the A bit) when configured;
-            // otherwise the bare 24-octet mandatory packet goes on the wire.
-            match &mut s.auth {
-                Some(st) => {
-                    let _ = s.tx.try_send(&st.append(&mand));
-                }
-                None => {
-                    let _ = s.tx.try_send(&mand);
-                }
+            open_transmit(s, key.1);
+            if let Some(tx) = &s.tx {
+                let mand = s.sess.build_control().encode();
+                // Append the Authentication Section (and set the A bit) when configured;
+                // otherwise the bare 24-octet mandatory packet goes on the wire.
+                let _ = match &mut s.auth {
+                    Some(st) => tx.send(&st.append(&mand)),
+                    None => tx.send(&mand),
+                };
             }
             let iv = s.sess.transmit_interval_us();
             s.last_tx = Some(now);
@@ -953,12 +995,17 @@ mod tests {
             sess: Session::new(discr, cfg),
             auth: None,
             auth_seq_until: None,
-            tx: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+            tx: Some(net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()),
+            // Kept for good.
+            tx_opened: Some(Instant::now() + Duration::from_secs(3600)),
+            tx_port: 0,
+            tx_failed: false,
             next_tx: Instant::now() + Duration::from_secs(3600),
             last_tx: None,
             detect_deadline: None,
             subscribers,
             echo: None,
+            echo_params: None,
         }
     }
 
@@ -1090,13 +1137,8 @@ mod tests {
         sock.set_nonblocking(true).unwrap();
         let (notify, mut down) = mpsc::channel(64);
         let mut session = session_for(addr, discr, notify).await;
-        session
-            .tx
-            .connect(sock.local_addr().unwrap())
-            .await
-            .unwrap();
-        // Let the reactor see the socket, or the first `try_send` would be refused.
-        session.tx.writable().await.unwrap();
+        let tx = session.tx.as_ref().unwrap();
+        tx.connect(sock.local_addr().unwrap()).unwrap();
         session.next_tx = Instant::now();
         let mut sessions = HashMap::from([(key, session)]);
         let mut peer = PollingPeer {
@@ -1261,6 +1303,46 @@ mod tests {
         service(&mut sessions);
         assert_eq!(sessions[&key].sess.remote_discr(), 0, "§6.8.1");
         assert!(next_wakeup(&sessions).unwrap() > Instant::now());
+    }
+
+    /// As at boot: there is no way to the peer when it is registered. The session stays, tries
+    /// again with its next packet, and keeps its source port from then on.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_without_a_way_to_it_is_tried_again() {
+        // Without an interface a link-local address cannot be connected to.
+        let peer: IpAddr = "fe80::2".parse().unwrap();
+        let key = (peer, 0);
+        let cfg = SessionConfig {
+            desired_min_tx_us: 300_000,
+            required_min_rx_us: 300_000,
+            detect_mult: 3,
+        };
+        let (notify, _rx) = mpsc::channel(1);
+        let register = BfdCommand::Register {
+            peer,
+            scope_id: 0,
+            consumer: BfdConsumer::Bgp,
+            notify,
+            auth: None,
+        };
+        let mut sessions = HashMap::new();
+        handle_command(&mut sessions, &mut 1, cfg, None, None, register);
+        service(&mut sessions);
+        let s = sessions.get_mut(&key).expect("still tracked");
+        assert!(s.tx.is_none() && s.tx_failed);
+        assert!(s.next_tx > Instant::now(), "no spinning");
+
+        // Now there is one.
+        s.peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut ports = Vec::new();
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            service(&mut sessions);
+            let s = &sessions[&key];
+            assert!(!s.tx_failed);
+            ports.push(s.tx.as_ref().unwrap().local_addr().unwrap().port());
+        }
+        assert!(ports.iter().all(|p| *p == ports[0]), "{ports:?}");
     }
 
     /// RFC 5882 §4.2: the far end taking BFD administratively down says nothing about
