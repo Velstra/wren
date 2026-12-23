@@ -58,6 +58,8 @@ Linux accepts a multipath route only if all of its paths are possible. If it ref
 | `wren show reload` | `failed-route <table> <prefix> <protocol>` | the same |
 | Log | `route installation pending` | `route installed without all of its paths` |
 
+A static route of which Linux has no path is not passed on: protocols that redistribute static routes announce it once it is installed, and withdraw it when it is lost. A learned route for the same prefix is used in the meantime, and `wren show routes` lists both.
+
 What `show reload` reports, and whether `wren reload` succeeds, depends on what the reload changed:
 
 | Refused route | State | `wren reload` |

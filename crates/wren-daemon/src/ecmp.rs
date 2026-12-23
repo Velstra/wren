@@ -160,6 +160,23 @@ fn with_paths(route: &Route, paths: &BTreeSet<usize>) -> Route {
     }
 }
 
+/// Why the kernel takes no path of `route`; `None` if it takes one. Asking changes nothing
+/// about what is installed for the prefix, and at most adds the path it takes.
+pub async fn refusal(fib: &FibHandle, route: &Route, paths: &mut PathStates) -> Option<FibError> {
+    let mut refusal = None;
+    for (i, hop) in route.nexthops.iter().enumerate() {
+        let path = path(route, hop);
+        if let Some(known) = paths.unreachable.get(&path) {
+            refusal = Some(known.clone());
+            continue;
+        }
+        let answer = fib.accepts(with_paths(route, &BTreeSet::from([i]))).await;
+        paths.learn(path, &answer);
+        refusal = Some(answer.err()?);
+    }
+    refusal
+}
+
 /// Which paths of `route` the kernel would take one by one. Asking changes nothing
 /// about a route that is installed.
 async fn usable_paths(

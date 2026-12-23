@@ -103,6 +103,7 @@ impl ReloadStatus {
     /// route: it may be a mistake. Any other refused route leaves it `degraded`, which
     /// ends the reload. Either way the status names the routes, static ones first.
     fn after(&self, failed: &BTreeSet<(u32, Prefix)>, pass: &Pass, statics: &Statics) -> Self {
+        let pending = statics.missing(failed).len();
         let is_static = |route: &FailedRoute| route.protocol == Protocol::Static;
         let is_new = |route: &FailedRoute| {
             is_static(route) && statics.is_changed(&(route.table, route.prefix))
@@ -126,7 +127,7 @@ impl ReloadStatus {
             ),
             Pass::Refused(routes) => (
                 "degraded",
-                Some(match failed.len() {
+                Some(match pending {
                     1 => "applied; 1 route pending".into(),
                     n => format!("applied; {n} routes pending"),
                 }),
@@ -136,7 +137,7 @@ impl ReloadStatus {
         Self {
             generation: self.generation,
             state,
-            pending_prefixes: failed.len(),
+            pending_prefixes: pending,
             detail,
             failed_routes,
             in_flight: false,
@@ -200,6 +201,9 @@ struct Statics {
     /// Those of the last configuration that was applied completely, or that the daemon
     /// started with. A reload that failed does not count, so repeating it fails again.
     applied: BTreeMap<(u32, Prefix), Route>,
+    /// Those of `current` that the kernel refuses. They are not in the RIB, so that no
+    /// protocol passes them on and a learned route can stand in. Every pass tries them.
+    held_back: BTreeMap<(u32, Prefix), Route>,
 }
 
 impl Statics {
@@ -208,6 +212,107 @@ impl Statics {
         Self {
             applied: current.clone(),
             current,
+            held_back: BTreeMap::new(),
+        }
+    }
+
+    /// The prefixes the kernel lacks a route for: `failed` and those held back.
+    fn missing(&self, failed: &BTreeSet<(u32, Prefix)>) -> BTreeSet<(u32, Prefix)> {
+        failed
+            .iter()
+            .chain(self.held_back.keys())
+            .copied()
+            .collect()
+    }
+
+    /// Return the routes held back that the kernel takes by now to the RIB. This only
+    /// asks: what is installed for their prefixes stays until the pass replaces it.
+    async fn try_again(
+        &mut self,
+        rib: &mut Rib,
+        fib: &FibHandle,
+        export: impl Fn(&Route) -> Option<Route>,
+        log: &mut PassLog,
+        changes: &mut Changes,
+    ) {
+        let mut paths = PathStates::default();
+        for (key, route) in std::mem::take(&mut self.held_back) {
+            // Only the best route is installed, so only that one can be refused.
+            let Some(change) = rib.update(route.clone()) else {
+                continue;
+            };
+            let refusal = match export(&route) {
+                Some(route) => ecmp::refusal(fib, &route, &mut paths).await,
+                None => None,
+            };
+            if let Some(error) = refusal {
+                log.refused("route installation pending", &route, &error);
+                rib.withdraw(key.0, key.1, route.protocol, route.source);
+                self.held_back.insert(key, route);
+            } else {
+                log.installed(&route);
+                changes.insert(key, change);
+            }
+        }
+    }
+
+    /// Take the static routes that `pass` found refused, and of which the kernel has no
+    /// path, out of the RIB. Returns the prefixes another route is best for now.
+    fn hold_back(
+        &mut self,
+        rib: &mut Rib,
+        pass: &Pass,
+        exported: &ExportedRoutes,
+        failed: &mut BTreeSet<(u32, Prefix)>,
+        log: &PassLog,
+        changes: &mut Changes,
+    ) -> BTreeSet<(u32, Prefix)> {
+        let Pass::Refused(routes) = pass else {
+            return BTreeSet::new();
+        };
+        let mut replaced = BTreeSet::new();
+        for refused in routes {
+            let key = (refused.table, refused.prefix);
+            if !log.turned_down(&key) || exported.contains_key(&key) {
+                continue;
+            }
+            let best = rib.best_in(key.0, &key.1);
+            let Some(route) = best.filter(|r| r.protocol == Protocol::Static).cloned() else {
+                continue;
+            };
+            if let Some(change) = rib.withdraw(key.0, key.1, route.protocol, route.source) {
+                if matches!(change, FibChange::Install(_)) {
+                    replaced.insert(key);
+                }
+                changes.insert(key, change);
+            }
+            failed.remove(&key);
+            self.held_back.insert(key, route);
+        }
+        replaced
+    }
+
+    /// `pass` with the routes held back among the refused ones.
+    fn with_held_back(&self, pass: Pass) -> Pass {
+        let mut routes = match pass {
+            Pass::Unknown => return Pass::Unknown,
+            Pass::Converged => Vec::new(),
+            Pass::Refused(routes) => routes,
+        };
+        let is_held = |r: &FailedRoute| {
+            r.protocol == Protocol::Static && self.held_back.contains_key(&(r.table, r.prefix))
+        };
+        routes.retain(|route| !is_held(route));
+        routes.extend(self.held_back.values().map(|route| FailedRoute {
+            table: route.table,
+            prefix: route.prefix,
+            protocol: route.protocol,
+        }));
+        routes.sort_by_key(|route| (route.table, route.prefix));
+        if routes.is_empty() {
+            Pass::Converged
+        } else {
+            Pass::Refused(routes)
         }
     }
 
@@ -221,6 +326,9 @@ fn by_key(routes: impl IntoIterator<Item = Route>) -> BTreeMap<(u32, Prefix), Ro
     let keyed = |route: Route| ((route.table, route.prefix), route);
     routes.into_iter().map(keyed).collect()
 }
+
+/// The last best-path change of each prefix.
+type Changes = BTreeMap<(u32, Prefix), FibChange>;
 
 /// One admitted generation: policy and statics must never arrive independently.
 #[derive(Debug)]
@@ -250,7 +358,7 @@ impl StartupRoutes {
     }
 
     pub fn pending(&self) -> usize {
-        self.failed.len()
+        self.statics.missing(&self.failed).len()
     }
 
     /// The status of the configuration the daemon started with. There is no earlier one
@@ -287,9 +395,9 @@ pub async fn seed_startup_routes(
         failed,
         pass,
         log,
-        ..
+        statics,
     } = &mut startup;
-    *pass = reconcile_desired_checked(
+    *pass = reconcile_with_statics(
         rib,
         fib,
         vrf_exports,
@@ -297,9 +405,12 @@ pub async fn seed_startup_routes(
         exported,
         &mut Vec::new(),
         failed,
-        &BTreeSet::new(),
+        Some(&BTreeSet::new()),
         &mut true,
         log,
+        statics,
+        // The protocols start with what is in the RIB then.
+        &mut Changes::new(),
     )
     .await;
     let observed = fib
@@ -624,7 +735,7 @@ pub async fn run(
                     // state). Then program the forwarding plane once per prefix. In
                     // steady state `try_recv` returns empty immediately, so a lone
                     // update behaves exactly as before with no added latency.
-                    let mut coalesced: BTreeMap<(u32, Prefix), FibChange> = BTreeMap::new();
+                    let mut coalesced = Changes::new();
                     if let Some(change) = ingest(rib, first, &imports, &mut refusals) {
                         coalesced.insert(fib_key(&change), change);
                     }
@@ -643,14 +754,9 @@ pub async fn run(
                     if coalesced.is_empty() { continue; }
                     begin_attempt(&status, generation);
                     managed.extend(coalesced.keys().copied());
-                    let changed: BTreeSet<_> = coalesced.keys().chain(failed.iter()).copied().collect();
-                    let desired: ExportedRoutes = changed.iter().filter_map(|(table, prefix)| {
-                        rib.best_in(*table, prefix)
-                            .and_then(|route| exported_form(route, &vrf_exports, fib_export.as_ref()))
-                            .map(|route| ((route.table, route.prefix), route))
-                    }).collect();
-                    let pass = reconcile_selected(&desired, fib,
-                        &mut exported, &mut subscribers, &mut failed, &changed, &mut monitor_valid, &mut log).await;
+                    let pass = reconcile_with_statics(rib, fib, &vrf_exports, fib_export.as_ref(),
+                        &mut exported, &mut subscribers, &mut failed, None, &mut monitor_valid,
+                        &mut log, &mut statics, &mut coalesced).await;
                     for change in coalesced.values() {
                         targets.redistribute(&redist_event(change));
                     }
@@ -662,9 +768,9 @@ pub async fn run(
                 None => break, // every protocol sender dropped — shut the router down
             },
             Some(req) = queries.recv() => {
-                let _ = req.respond.send(answer_query(rib, vrfs, &req.query, |route| {
+                let _ = req.respond.send(answer_query(rib, &statics, vrfs, &req.query, |route| {
                     let key = (route.table, route.prefix);
-                    if !failed.contains(&key) {
+                    if !failed.contains(&key) && statics.held_back.get(&key) != Some(route) {
                         return None;
                     }
                     let want = exported_form(route, &vrf_exports, fib_export.as_ref())?;
@@ -694,9 +800,10 @@ pub async fn run(
                 let next = by_key(reload.statics);
                 managed.extend(statics.current.keys().copied());
                 managed.extend(next.keys().copied());
-                let mut changes = BTreeMap::new();
+                let mut changes = Changes::new();
                 for (key, old) in &statics.current {
                     if next.get(key) != Some(old) {
+                        statics.held_back.remove(key);
                         if let Some(change) = staged.withdraw(key.0, key.1, Protocol::Static, old.source) {
                             changes.insert(*key, change);
                         }
@@ -715,8 +822,9 @@ pub async fn run(
                 fib_export = reload.fib_export;
                 vrf_exports = reload.vrf_exports;
                 generation = reload.generation;
-                let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
-                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid, &mut log).await;
+                let pass = reconcile_with_statics(rib, fib, &vrf_exports, fib_export.as_ref(),
+                    &mut exported, &mut subscribers, &mut failed, Some(&managed), &mut monitor_valid,
+                    &mut log, &mut statics, &mut changes).await;
                 for change in changes.values() {
                     targets.redistribute(&redist_event(change));
                 }
@@ -743,7 +851,7 @@ pub async fn run(
                     want.zip(exported.get(key))
                         .is_some_and(|(want, have)| installed_paths(&want, have).is_some())
                 };
-                if calls_for_pass(&events, &exported, &failed, partly_installed) {
+                if calls_for_pass(&events, &exported, &statics.missing(&failed), partly_installed) {
                     trigger.request(Instant::now());
                 }
             }
@@ -751,8 +859,13 @@ pub async fn run(
                 let requested = trigger.start(Instant::now());
                 debug!(requested, "forwarding-plane pass");
                 begin_attempt(&status, generation);
-                let pass = reconcile_desired_checked(rib, fib, &vrf_exports, fib_export.as_ref(),
-                    &mut exported, &mut subscribers, &mut failed, &managed, &mut monitor_valid, &mut log).await;
+                let mut changes = Changes::new();
+                let pass = reconcile_with_statics(rib, fib, &vrf_exports, fib_export.as_ref(),
+                    &mut exported, &mut subscribers, &mut failed, Some(&managed), &mut monitor_valid,
+                    &mut log, &mut statics, &mut changes).await;
+                for change in changes.values() {
+                    targets.redistribute(&redist_event(change));
+                }
                 publish_completion(&status, generation, &failed, &pass, &mut statics);
                 trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
@@ -992,6 +1105,83 @@ fn observed_exports(
     true
 }
 
+/// One pass, over every route and the `managed` prefixes, or without these over the
+/// prefixes in `changes` and those in `failed`. The static routes held back take part (see
+/// [`Statics::held_back`]). What that changes in the RIB is added to `changes`.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_with_statics(
+    rib: &mut Rib,
+    fib: &FibHandle,
+    vrf_exports: &HashMap<u32, Filter>,
+    fib_export: Option<&Filter>,
+    exported: &mut ExportedRoutes,
+    subscribers: &mut Vec<Subscriber<RouteEvent>>,
+    failed: &mut BTreeSet<(u32, Prefix)>,
+    managed: Option<&BTreeSet<(u32, Prefix)>>,
+    monitor_valid: &mut bool,
+    log: &mut PassLog,
+    statics: &mut Statics,
+    changes: &mut Changes,
+) -> Pass {
+    let export = |route: &Route| exported_form(route, vrf_exports, fib_export);
+    let desired = |rib: &Rib, keys: &BTreeSet<(u32, Prefix)>| -> ExportedRoutes {
+        let best = keys.iter().filter_map(|key| rib.best_in(key.0, &key.1));
+        best.filter_map(export)
+            .map(|route| ((route.table, route.prefix), route))
+            .collect()
+    };
+    log.begin();
+    statics.try_again(rib, fib, export, log, changes).await;
+    let mut pass = if let Some(managed) = managed {
+        reconcile_desired_checked(
+            rib,
+            fib,
+            vrf_exports,
+            fib_export,
+            exported,
+            subscribers,
+            failed,
+            managed,
+            monitor_valid,
+            log,
+        )
+        .await
+    } else {
+        let keys = changes.keys().chain(failed.iter()).copied().collect();
+        let desired = desired(rib, &keys);
+        reconcile_selected(
+            &desired,
+            fib,
+            exported,
+            subscribers,
+            failed,
+            &keys,
+            monitor_valid,
+            log,
+        )
+        .await
+    };
+    let mut keys = statics.hold_back(rib, &pass, exported, failed, log, changes);
+    if !keys.is_empty() {
+        // Install what stands in for them. A pass judges all that has failed.
+        keys.extend(failed.iter().copied());
+        let desired = desired(rib, &keys);
+        pass = reconcile_selected(
+            &desired,
+            fib,
+            exported,
+            subscribers,
+            failed,
+            &keys,
+            monitor_valid,
+            log,
+        )
+        .await;
+    }
+    log.end();
+    statics.with_held_back(pass)
+}
+
 /// Reconcile against actual owned identities, not the success cache. An install
 /// may have reached the kernel even when its ACK failed. All withdrawals and a
 /// complete readback precede expansions; no prefix-wide deletes are used. A route
@@ -1069,7 +1259,6 @@ async fn reconcile_selected(
     monitor_valid: &mut bool,
     log: &mut PassLog,
 ) -> Pass {
-    log.begin();
     *monitor_valid = false;
     failed.extend(keys.iter().copied());
     let obsolete = |have: &Route| {
@@ -1107,7 +1296,6 @@ async fn reconcile_selected(
         };
         if !succeeded || left.iter().any(|have| withdrawn(&have)) {
             *monitor_valid = observed_exports(desired, &left, keys, exported, subscribers);
-            log.end();
             return Pass::Unknown;
         }
         left
@@ -1146,7 +1334,6 @@ async fn reconcile_selected(
             Err(error) => {
                 subscribers.clear();
                 log.problem("route installation readback failed", &error);
-                log.end();
                 return Pass::Unknown;
             }
         }
@@ -1176,12 +1363,10 @@ async fn reconcile_selected(
             Err(error) => {
                 subscribers.clear();
                 log.problem("replaced route readback failed", &error);
-                log.end();
                 return Pass::Unknown;
             }
         }
     };
-    log.end();
     *monitor_valid = observed_exports(desired, &final_routes, keys, exported, subscribers);
     let index = inventory_index(&final_routes);
     let mut refused = Vec::new();
@@ -1467,12 +1652,18 @@ fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Option<Redistrib
 /// `missing` says what of a route the kernel lacks (see [`missing_from_kernel`]).
 fn answer_query(
     rib: &Rib,
+    statics: &Statics,
     vrfs: &[VrfInfo],
     query: &Query,
     missing: impl Fn(&Route) -> Option<String>,
 ) -> String {
     match query {
-        Query::Routes { protocol } => render_routes(rib, *protocol, missing),
+        Query::Routes { protocol } => {
+            let routes = rib.iter_best().chain(statics.held_back.values());
+            let mut routes: Vec<&Route> = routes.collect();
+            routes.sort_by_key(|route| (route.table, route.prefix));
+            render_routes(routes, *protocol, missing)
+        }
         Query::Metrics => render_router_metrics(rib),
         Query::Vrfs => render_vrfs(rib, vrfs),
     }
@@ -1542,13 +1733,13 @@ pub fn render_router_metrics(rib: &Rib) -> String {
 /// Format the RIB's best routes one per line, à la `ip route`, optionally filtered
 /// to a single protocol. Empty output becomes a friendly "no routes" line. A route the
 /// kernel lacks ends with what `missing` says about it.
-pub fn render_routes(
-    rib: &Rib,
+fn render_routes<'a>(
+    routes: impl IntoIterator<Item = &'a Route>,
     protocol: Option<Protocol>,
     missing: impl Fn(&Route) -> Option<String>,
 ) -> String {
     let mut out = String::new();
-    for route in rib.iter_best() {
+    for route in routes {
         if protocol.is_some_and(|p| route.protocol != p) {
             continue;
         }
@@ -2064,16 +2255,16 @@ mod tests {
             0,
         ));
 
-        let all = render_routes(&rib, None, |_| None);
+        let all = render_routes(rib.iter_best(), None, |_| None);
         assert!(all.contains("10.0.0.0/24 via 192.0.2.1 dev eth0 proto ospf metric 20"));
         assert!(all.contains("0.0.0.0/0 via 192.0.2.254 proto static metric 0"));
 
-        let only_ospf = render_routes(&rib, Some(Protocol::Ospf), |_| None);
+        let only_ospf = render_routes(rib.iter_best(), Some(Protocol::Ospf), |_| None);
         assert!(only_ospf.contains("proto ospf"));
         assert!(!only_ospf.contains("proto static"));
 
         // No matching routes yields the friendly per-protocol message.
-        let only_bgp = render_routes(&rib, Some(Protocol::Bgp), |_| None);
+        let only_bgp = render_routes(rib.iter_best(), Some(Protocol::Bgp), |_| None);
         assert_eq!(only_bgp, "no bgp routes\n");
     }
 
@@ -2292,8 +2483,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((startup.installed(), startup.pending()), (1, 1));
-        assert_eq!(fib.owned_routes().await.unwrap(), vec![accepted]);
-        assert_eq!(rib.iter_best().count(), 2);
+        assert_eq!(fib.owned_routes().await.unwrap(), vec![accepted.clone()]);
+        assert_eq!(rib.iter_best().collect::<Vec<_>>(), [&accepted]);
         let status = startup.status();
         assert_eq!((status.generation, status.state), (0, "degraded"));
         assert!(!status.in_flight, "a reload must be admitted meanwhile");
@@ -2636,7 +2827,7 @@ mod tests {
         h.announce(hold_down.clone()).await;
         assert_eq!(h.rib.best(&prefix), Some(&hold_down));
         assert_eq!(h.exported.values().collect::<Vec<_>>(), vec![&hold_down]);
-        let shown = render_routes(&h.rib, None, |_| None);
+        let shown = render_routes(h.rib.iter_best(), None, |_| None);
         assert_eq!(shown, "10.1.0.0/24 proto babel metric 65535 hold-down\n");
 
         let (tx, _rx) = mpsc::channel(1);
@@ -2738,7 +2929,7 @@ mod tests {
         assert!(best.rib_only);
         assert!(h.installed("10.9.0.0/24").await.is_none());
         // `show routes` marks it.
-        assert!(render_routes(&h.rib, None, |_| None)
+        assert!(render_routes(h.rib.iter_best(), None, |_| None)
             .contains("10.9.0.0/24 via 192.0.2.1 proto bgp metric 1 rib-only"));
     }
 
@@ -4495,7 +4686,12 @@ mod tests {
         }
 
         fn accepts(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
-            self.with(|kernel| kernel.reachable(route))
+            self.with(|kernel| {
+                if kernel.link_down {
+                    return Err(unreachable("Network is unreachable"));
+                }
+                kernel.reachable(route)
+            })
         }
 
         fn remove_owned(&mut self, route: &Route) -> Result<(), wren_core::FibError> {
@@ -4537,9 +4733,29 @@ mod tests {
         reloads: mpsc::Sender<RouterReload>,
         admission: watch::Sender<ReloadStatus>,
         status: watch::Receiver<ReloadStatus>,
+        updates: mpsc::Sender<RouteUpdate>,
+        /// What a protocol that redistributes static routes is told.
+        redistributed: mpsc::Receiver<Redistribution>,
     }
 
     impl Driver {
+        /// Whether the static route is announced to the other protocol now, and whether
+        /// it ever was since the last call. Every message says how the prefix stands.
+        async fn announced(&mut self, prefix: Prefix) -> (bool, bool) {
+            let (mut now, mut ever) = (false, false);
+            let quiet = Duration::from_millis(100);
+            while let Ok(message) = tokio::time::timeout(quiet, self.redistributed.recv()).await {
+                match message.expect("the router runs") {
+                    Redistribution::Announce(route) if route.prefix == prefix => {
+                        (now, ever) = (true, true);
+                    }
+                    Redistribution::Withdraw(gone) if gone == prefix => now = false,
+                    _ => {}
+                }
+            }
+            (now, ever)
+        }
+
         /// Reload with `statics` configured, up to the state after the first pass.
         async fn reload(&mut self, statics: &[Route]) -> ReloadStatus {
             let mut receipt = self.status.borrow().clone();
@@ -4602,6 +4818,15 @@ mod tests {
         let (reloads, reload_rx) = mpsc::channel(4);
         let (status, progress) = watch::channel(startup.status());
         let (events, events_rx) = mpsc::channel(4);
+        let (redist_tx, redistributed) = mpsc::channel(64);
+        let target = RedistTarget {
+            protocol: Protocol::Rip,
+            sources: HashSet::from([Protocol::Static]),
+            filter: None,
+            table: None,
+            tx: redist_tx,
+        };
+        let (_targets, targets) = watch::channel(RedistTargets::from([("rip", target)]));
         let (imports, vrf_exports) = (ImportFilters::new(), HashMap::new());
         let router = run(
             &mut rib,
@@ -4609,7 +4834,7 @@ mod tests {
             updates_rx,
             &imports,
             None,
-            watch::channel(RedistTargets::new()).1,
+            targets,
             &[],
             queries_rx,
             subscribe_rx,
@@ -4627,6 +4852,8 @@ mod tests {
                 reloads,
                 admission: status.clone(),
                 status: progress,
+                updates: updates.clone(),
+                redistributed,
             })
             .await;
             drop(updates);
@@ -4767,6 +4994,92 @@ mod tests {
             let status = ends.reload(&statics).await;
             assert_eq!(status.state, "degraded");
             assert_eq!(refused(&status), [wan.prefix]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_static_route_is_passed_on_only_while_the_kernel_has_it() {
+        let [lan, wan, typo] = lan_wan_and_mistake();
+        let statics = [lan.clone(), wan.clone()];
+        with_router(without(&["wan", "typo"]), &statics, |mut ends| async move {
+            // At start.
+            assert_eq!(ends.announced(wan.prefix).await, (false, false));
+            // With the link, and without it again.
+            ends.kernel
+                .with(|kernel| kernel.missing_links = vec!["typo"]);
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert_eq!(ends.announced(wan.prefix).await, (true, true));
+            ends.lose_link("wan");
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert_eq!(ends.announced(wan.prefix).await, (false, false));
+            // New with a reload.
+            let status = ends.reload(&[lan, wan.clone(), typo.clone()]).await;
+            assert_eq!(status.state, "pending");
+            assert_eq!(ends.announced(typo.prefix).await, (false, false));
+            let shown = ends.show_routes().await;
+            for prefix in [wan.prefix, typo.prefix] {
+                let line = shown
+                    .lines()
+                    .find(|line| line.starts_with(&format!("{prefix} ")));
+                let line = line.expect("the route is shown");
+                assert!(line.ends_with(" pending (route interface is absent)"));
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_learned_route_stands_in_for_a_static_one_that_is_refused() {
+        let [_, wan, _] = lan_wan_and_mistake();
+        let learned = Route::new(
+            wan.prefix,
+            Protocol::Bgp,
+            vec![NextHop::via_dev("198.51.100.1".parse().unwrap(), "lan")],
+            10,
+        );
+        let statics = [wan.clone()];
+        with_router(without(&["wan"]), &statics, |mut ends| async move {
+            let update = RouteUpdate::Announce(learned.clone());
+            ends.updates.send(update).await.unwrap();
+            let learned = [learned];
+            assert!(ends.kernel.holds(&learned, PROMPT).await);
+            // The static route stays wanted, and is tried without disturbing the other.
+            let removals = ends.kernel.with(|kernel| kernel.removals);
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert_eq!(ends.announced(wan.prefix).await, (false, false));
+            assert_eq!(ends.kernel.with(|kernel| kernel.removals), removals);
+            let status = ends.status.borrow().clone();
+            assert_eq!(
+                (status.state, refused(&status)),
+                ("degraded", vec![wan.prefix])
+            );
+            let shown = ends.show_routes().await;
+            assert_eq!(shown.lines().count(), 2, "{shown}");
+            // It takes over as soon as it can, and hands back when its link goes.
+            ends.kernel.with(|kernel| kernel.missing_links.clear());
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert!(ends.kernel.holds(std::slice::from_ref(&wan), PROMPT).await);
+            assert!(ends.reaches("converged").await);
+            ends.lose_link("wan");
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert!(ends.kernel.holds(&learned, PROMPT).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_static_route_can_be_removed_and_added_again() {
+        let [lan, wan, _] = lan_wan_and_mistake();
+        let both = [lan.clone(), wan.clone()];
+        with_router(without(&["wan"]), &both.clone(), |mut ends| async move {
+            assert_eq!(ends.reload(&[lan]).await.state, "converged");
+            assert!(!ends.show_routes().await.contains("pending"));
+            ends.kernel.with(|kernel| kernel.missing_links.clear());
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert_eq!(ends.announced(wan.prefix).await, (false, false));
+            assert_eq!(ends.reload(&both).await.state, "converged");
+            assert_eq!(ends.announced(wan.prefix).await, (true, true));
         })
         .await;
     }

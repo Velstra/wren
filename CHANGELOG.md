@@ -330,6 +330,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A static route that is not installed is not passed on.** While the kernel refuses a
+  static route, for example because its uplink has no address, protocols that
+  redistribute static routes do not announce it, also right after the start. Other
+  routers therefore do not send traffic that this one cannot forward. A learned route
+  for the same prefix is used until the static one can be installed.
 - **A reload says which BGP changes it does not take over.** A reload adds and removes
   neighbors. Every other change to BGP takes a restart of wren, and the log says so at
   each reload: a change to a neighbor that stays, with its filters, to the rest of
