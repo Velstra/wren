@@ -84,6 +84,7 @@ mod waiting;
 mod sockopt;
 
 use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
@@ -262,7 +263,7 @@ async fn main() -> Result<()> {
         // No extra context: `reload_config` already names the file, and wrapping
         // it again turns a one-line answer into a chain that says the same thing
         // twice before it says what is wrong.
-        let cfg = reload_config(&args.config)?;
+        let cfg = reload_config(&args.config).map_err(for_stderr)?;
         println!("{} is valid", args.config.display());
         println!(
             "  router-id       {}",
@@ -351,7 +352,8 @@ async fn main() -> Result<()> {
     auth_seq::set_dir(&args.socket);
 
     let cfg = wren_config::Config::load(&args.config)
-        .with_context(|| format!("loading {}", args.config.display()))?;
+        .with_context(|| format!("loading {}", args.config.display()))
+        .map_err(for_stderr)?;
     validate_bfd_auth(&cfg).with_context(|| format!("loading {}", args.config.display()))?;
     info!(router_id = ?cfg.router_id, "configuration loaded");
 
@@ -1839,7 +1841,8 @@ fn build_ospf_auth(ospf: &wren_config::Ospf) -> Result<wren_ospf::packet::Auth> 
                 seq: 0,
             })
         }
-        Some(other) => anyhow::bail!("unknown ospf auth-type {other:?} (want none, text or md5)"),
+        // Not the value: it may be the key, written into the wrong option. The same below.
+        Some(_) => anyhow::bail!("unknown ospf auth-type (want none, text or md5)"),
     }
 }
 
@@ -1945,9 +1948,7 @@ fn build_ospf3_auth(ospf3: &wren_config::Ospf3) -> Result<wren_ospfv3::packet::A
                 seq: 0,
             })
         }
-        Some(other) => {
-            anyhow::bail!("unknown ospf3 auth-type {other:?} (want none or hmac-sha256)")
-        }
+        Some(_) => anyhow::bail!("unknown ospf3 auth-type (want none or hmac-sha256)"),
     }
 }
 
@@ -2475,21 +2476,18 @@ impl ReloadBaseline {
     }
 }
 
-/// Why a configuration was refused, for the log. An error of the TOML parser quotes the line
-/// it is about, and that can hold a key or a password: only its position is logged.
-fn loggable(error: &anyhow::Error) -> String {
+/// A refused configuration as `wren check` and the start print it. stderr is the journal
+/// under systemd, which must not hold a key; only a terminal gets the line a TOML error quotes.
+fn for_stderr(error: anyhow::Error) -> anyhow::Error {
+    quote_line(error, std::io::stderr().is_terminal())
+}
+
+fn quote_line(error: anyhow::Error, on_terminal: bool) -> anyhow::Error {
     match error.downcast_ref() {
-        Some(wren_config::ConfigError::Toml(e)) => {
-            let position = e
-                .lines()
-                .next()
-                .filter(|l| l.starts_with("TOML parse error at"));
-            format!(
-                "{}; `wren check` shows the details",
-                position.unwrap_or("TOML parse error")
-            )
+        Some(wren_config::ConfigError::Toml { quoted, .. }) if on_terminal => {
+            anyhow::anyhow!("parsing config: {}", quoted.expose()).context(error.to_string())
         }
-        _ => format!("{error:#}"),
+        _ => error,
     }
 }
 
@@ -2516,7 +2514,7 @@ fn begin_reload(
         Ok(config) => config,
         Err(e) => {
             warn!(
-                error = %loggable(&e),
+                error = format_args!("{e:#}"),
                 "reload rejected before mutation: invalid configuration"
             );
             return reject(
@@ -2718,8 +2716,8 @@ fn resolve_bfd_auth(
         "meticulous-md5" => wren_bfd::AuthType::MeticulousKeyedMd5,
         "keyed-sha1" => wren_bfd::AuthType::KeyedSha1,
         "meticulous-sha1" => wren_bfd::AuthType::MeticulousKeyedSha1,
-        other => anyhow::bail!(
-            "unknown {prefix}auth-type {other:?} (expected one of simple, keyed-md5, meticulous-md5, keyed-sha1, meticulous-sha1)"
+        _ => anyhow::bail!(
+            "unknown {prefix}auth-type (expected one of simple, keyed-md5, meticulous-md5, keyed-sha1, meticulous-sha1)"
         ),
     };
     let key =
@@ -4188,9 +4186,9 @@ fn build_isis_auth(isis: &wren_config::Isis) -> Result<Option<wren_isis::auth::I
             key: key("hmac-sha256")?,
             key_id: isis.auth_key_id.unwrap_or(1),
         })),
-        Some(other) => anyhow::bail!(
-            "unknown isis auth-type {other:?} (want none, text, hmac-md5 or hmac-sha256)"
-        ),
+        Some(_) => {
+            anyhow::bail!("unknown isis auth-type (want none, text, hmac-md5 or hmac-sha256)")
+        }
     }
 }
 
@@ -4837,37 +4835,71 @@ default = "reject"
         }
     }
 
-    /// The log says why a reload was refused. It must not repeat a line of the file, which may
-    /// hold a key: a TOML error quotes the line it is about.
+    /// Why a configuration is refused reaches the journal: from a reload, from the start and
+    /// from `wren check` in a unit. It must not repeat what may be a key. A TOML error quotes
+    /// its line, on a terminal only.
     #[test]
-    fn the_reason_of_a_refused_reload_is_logged_without_keys() {
+    fn the_reason_of_a_refused_configuration_holds_no_key() {
+        const KEY: &str = "5550123";
         let path = std::env::temp_dir().join(format!("wren-reason-{}.toml", std::process::id()));
-        let reason = |toml: &str| {
+        let refused = |toml: &str| {
             std::fs::write(&path, toml).unwrap();
             let error = reload_config(&path).err().expect("refused");
             std::fs::remove_file(&path).unwrap();
-            loggable(&error)
+            error
         };
-        for key in [
+        for line in [
             "auth-key = 5550123",
             "auth-key = \"5550123",
             "auth-key = \"5550123\" x",
             "auth-key = [\"5550123\"]",
             "auth-kye = \"5550123\"",
+            "5550123 = \"\"",
         ] {
-            let reason = reason(&format!("[bfd]\nauth-type = \"keyed-sha1\"\n{key}\n"));
-            assert!(!reason.contains("5550123"), "{reason}");
+            let toml = format!("[bfd]\nauth-type = \"keyed-sha1\"\n{line}\n");
+            let logged = format!("{:#}", refused(&toml));
             assert!(
-                reason.contains("line 3") && !reason.contains('\n'),
-                "{reason}"
+                logged.contains("line 3") && !logged.contains('\n'),
+                "{logged}"
+            );
+            // `main` returns the error, which prints it with `Debug`.
+            let error = quote_line(refused(&toml), false);
+            let printed = format!(
+                "{error:?} {:?}",
+                error.downcast_ref::<wren_config::ConfigError>()
+            );
+            for text in [&logged, &printed] {
+                assert!(!text.contains(KEY) && text.contains("line 3"), "{text}");
+            }
+            let shown = format!("{:?}", quote_line(refused(&toml), true));
+            assert!(
+                shown.contains(line) && shown.contains("wren-reason-"),
+                "{shown}"
             );
         }
-        let reason = reason("[bfd]\nauth-type = \"keyed-sha\"\nauth-key = \"5550123\"\n");
-        assert!(
-            reason.contains("unknown auth-type \"keyed-sha\""),
-            "{reason}"
-        );
-        assert!(!reason.contains("5550123"), "{reason}");
+        // A key in the place of the type: the error names what is allowed, not what is there.
+        let sections = [
+            "[bfd]\nauth-type",
+            "[bgp]\nlocal-as = 65001\n[[bgp.neighbor]]\naddress = \"192.0.2.2\"\nremote-as = 65002\nbfd-auth-type",
+            #[cfg(feature = "ospf")]
+            "[ospf]\nenabled = true\nauth-type",
+            #[cfg(feature = "ospf3")]
+            "[ospf3]\nenabled = true\nauth-type",
+            #[cfg(feature = "isis")]
+            "[isis]\nenabled = true\nsystem-id = \"0000.0000.0001\"\narea = \"49.0001\"\nauth-type",
+            #[cfg(feature = "spb")]
+            "[spb]\nenabled = true\nsystem-id = \"0000.0000.0001\"\nauth-type",
+        ];
+        for section in sections {
+            let toml = format!("router-id = \"192.0.2.1\"\n{section} = \"{KEY}\"\n");
+            let error = quote_line(refused(&toml), true);
+            for text in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(
+                    !text.contains(KEY) && text.contains("auth-type ("),
+                    "{text}"
+                );
+            }
+        }
     }
 
     /// Issue #34: redistribution follows the engine generation that is running. A

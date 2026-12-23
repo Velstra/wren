@@ -369,8 +369,10 @@ follows [Semantic Versioning](https://semver.org/).
     `bfd-auth-type`. The rest was never taken from `[bfd]`: the neighbour used the key of
     `[bfd]` as a whole, and that is what removing the lines keeps.
   - such options on a neighbour with `bfd = false`, or while `[bgp]` is disabled.
-- **The log says why a reload was refused.** It had only "invalid configuration". For a
-  TOML error it has the position, as the line itself may hold a key; `wren check` shows it.
+- **The log says why a reload was refused.** It had only "invalid configuration".
+- **Errors in the configuration do not repeat what may be a key.** They have the position
+  in the file, the name of a missing option, and for an unknown option or `auth-type` what
+  is allowed. `wren check` on a terminal still shows the line.
 - **BFD used a whole CPU when Echo was configured but not possible.** Without
   `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
   a session was Up. Such sessions now run without Echo, and `show bfd` says so.
