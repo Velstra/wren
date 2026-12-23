@@ -50,7 +50,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-ids` | External networks with the same address and up to four masks come and go one by one, and the others keep their routes. Then Wren restarts with other networks while the peer has the old LSAs. | PASS | PASS |
 | `ospf-ids-area` | The same for summaries, with a restart, and for type-7 LSAs that the peer or Wren translates. | PASS | PASS |
 | `ospf-restart-changed`, `ospf3-restart-changed` | Wren crashes and is back at once with another external metric and one network less. The peer replaces its old copies, which have the same sequence number. | PASS | PASS |
-| `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | XFAIL | XFAIL |
+| `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | PASS | PASS |
 | `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
 | `ospf3-lan`, `ospf3-lan-split` | OSPFv3 with three routers on one LAN: the crash and return of the designated router, and the LAN with two of them. | PASS | PASS |
 | `ospf3-mtu9000` | OSPFv3 at MTU 9000. | PASS | PASS |
@@ -174,7 +174,6 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 | --- | --- |
 | OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
 | No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: about ten seconds for Babel, up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
-| OSPFv2: two networks with the same address and different masks get the same Link State ID, so only one is announced. | `ospf-same-address` |
 
 ## Defects the matrix found {#found}
 
