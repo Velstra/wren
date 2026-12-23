@@ -761,10 +761,11 @@ impl Spb {
                 key: key("hmac-sha256")?,
                 key_id: self.auth_key_id.unwrap_or(1),
             }),
-            Some(other) => {
-                return Err(invalid(format!(
-                    "unknown auth-type {other:?} (want none, text, hmac-md5 or hmac-sha256)"
-                )))
+            // Not the value: it may be the key, written into the wrong option.
+            Some(_) => {
+                return Err(invalid(
+                    "unknown auth-type (want none, text, hmac-md5 or hmac-sha256)".into(),
+                ))
             }
         };
         if auth.is_none() && self.auth_key.is_some() {

@@ -1559,8 +1559,10 @@ pub struct FilterRule {
 pub enum ConfigError {
     /// The file could not be read.
     Io(String),
-    /// The TOML did not parse / had unknown keys.
-    Toml(String),
+    /// The TOML did not parse / had unknown keys. The parser's message quotes the line it is
+    /// about, and that can hold a key or a password: this error prints its position only.
+    /// `quoted` is the whole message, for whoever has the file open anyway.
+    Toml { position: String, quoted: Secret },
     /// A field held an invalid value (e.g. an unparsable prefix).
     Invalid(String),
 }
@@ -1569,7 +1571,10 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigError::Io(e) => write!(f, "reading config: {e}"),
-            ConfigError::Toml(e) => write!(f, "parsing config: {e}"),
+            ConfigError::Toml { position, .. } => write!(
+                f,
+                "parsing config: {position} (`wren check` on a terminal shows the line)"
+            ),
             ConfigError::Invalid(e) => write!(f, "invalid config: {e}"),
         }
     }
@@ -1577,10 +1582,25 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+impl From<toml::de::Error> for ConfigError {
+    fn from(e: toml::de::Error) -> Self {
+        let quoted = e.to_string();
+        let position = quoted
+            .lines()
+            .next()
+            .filter(|l| l.starts_with("TOML parse error at"))
+            .unwrap_or("TOML parse error");
+        ConfigError::Toml {
+            position: position.to_string(),
+            quoted: quoted.into(),
+        }
+    }
+}
+
 impl Config {
     /// Parse and (lightly) validate a config from TOML text.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let cfg: Config = toml::from_str(text).map_err(|e| ConfigError::Toml(e.to_string()))?;
+        let cfg: Config = toml::from_str(text)?;
         // Surface obvious errors early rather than at install time.
         let _ = cfg.static_routes()?;
         let _ = cfg.spb_settings()?;
