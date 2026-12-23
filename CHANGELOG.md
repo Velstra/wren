@@ -335,6 +335,13 @@ follows [Semantic Versioning](https://semver.org/).
   each reload: a change to a neighbor that stays, with its filters, to the rest of
   `[bgp]`, the router ID, the VPNv4 settings of a `[[vrf]]` or the filter of
   `[export] bgp`.
+- **BGP: a reload also counts for the neighbors that connect to wren.** The part that
+  accepts connections follows the configuration: a neighbor that a reload adds can
+  connect, also with `passive = true` and with a password or TCP-AO key, and one that a
+  reload removes is refused. Two cases need a restart of wren, and the log names them: an
+  IPv6 neighbor while wren listens on IPv4 only, and any neighbor while wren does not
+  listen at all. Connections from a neighbor whose key the kernel does not take are
+  refused.
 - **Changing or removing many IPv4 routes took minutes and cut the traffic
   meanwhile.** Before it removed a route with metric 0, wren read all routes back
   from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,

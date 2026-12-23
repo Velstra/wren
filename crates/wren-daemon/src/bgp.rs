@@ -137,6 +137,8 @@ const OPEN_ROLE_MISMATCH: u8 = 8;
 /// same peer (a simultaneous open) share a peer address but get distinct ids, so
 /// the central task can tell the surviving session's events from a stale loser's.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+/// Numbers the configurations of peers, in the order they came into force.
+static NEXT_CONFIG_ID: AtomicU64 = AtomicU64::new(1);
 /// Bound on the central task's inbound event queue.
 const PEER_QUEUE: usize = 256;
 /// Bound on the central→session command queue. Routes do not go through it.
@@ -509,7 +511,26 @@ impl TcpAuth {
         match self {
             TcpAuth::None => Ok(()),
             TcpAuth::Md5(pw) => set_tcp_md5(fd, peer, pw),
-            TcpAuth::Ao { key, key_id } => set_tcp_ao(fd, peer, key, *key_id),
+            TcpAuth::Ao { key, key_id } => set_tcp_ao(fd, peer, key, *key_id, AO_USE_NOW),
+        }
+    }
+
+    /// Install this scheme's key for `peer` on socket `fd`, which is listening already.
+    fn install_on_listener(&self, fd: i32, peer: IpAddr) -> std::io::Result<()> {
+        match self {
+            // A listener has no key in use, only keys to choose from.
+            TcpAuth::Ao { key, key_id } => set_tcp_ao(fd, peer, key, *key_id, 0),
+            auth => auth.install(fd, peer),
+        }
+    }
+
+    /// Remove this scheme's key for `peer` from the listening socket `fd`.
+    fn remove(&self, fd: i32, peer: IpAddr) -> std::io::Result<()> {
+        match self {
+            TcpAuth::None => Ok(()),
+            // An empty key stands for none.
+            TcpAuth::Md5(_) => set_tcp_md5(fd, peer, ""),
+            TcpAuth::Ao { key_id, .. } => remove_tcp_ao(fd, peer, *key_id),
         }
     }
 }
@@ -602,6 +623,8 @@ impl Local {
 /// A configured peer's properties, looked up by address for inbound connections.
 #[derive(Clone, Copy)]
 struct PeerProps {
+    /// Which configuration of the peer this is; see [`is_configured`].
+    config_id: u64,
     remote_as: u32,
     rr_client: bool,
     peer_type: PeerType,
@@ -639,9 +662,11 @@ struct PeerProps {
     hold_time: Option<u16>,
     /// Whether this neighbour is administratively shut down (`shutdown`): its inbound
     /// connections are refused.
+    /// connections are refused.
     shutdown: bool,
+    /// Whether the peer may connect to us; see [`Listener::add`].
+    inbound: bool,
 }
-
 /// One prefix this speaker originates, with the COMMUNITIES to attach. The central
 /// task owns the full origination set and offers it to each session (in its
 /// [`Outbox`]); the session builds the per-peer UPDATE attributes itself
@@ -866,6 +891,8 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
 #[derive(Clone, Copy)]
 struct PeerInfo {
     addr: IpAddr,
+    /// Which configuration of the peer the session follows; see [`is_configured`].
+    config_id: u64,
     remote_as: u32,
     /// Whether this iBGP peer is a route-reflector client (RFC 4456).
     rr_client: bool,
@@ -915,6 +942,8 @@ enum PeerMsg {
         peer_id: Ipv4Addr,
         inbound: bool,
         conn_id: u64,
+        /// The configuration of the peer that the session follows.
+        config_id: u64,
         /// What the peer's Graceful Restart capability (RFC 4724) offers, if it
         /// advertised one: the central task retains the listed families' routes for
         /// the Restart Time when the session drops.
@@ -2151,7 +2180,7 @@ pub async fn run(
     let members = cfg.confederation_members.clone();
     let vrf_table = cfg.vrf_table;
     // `local` is swapped for a fresh `Arc` on each live neighbour add/remove (SIGHUP),
-    // so it is mutable; the initial connectors and the listener capture the startup one.
+    // so it is mutable; the initial connectors capture the startup one.
     let mut local = Arc::new(Local {
         local_as: cfg.local_as,
         router_id: cfg.router_id,
@@ -2162,38 +2191,7 @@ pub async fn run(
         peers: cfg
             .peers
             .iter()
-            .map(|p| {
-                (
-                    p.addr,
-                    PeerProps {
-                        remote_as: p.remote_as,
-                        rr_client: p.rr_client,
-                        // Classify against this peer's effective local AS (the `local-as`
-                        // override if set, else the global one), so an override flips the
-                        // eBGP/iBGP determination for the session (RFC 4271 §1.1).
-                        peer_type: classify(
-                            p.local_as.unwrap_or(cfg.local_as),
-                            &members,
-                            p.remote_as,
-                        ),
-                        ttl_security: p.ttl_security,
-                        max_prefix: p.max_prefix,
-                        require_policy: p.require_policy,
-                        add_path: p.add_path,
-                        ext_nexthop: p.ext_nexthop,
-                        evpn: p.evpn,
-                        flowspec: p.flowspec,
-                        srpolicy: p.srpolicy,
-                        link_state: p.link_state,
-                        vpnv4: p.vpnv4,
-                        role: p.role,
-                        local_as: p.local_as,
-                        ebgp_multihop: p.ebgp_multihop,
-                        hold_time: p.hold_time,
-                        shutdown: p.shutdown,
-                    },
-                )
-            })
+            .map(|p| (p.addr, peer_props(p, cfg.local_as, &members, true)))
             .collect(),
         exports: cfg
             .peers
@@ -2223,15 +2221,20 @@ pub async fn run(
     } else {
         bind_listener_dualstack(vrf_dev)
     };
-    match bound {
+    // The accept loop looks a peer up in what is configured at that moment.
+    let (configured, accepts) = tokio::sync::watch::channel(local.clone());
+    let mut listener = match bound {
         Ok(listener) => {
             info!(port = PORT, "BGP listening");
-            let local = local.clone();
-            let tx = tx.clone();
-            tokio::spawn(async move { accept_loop(listener, local, tx).await });
+            let listener = Listener::new(listener, &cfg.peers);
+            tokio::spawn(accept_loop(listener.socket.clone(), accepts, tx.clone()));
+            Some(listener)
         }
-        Err(e) => warn!(error = %e, "BGP could not bind listener; active-connect only"),
-    }
+        Err(e) => {
+            warn!(error = %e, "BGP could not bind listener; active-connect only");
+            None
+        }
+    };
 
     // A sender kept for the whole run so the live neighbour hot-reload (SIGHUP) can spawn
     // a connector for a newly-configured peer. It also keeps `rx` open even with no peers
@@ -2605,6 +2608,9 @@ pub async fn run(
                     peers.remove(&addr);
                     exports.remove(&addr);
                     local = Arc::new(local_with_peers(&local, peers, exports));
+                    if let Some(listener) = listener.as_mut() {
+                        listener.remove(addr);
+                    }
                 }
                 // Bring up the newly-configured peers.
                 for peer in rc.add {
@@ -2634,49 +2640,27 @@ pub async fn run(
                     if let Some(f) = peer.import.clone() {
                         imports.insert(addr, f);
                     }
+                    let inbound = listener.as_mut().is_some_and(|l| l.add(&peer));
                     // Add the peer to the shared `Local` (its props + export filter) so the
                     // central task and the new connector see it.
                     let mut peers = local.peers.clone();
                     let mut exports = local.exports.clone();
                     peers.insert(
                         addr,
-                        PeerProps {
-                            remote_as: peer.remote_as,
-                            rr_client: peer.rr_client,
-                            peer_type: classify(
-                                peer.local_as.unwrap_or(local.local_as),
-                                &members,
-                                peer.remote_as,
-                            ),
-                            ttl_security: peer.ttl_security,
-                            max_prefix: peer.max_prefix,
-                            require_policy: peer.require_policy,
-                            add_path: peer.add_path,
-                            ext_nexthop: peer.ext_nexthop,
-                            evpn: peer.evpn,
-                            flowspec: peer.flowspec,
-                            srpolicy: peer.srpolicy,
-                            link_state: peer.link_state,
-                            vpnv4: peer.vpnv4,
-                            role: peer.role,
-                            local_as: peer.local_as,
-                            ebgp_multihop: peer.ebgp_multihop,
-                            hold_time: peer.hold_time,
-                            shutdown: peer.shutdown,
-                        },
+                        peer_props(&peer, local.local_as, &members, inbound),
                     );
                     if let Some(f) = peer.export.clone() {
                         exports.insert(addr, f);
                     }
                     local = Arc::new(local_with_peers(&local, peers, exports));
-                    // Dial the peer (active). A passive added peer would rely on the accept
-                    // loop, which holds the startup `Local` snapshot and does not know it —
-                    // a documented limitation of live neighbour add. An admin-shutdown peer
+                    // Dial the peer, unless it is the one to dial. An admin-shutdown peer
                     // is added to state but never dialled.
                     if peer.shutdown {
                         info!(peer = %addr, "BGP reconfig: neighbour is admin-shutdown; not dialling");
+                    } else if peer.passive && listener.is_none() {
+                        warn!(peer = %addr, "BGP does not listen; this passive neighbour can connect once wren is restarted");
                     } else if peer.passive {
-                        warn!(peer = %addr, "BGP reconfig: adding a passive neighbour at runtime is unsupported; not dialling");
+                        debug!(peer = %addr, "BGP reconfig: neighbour is passive; waiting for its connection");
                     } else {
                         let cancel = spawn_bgp_connector(
                             &peer,
@@ -2688,6 +2672,7 @@ pub async fn run(
                         connector_cancels.insert(addr, cancel);
                     }
                 }
+                configured.send_replace(local.clone());
                 continue;
             }
         };
@@ -2697,6 +2682,7 @@ pub async fn run(
                 peer_id,
                 inbound,
                 conn_id,
+                config_id,
                 gr,
                 add_path_send: ap_send,
                 cmd_tx,
@@ -2708,6 +2694,13 @@ pub async fn run(
                 received_open,
                 neg_hold,
             } => {
+                // A reload can remove a neighbour, and configure it anew, while one of
+                // its connections is being opened. That session has the old settings.
+                if !is_configured(&local, p, config_id) {
+                    debug!(peer = %p, "BGP session of a neighbour that is no longer configured like this; closing it");
+                    let _ = cmd_tx.try_send(SessionCmd::CeaseDeconfigured);
+                    continue;
+                }
                 // A peer damped for exceeding its max-prefix limit is kept down: shut
                 // any reconnection straight back down without advertising to it.
                 if damped.contains(&p) {
@@ -2743,6 +2736,7 @@ pub async fn run(
                             peer_id,
                             inbound,
                             conn_id,
+                            config_id,
                             gr,
                             add_path_send: ap_send,
                             cmd_tx,
@@ -4906,6 +4900,7 @@ fn spawn_bgp_connector(
 ) -> tokio::sync::watch::Sender<bool> {
     let info = PeerInfo {
         addr: peer.addr,
+        config_id: local.peers.get(&peer.addr).map_or(0, |p| p.config_id),
         remote_as: peer.remote_as,
         rr_client: peer.rr_client,
         // Classify against the effective local AS (the `local-as` override if set).
@@ -4970,10 +4965,147 @@ pub struct BgpReconfig {
     pub remove: Vec<IpAddr>,
 }
 
-/// Accept inbound connections and run a session for each known peer.
-async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<PeerMsg>) {
+/// The properties of a peer whose configuration comes into force now.
+fn peer_props(peer: &BgpPeerCfg, local_as: u32, members: &[u32], inbound: bool) -> PeerProps {
+    PeerProps {
+        config_id: NEXT_CONFIG_ID.fetch_add(1, Ordering::Relaxed),
+        remote_as: peer.remote_as,
+        rr_client: peer.rr_client,
+        // Classify against this peer's effective local AS (the `local-as` override if
+        // set, else the global one), so an override flips the eBGP/iBGP determination
+        // for the session (RFC 4271 §1.1).
+        peer_type: classify(peer.local_as.unwrap_or(local_as), members, peer.remote_as),
+        ttl_security: peer.ttl_security,
+        max_prefix: peer.max_prefix,
+        require_policy: peer.require_policy,
+        add_path: peer.add_path,
+        ext_nexthop: peer.ext_nexthop,
+        evpn: peer.evpn,
+        flowspec: peer.flowspec,
+        srpolicy: peer.srpolicy,
+        link_state: peer.link_state,
+        vpnv4: peer.vpnv4,
+        role: peer.role,
+        local_as: peer.local_as,
+        ebgp_multihop: peer.ebgp_multihop,
+        hold_time: peer.hold_time,
+        shutdown: peer.shutdown,
+        inbound,
+    }
+}
+
+/// Whether `peer` is configured, and still the way a session with this `config_id` was
+/// told when it started.
+fn is_configured(local: &Local, peer: IpAddr, config_id: u64) -> bool {
+    let current = local.peers.get(&peer);
+    current.is_some_and(|props| props.config_id == config_id)
+}
+
+/// More connections than can wait to be accepted (`net.core.somaxconn` is 4096).
+const MAX_WAITING: usize = 8192;
+
+/// The listening socket with the keys of the peers on it.
+struct Listener {
+    socket: Arc<TcpListener>,
+    keys: HashMap<IpAddr, TcpAuth>,
+}
+
+impl Listener {
+    /// `socket` was bound with the keys of `peers`.
+    fn new(socket: TcpListener, peers: &[BgpPeerCfg]) -> Self {
+        let keys = peers.iter().map(|p| (p.addr, p.tcp_auth()));
+        Self {
+            socket: Arc::new(socket),
+            keys: keys.filter(|(_, auth)| auth.is_enabled()).collect(),
+        }
+    }
+
+    fn fd(&self) -> i32 {
+        std::os::fd::AsRawFd::as_raw_fd(&*self.socket)
+    }
+
+    /// Prepare for the connections of a peer that a reload adds, before the accept loop
+    /// gets to know it. `false` if they have to be refused: without its key on the socket
+    /// the peer would be let in unauthenticated.
+    fn add(&mut self, peer: &BgpPeerCfg) -> bool {
+        let ipv4_only = self.socket.local_addr().is_ok_and(|a| a.is_ipv4());
+        if ipv4_only && peer.addr.is_ipv6() {
+            warn!(peer = %peer.addr, "BGP listens on IPv4 only; this neighbour can connect once wren is restarted");
+            return false;
+        }
+        // A key that could not be removed would still open the door.
+        self.remove(peer.addr);
+        if self.keys.contains_key(&peer.addr) {
+            return false;
+        }
+        let auth = peer.tcp_auth();
+        if !auth.is_enabled() {
+            return true;
+        }
+        if let Err(e) = auth.install_on_listener(self.fd(), peer.addr) {
+            warn!(peer = %peer.addr, error = %e, "BGP cannot listen with the key of this neighbour; its connections are refused");
+            return false;
+        }
+        self.keys.insert(peer.addr, auth);
+        self.drop_waiting();
+        true
+    }
+
+    /// Take away the key of a peer that a reload removes: the kernel would refuse its
+    /// connections if it came back without one.
+    fn remove(&mut self, peer: IpAddr) {
+        let Some(auth) = self.keys.get(&peer) else {
+            return;
+        };
+        match auth.remove(self.fd(), peer) {
+            Ok(()) => drop(self.keys.remove(&peer)),
+            Err(e) => {
+                warn!(%peer, error = %e, "BGP cannot remove the key of this neighbour from the listener")
+            }
+        }
+    }
+
+    /// Close the connections that wait to be accepted. They can be older than the key just
+    /// installed, and the kernel checks a key only while it opens a connection. The other
+    /// peers among them connect again.
+    fn drop_waiting(&self) {
+        use std::io::ErrorKind::{ConnectionAborted, Interrupted};
+        use std::os::fd::{FromRawFd, OwnedFd};
+        for _ in 0..MAX_WAITING {
+            let (none, flags) = (std::ptr::null_mut(), libc::SOCK_CLOEXEC);
+            // SAFETY: the socket is open, and accept4 takes null for an address that is not
+            // wanted. It does not block, as the runtime has set the socket to non-blocking.
+            let fd = unsafe { libc::accept4(self.fd(), none, none.cast(), flags) };
+            if fd >= 0 {
+                // SAFETY: accept4 has just returned this descriptor, so nobody else owns it.
+                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                continue;
+            }
+            let error = std::io::Error::last_os_error().kind();
+            if !matches!(error, ConnectionAborted | Interrupted) {
+                return;
+            }
+        }
+    }
+}
+
+/// Accept inbound connections and run a session for each peer that is configured then.
+async fn accept_loop(
+    listener: Arc<TcpListener>,
+    mut configured: tokio::sync::watch::Receiver<Arc<Local>>,
+    tx: mpsc::Sender<PeerMsg>,
+) {
+    let mut local = configured.borrow_and_update().clone();
     loop {
-        match listener.accept().await {
+        // A connection accepted before a change belongs to the configuration before it.
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            Ok(()) = configured.changed() => {
+                local = configured.borrow_and_update().clone();
+                continue;
+            }
+        };
+        match accepted {
             Ok((stream, addr)) => {
                 // The dual-stack listener delivers IPv4 peers as v4-mapped IPv6
                 // (`::ffff:a.b.c.d`); normalise back to a plain IPv4 address so it
@@ -4989,8 +5121,14 @@ async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<
                     debug!(peer = %ip, "inbound BGP from admin-shutdown peer; dropping");
                     continue;
                 }
+                if !props.inbound {
+                    debug!(peer = %ip, "inbound BGP without the key of the peer; dropping");
+                    continue;
+                }
+                let local = local.clone();
                 let peer = PeerInfo {
                     addr: ip,
+                    config_id: props.config_id,
                     remote_as: props.remote_as,
                     rr_client: props.rr_client,
                     peer_type: props.peer_type,
@@ -5011,7 +5149,6 @@ async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<
                     ebgp_multihop: props.ebgp_multihop,
                     hold_time: props.hold_time,
                 };
-                let local = local.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = drive_session(stream, peer, &local, &tx, true).await {
@@ -5187,6 +5324,10 @@ const _: () = {
 
 /// The `TCP_AO_ADD_KEY` setsockopt name (`<linux/tcp.h>`; not in libc).
 const TCP_AO_ADD_KEY: libc::c_int = 38;
+/// The `TCP_AO_DEL_KEY` setsockopt name.
+const TCP_AO_DEL_KEY: libc::c_int = 39;
+/// `set_current` and `set_rnext`: use the key right away.
+const AO_USE_NOW: u32 = 0b11;
 /// The maximum TCP-AO key length, and the HMAC-SHA-1-96 MAC length (RFC 5926).
 const TCP_AO_MAXKEYLEN: usize = 80;
 const TCP_AO_SHA1_MACLEN: u8 = 12;
@@ -5194,9 +5335,9 @@ const TCP_AO_SHA1_MACLEN: u8 = 12;
 /// Install a TCP-AO master key (RFC 5925) for `peer` on socket `fd`, using HMAC-SHA-1
 /// (the RFC 5926 mandatory algorithm) with `key_id` as both the SendID and the RecvID.
 /// Set before the handshake, the kernel then derives per-connection traffic keys and
-/// authenticates every segment to/from that peer; the key becomes the current active
-/// key immediately (`set_current` / `set_rnext`).
-fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8) -> std::io::Result<()> {
+/// authenticates every segment to/from that peer. With the `flags` [`AO_USE_NOW`] the
+/// key becomes the current active key immediately; a listening socket takes no flags.
+fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8, flags: u32) -> std::io::Result<()> {
     let kb = key.as_bytes();
     if kb.is_empty() || kb.len() > TCP_AO_MAXKEYLEN {
         return Err(std::io::Error::new(
@@ -5208,8 +5349,8 @@ fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8) -> std::io::Result<(
     ao.addr = key_address(fd, peer)?;
     let alg = b"hmac(sha1)";
     ao.alg_name[..alg.len()].copy_from_slice(alg);
-    ao.set_flags = 0b11; // set_current | set_rnext: use this key right away
-                         // A full host match for the peer address: /32 for IPv4, /128 for IPv6.
+    ao.set_flags = flags;
+    // A full host match for the peer address: /32 for IPv4, /128 for IPv6.
     ao.prefix = if peer.is_ipv6() { 128 } else { 32 };
     ao.sndid = key_id;
     ao.rcvid = key_id;
@@ -5223,6 +5364,49 @@ fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8) -> std::io::Result<(
             TCP_AO_ADD_KEY,
             std::ptr::addr_of!(ao) as *const libc::c_void,
             std::mem::size_of::<TcpAoAdd>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Linux `struct tcp_ao_del` (the argument to the `TCP_AO_DEL_KEY` setsockopt).
+#[repr(C, align(8))]
+struct TcpAoDel {
+    addr: libc::sockaddr_storage,
+    ifindex: i32,
+    flags: u32,
+    reserved2: u16,
+    prefix: u8,
+    sndid: u8,
+    rcvid: u8,
+    current_key: u8,
+    rnext: u8,
+    keyflags: u8,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(TcpAoDel, prefix) == 138);
+    assert!(std::mem::size_of::<TcpAoDel>() == 144);
+};
+
+/// Remove the TCP-AO key of `peer` with `key_id` from the listening socket `fd`.
+fn remove_tcp_ao(fd: i32, peer: IpAddr, key_id: u8) -> std::io::Result<()> {
+    let mut ao: TcpAoDel = unsafe { std::mem::zeroed() };
+    ao.addr = key_address(fd, peer)?;
+    ao.prefix = if peer.is_ipv6() { 128 } else { 32 };
+    ao.sndid = key_id;
+    ao.rcvid = key_id;
+    // SAFETY: `ao` lives until the call returns, and the length is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_AO_DEL_KEY,
+            std::ptr::addr_of!(ao).cast(),
+            std::mem::size_of::<TcpAoDel>() as libc::socklen_t,
         )
     };
     if rc != 0 {
@@ -6474,6 +6658,7 @@ impl Session<'_> {
                         peer_id: self.peer_id,
                         inbound: self.inbound,
                         conn_id: self.conn_id,
+                        config_id: self.peer.config_id,
                         gr: self.peer_gr,
                         add_path_send: self.add_path_send,
                         cmd_tx,
@@ -8212,6 +8397,7 @@ mod tests {
     fn test_peer(addr: IpAddr) -> PeerInfo {
         PeerInfo {
             addr,
+            config_id: 1,
             remote_as: 65001,
             rr_client: false,
             peer_type: PeerType::Ibgp,
