@@ -94,7 +94,7 @@ local-as               = 65001
 fast-external-failover = false   # default: true
 ```
 
-It then survives an interruption shorter than the hold time, if the neighbor keeps it as well. The other side of this: a neighbor that is really gone is only noticed when the hold time ends, or by [BFD](bfd.md). The setting applies to all neighbors of a `[bgp]` section.
+It then survives an interruption shorter than the hold time, if the neighbor keeps it as well. The other side of this: a neighbor that is really gone is only noticed when the hold time ends, or by [BFD](bfd.md). The setting applies to all neighbors of a `[bgp]` section. It takes effect when Wren starts. A SIGHUP reload does not change it.
 
 
 ## Carry VRF routes between PEs with VPNv4 {#vpnv4-l3vpn-rfc-4364}

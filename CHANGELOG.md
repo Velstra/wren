@@ -18,6 +18,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`fast-external-failover` in `[bgp]`.** On by default: the session with a directly
+  connected external neighbour, or one with a link-local address, ends as soon as its
+  link goes down. `false` lets it survive a short interruption.
 - **The interoperability matrix covers the interior protocols, and runs in CI.**
   `scripts/interop-matrix.sh` has 50 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
   Babel, IS-IS and BFD against FRR and BIRD: exchange, withdrawal, link flaps
