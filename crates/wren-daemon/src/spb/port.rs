@@ -15,7 +15,8 @@ use wren_spb::region::{self, HelloSpb, OperDown};
 
 use super::agree::NbrAgreement;
 use super::show::{AdjInfo, AgreeInfo};
-use super::{hello, LogLimit, Runner};
+use super::{hello, Runner};
+use crate::loglimit::LogLimit;
 use crate::isis::{
     auth_tlv, mac_str, open_isis_socket, spawn_receiver, strip_llc, verify_pdu_auth, PacketSock,
     RxFrame,

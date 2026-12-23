@@ -10,7 +10,8 @@
 #   * a malformed attribute beside the routes and missing mandatory attributes withdraw
 #     the routes;
 #   * a next hop of a wrong length, a route that is cut off and a repeated MP_REACH_NLRI
-#     end the session with a NOTIFICATION, and the log shows the message;
+#     end the session with a NOTIFICATION;
+#   * the log shows such messages, the ones that only withdraw at most once a minute;
 #   * a withdrawal beside a malformed attribute counts;
 #   * an EVPN withdrawal need not repeat the label and the ESI (RFC 7432 §7.2);
 #   * after a graceful restart (RFC 4724), what is left of a malformed UPDATE does not
@@ -67,5 +68,15 @@ smoke_ns --timeout 120 bash -c '
     tail -5 "$WORK/log"
     exit 1
   }
+  # The first session alone brings a dozen of them within seconds.
+  grep "malformed BGP UPDATE" "$WORK/log" | grep -q "10.8.0.0/16.*ffffffff" || {
+    echo "FAIL: the log does not name the routes of a malformed UPDATE and show it"
+    exit 1
+  }
+  lines=$(grep -c "malformed BGP UPDATE" "$WORK/log")
+  if (( lines > 3 )); then
+    echo "FAIL: $lines lines about malformed UPDATEs, more than one per session and minute"
+    exit 1
+  fi
 '
 echo "bgp bad update smoke test: OK"

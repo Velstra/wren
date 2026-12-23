@@ -435,6 +435,9 @@ follows [Semantic Versioning](https://semver.org/).
   the first one counts and the others are dropped (RFC 7606 §3 g). A BGP-LS NLRI of an
   unknown type (§5.4), or a FlowSpec rule with an unknown component, no longer spoils
   the others in the same UPDATE.
+- **BGP: a malformed UPDATE is logged.** Wren withdrew routes for it without a word. It
+  now logs the error, the routes withdrawn and the message (RFC 7606 §6), at most once a
+  minute for each session, with the number of those it left out.
 - **BGP: an EVPN route is identified without its labels, ESI and gateway.** RFC 7432
   §7.1 and §7.2 and RFC 9136 §3.1 treat these fields as attributes of the route. wren
   took them for a part of its key, so a route announced again with another label or, for

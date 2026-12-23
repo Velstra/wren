@@ -88,7 +88,7 @@ mod reader;
 use reader::MessageReader;
 // What the log says about an UPDATE with an error.
 mod malformed;
-use malformed::hex;
+use malformed::{hex, MalformedLog};
 
 /// How long to wait for an outgoing TCP connection before retrying.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -6224,6 +6224,7 @@ async fn drive_session(
         return Ok(());
     }
 
+    let mut malformed_log = MalformedLog::new(sess.peer.addr);
     loop {
         if fsm.state() == State::Idle {
             break;
@@ -6325,6 +6326,7 @@ async fn drive_session(
                     Message::Keepalive => Step::Event(Event::KeepAliveReceived),
                     Message::Update(u) => {
                         if fsm.is_established() {
+                            malformed_log.report(u, rd.last_message());
                             if let Some((afi, safi)) = u.end_of_rib() {
                                 // An End-of-RIB marker (RFC 4724 §2): the peer has
                                 // finished re-advertising one family. Signal the
