@@ -4791,10 +4791,9 @@ fn set_tcp_md5(fd: i32, peer: IpAddr, password: &str) -> std::io::Result<()> {
 }
 
 /// Linux `struct tcp_ao_add` (the argument to the `TCP_AO_ADD_KEY` setsockopt,
-/// RFC 5925 / `<linux/tcp.h>`). libc does not expose it, so it is mirrored here; the
-/// layout (296 bytes) was verified against the running kernel. `set_flags` packs the
-/// `set_current:1, set_rnext:1` bitfield (low two bits).
-#[repr(C)]
+/// RFC 5925 / `<linux/tcp.h>`). libc does not expose it, so it is mirrored here.
+/// `set_flags` packs the `set_current:1, set_rnext:1` bitfield (low two bits).
+#[repr(C, align(8))]
 struct TcpAoAdd {
     addr: libc::sockaddr_storage,
     alg_name: [u8; 64],
@@ -4807,9 +4806,15 @@ struct TcpAoAdd {
     maclen: u8,
     keyflags: u8,
     keylen: u8,
-    reserved3: u32,
-    key: [u8; 80],
+    key: [u8; TCP_AO_MAXKEYLEN],
 }
+
+// The kernel reads the key where its own struct has it, and says nothing if ours has it
+// elsewhere: it would take other bytes for the key.
+const _: () = {
+    assert!(std::mem::offset_of!(TcpAoAdd, key) == 208);
+    assert!(std::mem::size_of::<TcpAoAdd>() == 288);
+};
 
 /// The `TCP_AO_ADD_KEY` setsockopt name (`<linux/tcp.h>`; not in libc).
 const TCP_AO_ADD_KEY: libc::c_int = 38;
@@ -6917,6 +6922,8 @@ async fn read_message(
 
 #[cfg(test)]
 mod tests {
+    mod keys;
+
     use super::*;
     use wren_bgp::community::{NO_ADVERTISE, NO_EXPORT};
     use wren_bgp::decision::Path;

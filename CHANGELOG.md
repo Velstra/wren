@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **BGP with TCP-AO: update both ends together.** Between a wren with the `ao-key`
+  correction below and one without it, a session with an `ao-key` stays down until
+  both are updated. Sessions with a TCP-MD5 `password` are not affected.
+
 ### Fixed
 
 - **A link without carrier no longer stops all route changes.** When a cable is
@@ -94,6 +100,11 @@ follows [Semantic Versioning](https://semver.org/).
   links.** Wren compared its Router ID with the neighbour's interface address. If
   Router IDs and addresses did not sort alike, both routers could take themselves
   for the slave and restarted the exchange thousands of times per second.
+- **BGP with TCP-AO did not use the last four characters of the `ao-key`.** Wren
+  handed the key to the kernel four bytes late, so the kernel read four zero bytes and
+  then the key without its end. Two keys that differed only there were the same key, a
+  key of more than 76 characters was refused, and a session with another
+  implementation did not come up. The kernel now gets the whole key.
 
 ## [0.5.0] — 2026-11-24
 
