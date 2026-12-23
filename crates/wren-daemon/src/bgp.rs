@@ -533,36 +533,58 @@ struct Local {
     vrf_device: Option<String>,
     /// The peers with an Established session right now, whichever side opened it.
     /// Shared (not copied) across the `Local` rebuilds of a live reload, so every
-    /// connector sees the central task's current view.
+    /// connector sees the same peers.
     established: Arc<EstablishedPeers>,
 }
 
-/// The set of peers with an Established session, written by the central task and
-/// read by the connectors. A connector must not dial a peer that is already
+/// The peers with an Established session, marked by the sessions themselves and read by
+/// the connectors: the central task may be behind, with the news of a session still in
+/// its queue. A connector must not dial a peer that is already
 /// Established over the connection the peer opened (RFC 4271 §8.2.2: in
 /// Established the ConnectRetryTimer is stopped and no connection is initiated).
 /// A redial anyway is not harmless: FRR, for one, takes a new connection from an
 /// Established peer as that peer having restarted and drops the working session —
 /// so a session the peer opened was torn down at every connect-retry tick.
+///
+/// Counted, because two connections can be Established until §6.8 closes one.
 #[derive(Default)]
-struct EstablishedPeers(std::sync::Mutex<HashSet<IpAddr>>);
+struct EstablishedPeers(std::sync::Mutex<HashMap<IpAddr, usize>>);
 
 impl EstablishedPeers {
-    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<IpAddr>> {
-        // Nothing can panic while the lock is held, but a poisoned set is usable anyway.
+    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        // Nothing can panic while the lock is held, but a poisoned map is usable anyway.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn insert(&self, peer: IpAddr) {
-        self.set().insert(peer);
-    }
-
-    fn remove(&self, peer: IpAddr) {
-        self.set().remove(&peer);
+    /// Mark `peer` as Established until the returned mark is dropped.
+    fn mark(self: &Arc<Self>, peer: IpAddr) -> EstablishedMark {
+        *self.counts().entry(peer).or_default() += 1;
+        EstablishedMark {
+            peers: self.clone(),
+            peer,
+        }
     }
 
     fn contains(&self, peer: IpAddr) -> bool {
-        self.set().contains(&peer)
+        self.counts().contains_key(&peer)
+    }
+}
+
+/// One Established session with a peer; see [`EstablishedPeers::mark`].
+struct EstablishedMark {
+    peers: Arc<EstablishedPeers>,
+    peer: IpAddr,
+}
+
+impl Drop for EstablishedMark {
+    fn drop(&mut self) {
+        let mut counts = self.peers.counts();
+        if let Some(count) = counts.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.peer);
+            }
+        }
     }
 }
 
@@ -947,6 +969,8 @@ enum PeerMsg {
     /// The peer sent an UPDATE.
     Update {
         peer: IpAddr,
+        /// Guards against a stale connection, whose routes are gone.
+        conn_id: u64,
         peer_as: u32,
         peer_id: Ipv4Addr,
         from_ebgp: bool,
@@ -2088,6 +2112,9 @@ pub async fn run(
     // The id of the current connection per peer, so a stale loser connection's Down
     // (e.g. after it was Ceased) can't evict the surviving session.
     let mut current_conn: HashMap<IpAddr, u64> = HashMap::new();
+    // Messages to handle before anything else the sessions send: when a connection
+    // replaces another, the Down of the old one and then the new one's Established.
+    let mut replay: VecDeque<PeerMsg> = VecDeque::new();
     // Graceful Restart (RFC 4724): peers that advertised GR for a unicast family,
     // mapped to what they advertised — when such a peer drops we retain the listed
     // families' routes for its Restart Time instead of withdrawing them.
@@ -2344,7 +2371,9 @@ pub async fn run(
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 return Ok(());
             }
-            msg = rx.recv() => match msg {
+            // An `async` block, so that nothing is popped unless this branch is taken.
+            Some(msg) = async { replay.pop_front() }, if !replay.is_empty() => msg,
+            msg = rx.recv(), if replay.is_empty() => match msg {
                 Some(msg) => msg,
                 None => break, // all sessions gone — daemon shutting down
             },
@@ -2528,7 +2557,6 @@ pub async fn run(
                         feed.peer_down(addr);
                     }
                     // Forget every scrap of this peer's state.
-                    local.established.remove(addr);
                     neighbors.remove(&addr);
                     est_inbound.remove(&addr);
                     current_conn.remove(&addr);
@@ -2684,29 +2712,50 @@ pub async fn run(
                     let _ = cmd_tx.try_send(SessionCmd::CeaseOverLimit);
                     continue;
                 }
-                // §6.8 connection-collision detection: if a session already exists
-                // for this peer, two connections raced to Established. Keep the one
-                // opened by the speaker with the higher BGP Identifier (RFC 4271
-                // §6.8) and shut the other down with a Cease, so exactly one
-                // survives — without churning the peer's state.
-                if sessions.contains_key(&p) {
+                // A session of this peer whose Down we have not handled yet: two
+                // connections raced to Established (RFC 4271 §6.8), or the old one has
+                // ended and its Down is still on the way to us. One of them survives.
+                if let Some(old_conn) = current_conn.get(&p).copied() {
+                    let old = sessions.get(&p).filter(|old| !old.cmd.is_closed());
                     let keep_inbound = collision_keeps_inbound(local.router_id, peer_id);
-                    let existing_inbound = est_inbound.get(&p).copied().unwrap_or(false);
-                    let new_wins = inbound == keep_inbound && existing_inbound != keep_inbound;
-                    if new_wins {
-                        debug!(peer = %p, "BGP collision: new connection wins, dropping the old");
+                    let old_inbound = est_inbound.get(&p).copied().unwrap_or(false);
+                    if new_connection_wins(old.map(|_| old_inbound), inbound, keep_inbound) {
+                        debug!(peer = %p, "BGP: a new connection replaces the old one");
                         // A full queue cannot take the Shutdown; the old Sender is then
-                        // dropped when the new session replaces it below, which closes
-                        // the channel and resets the old session (its Down is ignored
-                        // as superseded).
-                        if let Some(old) = sessions.get(&p) {
+                        // dropped with the Down below, which closes the channel and
+                        // resets the old session.
+                        if let Some(old) = old {
                             let _ = old.cmd.try_send(SessionCmd::Shutdown);
                         }
+                        // The old session goes the way of every other: its routes are
+                        // withdrawn, or kept for a graceful restart. Whatever it still
+                        // sends us is ignored as superseded.
+                        replay.push_back(PeerMsg::Down {
+                            peer: p,
+                            conn_id: old_conn,
+                            retain: true,
+                        });
+                        replay.push_back(PeerMsg::Established {
+                            peer: p,
+                            peer_id,
+                            inbound,
+                            conn_id,
+                            gr,
+                            add_path_send: ap_send,
+                            cmd_tx,
+                            routes,
+                            local_addr,
+                            local_port,
+                            remote_port,
+                            sent_open,
+                            received_open,
+                            neg_hold,
+                        });
                     } else {
                         debug!(peer = %p, "BGP collision: keeping the existing connection");
                         let _ = cmd_tx.try_send(SessionCmd::Shutdown);
-                        continue;
                     }
+                    continue;
                 }
                 info!(peer = %p, "BGP session established");
                 // RFC 8212 default-deny, said out loud exactly once per session: a peer
@@ -2755,7 +2804,6 @@ pub async fn run(
                 }
                 est_inbound.insert(p, inbound);
                 current_conn.insert(p, conn_id);
-                local.established.insert(p);
                 // The peer is back from a restart we helped it through (RFC 4724
                 // §4.2): the stale routes of a family its new OPEN does not list with
                 // the forwarding state preserved are not in its forwarding plane any
@@ -2845,7 +2893,6 @@ pub async fn run(
                     continue;
                 }
                 info!(peer = %p, "BGP session down");
-                local.established.remove(p);
                 if let Some(n) = neighbors.get_mut(&p) {
                     n.established = false;
                     n.negotiated_hold = None;
@@ -3018,6 +3065,7 @@ pub async fn run(
             }
             PeerMsg::Update {
                 peer,
+                conn_id,
                 peer_as,
                 peer_id,
                 from_ebgp,
@@ -3026,6 +3074,11 @@ pub async fn run(
                 ingress_iface,
                 update,
             } => {
+                // What a superseded connection still had for us is not what the peer
+                // announces on the current one.
+                if current_conn.get(&peer) != Some(&conn_id) {
+                    continue;
+                }
                 // A max-prefix-damped peer is kept out of the RIB entirely, so even a
                 // reconnection that re-floods its routes installs nothing.
                 if damped.contains(&peer) {
@@ -4035,6 +4088,17 @@ fn otc_ingress(
 /// identifiers are a misconfiguration; we then keep the outbound arbitrarily.
 fn collision_keeps_inbound(local_id: Ipv4Addr, peer_id: Ipv4Addr) -> bool {
     u32::from(local_id) < u32::from(peer_id)
+}
+
+/// Whether a connection that has reached Established replaces the peer's earlier one.
+/// `old_inbound` is the direction of that one, or `None` if it has ended: then nothing
+/// collides, and closing the new connection would leave the peer without any. Otherwise
+/// the new one wins only if §6.8 keeps its direction and not the old one's.
+fn new_connection_wins(old_inbound: Option<bool>, inbound: bool, keep_inbound: bool) -> bool {
+    match old_inbound {
+        None => true,
+        Some(old_inbound) => inbound == keep_inbound && old_inbound != keep_inbound,
+    }
 }
 
 /// Whether a received UPDATE's reachability must be ignored for route-reflection
@@ -5700,6 +5764,7 @@ async fn drive_session(
         peer_route_refresh: false,
         peer_gr: None,
         established: false,
+        mark: None,
         adj_rib_out: AdjRibOut::default(),
         hold_deadline: Instant::now() + FAR,
         ka_deadline: Instant::now() + FAR,
@@ -5861,6 +5926,7 @@ async fn drive_session(
                             } else {
                                 sess.tell_central(PeerMsg::Update {
                                     peer: sess.peer.addr,
+                                    conn_id: sess.conn_id,
                                     peer_as: sess.peer.remote_as,
                                     peer_id: sess.peer_id,
                                     from_ebgp: sess.from_ebgp,
@@ -6061,6 +6127,9 @@ async fn drive_session(
             }
         }
     }
+    // From here on the central task can tell that this session has ended, also before it
+    // gets to our Down.
+    cmd_rx.close();
     // The NOTIFICATION that says why, then Down: the central task drops the peer's
     // routes and the connector dials again.
     sess.out.close().await;
@@ -6243,6 +6312,8 @@ struct Session<'a> {
     /// on Established so it retains this peer's routes through a restart.
     peer_gr: Option<PeerGr>,
     established: bool,
+    /// Keeps our connector from dialling the peer for as long as this session exists.
+    mark: Option<EstablishedMark>,
     /// The routes this peer holds from us.
     adj_rib_out: AdjRibOut,
     hold_deadline: Instant,
@@ -6379,6 +6450,7 @@ impl Session<'_> {
                     let Some(cmd_tx) = self.cmd_tx.take() else {
                         continue;
                     };
+                    self.mark = Some(self.local.established.mark(self.peer.addr));
                     self.tell_central(PeerMsg::Established {
                         peer: self.peer.addr,
                         peer_id: self.peer_id,
@@ -7535,14 +7607,88 @@ mod tests {
         let local = test_local();
         let p = ip([10, 0, 0, 2]);
         assert!(may_dial(&local, p));
-        local.established.insert(p);
+        let first = local.established.mark(p);
         assert!(!may_dial(&local, p));
         // A live reload rebuilds `Local`; connectors holding either one see the same set.
         let reloaded = local_with_peers(&local, HashMap::new(), HashMap::new());
         assert!(!may_dial(&reloaded, p));
         assert!(may_dial(&reloaded, ip([10, 0, 0, 3])));
-        reloaded.established.remove(p);
+        // Two connections collided: the peer is Established until both are gone.
+        let second = reloaded.established.mark(p);
+        drop(first);
+        assert!(!may_dial(&local, p));
+        drop(second);
         assert!(may_dial(&local, p));
+    }
+
+    #[tokio::test]
+    async fn a_connector_knows_of_a_session_the_central_task_has_not_heard_of() {
+        // Found against BIRD (scripts/interop/large-table.sh): the central task was
+        // seconds behind, so our connector dialled a peer that had a session with us.
+        // BIRD took that for a restart and closed the working session.
+        let local = test_local();
+        let peers = local_with_peers(&local, HashMap::new(), HashMap::new());
+        let peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let addr = peer.addr;
+        assert!(may_dial(&peers, addr));
+        let (_rd, mut rx, session, _, _) =
+            established_session_with(local, peer, test_peer_open(vec![])).await;
+        // Nobody has handled its Established, let alone told the connector.
+        assert!(!may_dial(&peers, addr));
+
+        drop(session);
+        let down = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert!(matches!(down, Some(PeerMsg::Down { .. })));
+        let freed = async {
+            while !may_dial(&peers, addr) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), freed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_is_recognised_before_its_down_arrives() {
+        // The peer ends the session without reading what we still have for it, so our
+        // side takes a moment to close. The peer may be back before our Down is out, and
+        // its new connection must not lose against one that is gone.
+        let (_rd, mut wr, mut rx, session, _, _) = quiet_established_session(
+            test_local(),
+            test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            test_peer_open(vec![]),
+        )
+        .await;
+        change(&session, |lanes| originate(lanes, host_routes(64 * 1024)));
+        sleep(Duration::from_millis(200)).await;
+        assert!(!session.cmd.is_closed());
+        let cease = Message::Notification(Notification {
+            code: CODE_CEASE,
+            subcode: 0,
+            data: vec![],
+        });
+        peer_send(&mut wr, &cease).await;
+        timeout(Duration::from_secs(2), session.cmd.closed())
+            .await
+            .expect("the session has ended");
+        assert!(rx.try_recv().is_err(), "its Down is not out yet");
+        let down = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert!(matches!(down, Some(PeerMsg::Down { .. })));
+    }
+
+    #[test]
+    fn a_new_connection_replaces_one_that_has_ended() {
+        for inbound in [false, true] {
+            for keep_inbound in [false, true] {
+                assert!(new_connection_wins(None, inbound, keep_inbound));
+                // Both are up: §6.8 decides, and a tie keeps what is there.
+                let old_inbound = !inbound;
+                assert_eq!(
+                    new_connection_wins(Some(old_inbound), inbound, keep_inbound),
+                    inbound == keep_inbound
+                );
+                assert!(!new_connection_wins(Some(inbound), inbound, keep_inbound));
+            }
+        }
     }
 
     #[test]

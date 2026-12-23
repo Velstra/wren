@@ -410,6 +410,13 @@ follows [Semantic Versioning](https://semver.org/).
     announced instead of nothing.
   - A route whose path attributes leave no room for it in a message is not announced
     (RFC 4271 §9.2), with a warning, instead of being sent in an oversized message.
+- **BGP: wren no longer dials a peer that already has a session with it.** The part
+  that dials heard of a session from the central BGP task. While that was busy with a
+  large table, wren opened a second connection next to the working one. A peer with
+  graceful restart (RFC 4724) takes that for a restart and closes the first
+  connection; wren then closed the second as a collision, and the session was gone. A
+  session now marks its peer itself. Also, a new connection replaces one that has
+  already ended, and an UPDATE that a replaced connection left behind is ignored.
 - **BGP: a session reads, writes and keeps its timers independently.** It used to do
   one at a time. While the central BGP task was busy with a large table, no
   KEEPALIVE went out, and while a peer was slow to read, wren did not listen to it.
