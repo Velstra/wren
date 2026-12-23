@@ -105,6 +105,10 @@ follows [Semantic Versioning](https://semver.org/).
   then the key without its end. Two keys that differed only there were the same key, a
   key of more than 76 characters was refused, and a session with another
   implementation did not come up. The kernel now gets the whole key.
+- **BGP did not listen when an IPv4 neighbour had a key and another neighbour an IPv6
+  address.** The kernel refused the `password` or `ao-key` of the IPv4 neighbour on
+  the socket for both address families, and wren went on without that socket. No
+  neighbour could connect, and sessions came up only where wren connected itself.
 
 ## [0.5.0] — 2026-11-24
 
