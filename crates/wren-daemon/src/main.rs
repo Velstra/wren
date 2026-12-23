@@ -4878,20 +4878,18 @@ default = "reject"
             );
         }
         // A key in the place of the type: the error names what is allowed, not what is there.
-        let mut sections = vec![
+        let sections = [
             "[bfd]\nauth-type",
             "[bgp]\nlocal-as = 65001\n[[bgp.neighbor]]\naddress = \"192.0.2.2\"\nremote-as = 65002\nbfd-auth-type",
-        ];
-        #[cfg(feature = "ospf")]
-        sections.push("[ospf]\nenabled = true\nauth-type");
-        #[cfg(feature = "ospf3")]
-        sections.push("[ospf3]\nenabled = true\nauth-type");
-        #[cfg(feature = "isis")]
-        sections.push(
+            #[cfg(feature = "ospf")]
+            "[ospf]\nenabled = true\nauth-type",
+            #[cfg(feature = "ospf3")]
+            "[ospf3]\nenabled = true\nauth-type",
+            #[cfg(feature = "isis")]
             "[isis]\nenabled = true\nsystem-id = \"0000.0000.0001\"\narea = \"49.0001\"\nauth-type",
-        );
-        #[cfg(feature = "spb")]
-        sections.push("[spb]\nenabled = true\nsystem-id = \"0000.0000.0001\"\nauth-type");
+            #[cfg(feature = "spb")]
+            "[spb]\nenabled = true\nsystem-id = \"0000.0000.0001\"\nauth-type",
+        ];
         for section in sections {
             let toml = format!("router-id = \"192.0.2.1\"\n{section} = \"{KEY}\"\n");
             let error = quote_line(refused(&toml), true);
