@@ -57,7 +57,7 @@ use wren_ospfv3::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE, OPTION_AT_BIT,
 };
-use wren_ospfv3::spf::{self, AsbrPath, ForwardingPaths, SpfRoute};
+use wren_ospfv3::spf::{self, AsbrPath, ForwardingPaths, P2pNeighbor, SpfResult, SpfRoute};
 use wren_ospfv3::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
     LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_R, OPT_V6,
@@ -1000,6 +1000,10 @@ impl Ospf {
             match act {
                 NeighborAction::StartDdExchange => self.start_dd_exchange(idx, nbr_id).await,
                 NeighborAction::AdjacencyUp => self.on_adjacency_full(idx, nbr_id).await,
+                NeighborAction::AdjacencyDown => {
+                    self.reoriginate_and_flood().await;
+                    self.schedule_spf();
+                }
                 NeighborAction::ClearAdjacency => {
                     if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
                         n.request_list.clear();
@@ -1489,9 +1493,13 @@ impl Ospf {
         for lsa in &reflood_ext {
             self.flood_external_except(lsa, src_addr).await;
         }
-        if reclaim_self {
-            // Re-originate our LSAs with the advanced sequence numbers so the fresh
-            // instances supersede the foreign copies of our own LSAs.
+        // Supersede the foreign copies of our own LSAs that this batch carried, with the
+        // numbers raised above. If the exchange with this neighbour is still going on, it is
+        // our old LSA from before a restart, and that is done on reaching Full: one without
+        // the link to the neighbour now, and the right one within MinLSArrival, would leave
+        // it without a route through us until the retransmission.
+        let full = |n: &Ospf3Neighbor| n.fsm.state == NeighborState::Full;
+        if reclaim_self && self.ifaces[idx].neighbors.get(&nbr_id).is_some_and(full) {
             self.originate_externals().await;
             self.reoriginate_and_flood().await;
         }
@@ -2045,10 +2053,7 @@ impl Ospf {
         let links = self.link_union();
         let intra: BTreeMap<Ipv4Addr, spf::SpfResult> = areas
             .iter()
-            .map(|a| {
-                let result = spf::compute(&self.areas[a].lsdb, &links, self.cfg.router_id);
-                (*a, result)
-            })
+            .map(|a| (*a, self.intra_area(*a, &links)))
             .collect();
         // What other border routers announce into the backbone, and is not inside an area of
         // ours.
@@ -2411,6 +2416,27 @@ impl Ospf {
         }
     }
 
+    /// The SPF of one area, with the Link-LSAs `links`.
+    fn intra_area(&self, area: Ipv4Addr, links: &Lsdb) -> SpfResult {
+        let ifaces = self.ifaces.iter().filter(|i| i.area == area);
+        let neighbors: Vec<P2pNeighbor> = ifaces
+            .flat_map(|i| {
+                let all = i.neighbors.values();
+                let full = all.filter(|n| n.fsm.state == NeighborState::Full);
+                full.map(|n| P2pNeighbor {
+                    router_id: n.fsm.router_id,
+                    iface_id: i.interface_id,
+                })
+            })
+            .collect();
+        spf::compute(
+            &self.areas[&area].lsdb,
+            links,
+            self.cfg.router_id,
+            &neighbors,
+        )
+    }
+
     /// Run an SPF per area, fold in the inter-area and AS-external routes, and
     /// reconcile the announced routes with the router. Intra-area beats inter-area
     /// beats external (§4.8 preference).
@@ -2427,7 +2453,7 @@ impl Ospf {
 
         // Intra-area routes (best by cost across areas).
         for area in &areas {
-            let res = spf::compute(&self.areas[area].lsdb, &links, self.cfg.router_id);
+            let res = self.intra_area(*area, &links);
             for (rid, cost) in &res.routers {
                 match merged.routers.get(rid) {
                     Some(c) if *c <= *cost => {}
@@ -2460,7 +2486,7 @@ impl Ospf {
             areas.clone()
         };
         for area in sources {
-            let res = spf::compute(&self.areas[&area].lsdb, &links, self.cfg.router_id);
+            let res = self.intra_area(area, &links);
             for (id, path) in
                 spf::inter_area_asbrs(&self.areas[&area].lsdb, &res, self.cfg.router_id)
             {
@@ -3271,6 +3297,8 @@ mod tests {
         let neighbour = ip("fe80::2");
         let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
         speaker.ifaces[0].prefixes = vec![(ip("2001:db8:1::"), 64)];
+        let high = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        high.fsm.state = NeighborState::Full;
         let lsa = |ls_type, router, body| {
             let mut lsa = router_lsa([0, 0, 0, 1], router, 1);
             lsa.header.ls_type = ls_type;
@@ -3729,6 +3757,83 @@ mod tests {
             prefixes: Vec::new(),
         });
         speaker.ifaces[0].link_lsdb.install(lsa);
+    }
+
+    /// The neighbour's end of the link `n` below.
+    pub(super) fn far_end(n: u8) -> IpAddr {
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n.into()).into()
+    }
+
+    /// A speaker with the interfaces 8 and 9 to the same router, `HIGH`.
+    pub(super) async fn two_links() -> Ospf {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let mut lsa = router_lsa([0; 4], HIGH.octets(), 1);
+        let LsaBody::Router(body) = &mut lsa.body else {
+            unreachable!()
+        };
+        for n in [8, 9] {
+            attach(&mut speaker, BACKBONE, n);
+            let interface_id = u32::from(n);
+            let iface = speaker.ifaces.last_mut().unwrap();
+            let IpAddr::V6(link_local_address) = far_end(n) else {
+                unreachable!()
+            };
+            let mut link_lsa = router_lsa([0, 0, 0, n], HIGH.octets(), 1);
+            link_lsa.header.ls_type = LsType::Link;
+            link_lsa.body = LsaBody::Link(LinkLsa {
+                router_priority: 1,
+                options: SELF_OPTIONS,
+                link_local_address,
+                prefixes: Vec::new(),
+            });
+            iface.link_lsdb.install(link_lsa);
+            let mut neighbor = Ospf3Neighbor::new(HIGH, link_local_address, 0);
+            neighbor.fsm.interface_id = interface_id;
+            iface.neighbors.insert(HIGH, neighbor);
+            // In the opposite order.
+            body.links.insert(
+                0,
+                RouterLink {
+                    link_type: RouterLinkType::PointToPoint,
+                    metric: 10,
+                    interface_id,
+                    neighbor_interface_id: iface.interface_id,
+                    neighbor_router_id: LOW,
+                },
+            );
+        }
+        speaker.ifaces.remove(0);
+        speaker.areas.get_mut(&BACKBONE).unwrap().lsdb.install(lsa);
+        speaker
+    }
+
+    /// `HIGH` sends a Hello on the interface `idx` that does not list us.
+    pub(super) async fn one_way_hello(speaker: &mut Ospf, idx: usize, now: u64) {
+        let neighbor = &speaker.ifaces[idx].neighbors[&HIGH];
+        let (addr, interface_id) = (neighbor.addr, neighbor.fsm.interface_id);
+        let hello = Hello {
+            interface_id,
+            router_priority: 1,
+            options: SELF_OPTIONS,
+            hello_interval: speaker.cfg.hello_interval,
+            dead_interval: speaker.cfg.dead_interval,
+            designated_router: Ipv4Addr::UNSPECIFIED,
+            backup_designated_router: Ipv4Addr::UNSPECIFIED,
+            neighbors: Vec::new(),
+        };
+        speaker.handle_hello(idx, HIGH, addr, &hello, now).await;
+    }
+
+    /// `id` is a Full neighbour in `area` as well, over an interface with the ID that the
+    /// links in the Router-LSAs have.
+    pub(super) fn meet_in(speaker: &mut Ospf, area: Ipv4Addr, id: Ipv4Addr) {
+        let interface_id = speaker.ifaces[0].interface_id;
+        let mut others = speaker.ifaces.iter_mut().skip(1);
+        let iface = others.find(|i| i.area == area).unwrap();
+        iface.interface_id = interface_id;
+        let mut neighbor = Ospf3Neighbor::new(id, "fe80::9".parse().unwrap(), 0);
+        neighbor.fsm.state = NeighborState::Full;
+        iface.neighbors.insert(id, neighbor);
     }
 
     pub(super) fn add_neighbor(speaker: &mut Ospf, id: Ipv4Addr, state: NeighborState) {

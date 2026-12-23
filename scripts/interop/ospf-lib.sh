@@ -341,15 +341,10 @@ in_peer_lsdb_127() {
   fi
 }
 
-# Known: of two parallel links to the same neighbour Wren uses only one, and it does not
-# notice that an interface is down (RFC 2328 sections 9.2 and 10.2).
-OSPF_ONE_LINK="Wren is fully adjacent on both links and installs only one next hop; and when the interface goes down, the neighbour stays Full until the dead interval ends (OSPFv3: 40 s without traffic)"
-ospf_one_link() {  # as it was when the check failed
-  local d="$CASE_DIR/snap-both" t=ip6
-  if [[ "$IGP" == ospf ]]; then t=ip; fi
-  [[ "$(grep -c 'state Full' "$d/wren-show-$IGP-neighbors.txt")" == 2 ]] \
-    && [[ "$(awk -v net="${PEER_NET[$FAMS]}" '/^[^\t ]/ { mine = $1 == net } mine' "$d/wren-$t-route.txt" \
-      | grep -o 'dev wren[01]' | wc -l)" == 1 ]]
+# Known: Wren does not notice that an interface is down (RFC 2328 sections 9.2 and 10.2).
+OSPF_LINK_DOWN="Wren does not react when an interface goes down: the neighbour on it stays Full until the dead interval ends (OSPFv3: 40 s)"
+ospf_link_down_stays() {  # both neighbours are still Full 5 s after the link went down
+  [[ "$(grep -c 'state Full' "$CASE_DIR/down-wren-neighbors.txt")" == 2 ]]
 }
 
 # Wren restarts right after a crash with other external metrics and without its second
@@ -393,4 +388,82 @@ ospf_peer_metric() {  # <4|6> <prefix> <metric>
   if [[ $1 == 6 ]]; then v=ipv6; fi
   if [[ "$PEER" == frr ]]; then out_has "metric $3([^0-9]|\$)" vtysh -c "show $v route $2"
   else out_has "/$3\\)" birdc show route "$2"; fi
+}
+
+# Only one direction of the link fails: Wren's packets get lost, the peer's still arrive.
+# The peer notices after the dead interval and says so in its Hellos (1-Way). For Wren the
+# dead interval never ends.
+ospf_one_way_case() {  # <seconds after which the peer notices>
+  local f="$FAMS"
+  ospf_start
+  require_within 60 up "both sides have each other's routes" igp_routes_back
+  igp_snapshot up
+  nft add table inet interop
+  nft add chain inet interop out '{ type filter hook output priority 0; }'
+  nft add rule inet interop out oifname "$WREN_IF" meta l4proto 89 drop
+  require_within "$1" lost-peer "Wren's packets get lost: the peer drops the adjacency" not peer_adj
+  check_within 15 lost-state "Wren is not Full any more" not wren_adj
+  check_within 3 lost-wren "Wren: ${PEER_NET[$f]} and ${PEER_EXT[$f]} left RIB and FIB" \
+    eval "gone_from_wren $f ${PEER_NET[$f]} && gone_from_wren $f ${PEER_EXT[$f]}"
+  igp_snapshot lost
+  nft delete table inet interop
+  check_within 60 back "the packets arrive again: all routes return" igp_routes_back
+  igp_snapshot back
+}
+
+# A planned graceful restart of FRR (RFC 3623), with Wren and a third router as helpers.
+# The configuration also gives FRR an opaque LSA of its own (RFC 5250).
+ospf_gr_conf() {
+  sed -i 's/^router ospf$/&\n capability opaque\n router-info area\n graceful-restart grace-period 60\n graceful-restart helper enable/' \
+    "$CASE_DIR/frr/frr.conf"
+}
+ospf_helper_says() { grep -q "graceful-restart helper: .*$1" "$CASE_DIR/wren.log"; }
+# The peer announces the restart, goes on sending Hellos until it is stopped, and comes back
+# within the grace period. Wren must not touch its routes to <network...> meanwhile.
+ospf_planned_restart() {  # <network...>
+  local monitor net
+  check opaque "the peer has an opaque LSA of area scope" \
+    out_has "Opaque-Type 4" vtysh -c "show ip ospf database opaque-area"
+  igp_snapshot up
+  ip -ts monitor route >"$CASE_DIR/route-changes.txt" & monitor=$!
+  vtysh -c "graceful-restart prepare ip ospf"
+  check_within 5 helper "Wren enters helper mode" ospf_helper_says "entering helper mode"
+  sleep $(( 2 * OSPF_HELLO + 1 ))  # Hellos before the stop are not the return
+  check helper-stays "Wren is still the helper" not ospf_helper_says "exiting helper mode"
+  frr_kill ospfd TERM
+  sleep 2
+  # The daemon has to know at its start that it restarts gracefully, so it reads its part of
+  # the configuration itself. vtysh would apply it too late.
+  sed -n -e '/^router ospf$/,/^exit/p' -e '/^interface/,/^exit/p' "$CASE_DIR/frr/frr.conf" \
+    >"$CASE_DIR/frr/ospfd.conf"
+  frr_daemon ospfd -f "$CASE_DIR/frr/ospfd.conf"
+  check_within 40 helper-ends "the peer is back: Wren leaves helper mode" ospf_helper_says "exiting helper mode"
+  sleep 5
+  kill "$monitor"
+  wait "$monitor" 2>/dev/null || true
+  check complete "the restart is over before the grace period" not ospf_helper_says "grace period expired"
+  for net in "$@"; do
+    check "kept-$net" "Wren never touched its route to $net" not grep -qF "$net" "$CASE_DIR/route-changes.txt"
+  done
+}
+# The same with three routers on a LAN, where the peer is <role>.
+ospf_planned_restart_lan() {  # dr|backup|other
+  local dr
+  IGP=ospf FAMS=4 IGP_EXT=0 OSPF_TYPE=broadcast
+  # Not the addresses: on a LAN a neighbour is known by its address, a Grace-LSA by its
+  # router ID, and to mix them up would go unnoticed.
+  WREN_RID=192.0.2.1 PEER_RID=192.0.2.2 THIRD_RID=192.0.2.3
+  case "$1" in
+    dr) PEER_PRIO=100 THIRD_PRIO=50 WREN_PRIO=10 dr="$PEER_RID" ;;
+    backup) THIRD_PRIO=100 PEER_PRIO=50 WREN_PRIO=10 dr="$THIRD_RID" ;;
+    other) WREN_PRIO=100 THIRD_PRIO=50 PEER_PRIO=10 dr="$WREN_RID" ;;
+  esac
+  LAN_CONF_HOOK=ospf_gr_conf
+  lan_start
+  require_within 60 up "three routers: Wren has the routes of both and forwards" lan_complete
+  check_within 5 up-dr "the DR is $dr" ospf_lan_dr "$dr" third
+  ospf_planned_restart "${PEER_NET[4]}" "${THIRD_NET[4]}"
+  require_within 20 back "three routers: Wren has the routes of both and forwards" lan_complete
+  check_within 5 back-dr "the DR is still $dr" ospf_lan_dr "$dr" third
+  igp_snapshot back
 }
