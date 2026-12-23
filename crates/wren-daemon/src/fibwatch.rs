@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -44,9 +44,9 @@ const SUSTAINED: Duration = Duration::from_secs(1);
 /// to the periodic interval, which then takes over.
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 
-/// Batches of kernel events that may wait for the router. When they do, the monitor
-/// stops reading and the kernel's own buffer takes over; if that overflows, the loss
-/// is reported and answered with a full pass.
+/// Batches of kernel events that may wait for the router, which does not read them during
+/// a pass. The engines depend on the links in between, so the monitor goes on reading: what
+/// no longer fits is dropped, and reported as lost, which is answered with a full pass.
 const EVENT_QUEUE: usize = 16;
 
 /// Subscribe to kernel changes and return the stream of them. The subscription is in
@@ -60,9 +60,10 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
     let first = subscribe();
     tokio::spawn(async move {
         let mut subscription = first;
+        let mut lost = false;
         loop {
             match subscription {
-                Ok(monitor) => match forward(monitor, &events).await {
+                Ok(monitor) => match forward(monitor, &events, lost).await {
                     Some(error) => {
                         links::publish(None);
                         warn!(%error, "kernel change subscription failed; opening it again")
@@ -77,9 +78,7 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
             subscription = subscribe();
             if subscription.is_ok() {
                 info!("kernel change subscription opened again");
-                if events.send(vec![KernelEvent::Lost]).await.is_err() {
-                    return;
-                }
+                lost = true;
             }
         }
     });
@@ -97,17 +96,24 @@ fn subscribe() -> anyhow::Result<AsyncFd<KernelMonitor>> {
     Ok(unsafe { AsyncFd::register(monitor) }?)
 }
 
-/// Hand on events until the subscription fails (the error) or the router is gone.
+/// Hand on events until the subscription fails (the error) or the router is gone. `lost`
+/// tells whether there were changes before that nobody has reported.
 async fn forward(
     mut monitor: AsyncFd<KernelMonitor>,
     events: &mpsc::Sender<Vec<KernelEvent>>,
+    mut lost: bool,
 ) -> Option<std::io::Error> {
-    let early = monitor.get_mut().take_early();
-    if !early.is_empty() {
-        events.send(early).await.ok()?;
-    }
+    lost |= !hand_on(events, monitor.get_mut().take_early())?;
     loop {
-        let mut ready = match monitor.readable_mut().await {
+        let ready = tokio::select! {
+            room = events.reserve(), if lost => {
+                room.ok()?.send(vec![KernelEvent::Lost]);
+                lost = false;
+                continue;
+            }
+            ready = monitor.readable_mut() => ready,
+        };
+        let mut ready = match ready {
             Ok(ready) => ready,
             Err(error) => return Some(error),
         };
@@ -117,11 +123,25 @@ async fn forward(
             links::publish(Some(links));
         }
         match batch {
-            Ok(Ok(batch)) if batch.is_empty() => {}
-            Ok(Ok(batch)) => events.send(batch).await.ok()?,
+            // As good as lost after others were.
+            Ok(Ok(_)) if lost => {}
+            Ok(Ok(batch)) => lost = !hand_on(events, batch)?,
             Ok(Err(error)) => return Some(error),
             Err(_would_block) => {}
         }
+    }
+}
+
+/// Give the router `batch` if there is room for it: whether there was, or `None` if the
+/// router is gone.
+fn hand_on(events: &mpsc::Sender<Vec<KernelEvent>>, batch: Vec<KernelEvent>) -> Option<bool> {
+    if batch.is_empty() {
+        return Some(true);
+    }
+    match events.try_send(batch) {
+        Ok(()) => Some(true),
+        Err(TrySendError::Full(_)) => Some(false),
+        Err(TrySendError::Closed(_)) => None,
     }
 }
 
