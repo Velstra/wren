@@ -20,7 +20,7 @@
 #     again (with another ifindex); for BGP the BFD session has to come up as well.
 #
 # Usage:  bash scripts/late-interface-smoke.sh [PROTOCOL...]
-#         (default: rip ripng bgp)
+#         (default: rip ripng ospf ospf3 isis bgp)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +33,7 @@ if [[ ! -x "$WREN" ]]; then
   (cd "$REPO" && cargo build -p wren-daemon)
 fi
 
-PROTOCOLS="${*:-rip ripng bgp}"
+PROTOCOLS="${*:-rip ripng ospf ospf3 isis bgp}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
