@@ -320,6 +320,10 @@ async fn main() -> Result<()> {
         }));
     }
 
+    // Before the configuration is read: whoever changes the file afterwards and says so gets
+    // a reload as soon as the daemon runs. Without a handler the signal would end it.
+    let mut hup = listen(SignalKind::hangup(), "SIGHUP");
+
     let cfg = wren_config::Config::load(&args.config)
         .with_context(|| format!("loading {}", args.config.display()))?;
     info!(router_id = ?cfg.router_id, "configuration loaded");
@@ -1526,7 +1530,6 @@ async fn main() -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut hup = listen(SignalKind::hangup(), "SIGHUP");
     // SIGTERM is what an init system (systemd `stop`, a container runtime) sends to
     // ask for shutdown — Ctrl-C only delivers SIGINT. Without this, a `systemctl
     // stop wren` hard-kills the process and NONE of the graceful-shutdown work runs

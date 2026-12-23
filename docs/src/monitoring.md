@@ -53,7 +53,7 @@ wren show bgp neighbors
 wren show routes
 ```
 
-A signal that arrives while Wren writes routes to the kernel is kept. One reload follows, however many signals came, with the file as it is then. `wren reload` fails with `busy` in that moment; run it again.
+A signal that arrives while Wren starts or writes routes to the kernel is kept. One reload follows, however many signals came, with the file as it is then. `wren reload` fails with `busy` in that moment; run it again.
 
 A rejected reload leaves the running configuration active. Check the daemon log for parsing or resolution errors. [Complete test and expected conditions](https://github.com/Velstra/wren/blob/main/scripts/bgp-hot-reload-smoke.sh).
 
