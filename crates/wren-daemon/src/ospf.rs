@@ -509,8 +509,8 @@ struct GrHelper {
     /// The elapsed-seconds deadline by which the grace period ends; help stops then.
     deadline: u64,
     /// The neighbour's `last_seen` when we entered helper mode. Help stops early once a
-    /// Hello arrives *after* this (`last_seen` advances) — the neighbour has come back
-    /// and re-synced, so the restart is complete.
+    /// Hello has arrived *after* this and the neighbour is Full again: see
+    /// [`Ospf::has_restarted`].
     seen_at_entry: u64,
 }
 
@@ -1327,6 +1327,13 @@ impl Ospf {
             match act {
                 NeighborAction::StartDdExchange => self.start_dd_exchange(idx, nbr_id).await,
                 NeighborAction::AdjacencyUp => self.on_adjacency_full(idx, nbr_id).await,
+                NeighborAction::AdjacencyDown => {
+                    let n = self.ifaces[idx].neighbors.get(&nbr_id);
+                    if !n.is_some_and(|n| self.is_adjacent(n)) {
+                        self.reoriginate_and_flood().await;
+                        self.schedule_spf();
+                    }
+                }
                 NeighborAction::ClearAdjacency => {
                     if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
                         n.request_list.clear();
@@ -1648,7 +1655,7 @@ impl Ospf {
     /// helper mode for the neighbour for the requested grace period, so its adjacency is
     /// held (not torn down on inactivity) and its LSAs stay in the database while it
     /// restarts — forwarding continues uninterrupted. A Grace-LSA received at MaxAge is
-    /// the restarting router signalling completion, so we exit helper mode at once.
+    /// the restarting router signalling completion, so we exit helper mode soon.
     fn handle_grace_lsa(&mut self, nbr_id: Ipv4Addr, lsa: &Lsa, now: u64) {
         let LsaBody::Opaque(o) = &lsa.body else {
             return;
@@ -1658,8 +1665,10 @@ impl Ospf {
             return;
         };
         if lsa.header.ls_age >= wren_ospf::MAX_AGE {
-            if self.helping.remove(&nbr_id).is_some() {
-                info!(neighbor = %nbr_id, "OSPF graceful-restart helper: neighbour signalled completion, exiting helper mode");
+            if let Some(helper) = self.helping.get_mut(&nbr_id) {
+                // It is Full; on our side the exchange may still take a moment.
+                helper.deadline = helper.deadline.min(now + RXMT_INTERVAL_SECS);
+                info!(neighbor = %nbr_id, "OSPF graceful-restart helper: neighbour signalled completion");
             }
             return;
         }
@@ -1688,6 +1697,20 @@ impl Ospf {
         if fresh {
             info!(neighbor = %nbr_id, grace_period = period, reason = ?grace.reason, "OSPF graceful-restart helper: entering helper mode");
         }
+    }
+
+    /// Whether our LSAs and next hops include `n`: it is Full, or it restarts and we help it,
+    /// in whatever state it is then (RFC 3623 §3).
+    fn is_adjacent(&self, n: &OspfNeighbor) -> bool {
+        n.fsm.state == NeighborState::Full || self.helping.contains_key(&n.fsm.router_id)
+    }
+
+    /// Whether the restart of `nbr_id`, last heard at `seen_at_entry`, is over: it has sent
+    /// Hellos again and is Full on every link.
+    fn has_restarted(&self, nbr_id: Ipv4Addr, seen_at_entry: u64) -> bool {
+        let all = self.ifaces.iter().flat_map(|i| i.neighbors.values());
+        all.filter(|n| n.fsm.router_id == nbr_id)
+            .all(|n| n.fsm.state == NeighborState::Full && n.last_seen > seen_at_entry)
     }
 
     /// The `last_seen` timestamp of the neighbour `nbr_id`, if known on any interface.
@@ -1983,11 +2006,7 @@ impl Ospf {
                 // as a stub link regardless of the interface's network type.
                 links.push(stub(iface));
             } else if self.cfg.iface_type == InterfaceType::PointToPoint {
-                for n in iface
-                    .neighbors
-                    .values()
-                    .filter(|n| n.fsm.state == NeighborState::Full)
-                {
+                for n in iface.neighbors.values().filter(|n| self.is_adjacent(n)) {
                     links.push(RouterLink {
                         link_id: n.fsm.router_id,
                         link_data: iface.addr,
@@ -2252,15 +2271,12 @@ impl Ospf {
             return None;
         }
         let adjacent = if dr == self.cfg.router_id {
-            iface
-                .neighbors
-                .values()
-                .any(|n| n.fsm.state == NeighborState::Full)
+            iface.neighbors.values().any(|n| self.is_adjacent(n))
         } else {
             iface
                 .neighbors
                 .values()
-                .any(|n| n.fsm.router_id == dr && n.fsm.state == NeighborState::Full)
+                .any(|n| n.fsm.router_id == dr && self.is_adjacent(n))
         };
         adjacent.then(|| self.router_id_to_addr(iface, dr))
     }
@@ -2272,11 +2288,7 @@ impl Ospf {
             return None;
         }
         let mut attached = vec![self.cfg.router_id];
-        for n in iface
-            .neighbors
-            .values()
-            .filter(|n| n.fsm.state == NeighborState::Full)
-        {
+        for n in iface.neighbors.values().filter(|n| self.is_adjacent(n)) {
             attached.push(n.fsm.router_id);
         }
         if attached.len() < 2 {
@@ -2981,8 +2993,8 @@ impl Ospf {
         let neighbors: Vec<P2pNeighbor> = ifaces
             .flat_map(|i| {
                 let all = i.neighbors.values();
-                let full = all.filter(|n| n.fsm.state == NeighborState::Full);
-                full.map(|n| P2pNeighbor {
+                let adjacent = all.filter(|n| self.is_adjacent(n));
+                adjacent.map(|n| P2pNeighbor {
                     router_id: n.fsm.router_id,
                     local: i.addr,
                     addr: n.addr,
@@ -3173,17 +3185,12 @@ impl Ospf {
     async fn age_neighbors(&mut self, now: u64) {
         let dead_interval = self.cfg.dead_interval as u64;
         let mut changed = false;
-        // Graceful-restart helper upkeep (RFC 3623 §3.2): a neighbour whose Hellos have
-        // resumed *since* we started helping (a fresh Hello advanced its last_seen) has
-        // come back, so exit helper mode; drop any helper entry whose grace period has
-        // expired.
+        // Graceful-restart helper upkeep (RFC 3623 §3.2): exit helper mode for a neighbour
+        // that has come back or whose grace period has expired.
         let resumed: Vec<Ipv4Addr> = self
             .helping
             .iter()
-            .filter(|(id, h)| {
-                self.neighbor_last_seen(**id)
-                    .is_some_and(|seen| seen > h.seen_at_entry)
-            })
+            .filter(|(id, h)| self.has_restarted(**id, h.seen_at_entry))
             .map(|(id, _)| *id)
             .collect();
         for id in resumed {
@@ -3194,6 +3201,7 @@ impl Ospf {
             let live = now < h.deadline;
             if !live {
                 info!(neighbor = %id, "OSPF graceful-restart helper: grace period expired, exiting helper mode");
+                changed = true; // it may not be Full yet
             }
             live
         });
@@ -3988,7 +3996,9 @@ mod tests {
         assert!(on_same_subnet(me, me, 32));
     }
 
-    use super::exchange_tests::{announced_into, asbrs_announced_into, Link};
+    use super::exchange_tests::{
+        announced_into, asbrs_announced_into, links_announced, told_about, two_full_links, Link,
+    };
     use super::*;
 
     #[test]
@@ -4360,6 +4370,24 @@ mod tests {
         speaker
     }
 
+    /// `HIGH` sends a Hello on the interface `idx` that does not list us.
+    pub(super) async fn one_way_hello(speaker: &mut Ospf, idx: usize, now: u64) {
+        let hello = Hello {
+            network_mask: len_to_mask(speaker.ifaces[idx].mask_len),
+            hello_interval: speaker.cfg.hello_interval,
+            options: OPT_E,
+            router_priority: 1,
+            dead_interval: speaker.cfg.dead_interval,
+            designated_router: Ipv4Addr::UNSPECIFIED,
+            backup_designated_router: Ipv4Addr::UNSPECIFIED,
+            neighbors: Vec::new(),
+        };
+        let addr = speaker.ifaces[idx].neighbors[&HIGH].addr;
+        speaker
+            .handle_hello(idx, HIGH, HIGH, addr, &hello, now)
+            .await;
+    }
+
     /// `id` is a Full neighbour in `area` as well, over an interface with the address that
     /// the links in the Router-LSAs have.
     pub(super) fn meet_in(speaker: &mut Ospf, area: Ipv4Addr, id: Ipv4Addr) {
@@ -4721,6 +4749,46 @@ mod tests {
             let mut networks = announced_into(speaker, NSSA);
             assert_eq!(networks.remove(&default_route()).is_some(), !is_nssa);
             assert_eq!(networks.is_empty(), no_summary, "{networks:?}");
+        }
+    }
+
+    /// A helper keeps the restarting neighbour in its LSAs and routes until it is Full again
+    /// on every link, or the grace period is over (RFC 3623 section 3).
+    #[tokio::test]
+    async fn a_restarting_neighbour_stays_a_next_hop() {
+        use NeighborState::Full;
+        for comes_back in [true, false] {
+            let (mut speaker, network) = two_full_links().await;
+            let helper = GrHelper {
+                deadline: 20,
+                seen_at_entry: 0,
+            };
+            speaker.helping.insert(HIGH, helper);
+            one_way_hello(&mut speaker, 0, 5).await;
+            assert_eq!(neighbor(&speaker).fsm.state, NeighborState::Init);
+            speaker.age_neighbors(5).await;
+            speaker.reoriginate_and_flood().await; // for another reason
+            assert_eq!(links_announced(&speaker), 2);
+            let told = told_about(&mut speaker, network).await;
+            assert_eq!(told, Some(vec![far_end(8), far_end(9)]));
+
+            if comes_back {
+                for (idx, now) in [(0, 6), (1, 7)] {
+                    let high = speaker.ifaces[idx].neighbors.get_mut(&HIGH).unwrap();
+                    high.fsm.state = Full;
+                    high.last_seen = now;
+                    speaker.age_neighbors(now).await;
+                    assert_eq!(speaker.helping.is_empty(), idx == 1);
+                }
+                assert_eq!(links_announced(&speaker), 2);
+            } else {
+                let (tx, mut rx) = mpsc::channel(100);
+                speaker.updates = tx;
+                speaker.age_neighbors(20).await;
+                assert!(speaker.helping.is_empty());
+                assert_eq!(links_announced(&speaker), 1);
+                assert!(rx.try_recv().is_ok(), "the routes are computed again");
+            }
         }
     }
 

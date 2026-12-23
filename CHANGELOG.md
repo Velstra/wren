@@ -290,7 +290,8 @@ follows [Semantic Versioning](https://semver.org/).
   not affected.
 - **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
   `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
-  address up in, a source change for code embedding the crates.
+  address up in, a source change for code embedding the crates. `NeighborAction` in both
+  crates has a new variant, `AdjacencyDown`.
 - **Routes to loopback, multicast and IPv6 link-local destinations are no longer
   learned.** Whatever protocol brings a route within `127.0.0.0/8`, `::1`,
   `224.0.0.0/4`, `ff00::/8`, `fe80::/10` or `::ffff:0:0/96` (IPv4-mapped), or a host
@@ -850,6 +851,15 @@ follows [Semantic Versioning](https://semver.org/).
   links with the same cost only the first one was used. With OSPFv2, a route could also
   have the neighbor's address on another link than the one it was calculated for.
   Traffic is now spread over all of them, because `cost` applies to every interface.
+- **OSPFv2 and OSPFv3 give up the routes through a neighbor that no longer hears Wren.**
+  Such a neighbor says so in its Hellos, and Wren noted it but kept announcing and using
+  the link. If only one direction of a link had failed, the routes stayed for as long as
+  that lasted, because the neighbor's Hellos kept the dead interval from ending. The same
+  happened, for a few seconds, when a neighbor started the database exchange over. After a
+  crash and quick restart of a neighbor its routes are therefore gone until the exchange is
+  complete, unless it restarts gracefully (RFC 3623, OSPFv2 only). As the helper in such a
+  restart, Wren now keeps them until the neighbor is fully adjacent again on every link;
+  it used to stop at the first Hello.
 - **OSPFv3 uses parallel LANs to the same router.** Of two paths of the same cost over
   different LANs, or over a LAN and a point-to-point link, one could be missing.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it

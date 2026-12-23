@@ -1000,6 +1000,10 @@ impl Ospf {
             match act {
                 NeighborAction::StartDdExchange => self.start_dd_exchange(idx, nbr_id).await,
                 NeighborAction::AdjacencyUp => self.on_adjacency_full(idx, nbr_id).await,
+                NeighborAction::AdjacencyDown => {
+                    self.reoriginate_and_flood().await;
+                    self.schedule_spf();
+                }
                 NeighborAction::ClearAdjacency => {
                     if let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) {
                         n.request_list.clear();
@@ -3777,6 +3781,23 @@ mod tests {
         speaker.ifaces.remove(0);
         speaker.areas.get_mut(&BACKBONE).unwrap().lsdb.install(lsa);
         speaker
+    }
+
+    /// `HIGH` sends a Hello on the interface `idx` that does not list us.
+    pub(super) async fn one_way_hello(speaker: &mut Ospf, idx: usize, now: u64) {
+        let neighbor = &speaker.ifaces[idx].neighbors[&HIGH];
+        let (addr, interface_id) = (neighbor.addr, neighbor.fsm.interface_id);
+        let hello = Hello {
+            interface_id,
+            router_priority: 1,
+            options: SELF_OPTIONS,
+            hello_interval: speaker.cfg.hello_interval,
+            dead_interval: speaker.cfg.dead_interval,
+            designated_router: Ipv4Addr::UNSPECIFIED,
+            backup_designated_router: Ipv4Addr::UNSPECIFIED,
+            neighbors: Vec::new(),
+        };
+        speaker.handle_hello(idx, HIGH, addr, &hello, now).await;
     }
 
     pub(super) fn meet_in(_: &mut Ospf, _: Ipv4Addr, _: Ipv4Addr) {}

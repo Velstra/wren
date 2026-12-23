@@ -389,3 +389,24 @@ ospf_peer_metric() {  # <4|6> <prefix> <metric>
   if [[ "$PEER" == frr ]]; then out_has "metric $3([^0-9]|\$)" vtysh -c "show $v route $2"
   else out_has "/$3\\)" birdc show route "$2"; fi
 }
+
+# Only one direction of the link fails: Wren's packets get lost, the peer's still arrive.
+# The peer notices after the dead interval and says so in its Hellos (1-Way). For Wren the
+# dead interval never ends.
+ospf_one_way_case() {  # <seconds after which the peer notices>
+  local f="$FAMS"
+  ospf_start
+  require_within 60 up "both sides have each other's routes" igp_routes_back
+  igp_snapshot up
+  nft add table inet interop
+  nft add chain inet interop out '{ type filter hook output priority 0; }'
+  nft add rule inet interop out oifname "$WREN_IF" meta l4proto 89 drop
+  require_within "$1" lost-peer "Wren's packets get lost: the peer drops the adjacency" not peer_adj
+  check_within 15 lost-state "Wren is not Full any more" not wren_adj
+  check_within 3 lost-wren "Wren: ${PEER_NET[$f]} and ${PEER_EXT[$f]} left RIB and FIB" \
+    eval "gone_from_wren $f ${PEER_NET[$f]} && gone_from_wren $f ${PEER_EXT[$f]}"
+  igp_snapshot lost
+  nft delete table inet interop
+  check_within 60 back "the packets arrive again: all routes return" igp_routes_back
+  igp_snapshot back
+}

@@ -1400,19 +1400,78 @@ async fn a_link_is_a_next_hop_while_its_neighbour_is_full() {
             iface.neighbors.get_mut(&HIGH).unwrap().fsm.state = state;
         }
         speaker.reoriginate_and_flood().await;
-        let (tx, mut rx) = mpsc::channel(100);
-        speaker.updates = tx;
-        speaker.run_spf_and_announce().await;
-        let mut gateways = Vec::new();
-        while let Ok(update) = rx.try_recv() {
-            match update {
-                RouteUpdate::Announce(route) if route.prefix == network => {
-                    gateways = route.nexthops.iter().filter_map(|n| n.gateway).collect();
-                }
-                _ => {}
+        let told = told_about(&mut speaker, network).await;
+        assert_eq!(told, Some(expected), "{states:?}");
+    }
+}
+
+/// What an SPF tells the routing table about `network`: its gateways, none if it is
+/// withdrawn, and `None` if it says nothing.
+pub(super) async fn told_about(speaker: &mut Ospf, network: Prefix) -> Option<Vec<IpAddr>> {
+    let (tx, mut rx) = mpsc::channel(100);
+    speaker.updates = tx;
+    speaker.scheduled_spf().await;
+    let mut told = None;
+    while let Ok(update) = rx.try_recv() {
+        match update {
+            RouteUpdate::Announce(route) if route.prefix == network => {
+                let mut gateways: Vec<_> =
+                    route.nexthops.iter().filter_map(|n| n.gateway).collect();
+                gateways.sort();
+                told = Some(gateways);
             }
+            RouteUpdate::Withdraw { prefix, .. } if prefix == network => told = Some(Vec::new()),
+            _ => {}
         }
-        gateways.sort();
-        assert_eq!(gateways, expected, "{states:?}");
+    }
+    told
+}
+
+/// The point-to-point links in our Router-LSA for the backbone.
+pub(super) fn links_announced(speaker: &Ospf) -> usize {
+    let own = |l: &&Lsa| l.header.advertising_router == LOW;
+    let lsas = lsdbs(speaker)[AREA_DB].iter().filter(own);
+    let links = lsas.flat_map(|lsa| match &lsa.body {
+        LsaBody::Router(body) => body.links.as_slice(),
+        _ => &[],
+    });
+    links
+        .filter(|l| l.link_type == RouterLinkType::PointToPoint)
+        .count()
+}
+
+/// Two links to a Full neighbour, and an external network of its own.
+pub(super) async fn two_full_links() -> (Ospf, Prefix) {
+    let mut speaker = two_links().await;
+    let (network, external) = external_route_of(HIGH);
+    speaker.external_lsdb.install(external);
+    for iface in &mut speaker.ifaces {
+        iface.neighbors.get_mut(&HIGH).unwrap().fsm.state = NeighborState::Full;
+    }
+    speaker.reoriginate_and_flood().await;
+    assert_eq!(links_announced(&speaker), 2);
+    let told = told_about(&mut speaker, network).await;
+    assert_eq!(told, Some(vec![far_end(8), far_end(9)]));
+    (speaker, network)
+}
+
+/// A neighbour that does not list us any more, or that starts the exchange over, is not Full
+/// from then on. That changes our Router-LSA (RFC 2328 section 12.4) and the routes, and
+/// must not wait until the neighbour is Full again or its dead interval is over.
+#[tokio::test]
+async fn a_neighbour_that_is_no_longer_full_is_no_next_hop() {
+    use NeighborState::{ExStart, Init};
+    for expected in [Init, ExStart] {
+        let (mut speaker, network) = two_full_links().await;
+        if expected == Init {
+            one_way_hello(&mut speaker, 0, 5).await;
+        } else {
+            speaker.handle_dd(0, HIGH, &init_dd(1500, 77)).await;
+        }
+        assert_eq!(state(&speaker), expected);
+        assert_eq!(links_announced(&speaker), 1, "{expected:?}");
+        assert!(speaker.spf_due.is_some(), "{expected:?}");
+        let told = told_about(&mut speaker, network).await;
+        assert_eq!(told, Some(vec![far_end(9)]), "{expected:?}");
     }
 }
