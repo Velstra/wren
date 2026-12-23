@@ -970,7 +970,8 @@ follows [Semantic Versioning](https://semver.org/).
   all the time**, as one with many containers does. They read the interface addresses with
   `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
   took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
-  the addresses as it follows the links, for BFD too.
+  the addresses as it follows the links, for BFD too. VRRP, which reads them ten times a
+  second, gives up a listing that is disturbed for the third time.
 - **IS-IS announces a link-local address that appears after its start.** The kernel only
   has one a second or two after the link came up. IS-IS did not look again, so its
   neighbours had no IPv6 next hop over that link until it was restarted.
