@@ -23,5 +23,6 @@ smoke_ns bash -euo pipefail -c '
     sleep 0.1
   done
   test -z "$(ip -6 address show tentative)"
-  cargo test -p wren-netlink --locked --offline -- --ignored --nocapture
+  # One at a time: the tests share the interfaces and the routing table.
+  cargo test -p wren-netlink --locked --offline -- --ignored --nocapture --test-threads=1
 '

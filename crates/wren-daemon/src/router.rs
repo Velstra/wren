@@ -993,8 +993,9 @@ fn observed_exports(
 }
 
 /// Reconcile against actual owned identities, not the success cache. An install
-/// may have reached the kernel even when its ACK failed. All restrictive removals
-/// and a complete readback precede expansions; no prefix-wide deletes are used.
+/// may have reached the kernel even when its ACK failed. All withdrawals and a
+/// complete readback precede expansions; no prefix-wide deletes are used. A route
+/// that only changes is not withdrawn: see [`reconcile_selected`].
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_desired_checked(
     rib: &Rib,
@@ -1036,6 +1037,27 @@ async fn reconcile_desired_checked(
     .await
 }
 
+/// Remove each of `routes`, and only it. Whether all of the requests succeeded.
+async fn remove_exactly(fib: &FibHandle, routes: Vec<&Route>, log: &mut PassLog) -> bool {
+    let mut succeeded = true;
+    for route in routes {
+        if let Err(error) = fib.remove_owned(route.clone()).await {
+            succeeded = false;
+            log.refused("exact route withdrawal pending", route, &error);
+        }
+    }
+    succeeded
+}
+
+/// Three steps, each judged by what the kernel says it holds afterwards:
+///
+/// 1. Withdraw the prefixes that are to have no route. Nothing is installed before
+///    all of them are gone.
+/// 2. Install what is missing or different. The kernel replaces a route of the same
+///    metric in one step, so a prefix whose gateway changes always has a route.
+/// 3. Remove what the new routes did not replace: those with another metric, and
+///    those whose successor was refused. If a route was taken but reads back in a form
+///    that is not recognised, it stays, and the prefix counts as failed.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_selected(
     desired: &ExportedRoutes,
@@ -1066,34 +1088,34 @@ async fn reconcile_selected(
             return Pass::Unknown;
         }
     };
-    let mut writes_ok = true;
-    let mut removed = false;
-    for route in observed.iter().filter(|route| obsolete(route)) {
-        removed = true;
-        if let Err(error) = fib.remove_owned(route.clone()).await {
-            writes_ok = false;
-            log.refused("exact route withdrawal pending", route, &error);
-        }
-    }
-    let after_removals = if removed {
-        match fib.owned_routes().await {
+    let withdrawn = |have: &&Route| {
+        let key = (have.table, have.prefix);
+        keys.contains(&key) && !desired.contains_key(&key)
+    };
+    let withdrawals: Vec<_> = observed.iter().filter(withdrawn).collect();
+    let after_withdrawals = if withdrawals.is_empty() {
+        observed
+    } else {
+        let succeeded = remove_exactly(fib, withdrawals, log).await;
+        let left = match fib.owned_routes().await {
             Ok(routes) => routes,
             Err(error) => {
                 subscribers.clear();
                 log.problem("route withdrawal readback failed", &error);
                 return Pass::Unknown;
             }
+        };
+        if !succeeded || left.iter().any(|have| withdrawn(&have)) {
+            *monitor_valid = observed_exports(desired, &left, keys, exported, subscribers);
+            log.end();
+            return Pass::Unknown;
         }
-    } else {
-        observed
+        left
     };
-    *monitor_valid = observed_exports(desired, &after_removals, keys, exported, subscribers);
-    if !writes_ok || after_removals.iter().any(obsolete) {
-        log.end();
-        return Pass::Unknown;
-    }
-    let index = inventory_index(&after_removals);
+    let mut writes_ok = true;
+    let index = inventory_index(&after_withdrawals);
     let mut installed = false;
+    let mut taken = BTreeSet::new();
     let mut paths = PathStates::default();
     for (key, route) in desired {
         if !index
@@ -1101,9 +1123,13 @@ async fn reconcile_selected(
             .is_some_and(|routes| routes.iter().any(|have| same_forwarding(route, have)))
         {
             installed = true;
-            let have = index.get(key).and_then(|routes| routes.first().copied());
+            let have = index.get(key).and_then(|routes| {
+                let is_part = |have: &&&Route| installed_paths(route, have).is_some();
+                routes.iter().find(is_part).copied()
+            });
             let (what, error) = match ecmp::install(fib, route, have, &mut paths).await {
                 Installed::All => {
+                    taken.insert(*key);
                     log.installed(route);
                     continue;
                 }
@@ -1114,20 +1140,48 @@ async fn reconcile_selected(
             log.refused(what, route, &error);
         }
     }
-    log.end();
-    let final_routes = if installed {
+    let after_installs = if installed {
         match fib.owned_routes().await {
             Ok(routes) => routes,
             Err(error) => {
-                *monitor_valid = false;
                 subscribers.clear();
                 log.problem("route installation readback failed", &error);
+                log.end();
                 return Pass::Unknown;
             }
         }
     } else {
-        after_removals
+        after_withdrawals
     };
+    let index = inventory_index(&after_installs);
+    let unrecognised = |have: &Route| {
+        let key = (have.table, have.prefix);
+        let Some(want) = desired.get(&key).filter(|_| taken.contains(&key)) else {
+            return false;
+        };
+        let default = want.metric == 0 && want.prefix.addr().is_ipv6() && have.metric == 1024;
+        (have.metric == want.metric || default)
+            && !index[&key].iter().any(|have| same_forwarding(want, have))
+    };
+    let leftovers: Vec<_> = after_installs
+        .iter()
+        .filter(|have| obsolete(have) && !unrecognised(have))
+        .collect();
+    let final_routes = if leftovers.is_empty() {
+        after_installs
+    } else {
+        writes_ok &= remove_exactly(fib, leftovers, log).await;
+        match fib.owned_routes().await {
+            Ok(routes) => routes,
+            Err(error) => {
+                subscribers.clear();
+                log.problem("replaced route readback failed", &error);
+                log.end();
+                return Pass::Unknown;
+            }
+        }
+    };
+    log.end();
     *monitor_valid = observed_exports(desired, &final_routes, keys, exported, subscribers);
     let index = inventory_index(&final_routes);
     let mut refused = Vec::new();
@@ -3072,6 +3126,9 @@ mod tests {
         error_after_install: bool,
         fail_read_after_install: bool,
         fail_next_read: bool,
+        refuse_install: bool,
+        /// Reads back every gateway as another one.
+        misread: bool,
         operations: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
@@ -3081,10 +3138,13 @@ mod tests {
                 panic!("broad deletion forbidden")
             };
             self.operations.lock().unwrap().push("install");
+            if self.refuse_install {
+                return Err(wren_core::FibError::new("injected refusal"));
+            }
+            // Like Linux: whatever has this prefix and metric is replaced.
             self.routes.retain(|old| {
                 !(old.table == route.table
                     && old.prefix == route.prefix
-                    && old.protocol == route.protocol
                     && old.metric == route.metric)
             });
             self.routes.push(route.clone());
@@ -3099,7 +3159,11 @@ mod tests {
             if std::mem::take(&mut self.fail_remove) {
                 return Err(wren_core::FibError::new("injected failed withdrawal"));
             }
-            self.routes.retain(|old| old != route);
+            let misread = self.misread;
+            self.routes.retain(|old| {
+                old != route
+                    && !(misread && old.prefix == route.prefix && old.metric == route.metric)
+            });
             Ok(())
         }
         fn owned_routes(&mut self) -> Result<Vec<Route>, wren_core::FibError> {
@@ -3107,86 +3171,187 @@ mod tests {
             if std::mem::take(&mut self.fail_next_read) {
                 return Err(wren_core::FibError::new("injected failed readback"));
             }
-            Ok(self.routes.clone())
+            let mut routes = self.routes.clone();
+            if self.misread {
+                for hop in routes.iter_mut().flat_map(|route| &mut route.nexthops) {
+                    hop.gateway = Some("192.0.2.200".parse().unwrap());
+                }
+            }
+            Ok(routes)
+        }
+    }
+
+    /// A kernel with `routes`, a RIB that wants `wanted`, and one pass at a time.
+    struct Pending {
+        fib: FibHandle,
+        operations: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        rib: Rib,
+        exported: ExportedRoutes,
+        failed: BTreeSet<(u32, Prefix)>,
+        subscribers: Vec<Subscriber<RouteEvent>>,
+        events: mpsc::Receiver<Feed<RouteEvent>>,
+    }
+
+    impl Pending {
+        /// Everything in the kernel except BGP routes was exported before.
+        fn new(kernel: LiveFaultFib, wanted: &[&Route]) -> Self {
+            let mut rib = Rib::new();
+            for route in wanted {
+                rib.update((*route).clone());
+            }
+            let (tx, events) = mpsc::channel(10);
+            Self {
+                operations: kernel.operations.clone(),
+                exported: by_key(
+                    kernel
+                        .routes
+                        .iter()
+                        .rev()
+                        .filter(|route| route.protocol != Protocol::Bgp)
+                        .cloned(),
+                ),
+                fib: crate::fib::spawn(Box::new(kernel)),
+                rib,
+                failed: BTreeSet::new(),
+                subscribers: vec![Subscriber::direct(tx)],
+                events,
+            }
+        }
+
+        async fn pass(&mut self) -> (bool, Vec<&'static str>) {
+            self.operations.lock().unwrap().clear();
+            let managed = self.exported.keys().copied().collect();
+            let converged = reconcile_desired(
+                &self.rib,
+                &self.fib,
+                &HashMap::new(),
+                None,
+                &mut self.exported,
+                &mut self.subscribers,
+                &mut self.failed,
+                &managed,
+            )
+            .await;
+            (converged, self.operations.lock().unwrap().clone())
+        }
+
+        fn events(&mut self) -> Vec<String> {
+            std::iter::from_fn(|| self.events.try_recv().ok())
+                .map(|event| match event {
+                    Feed::Event(RouteEvent::Update(route)) => {
+                        format!("{} metric {}", route.prefix, route.metric)
+                    }
+                    Feed::Event(RouteEvent::Withdraw { prefix, .. }) => format!("{prefix} gone"),
+                    _ => "other".into(),
+                })
+                .collect()
         }
     }
 
     #[tokio::test]
-    async fn coherent_reload_removes_all_old_identities_before_expanding_and_reports_actual_monitor(
-    ) {
+    async fn withdrawals_precede_installs_and_the_monitor_reports_what_the_kernel_has() {
+        let withdrawn = static_route("192.0.2.0/24");
         let original = static_route("198.51.100.0/24");
-        let key = (original.table, original.prefix);
         let mut sibling = original.clone();
         sibling.metric = 40;
-        let mut desired = original.clone();
-        desired.metric = 27;
+        let mut wanted = original.clone();
+        wanted.metric = 27;
         let foreign_key = bgp_route("203.0.113.0/24", 99);
-        let operations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let fib = crate::fib::spawn(Box::new(LiveFaultFib {
-            routes: vec![original.clone(), sibling, foreign_key.clone()],
-            fail_remove: true,
-            error_after_install: false,
-            operations: operations.clone(),
-            ..Default::default()
-        }));
-        let mut rib = Rib::new();
-        rib.update(desired.clone());
-        let mut exported = BTreeMap::from([(key, original.clone())]);
-        let mut failed = BTreeSet::new();
-        let managed = BTreeSet::from([key]);
-        let (tx, mut events) = mpsc::channel(10);
-        let mut subscribers = vec![Subscriber::direct(tx)];
-        assert!(
-            !reconcile_desired(
-                &rib,
-                &fib,
-                &HashMap::new(),
-                None,
-                &mut exported,
-                &mut subscribers,
-                &mut failed,
-                &managed
-            )
-            .await
+        let mut pending = Pending::new(
+            LiveFaultFib {
+                routes: vec![
+                    withdrawn.clone(),
+                    original.clone(),
+                    sibling,
+                    foreign_key.clone(),
+                ],
+                fail_remove: true,
+                ..Default::default()
+            },
+            &[&wanted],
         );
-        assert!(
-            !operations.lock().unwrap().contains(&"install"),
-            "failed restrictive phase prohibits every expansion"
+        let key = (original.table, original.prefix);
+
+        let (converged, operations) = pending.pass().await;
+        assert!(!converged);
+        assert_eq!(
+            operations,
+            ["read", "remove", "read"],
+            "a failed withdrawal prohibits every installation"
         );
-        assert_eq!(exported.get(&key), Some(&original));
-        assert!(events.try_recv().is_err());
-        operations.lock().unwrap().clear();
-        assert!(
-            reconcile_desired(
-                &rib,
-                &fib,
-                &HashMap::new(),
-                None,
-                &mut exported,
-                &mut subscribers,
-                &mut failed,
-                &managed
-            )
-            .await
+        assert_eq!(pending.exported.get(&key), Some(&original));
+
+        let (tx, events) = mpsc::channel(10);
+        (pending.subscribers, pending.events) = (vec![Subscriber::direct(tx)], events);
+        let (converged, operations) = pending.pass().await;
+        assert!(converged);
+        assert_eq!(
+            operations,
+            ["read", "remove", "read", "install", "read", "remove", "remove", "read"]
         );
         assert_eq!(
-            fib.owned_routes().await.unwrap(),
-            vec![foreign_key, desired.clone()]
+            pending.fib.owned_routes().await.unwrap(),
+            vec![foreign_key, wanted.clone()]
         );
-        assert_eq!(exported.get(&key), Some(&desired));
-        let ops = operations.lock().unwrap();
-        assert!(
-            ops.iter().position(|op| *op == "remove").unwrap()
-                < ops.iter().position(|op| *op == "install").unwrap()
+        assert_eq!(pending.exported.get(&key), Some(&wanted));
+        assert_eq!(
+            pending.events(),
+            ["192.0.2.0/24 gone", "198.51.100.0/24 metric 27"]
         );
-        assert!(ops.last() == Some(&"read"));
-        assert!(matches!(
-            events.try_recv().unwrap(),
-            Feed::Event(RouteEvent::Withdraw { .. })
-        ));
-        assert!(
-            matches!(events.try_recv().unwrap(), Feed::Event(RouteEvent::Update(route)) if route == desired)
-        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_gateway_is_replaced_and_never_removed() {
+        let old = static_route("198.51.100.0/24");
+        let mut new = old.clone();
+        new.nexthops = vec![NextHop::via("192.0.2.99".parse().unwrap())];
+        let kernel = LiveFaultFib {
+            routes: vec![old],
+            ..Default::default()
+        };
+        let mut pending = Pending::new(kernel, &[&new]);
+        let (converged, operations) = pending.pass().await;
+        assert!(converged);
+        assert_eq!(operations, ["read", "install", "read"]);
+        assert_eq!(pending.fib.owned_routes().await.unwrap(), vec![new]);
+        assert_eq!(pending.events(), ["198.51.100.0/24 metric 0"]);
+    }
+
+    #[tokio::test]
+    async fn a_route_the_kernel_took_stays_even_if_it_is_not_recognised() {
+        let new = static_route("198.51.100.0/24");
+        let mut sibling = new.clone();
+        sibling.metric = 40;
+        let kernel = LiveFaultFib {
+            routes: vec![sibling],
+            misread: true,
+            ..Default::default()
+        };
+        let mut pending = Pending::new(kernel, &[&new]);
+        let (converged, operations) = pending.pass().await;
+        assert!(!converged);
+        assert_eq!(operations, ["read", "install", "read", "remove", "read"]);
+        let metrics: Vec<_> = pending.fib.owned_routes().await.unwrap();
+        let metrics: Vec<_> = metrics.iter().map(|route| route.metric).collect();
+        assert_eq!(metrics, [0], "only the other metric goes");
+    }
+
+    #[tokio::test]
+    async fn a_route_that_is_no_longer_wanted_goes_even_if_its_successor_is_refused() {
+        let old = static_route("198.51.100.0/24");
+        let mut new = old.clone();
+        new.nexthops = vec![NextHop::via("192.0.2.99".parse().unwrap())];
+        let kernel = LiveFaultFib {
+            routes: vec![old],
+            refuse_install: true,
+            ..Default::default()
+        };
+        let mut pending = Pending::new(kernel, &[&new]);
+        let (converged, operations) = pending.pass().await;
+        assert!(!converged);
+        assert_eq!(operations, ["read", "install", "read", "remove", "read"]);
+        assert_eq!(pending.fib.owned_routes().await.unwrap(), vec![]);
+        assert_eq!(pending.events(), ["198.51.100.0/24 gone"]);
     }
 
     #[tokio::test]

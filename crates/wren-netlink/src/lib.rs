@@ -22,6 +22,7 @@
 //!
 //! Requires `CAP_NET_ADMIN` (real root, or root inside a user+network namespace).
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem;
@@ -613,6 +614,57 @@ pub struct KernelFib {
     fd: i32,
     seq: u32,
     port: u32,
+    inventory: Option<Inventory>,
+    /// How often the kernel's routes were read.
+    #[cfg(test)]
+    dumps: u32,
+}
+
+/// How long [`KernelFib`] relies on what it read, at least, counted from the request. With
+/// many routes it is twice the time the read took, so the inventory is used for about as
+/// long as reading it takes.
+const INVENTORY_LIFETIME: Duration = Duration::from_millis(100);
+
+/// The IPv4 routes the kernel held a moment ago, for the check before a deletion that
+/// could take another route instead (see [`KernelFib::holds`]). Reading them costs as
+/// much as there are routes, so many deletions in a row share one inventory.
+struct Inventory {
+    read: Instant,
+    lifetime: Duration,
+    routes: BTreeMap<(u32, Prefix), Vec<Route>>,
+}
+
+impl Inventory {
+    fn new(asked: Instant, answered: Instant, routes: Vec<Route>) -> Self {
+        let mut by_prefix = BTreeMap::<_, Vec<Route>>::new();
+        for route in routes {
+            if route.prefix.addr().is_ipv4() {
+                let key = (route.table, route.prefix);
+                by_prefix.entry(key).or_default().push(route);
+            }
+        }
+        // Reading a large table must not take more time than using what was read.
+        let lifetime = INVENTORY_LIFETIME.max(2 * answered.duration_since(asked));
+        Self {
+            read: asked,
+            lifetime,
+            routes: by_prefix,
+        }
+    }
+
+    fn is_recent(&self, now: Instant) -> bool {
+        now.duration_since(self.read) < self.lifetime
+    }
+
+    fn holds(&self, route: &Route) -> bool {
+        self.routes
+            .get(&(route.table, route.prefix))
+            .is_some_and(|held| held.iter().any(|held| same_kernel_route(route, held)))
+    }
+
+    fn forget(&mut self, table: u32, prefix: &Prefix) {
+        self.routes.remove(&(table, *prefix));
+    }
 }
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1129,12 +1181,24 @@ impl KernelFib {
                 "connecting netlink kernel peer: {error}"
             )));
         }
-        Ok(Self { fd, seq: 1, port })
+        Ok(Self {
+            fd,
+            seq: 1,
+            port,
+            inventory: None,
+            #[cfg(test)]
+            dumps: 0,
+        })
     }
 
     fn fresh_exchange(&mut self) -> Result<(), NetlinkFailure> {
         let mut fresh = Self::new().map_err(|fib| NetlinkFailure { fib, errno: None })?;
         fresh.seq = self.seq;
+        fresh.inventory = self.inventory.take();
+        #[cfg(test)]
+        {
+            fresh.dumps = self.dumps;
+        }
         // Drop closes the old socket: a late reply from an ambiguous earlier
         // exchange can never be mistaken for the next request's ACK or dump.
         std::mem::swap(self, &mut fresh);
@@ -1312,24 +1376,10 @@ impl KernelFib {
                 .validate(&mut interface_index)
                 .map_err(unanswered)?;
             if let Some(expected) = expected {
-                // Linux IPv4 treats RTA_PRIORITY=0 as a wildcard even when
-                // the attribute is explicitly present. Check actual existence
-                // before EVERY send, including after a lost ACK/transient error.
-                // An absent zero-metric retry must not remove metric20 instead.
-                // This is not atomic exclusion against concurrent foreign FIB
-                // writers: rtnetlink provides no compare-and-delete for zero.
-                let observed = self.dump_owned_budget(&mut budget)?;
-                // Even an apparent absence cannot be trusted as successful
-                // deletion if the selector's interface changed during the dump.
-                interfaces
-                    .validate(&mut interface_index)
-                    .map_err(unanswered)?;
-                if !observed
-                    .iter()
-                    .any(|route| same_kernel_route(expected, route))
-                {
+                if !self.holds(expected, &mut budget, interfaces)? {
                     return Ok(());
                 }
+                self.forget(expected.table, &expected.prefix);
             }
             match self.request_once(msg, &mut budget, interfaces) {
                 Ok(()) => return Ok(()),
@@ -1348,6 +1398,51 @@ impl KernelFib {
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    /// Whether the kernel has exactly this IPv4 route.
+    ///
+    /// Linux takes a metric of 0 in a deletion as "any", even when the attribute is
+    /// explicitly present: with the route itself gone, the request would remove one
+    /// with metric 20 instead. So this comes before EVERY send, also before a retry
+    /// after a lost ACK or a transient error.
+    ///
+    /// A recent inventory can only say yes, and once per route: the caller forgets the
+    /// prefix as soon as it sends something for it. Everything else is read anew.
+    ///
+    /// This is not atomic exclusion against concurrent foreign FIB writers: rtnetlink
+    /// provides no compare-and-delete for zero. If someone else removes the route while
+    /// the inventory is in use ([`INVENTORY_LIFETIME`] or, with many routes, about the
+    /// time one read takes), the request can remove another route of the same prefix,
+    /// protocol and next hops.
+    fn holds(
+        &mut self,
+        route: &Route,
+        budget: &mut ExchangeBudget,
+        interfaces: &InterfaceBindings,
+    ) -> Result<bool, NetlinkFailure> {
+        let asked = Instant::now();
+        let mut recent = self.inventory.iter().filter(|known| known.is_recent(asked));
+        if recent.any(|known| known.holds(route)) {
+            return Ok(true);
+        }
+        let routes = self.dump_owned_budget(budget)?;
+        // Even an apparent absence cannot be trusted as successful deletion if the
+        // selector's interface changed during the dump.
+        interfaces
+            .validate(&mut interface_index)
+            .map_err(unanswered)?;
+        let inventory = Inventory::new(asked, Instant::now(), routes);
+        let holds = inventory.holds(route);
+        self.inventory = Some(inventory);
+        Ok(holds)
+    }
+
+    /// The kernel may hold something else for this prefix from now on.
+    fn forget(&mut self, table: u32, prefix: &Prefix) {
+        if let Some(inventory) = &mut self.inventory {
+            inventory.forget(table, prefix);
         }
     }
 
@@ -1405,6 +1500,10 @@ impl KernelFib {
         budget: &mut ExchangeBudget,
     ) -> Result<Vec<Route>, NetlinkFailure> {
         self.fresh_exchange()?;
+        #[cfg(test)]
+        {
+            self.dumps += 1;
+        }
         let sequence = self.next_seq();
         let mut request = vec![0u8; NLMSGHDR_LEN + RTMSG_LEN];
         request[16] = libc::AF_UNSPEC as u8;
@@ -1468,6 +1567,11 @@ impl Fib for KernelFib {
         self.request_guarded(&msg.bytes, guard, &msg.interfaces)
     }
     fn apply(&mut self, change: &FibChange) -> Result<(), FibError> {
+        let (table, prefix) = match change {
+            FibChange::Install(route) => (route.table, &route.prefix),
+            FibChange::Remove { table, prefix } => (*table, prefix),
+        };
+        self.forget(table, prefix);
         let seq = self.next_seq();
         let msg = match change {
             FibChange::Install(route) => build_route_msg(
@@ -1496,6 +1600,7 @@ impl Fib for KernelFib {
     fn accepts(&mut self, route: &Route) -> Result<(), FibError> {
         let seq = self.next_seq();
         let (prefix, table) = (&route.prefix, route.table);
+        self.forget(table, prefix);
         let msg = build_route_msg(
             RTM_NEWROUTE,
             CREATE_ONLY_FLAGS,
@@ -1511,6 +1616,8 @@ impl Fib for KernelFib {
     }
 
     fn owned_routes(&mut self) -> Result<Vec<Route>, FibError> {
+        // Whoever asks is done with its deletions: free the memory.
+        self.inventory = None;
         self.dump_owned()
     }
 }
@@ -2602,6 +2709,165 @@ mod tests {
     }
 
     #[test]
+    fn an_inventory_vouches_for_a_route_once_and_not_for_long() {
+        let route = |metric| {
+            let hops = vec![NextHop::via("192.168.2.2".parse().unwrap())];
+            Route::new(p("198.18.254.0/24"), Protocol::Ospf, hops, metric)
+        };
+        let start = Instant::now();
+        let inventory = |took| Inventory::new(start, start + took, vec![route(0), route(20)]);
+        let ms = Duration::from_millis;
+
+        let mut held = inventory(ms(1));
+        assert!(held.is_recent(start + ms(99)));
+        assert!(!held.is_recent(start + ms(100)));
+        assert!(held.holds(&route(0)));
+        assert!(!held.holds(&route(21)), "another metric");
+        let mut elsewhere = route(0);
+        elsewhere.table = 100;
+        assert!(!held.holds(&elsewhere), "another table");
+        // Whatever we send for a prefix, its entries may be wrong afterwards.
+        held.forget(route(0).table, &route(0).prefix);
+        assert!(!held.holds(&route(0)));
+
+        // Reading a large table takes long; it must not be all that is done.
+        assert!(inventory(ms(300)).is_recent(start + ms(599)));
+        assert!(!inventory(ms(300)).is_recent(start + ms(600)));
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + d0/d1; run scripts/netlink-kernel-smoke.sh"]
+    fn many_zero_metric_removals_read_the_table_a_few_times_and_spare_other_metrics() {
+        const ROUTES: u32 = 2000;
+        // So many writes would disturb the other tests, and theirs the count: this
+        // thread gets a network namespace of its own.
+        // SAFETY: unshare takes no pointers and concerns only the calling thread.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        for command in [
+            "link add d1 type dummy",
+            "address add 192.168.2.1/24 dev d1",
+            "link set d1 up",
+        ] {
+            let ip = std::process::Command::new("ip")
+                .args(command.split(' '))
+                .status();
+            assert!(ip.unwrap().success(), "ip {command}");
+        }
+        let mut fib = KernelFib::new().unwrap();
+        let route = |n: u32, metric| {
+            let prefix = Prefix::new(Ipv4Addr::from(0x0a40_0000 + (n << 8)).into(), 24).unwrap();
+            let hops = vec![NextHop::via("192.168.2.2".parse().unwrap())];
+            Route::new(prefix, Protocol::Ospf, hops, metric)
+        };
+        let install = |fib: &mut KernelFib, route| fib.apply(&FibChange::Install(route)).unwrap();
+        for n in 0..ROUTES {
+            install(&mut fib, route(n, 0));
+        }
+        // Every tenth prefix has another route with the same gateway.
+        for n in (0..ROUTES).step_by(10) {
+            install(&mut fib, route(n, 20));
+        }
+        let owned = fib.owned_routes().unwrap();
+        let zero: Vec<_> = owned.iter().filter(|route| route.metric == 0).collect();
+        assert_eq!(zero.len(), ROUTES as usize);
+        let started = Instant::now();
+        let before = fib.dumps;
+        for route in &zero {
+            fib.remove_owned(route).unwrap();
+        }
+        // One at the start and one per interval, not one per route.
+        let allowed = 2 + started.elapsed().as_millis() / INVENTORY_LIFETIME.as_millis();
+        assert!(u128::from(fib.dumps - before) <= allowed);
+
+        // Once more: all are gone, and none may take its neighbour along.
+        for route in zero.iter().step_by(10).take(20) {
+            fib.remove_owned(route).unwrap();
+        }
+        let left = fib.owned_routes().unwrap();
+        assert_eq!(left.len(), ROUTES as usize / 10);
+        assert!(left.iter().all(|route| route.metric == 20));
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + d0/d1; run scripts/netlink-kernel-smoke.sh"]
+    fn a_route_someone_else_removed_is_not_mistaken_for_another_after_a_while() {
+        let mut fib = KernelFib::new().unwrap();
+        let hops = vec![NextHop::via("192.168.2.2".parse().unwrap())];
+        let route = |prefix, metric| Route::new(p(prefix), Protocol::Ospf, hops.clone(), metric);
+        let (first, second) = (route("198.18.252.0/24", 0), route("198.18.253.0/24", 0));
+        let sibling = route("198.18.253.0/24", 20);
+        for route in [&first, &second, &sibling] {
+            fib.apply(&FibChange::Install(route.clone())).unwrap();
+        }
+        fib.remove_owned(&first).unwrap(); // reads the inventory
+        KernelFib::new().unwrap().remove_owned(&second).unwrap();
+        std::thread::sleep(INVENTORY_LIFETIME);
+        fib.remove_owned(&second).unwrap();
+        let left = fib.owned_routes().unwrap();
+        assert!(left.iter().any(|route| same_kernel_route(&sibling, route)));
+        fib.remove_owned(&sibling).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + d0/d1; run scripts/netlink-kernel-smoke.sh"]
+    fn a_route_we_replaced_is_not_mistaken_for_another() {
+        let mut fib = KernelFib::new().unwrap();
+        let route = |prefix, gateway: &str, metric| {
+            let hops = vec![NextHop::via(gateway.parse().unwrap())];
+            Route::new(p(prefix), Protocol::Ospf, hops, metric)
+        };
+        let other = route("198.18.249.0/24", "192.168.2.2", 0);
+        let old = route("198.18.250.0/24", "192.168.2.2", 0);
+        let sibling = route("198.18.250.0/24", "192.168.2.2", 20);
+        let new = route("198.18.250.0/24", "192.168.2.3", 0);
+        for route in [&other, &old, &sibling] {
+            fib.apply(&FibChange::Install(route.clone())).unwrap();
+        }
+        fib.remove_owned(&other).unwrap(); // reads the inventory
+        fib.inventory.as_mut().unwrap().lifetime = Duration::from_secs(3600);
+        fib.apply(&FibChange::Install(new.clone())).unwrap();
+        // The new route took its place, so there is nothing to remove.
+        fib.remove_owned(&old).unwrap();
+        let left = fib.owned_routes().unwrap();
+        for route in [&new, &sibling] {
+            assert!(left.iter().any(|held| same_kernel_route(route, held)));
+            fib.remove_owned(route).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + d0/d1; run scripts/netlink-kernel-smoke.sh"]
+    fn installing_replaces_whatever_has_the_prefix_and_metric() {
+        let mut fib = KernelFib::new().unwrap();
+        for (prefix, gateways) in [
+            ("198.18.251.0/24", ["192.168.2.2", "192.168.2.3"]),
+            ("2001:db8:98::/64", ["2001:db8:2::2", "2001:db8:2::3"]),
+        ] {
+            let [one, other] = gateways.map(|gateway| NextHop::via(gateway.parse().unwrap()));
+            let shapes = [
+                vec![one.clone()],
+                vec![other.clone()],
+                vec![one.clone(), other.clone()],
+                vec![],
+                vec![other],
+                vec![NextHop::dev("d1")],
+                vec![one],
+            ];
+            for hops in shapes {
+                let route = Route::new(p(prefix), Protocol::Static, hops, 30);
+                fib.apply(&FibChange::Install(route.clone())).unwrap();
+                let mut held = fib.owned_routes().unwrap();
+                held.retain(|held| held.prefix == route.prefix);
+                assert_eq!(held.len(), 1, "{route:?}: {held:?}");
+                assert!(same_kernel_route(&route, &held[0]), "{route:?}: {held:?}");
+            }
+            let held = fib.owned_routes().unwrap();
+            let last = held.iter().find(|held| held.prefix == p(prefix)).unwrap();
+            fib.remove_owned(last).unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "needs CAP_NET_ADMIN + d0/d1; run scripts/netlink-kernel-smoke.sh"]
     fn exact_owned_removal_preserves_connected_and_other_metrics() {
         let mut fib = KernelFib::new().unwrap();
@@ -2668,6 +2934,13 @@ mod tests {
                     .any(|line| connected.lines().any(|original| original == line)),
                 "connected route changed: before={connected}; after={after}"
             );
+            // It wins over the connected route, so the gateways of other tests would
+            // stay unreachable.
+            let other = remaining
+                .iter()
+                .find(|r| r.prefix == p(prefix) && r.metric == 21)
+                .unwrap();
+            fib.remove_owned(other).unwrap();
         }
     }
 

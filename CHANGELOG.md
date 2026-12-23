@@ -287,6 +287,20 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Changing or removing many IPv4 routes took minutes and cut the traffic
+  meanwhile.** Before it removed a route with metric 0, wren read all routes back
+  from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,
+  and of 10,000 not a tenth was removed after 90 s. Removals in a row now share what
+  was read, for 0.1 s or, with many routes, for about as long as reading takes, and
+  10,000 routes take a few seconds. As before, wren looks for the exact route first, so
+  as not to remove one of the same prefix with another metric.
+- **A route that changes no longer disappears first.** wren used to remove every
+  route that differed from the wanted one and to install the new ones afterwards, so
+  a new gateway or metric left each destination without a route in between, IPv6
+  included. It now replaces a route in place, or installs the new one and then
+  removes the old one. Routes that are to go are still removed before anything is
+  installed, and `wren monitor routes` reports a change as one update instead of a
+  withdrawal and an update.
 - **BGP with TCP-AO did not use the last four characters of the `ao-key`.** Wren
   handed the key to the kernel four bytes late, so the kernel read four zero bytes and
   then the key without its end. Two keys that differed only there were the same key, a

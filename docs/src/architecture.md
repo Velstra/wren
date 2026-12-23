@@ -38,6 +38,14 @@ A burst of changes is answered once, 50 ms after its last change and at most 250
 
 A route the kernel refuses is logged as `route installation pending`, at most once a minute per route and for ten routes per comparison; `pending route installed` marks its return. [Link, address and hand-deletion test](https://github.com/Velstra/wren/blob/main/scripts/fib-reinstall-smoke.sh)
 
+Wren writes in this order, and reads the kernel's routes back after each step:
+
+1. Remove the routes of destinations that are to have none. If one of them stays, nothing is installed until the next comparison.
+2. Install what is missing or different. A new gateway replaces the old one in one step, so the destination always has a route.
+3. Remove what is left of the old routes, such as one with another metric. An old route also goes when the kernel refuses the new one: it is no longer valid.
+
+Linux reads metric 0 in the removal of an IPv4 route as "any metric". Wren therefore looks for the exact route before it removes one with metric 0. Removals in a row share what was read: for 0.1 s or, with many routes, for about as long as reading them takes. If another program removes Wren's route within that time, Wren can remove a route with the same prefix, protocol and gateway but another metric instead.
+
 ### Routes the kernel does not take {#pending-routes}
 
 A gateway can be unreachable for good reasons: no cable, no DHCP address yet, a tunnel that comes up later. Wren starts anyway, installs the routes that are possible, and adds the others as soon as Linux accepts them. An error in the configuration file still prevents the start, as does a kernel table Wren cannot read or may not change.
