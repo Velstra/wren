@@ -21,15 +21,14 @@
 //! the listener on port 179 needs `CAP_NET_BIND_SERVICE` (the `unshare -Urn` netns
 //! used to smoke-test the other runners grants it); active-connect works without.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use anyhow::Result;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -61,14 +60,20 @@ use wren_bgp::sr_policy::{SrPolicyEncoding, SrPolicyNlri, TunnelTlv, SAFI_SR_POL
 use wren_bgp::sr_policy_rib::{SrPolicyEntry, SrPolicyRib, SrPolicyRibEvent};
 use wren_bgp::srv6::{behavior, build_service_sid, Srv6ServiceSid, Srv6ServiceTlv, Srv6Sid};
 use wren_bgp::{
-    AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, HEADER_LEN, MARKER, MAX_MESSAGE_LEN, PORT, SAFI_EVPN,
-    SAFI_FLOWSPEC, SAFI_UNICAST, VERSION,
+    AFI_IPV4, AFI_IPV6, AFI_L2VPN, AS_TRANS, MAX_MESSAGE_LEN, PORT, SAFI_EVPN, SAFI_FLOWSPEC,
+    SAFI_UNICAST, VERSION,
 };
 
 use wren_core::{Prefix, Protocol, Route};
 use wren_filter::Filter;
 
 use crate::router::{Redistribution, RouteUpdate};
+
+// A session's byte stream: splitting it into messages, and writing them.
+mod reader;
+mod writer;
+use reader::MessageReader;
+use writer::MessageWriter;
 
 /// How long to wait for an outgoing TCP connection before retrying.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,6 +114,9 @@ const OPEN_ROLE_MISMATCH: u8 = 8;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 /// Bound on the central task's inbound event queue.
 const PEER_QUEUE: usize = 256;
+/// How often a session that is writing to a slow peer looks whether the central task has
+/// evicted it or sent a last command: a BFD Down must not wait for the peer to read.
+const LET_GO_POLL: Duration = Duration::from_millis(100);
 /// Bound on the central→session origination command queue.
 const CMD_QUEUE: usize = 256;
 
@@ -2349,9 +2357,11 @@ pub async fn run(
             // too far behind to take the command is evicted instead, which resets it
             // and reports Down just the same.
             Some(peer) = bfd_down.recv() => {
-                if let Some(cmd_tx) = sessions.get(&peer) {
+                if let Some(cmd_tx) = sessions.remove(&peer) {
                     info!(%peer, "BFD session down; tearing down BGP session");
-                    fanout(cmd_tx, peer, SessionCmd::BfdDown, &teardown);
+                    // Dropping the Sender with it makes the session act on it at once,
+                    // ahead of the routes still queued.
+                    let _ = cmd_tx.try_send(SessionCmd::BfdDown);
                 } else {
                     debug!(%peer, "BFD down for a peer with no established BGP session");
                 }
@@ -5347,20 +5357,6 @@ fn write_deadline(hold: u16) -> Duration {
     }
 }
 
-/// Write `buf` in full, or fail once `deadline` passes without the peer draining
-/// enough of its socket to take it. A timed-out write leaves a partial message on the
-/// wire, so the caller must end the session.
-async fn write_with_deadline<W: AsyncWrite + Unpin>(
-    wr: &mut W,
-    buf: &[u8],
-    deadline: Duration,
-) -> Result<()> {
-    match timeout(deadline, wr.write_all(buf)).await {
-        Ok(r) => r.context("writing BGP message"),
-        Err(_) => anyhow::bail!("peer has not drained its socket for {deadline:?}"),
-    }
-}
-
 /// Have the kernel abort the connection when sent data stays unacknowledged — or
 /// stuck behind a zero receive window — for longer than [`write_deadline`]`(hold)`
 /// (`TCP_USER_TIMEOUT`, RFC 5482). It backs the session's own write deadline at the
@@ -5437,7 +5433,8 @@ async fn drive_session(
     let local_hold = peer.hold_time.unwrap_or(local.hold_time);
     // Bound stuck transmissions by it until the OPEN exchange settles the real one.
     apply_user_timeout(&stream, local_hold);
-    let (mut rd, wr) = stream.into_split();
+    let (rd, wr) = stream.into_split();
+    let mut rd = MessageReader::new(rd);
 
     // The central task pushes origination commands (advertise/withdraw) down this
     // channel once we report Established; we hand it the sender then — the only one,
@@ -5446,7 +5443,8 @@ async fn drive_session(
 
     let mut fsm = BgpFsm::new();
     let mut sess = Session {
-        wr,
+        out: MessageWriter::new(wr),
+        to_central: VecDeque::new(),
         local,
         peer,
         export: local.exports.get(&peer.addr).cloned(),
@@ -5504,19 +5502,69 @@ async fn drive_session(
     if sess.apply(&acts).await? {
         return Ok(());
     }
+    let result = run_session(&mut sess, &mut fsm, &mut rd, &mut cmd_rx).await;
+    // The NOTIFICATION that says why, if the peer still takes it.
+    sess.out.close().await;
+    result
+}
 
+/// Drive a session until it ends. Reading, writing, the timers and the hand-over to the
+/// central task all wait side by side, so none of them holds up another: a peer that is
+/// slow to read is still listened to, and KEEPALIVEs go out while the central task is
+/// busy.
+async fn run_session(
+    sess: &mut Session<'_>,
+    fsm: &mut BgpFsm,
+    rd: &mut MessageReader<OwnedReadHalf>,
+    cmd_rx: &mut mpsc::Receiver<SessionCmd>,
+) -> Result<()> {
     loop {
         if fsm.state() == State::Idle {
             break;
         }
-        let hold = sleep_until(sess.hold_deadline);
-        let ka = sleep_until(sess.ka_deadline);
-        tokio::pin!(hold, ka);
-
         let four = sess.four_octet;
         let ap_recv = AddPath::ipv4(sess.add_path_recv);
+        let write_limit = write_deadline(sess.neg_hold);
+        // Nothing more is read while the central task has not taken what came before.
+        // The peer is not silent then, we are not listening: the Hold Timer stands
+        // still and starts again with the next read.
+        let reading = sess.to_central.is_empty();
+        // Neither a command nor its closed queue is waited for while an UPDATE is on its
+        // way to a slow peer, so look whether the central task has let go.
+        let let_go = sess.cmd_tx.is_none() && cmd_rx.is_closed();
+        // A KEEPALIVE that is due goes first, so it waits for one message at most. Among
+        // the rest `select!` is fair: neither a peer that keeps sending nor one that
+        // takes everything at once keeps the other direction waiting.
+        let keepalive_due = Instant::now() >= sess.ka_deadline;
         let step = tokio::select! {
-            r = read_message(&mut rd, four, ap_recv) => match r {
+            () = sleep_until(sess.ka_deadline) => Step::Event(Event::KeepaliveTimerExpires),
+            () = std::future::ready(()), if let_go => match cmd_rx.try_recv() {
+                Ok(c) => closed_queue_step(c, cmd_rx),
+                Err(_) => Step::Evicted,
+            },
+            () = sleep(LET_GO_POLL), if !sess.out.is_idle() => Step::Handled,
+            permit = sess.tx.reserve(), if !reading && !keepalive_due => match permit {
+                Ok(permit) => {
+                    if let Some(msg) = sess.to_central.pop_front() {
+                        permit.send(msg);
+                    }
+                    if sess.to_central.is_empty() {
+                        sess.hold_deadline = sess.next_hold();
+                    }
+                    Step::Handled
+                }
+                Err(_) => break, // central task gone — daemon shutting down
+            },
+            r = sess.out.write(write_limit), if !sess.out.is_idle() && !keepalive_due => match r {
+                Ok(()) => Step::Handled,
+                // The peer's routes must not stay behind: Down before the task ends.
+                Err(e) => {
+                    warn!(peer = %sess.peer.addr, error = %e, "BGP write failed; session down");
+                    sess.report_down().await;
+                    return Err(e);
+                }
+            },
+            r = rd.next(four, ap_recv), if reading && !keepalive_due => match r {
                 Ok(msg) => match &msg {
                     Message::Open(o) => {
                         let peer_as = o.effective_as();
@@ -5595,7 +5643,7 @@ async fn drive_session(
                                 .then(|| o.gr_restart_time().unwrap_or(0));
                             sess.neg_hold = sess.local_hold.min(o.hold_time);
                             sess.keepalive_int = (sess.neg_hold / 3).max(1);
-                            apply_user_timeout(sess.wr.as_ref(), sess.neg_hold);
+                            apply_user_timeout(sess.out.get_ref().as_ref(), sess.neg_hold);
                             Step::Event(Event::OpenReceived)
                         }
                     }
@@ -5607,12 +5655,12 @@ async fn drive_session(
                                 // finished re-advertising. Signal the central task so
                                 // it can finalise a graceful restart, rather than
                                 // feeding an empty UPDATE into the RIB.
-                                let _ = sess.tx.send(PeerMsg::EndOfRib {
+                                sess.tell_central(PeerMsg::EndOfRib {
                                     peer: sess.peer.addr,
                                     conn_id: sess.conn_id,
-                                }).await;
+                                });
                             } else {
-                                let _ = sess.tx.send(PeerMsg::Update {
+                                sess.tell_central(PeerMsg::Update {
                                     peer: sess.peer.addr,
                                     peer_as: sess.peer.remote_as,
                                     peer_id: sess.peer_id,
@@ -5621,7 +5669,7 @@ async fn drive_session(
                                     from_client: sess.peer.rr_client,
                                     ingress_iface: sess.link.as_ref().map(|(n, _)| n.clone()),
                                     update: u.clone(),
-                                }).await;
+                                });
                             }
                         }
                         Step::Event(Event::UpdateReceived)
@@ -5637,10 +5685,10 @@ async fn drive_session(
                     Message::RouteRefresh { afi, safi } => {
                         if fsm.is_established() {
                             debug!(peer = %sess.peer.addr, afi, safi, "BGP ROUTE-REFRESH received");
-                            let _ = sess.tx.send(PeerMsg::RefreshRequest {
+                            sess.tell_central(PeerMsg::RefreshRequest {
                                 peer: sess.peer.addr,
                                 conn_id: sess.conn_id,
-                            }).await;
+                            });
                         }
                         Step::Handled
                     }
@@ -5650,12 +5698,14 @@ async fn drive_session(
                     Step::ReadFailed
                 }
             },
-            () = &mut hold => Step::Event(Event::HoldTimerExpires),
-            () = &mut ka => Step::Event(Event::KeepaliveTimerExpires),
-            cmd = cmd_rx.recv() => match cmd {
+            () = sleep_until(sess.hold_deadline), if reading => {
+                Step::Event(Event::HoldTimerExpires)
+            }
+            // What the last command put into the writer goes out before the next one.
+            cmd = cmd_rx.recv(), if sess.out.is_idle() && !keepalive_due => match cmd {
                 // The central task dropped its Sender (evicted us, or handed us a final
                 // Cease) while commands were still queued.
-                Some(c) if cmd_rx.is_closed() => closed_queue_step(c, &mut cmd_rx),
+                Some(c) if cmd_rx.is_closed() => closed_queue_step(c, cmd_rx),
                 Some(c) => Step::Cmd(c),
                 None => Step::Evicted,
             },
@@ -5952,9 +6002,12 @@ enum Step {
     ReadFailed,
 }
 
-/// The mutable per-session state plus the write half of the socket.
+/// The mutable per-session state plus the write side of the socket.
 struct Session<'a> {
-    wr: OwnedWriteHalf,
+    /// The messages on their way to the peer.
+    out: MessageWriter<OwnedWriteHalf>,
+    /// What the central task has yet to be told, in order; see [`Self::tell_central`].
+    to_central: VecDeque<PeerMsg>,
     local: &'a Local,
     peer: PeerInfo,
     /// This peer's outbound export filter (RFC-style export route-map), applied to
@@ -6192,24 +6245,21 @@ impl Session<'_> {
                     let Some(cmd_tx) = self.cmd_tx.take() else {
                         continue;
                     };
-                    let _ = self
-                        .tx
-                        .send(PeerMsg::Established {
-                            peer: self.peer.addr,
-                            peer_id: self.peer_id,
-                            inbound: self.inbound,
-                            conn_id: self.conn_id,
-                            gr_restart_time: self.peer_gr,
-                            add_path_send: self.add_path_send,
-                            cmd_tx,
-                            local_addr: self.local_addr,
-                            local_port: self.local_port,
-                            remote_port: self.remote_port,
-                            sent_open: self.sent_open.clone(),
-                            received_open: self.received_open.clone(),
-                            neg_hold: self.neg_hold,
-                        })
-                        .await;
+                    self.tell_central(PeerMsg::Established {
+                        peer: self.peer.addr,
+                        peer_id: self.peer_id,
+                        inbound: self.inbound,
+                        conn_id: self.conn_id,
+                        gr_restart_time: self.peer_gr,
+                        add_path_send: self.add_path_send,
+                        cmd_tx,
+                        local_addr: self.local_addr,
+                        local_port: self.local_port,
+                        remote_port: self.remote_port,
+                        sent_open: self.sent_open.clone(),
+                        received_open: self.received_open.clone(),
+                        neg_hold: self.neg_hold,
+                    });
                 }
                 Action::SessionDown => self.report_down().await,
                 Action::DropTcp => drop_tcp = true,
@@ -7026,67 +7076,46 @@ impl Session<'_> {
         attrs
     }
 
+    /// Hand the central task `msg`, after everything it was handed before. When its
+    /// queue is full the session keeps the message and stops reading, which slows the
+    /// peer down, but goes on with its timers and with writing.
+    fn tell_central(&mut self, msg: PeerMsg) {
+        if !self.to_central.is_empty() {
+            self.to_central.push_back(msg);
+        } else if let Err(mpsc::error::TrySendError::Full(msg)) = self.tx.try_send(msg) {
+            self.to_central.push_back(msg);
+        }
+    }
+
     /// Tell the central task an Established session is gone, once: it withdraws the
     /// peer's routes and the connector re-dials. A no-op before Established or after
     /// Down was already reported.
     async fn report_down(&mut self) {
-        if self.established {
-            let _ = self
-                .tx
-                .send(PeerMsg::Down {
-                    peer: self.peer.addr,
-                    conn_id: self.conn_id,
-                })
-                .await;
-            self.established = false;
+        if !self.established {
+            return;
+        }
+        self.established = false;
+        self.to_central.push_back(PeerMsg::Down {
+            peer: self.peer.addr,
+            conn_id: self.conn_id,
+        });
+        for msg in std::mem::take(&mut self.to_central) {
+            if self.tx.send(msg).await.is_err() {
+                return; // central task gone — daemon shutting down
+            }
         }
     }
 
-    /// Frame and write one BGP message at the session's negotiated AS width, within the
-    /// hold-time [`write_deadline`]. A peer that stops reading must not wedge the
-    /// session (and with it its hold timer and command queue) in a write forever. A
-    /// write that times out or fails ends the session, so it reports Down first —
-    /// otherwise the session task would exit with the peer's routes still installed.
+    /// Queue one BGP message at the session's negotiated AS width; [`run_session`] writes
+    /// it. Session messages go before waiting UPDATEs.
     async fn send(&mut self, msg: &Message) -> Result<()> {
         let buf = msg.encode(self.four_octet, AddPath::ipv4(self.add_path_send));
-        let r = write_with_deadline(&mut self.wr, &buf, write_deadline(self.neg_hold)).await;
-        if let Err(e) = r {
-            warn!(peer = %self.peer.addr, error = %e, "BGP write failed; session down");
-            self.report_down().await;
-            return Err(e);
+        match msg {
+            Message::Update(_) => self.out.push_update(buf),
+            _ => self.out.push_urgent(buf),
         }
         Ok(())
     }
-}
-
-/// Read one length-prefixed BGP message: the 19-byte header gives the total
-/// length, then the remaining body follows. `four_octet` is the session's
-/// negotiated AS_PATH width for decoding an UPDATE (RFC 6793).
-async fn read_message(
-    rd: &mut OwnedReadHalf,
-    four_octet: bool,
-    add_path: AddPath,
-) -> Result<Message> {
-    let mut hdr = [0u8; HEADER_LEN];
-    rd.read_exact(&mut hdr)
-        .await
-        .context("reading BGP header")?;
-    if hdr[..16] != MARKER {
-        anyhow::bail!("bad BGP marker");
-    }
-    let len = u16::from_be_bytes([hdr[16], hdr[17]]) as usize;
-    if !(HEADER_LEN..=MAX_MESSAGE_LEN).contains(&len) {
-        anyhow::bail!("bad BGP length {len}");
-    }
-    let mut buf = vec![0u8; len];
-    buf[..HEADER_LEN].copy_from_slice(&hdr);
-    if len > HEADER_LEN {
-        rd.read_exact(&mut buf[HEADER_LEN..])
-            .await
-            .context("reading BGP body")?;
-    }
-    Message::decode(&buf, four_octet, add_path)
-        .map_err(|e| anyhow::anyhow!("decoding BGP message: {e}"))
 }
 
 #[cfg(test)]
@@ -7094,6 +7123,7 @@ mod tests {
     mod keys;
 
     use super::*;
+    use tokio::io::AsyncWriteExt as _;
     use wren_bgp::community::{NO_ADVERTISE, NO_EXPORT};
     use wren_bgp::decision::Path;
     use wren_core::Prefix;
@@ -8296,7 +8326,7 @@ mod tests {
     /// so the session's 3 s hold timer never expires on its own. Returns the peer's
     /// read half, the session's event channel, its command Sender and connection id.
     async fn established_session() -> (
-        OwnedReadHalf,
+        MessageReader<OwnedReadHalf>,
         mpsc::Receiver<PeerMsg>,
         mpsc::Sender<SessionCmd>,
         u64,
@@ -8318,10 +8348,9 @@ mod tests {
             let peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
             let _ = drive_session(ours, peer, &local, &tx, false).await;
         });
-        let (mut rd, mut wr) = theirs.into_split();
-        let open = read_message(&mut rd, true, AddPath::ipv4(false))
-            .await
-            .unwrap();
+        let (rd, mut wr) = theirs.into_split();
+        let mut rd = MessageReader::new(rd);
+        let open = rd.next(true, AddPath::ipv4(false)).await.unwrap();
         assert!(matches!(open, Message::Open(_)));
         let id = Ipv4Addr::new(192, 0, 2, 2);
         peer_send(&mut wr, &Message::Open(Open::new(VERSION, 65001, 3, id))).await;
@@ -8361,10 +8390,7 @@ mod tests {
             .expect("the session reports Down");
         assert!(matches!(down, Some(PeerMsg::Down { conn_id: c, .. }) if c == conn_id));
         loop {
-            match read_message(&mut rd, true, AddPath::ipv4(false))
-                .await
-                .unwrap()
-            {
+            match rd.next(true, AddPath::ipv4(false)).await.unwrap() {
                 Message::Notification(n) => {
                     assert_eq!((n.code, n.subcode), (CODE_CEASE, CEASE_OUT_OF_RESOURCES));
                     break;
@@ -8381,18 +8407,9 @@ mod tests {
         // it must not block on them forever but reset the peer once it has not drained
         // for the negotiated hold time (3 s) and report Down.
         let (_rd, mut rx, cmd_tx, conn_id) = established_session().await;
-        let routes: Vec<OriginRoute> = (0..64 * 1024u32)
-            .map(|k| OriginRoute {
-                prefix: Prefix::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | k)), 32).unwrap(),
-                communities: vec![],
-                large_communities: vec![],
-                ext_communities: vec![],
-                atomic_aggregate: false,
-            })
-            .collect();
         let start = Instant::now();
-        for chunk in routes.chunks(1024) {
-            let _ = cmd_tx.try_send(SessionCmd::Advertise(chunk.to_vec()));
+        for cmd in many_routes(1024) {
+            let _ = cmd_tx.try_send(cmd);
         }
 
         let down = timeout(Duration::from_secs(8), rx.recv())
@@ -8403,6 +8420,69 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "reset within the hold time"
         );
+    }
+
+    const ROUTES: u32 = 64 * 1024;
+
+    /// Commands advertising [`ROUTES`] host routes, `at_once` in each.
+    fn many_routes(at_once: usize) -> Vec<SessionCmd> {
+        let routes: Vec<OriginRoute> = (0..ROUTES)
+            .map(|k| OriginRoute {
+                prefix: Prefix::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | k)), 32).unwrap(),
+                communities: vec![],
+                large_communities: vec![],
+                ext_communities: vec![],
+                atomic_aggregate: false,
+            })
+            .collect();
+        routes
+            .chunks(at_once)
+            .map(|c| SessionCmd::Advertise(c.to_vec()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_peer_slow_to_read_keeps_its_session_and_gets_every_route() {
+        // Writing the table, one command, takes longer than the hold time, and all the
+        // while the peer sends KEEPALIVEs. The session used to do nothing else while it
+        // wrote: it sent no KEEPALIVE, saw none of the peer's, and its own hold timer
+        // could end it.
+        let (mut rd, mut rx, cmd_tx, _) = established_session().await;
+        for cmd in many_routes(ROUTES as usize) {
+            assert!(cmd_tx.try_send(cmd).is_ok());
+        }
+        let start = Instant::now();
+        let (mut got, mut keepalives) = (HashSet::new(), 0);
+        while got.len() < ROUTES as usize {
+            match rd.next(true, AddPath::ipv4(false)).await.unwrap() {
+                Message::Update(u) => {
+                    got.extend(u.nlri);
+                    sleep(Duration::from_millis(70)).await;
+                }
+                Message::Keepalive => keepalives += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() > Duration::from_secs(4),
+            "slower than the hold time"
+        );
+        assert!(keepalives >= 3, "KEEPALIVEs in between: {keepalives}");
+        assert!(rx.try_recv().is_err(), "no Down");
+    }
+
+    #[tokio::test]
+    async fn a_last_command_does_not_wait_for_a_peer_that_reads_nothing() {
+        // A BFD Down is about a path that has just died, so the writes behind it are stuck.
+        let (_rd, mut rx, cmd_tx, conn_id) = established_session().await;
+        for cmd in many_routes(1024) {
+            assert!(cmd_tx.try_send(cmd).is_ok());
+        }
+        sleep(Duration::from_millis(300)).await;
+        assert!(cmd_tx.try_send(SessionCmd::BfdDown).is_ok());
+        drop(cmd_tx);
+        let down = timeout(Duration::from_secs(1), rx.recv()).await;
+        assert!(matches!(down, Ok(Some(PeerMsg::Down { conn_id: c, .. })) if c == conn_id));
     }
 
     #[tokio::test]
@@ -8435,24 +8515,6 @@ mod tests {
         assert_eq!(write_deadline(3), Duration::from_secs(3));
         // Hold time 0 disables keepalives, not the bound on a stuck write.
         assert_eq!(write_deadline(0), WRITE_DEADLINE_NO_HOLD);
-    }
-
-    #[tokio::test]
-    async fn a_write_the_peer_never_drains_fails_at_the_deadline() {
-        // The far end of a 64-byte pipe never reads: a 4 KiB message cannot complete.
-        let (mut ours, _theirs) = tokio::io::duplex(64);
-        let deadline = Duration::from_millis(200);
-        let start = Instant::now();
-        let r = write_with_deadline(&mut ours, &[0u8; 4096], deadline).await;
-        assert!(r.is_err());
-        assert!(start.elapsed() >= deadline);
-        assert!(start.elapsed() < Duration::from_secs(2));
-
-        // A write the peer can take is unaffected.
-        let (mut ours, _theirs) = tokio::io::duplex(8192);
-        write_with_deadline(&mut ours, &[0u8; 4096], deadline)
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
