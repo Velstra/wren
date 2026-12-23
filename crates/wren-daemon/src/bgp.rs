@@ -4144,6 +4144,26 @@ fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
         .flatten()
 }
 
+/// Take the routes of address families that are not in `negotiated` out of `update`, and
+/// name those families. IPv4 unicast stays in any case, because a peer without the
+/// Multiprotocol capability has that family. `None` if no routes are left, so that the
+/// remains are not taken for an End-of-RIB.
+fn keep_negotiated(update: &Update, negotiated: &[(u16, u8)]) -> (Option<Update>, Vec<(u16, u8)>) {
+    let is_kept =
+        |family: &(u16, u8)| *family == (AFI_IPV4, SAFI_UNICAST) || negotiated.contains(family);
+    let families = update.attributes.iter().filter_map(|a| a.mp_family());
+    let (kept, ignored): (Vec<_>, Vec<_>) = families.partition(is_kept);
+    let mut update = update.clone();
+    if ignored.is_empty() {
+        return (Some(update), ignored);
+    }
+    let is_empty = kept.is_empty() && update.nlri.is_empty() && update.withdrawn.is_empty();
+    update
+        .attributes
+        .retain(|a| a.mp_family().map_or(true, |f| is_kept(&f)));
+    ((!is_empty).then_some(update), ignored)
+}
+
 /// The MP_REACH_NLRI carrying EVPN routes (AFI 25 / SAFI 70, RFC 7432 §7): the raw
 /// next-hop octets (the advertising VTEP, 4 or 16 bytes) and the EVPN NLRI.
 fn mp_reach_evpn(update: &Update) -> Option<(Vec<u8>, &[EvpnNlri])> {
@@ -5509,6 +5529,8 @@ async fn drive_session(
         // A placeholder until the peer's OPEN supplies its real BGP Identifier.
         peer_id: Ipv4Addr::UNSPECIFIED,
         four_octet: false,
+        families: Vec::new(),
+        ignored_families: Vec::new(),
         mp_ipv6: false,
         evpn_cfg: peer.evpn,
         mp_evpn: false,
@@ -5633,6 +5655,9 @@ async fn run_session(
                             // 4-octet AS_PATH only when both speakers advertised the
                             // capability (RFC 6793 §4); we always do.
                             sess.four_octet = o.supports_four_octet_as();
+                            // Of the families we offered, those the peer has too.
+                            sess.families
+                                .retain(|&(afi, safi)| o.supports_multiprotocol(afi, safi));
                             // Send IPv6 NLRI only if the peer can receive it (RFC 4760).
                             sess.mp_ipv6 = o.supports_multiprotocol(AFI_IPV6, SAFI_UNICAST);
                             // Send EVPN NLRI only if the peer negotiated the family AND
@@ -5683,7 +5708,8 @@ async fn run_session(
                     }
                     Message::Keepalive => Step::Event(Event::KeepAliveReceived),
                     Message::Update(u) => {
-                        if fsm.is_established() {
+                        let update = fsm.is_established().then(|| sess.negotiated_part(u));
+                        if let Some(u) = update.flatten() {
                             if u.end_of_rib().is_some() {
                                 // An End-of-RIB marker (RFC 4724 §2): the peer has
                                 // finished re-advertising. Signal the central task so
@@ -5702,7 +5728,7 @@ async fn run_session(
                                     from_confed: sess.peer_type == PeerType::Confed,
                                     from_client: sess.peer.rr_client,
                                     ingress_iface: sess.link.as_ref().map(|(n, _)| n.clone()),
-                                    update: u.clone(),
+                                    update: u,
                                 });
                             }
                         }
@@ -6100,6 +6126,11 @@ struct Session<'a> {
     /// Whether the peer advertised the 4-octet AS capability (RFC 6793) — sets the
     /// AS_PATH wire width for UPDATEs we send and receive.
     four_octet: bool,
+    /// The address families, as `(AFI, SAFI)`, that our OPEN offers, and once the peer's
+    /// has arrived, those that both have (RFC 4760 §8).
+    families: Vec<(u16, u8)>,
+    /// The families whose routes were ignored and that the log has named.
+    ignored_families: Vec<(u16, u8)>,
     /// Whether the peer advertised the IPv6-unicast Multiprotocol capability
     /// (RFC 4760) — only then do we send it IPv6 NLRI in MP_REACH_NLRI.
     mp_ipv6: bool,
@@ -6169,6 +6200,20 @@ impl Session<'_> {
     /// My-AS and the eBGP AS_PATH prepend / AGGREGATOR / OTC AS toward an eBGP peer.
     fn eff_external_as(&self) -> u32 {
         self.local_as_override.unwrap_or(self.local.external_as())
+    }
+
+    /// `update` with the routes of the negotiated address families only. The log names each
+    /// other family once per session.
+    fn negotiated_part(&mut self, update: &Update) -> Option<Update> {
+        let (update, ignored) = keep_negotiated(update, &self.families);
+        for family in ignored {
+            if !self.ignored_families.contains(&family) {
+                self.ignored_families.push(family);
+                let (afi, safi) = family;
+                warn!(peer = %self.peer.addr, afi, safi, "BGP neighbour sends routes of an address family that the session did not negotiate; ignored");
+            }
+        }
+        update
     }
 
     /// Carry out the FSM's actions; returns `true` if the TCP connection must be
@@ -6249,6 +6294,11 @@ impl Session<'_> {
                             safi: SAFI_LINK_STATE,
                         });
                     }
+                    let offered = open.capabilities.iter().filter_map(|c| match c {
+                        Capability::Multiprotocol { afi, safi } => Some((*afi, *safi)),
+                        _ => None,
+                    });
+                    self.families = offered.collect();
                     // Keep the encoded OPEN for the BMP Peer Up (RFC 7854 §4.10).
                     let open_msg = Message::Open(open);
                     self.sent_open = open_msg.encode(true, AddPath::ipv4(false));
@@ -7169,6 +7219,144 @@ mod tests {
     /// A 32-bit BGP identifier (router id) — stays `Ipv4Addr` even for IPv6 sessions.
     fn id(o: [u8; 4]) -> Ipv4Addr {
         Ipv4Addr::from(o)
+    }
+
+    #[test]
+    fn only_routes_of_negotiated_families_are_kept() {
+        let evpn = PathAttribute::MpUnreachEvpn { withdrawn: vec![] };
+        let flows = |afi| PathAttribute::MpUnreachFlowSpec {
+            afi,
+            withdrawn: vec![],
+        };
+        let unicast = |afi| PathAttribute::MpUnreachNlri {
+            afi,
+            safi: SAFI_UNICAST,
+            withdrawn: vec![],
+        };
+        let origin = PathAttribute::Origin(Origin::Igp);
+        let update = |attributes: &[&PathAttribute]| Update {
+            attributes: attributes.iter().copied().cloned().collect(),
+            ..Default::default()
+        };
+        let negotiated = [(AFI_IPV6, SAFI_UNICAST), (AFI_IPV6, SAFI_FLOWSPEC)];
+        let keep = |update: &Update| keep_negotiated(update, &negotiated);
+
+        for attribute in [unicast(AFI_IPV4), unicast(AFI_IPV6), flows(AFI_IPV6)] {
+            let update = update(&[&attribute]);
+            assert_eq!(keep(&update), (Some(update.clone()), vec![]));
+        }
+        // Each family counts for itself, and what is left is not an End-of-RIB.
+        let ignored = vec![(AFI_IPV4, SAFI_FLOWSPEC)];
+        assert_eq!(keep(&update(&[&flows(AFI_IPV4)])), (None, ignored.clone()));
+        assert_eq!(keep(&update(&[&origin, &evpn])).0, None);
+        let end_of_rib = Update::default();
+        assert_eq!(keep(&end_of_rib), (Some(end_of_rib.clone()), vec![]));
+        // The rest of the UPDATE stays.
+        let mixed = update(&[&origin, &flows(AFI_IPV4), &unicast(AFI_IPV6)]);
+        let rest = update(&[&origin, &unicast(AFI_IPV6)]);
+        assert_eq!(keep(&mixed), (Some(rest), ignored.clone()));
+        let classic = Update {
+            nlri: vec!["192.0.2.0/24".parse().unwrap()],
+            ..update(&[&origin, &flows(AFI_IPV4)])
+        };
+        let rest = Update {
+            attributes: vec![origin.clone()],
+            ..classic.clone()
+        };
+        assert_eq!(keep(&classic), (Some(rest), ignored));
+    }
+
+    /// The families of the UPDATE a session hands on, for one that carries an IPv4
+    /// prefix, an IPv6 prefix and an IPv4 flow rule. Both ends offer unicast; the flow
+    /// rules are up to them.
+    async fn families_taken(we_offer: bool, they_offer: bool) -> Vec<(u16, u8)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut remote = TcpStream::connect(address).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let peer = PeerInfo {
+            addr: address.ip(),
+            scope_id: None,
+            remote_as: 65002,
+            rr_client: false,
+            peer_type: PeerType::Ebgp,
+            ttl_security: None,
+            require_policy: false,
+            add_path: false,
+            ext_nexthop: false,
+            evpn: false,
+            flowspec: we_offer,
+            srpolicy: false,
+            link_state: false,
+            role: None,
+            local_as: None,
+            update_source: None,
+            ebgp_multihop: None,
+            hold_time: None,
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        tokio::spawn(async move { drive_session(stream, peer, &test_local(), &tx, true).await });
+
+        let mut open = Open::new(VERSION, 65002, 90, id([192, 0, 2, 2]));
+        if they_offer {
+            open.capabilities.push(Capability::Multiprotocol {
+                afi: AFI_IPV4,
+                safi: SAFI_FLOWSPEC,
+            });
+        }
+        let update = Update {
+            attributes: vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65002])]),
+                PathAttribute::MpUnreachFlowSpec {
+                    afi: AFI_IPV4,
+                    withdrawn: vec![FlowSpec {
+                        components: vec![wren_bgp::flowspec::Component::DestPrefix(
+                            "192.0.2.0/24".parse().unwrap(),
+                        )],
+                    }],
+                },
+                PathAttribute::MpReachNlri {
+                    afi: AFI_IPV6,
+                    safi: SAFI_UNICAST,
+                    next_hop: wren_bgp::encode_v6_next_hop("2001:db8::2".parse().unwrap(), None),
+                    nlri: vec!["2001:db8:1::/48".parse().unwrap()],
+                },
+            ],
+            withdrawn: vec!["198.51.100.0/24".parse().unwrap()],
+            ..Default::default()
+        };
+        for message in [
+            Message::Open(open),
+            Message::Keepalive,
+            Message::Update(update),
+        ] {
+            let bytes = message.encode(true, AddPath::ipv4(false));
+            remote.write_all(&bytes).await.unwrap();
+        }
+        loop {
+            let message = timeout(Duration::from_secs(5), rx.recv()).await;
+            match message.expect("an UPDATE").expect("a session") {
+                PeerMsg::Update { update, .. } => {
+                    assert_eq!(update.withdrawn.len(), 1);
+                    let families = update.attributes.iter().filter_map(|a| a.mp_family());
+                    return families.collect();
+                }
+                PeerMsg::Established { .. } => {}
+                _ => panic!("the session ended"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_takes_the_families_that_both_ends_offered() {
+        let unicast = vec![(AFI_IPV6, SAFI_UNICAST)];
+        assert_eq!(families_taken(false, false).await, unicast);
+        assert_eq!(families_taken(true, false).await, unicast);
+        assert_eq!(families_taken(false, true).await, unicast);
+        let mut both = families_taken(true, true).await;
+        both.sort();
+        assert_eq!(both, [(AFI_IPV4, SAFI_FLOWSPEC), (AFI_IPV6, SAFI_UNICAST)]);
     }
 
     #[test]
