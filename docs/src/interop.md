@@ -75,7 +75,8 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `isis-parallel` | Two parallel LANs of the same cost, IPv4 and IPv6, as `ospf-parallel`. | XFAIL | N/A |
 | `isis-attached` | The attached bit (ISO/IEC 10589 section 7.2.9): the default route of a level-1 router towards Wren as level-1-2 router, gone while the other area is cut off, and the same with the roles swapped. | PASS | N/A |
 | `isis-auth` | A password and HMAC-MD5 (RFC 5304). A wrong key and no key keep the adjacency and the routes away. | PASS | N/A |
-| `link-down-ospf`, `link-down-ospf3`, `link-down-rip`, `link-down-ripng`, `link-down-babel`, `link-down-bgp` | The link in use fails, and there is a second path over another router. The interface goes down at Wren, or loses its carrier while the router keeps it. Traffic has to move within a second. | XFAIL | XFAIL |
+| `link-down-rip`, `link-down-ripng`, `link-down-bgp` | The link in use fails, and there is a second path over another router. The interface goes down at Wren, or loses its carrier while the router keeps it. Traffic has to move within a second. | PASS | PASS |
+| `link-down-ospf`, `link-down-ospf3`, `link-down-babel` | The same for OSPFv2, OSPFv3 and Babel. | XFAIL | XFAIL |
 | `link-down-isis` | The same for IS-IS. | XFAIL | N/A |
 | `link-down-ospf3-bfd` | The same for OSPFv3 with BFD at 200 ms × 3. | PASS | PASS |
 | `reinstall` | After the link was down for 3 s, the routes are back in the kernel within 3 s. | PASS | PASS |
@@ -189,7 +190,7 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 | Defect | Cases |
 | --- | --- |
 | OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
-| No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: about ten seconds for Babel, up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
+| OSPFv2, OSPFv3, IS-IS and Babel do not react when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour times out: about ten seconds for Babel, up to 40 s for OSPFv3. BFD at 200 ms × 3 keeps it under a second for OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). | `link-down-ospf`, `link-down-ospf3`, `link-down-isis`, `link-down-babel`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
 
 ## Defects the matrix found {#found}
 
