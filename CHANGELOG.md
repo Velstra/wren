@@ -758,6 +758,11 @@ follows [Semantic Versioning](https://semver.org/).
 - **After a restart an OSPF border router waits for all neighbors before it withdraws old
   summaries.** One neighbor per link was enough. If a second one was slower, a summary that
   was still valid could be withdrawn and announced again.
+- **An ASBR in an OSPF NSSA keeps its external routes when the first address of an
+  interface is removed.** Only the addresses from the start were taken as the forwarding
+  address of a type-7 LSA. Without one the border router does not translate the LSA, and
+  the route was missing in all other areas. Now another address on a network of the
+  interface is used.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it
   receives.** Wren called itself a border router then and ignored them, so it had no route
   to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,

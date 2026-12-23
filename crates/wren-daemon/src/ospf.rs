@@ -2179,6 +2179,13 @@ impl Ospf {
                     .min_by_key(|i| i.mask_len != 32)
                     .map(|i| i.addr)
             })
+            .or_else(|| {
+                // The first address of the interface was removed while we run.
+                ifaces().flat_map(Iface::subnets).find_map(|(net, len)| {
+                    let mut addrs = self.local.ipv4();
+                    addrs.find(|addr| on_same_subnet(*addr, net, len))
+                })
+            })
     }
 
     /// Fold a redistribution change from the central router into the external set
@@ -4902,6 +4909,20 @@ mod tests {
         for next_hop in ["172.16.0.1", "10.1.0.9"] {
             let own = own_type_7(&mut speaker, via(next_hop)).await;
             assert_eq!(own, (0, "0.0.0.0".into()), "{next_hop}");
+        }
+
+        // The first address of the interface is gone, but another one of its networks is
+        // there. The one outside of them is not known in the area.
+        for (local, expected) in [
+            (["10.0.9.1", "10.1.0.77"], (OPT_NP, "10.1.0.77")),
+            (["10.0.9.1", "10.2.0.77"], (OPT_NP, "10.2.0.77")),
+            (["10.0.9.1", "172.16.0.9"], (0, "0.0.0.0")),
+        ] {
+            let mut speaker = beside_a_router(NSSA).await;
+            speaker.ifaces[0].more_subnets = vec![(ip("10.2.0.0"), 24)];
+            speaker.local = LocalAddrs::fixed(&local, &["test0"]);
+            let own = own_type_7(&mut speaker, via("172.16.0.1")).await;
+            assert_eq!(own, (expected.0, expected.1.into()));
         }
 
         // A border router originates the type 5 itself: no P-bit (§2.4).

@@ -42,6 +42,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-auth-text`, `ospf-auth-md5` | OSPFv2 with a password or an MD5 key. A wrong key keeps the adjacency and the routes away, and the right one brings them back. | PASS | PASS |
 | `ospf-stub` | A stub area: the default route arrives, external routes do not. | PASS | PASS |
 | `ospf-nssa` | An NSSA: external routes of either side as type-7 LSAs, and their translation for the backbone. | PASS | PASS |
+| `ospf-nssa-address` | An ASBR in an NSSA loses the first address of its interface. The border router still translates its external route. | PASS | PASS |
 | `ospf-forward-addr`, `ospf3-forward-addr` | An AS-external LSA whose forwarding address is not zero. | PASS | PASS |
 | `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | PASS | PASS |
 | `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | PASS | PASS |
