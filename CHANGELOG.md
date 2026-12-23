@@ -739,6 +739,9 @@ follows [Semantic Versioning](https://semver.org/).
   an LSA of ours with MaxSequenceNumber, for example a forged one, the two routers sent
   their copies to each other without end. Wren now withdraws the LSA and originates it
   again with the first number once the neighbours have acknowledged that.
+- **OSPFv3 works with two interfaces on the same link.** A neighbor there tells each
+  interface what the other one sent. Wren took the Link-LSA of its other interface for an
+  old copy and announced it again with a higher number, without end.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it
   receives.** Wren called itself a border router then and ignored them, so it had no route
   to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,

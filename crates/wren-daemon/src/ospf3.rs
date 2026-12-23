@@ -1365,6 +1365,13 @@ impl Ospf {
                     match scope {
                         wren_ospfv3::lsa::Scope::LinkLocal => {
                             if !third_party {
+                                // Of another interface of ours, which is on the same link:
+                                // it is current, and not ours to renew here.
+                                let sender = u32::from(lsa.header.link_state_id);
+                                let mut others = self.ifaces.iter().enumerate();
+                                if others.any(|(i, o)| i != idx && o.interface_id == sender) {
+                                    continue;
+                                }
                                 // Reclaimed like the others: our Link-LSA from before a
                                 // restart must not replace the one we refresh.
                                 if let Some(last) = self.supersede(LINK_SCOPE, &lsa) {
@@ -3603,6 +3610,43 @@ mod tests {
     }
 
     /// The network that a summary is for, and its cost.
+    /// Two interfaces of ours on the same link, and a neighbour that tells each what the
+    /// other one sent: the Link-LSA of the other one is no old copy to be superseded.
+    #[tokio::test]
+    async fn the_link_lsa_of_our_other_interface_is_left_alone() {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.ifaces[0]
+            .neighbors
+            .get_mut(&HIGH)
+            .unwrap()
+            .fsm
+            .state = NeighborState::Full;
+        attach(&mut speaker, BACKBONE, 1);
+        speaker.reoriginate_and_flood().await;
+        let own = |s: &Ospf, i: usize| s.ifaces[i].link_lsdb.iter().next().unwrap().clone();
+        let (first, second) = (own(&speaker, 0), own(&speaker, 1));
+        assert_ne!(first.key(), second.key());
+        for now in [10, 20] {
+            let lsas = vec![own(&speaker, 1)];
+            speaker
+                .handle_lsu(0, HIGH, LinkStateUpdate { lsas }, now)
+                .await;
+            assert_eq!(own(&speaker, 1), second);
+            assert_eq!(speaker.ifaces[0].link_lsdb.iter().count(), 1);
+        }
+
+        // One from before a restart, with the number of an interface that is gone or of this
+        // one, still is.
+        let mut old = first.clone();
+        old.header.ls_seq += 5;
+        old.stamp();
+        let update = LinkStateUpdate {
+            lsas: vec![old.clone()],
+        };
+        speaker.handle_lsu(0, HIGH, update, 30).await;
+        assert_eq!(own(&speaker, 0).header.ls_seq, old.header.ls_seq + 2);
+    }
+
     pub(super) fn summary_network(lsa: &Lsa) -> Option<(Prefix, u32)> {
         let LsaBody::InterAreaPrefix(body) = &lsa.body else {
             return None;
