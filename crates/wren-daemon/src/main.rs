@@ -48,6 +48,7 @@ mod pim;
 mod query;
 mod redist;
 mod reload;
+mod reload_queue;
 #[cfg(feature = "rip")]
 mod rip;
 #[cfg(feature = "rip")]
@@ -68,6 +69,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -1502,9 +1504,12 @@ async fn main() -> Result<()> {
     // engines (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP) are started/stopped/restarted
     // by the `supervisor`. A reload that fails to parse (or names a bad filter) is logged
     // and ignored so the running configuration is kept rather than a broken one applied.
-    let config_path = args.config.clone();
-    let reload_baseline = ReloadBaseline::new(&cfg, &imports, &vrf_imports);
-    let mut deferred_reload: Option<(u64, ReloadedConfig)> = None;
+    let mut reloads = reload_queue::ReloadQueue::new(
+        args.config.clone(),
+        ReloadBaseline::new(&cfg, &imports, &vrf_imports),
+        reload_tx,
+        reload_status.clone(),
+    );
     // Only diff BGP neighbours when BGP is running: the engine is spawned only when it was
     // enabled at startup, so an added neighbour has an engine to bring it up.
     let bgp_reconfig_enabled = bgp_enabled;
@@ -1521,28 +1526,14 @@ async fn main() -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    // Install the SIGHUP stream up front; a failure disables hot-reload but the daemon
-    // runs on. `None` leaves the reload select arm parked forever (never fires).
-    let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            warn!(error = %e, "cannot install SIGHUP handler; config hot-reload disabled");
-            None
-        }
-    };
+    let mut hup = listen(SignalKind::hangup(), "SIGHUP");
     // SIGTERM is what an init system (systemd `stop`, a container runtime) sends to
     // ask for shutdown — Ctrl-C only delivers SIGINT. Without this, a `systemctl
     // stop wren` hard-kills the process and NONE of the graceful-shutdown work runs
     // (protocol goodbyes, and VRRP relinquishing mastership + releasing its VIP), so
-    // a backup only takes over on the master-down timeout. Install it alongside
-    // SIGINT; a failure just leaves SIGINT as the only graceful path.
-    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            warn!(error = %e, "cannot install SIGTERM handler; only SIGINT/Ctrl-C will shut down");
-            None
-        }
-    };
+    // a backup only takes over on the master-down timeout.
+    let mut term = listen(SignalKind::terminate(), "SIGTERM");
+    let mut int = listen(SignalKind::interrupt(), "SIGINT");
 
     info!("wren is running; send SIGINT (Ctrl-C) or SIGTERM to stop");
     // The router loop runs for the whole process. Pin it so the reload/shutdown `select!`
@@ -1565,58 +1556,17 @@ async fn main() -> Result<()> {
     );
     tokio::pin!(router_fut);
     loop {
-        // A daemon whose SIGHUP handler failed to install still needs a live future for
-        // that arm; `pending()` never fires, so reload is simply inert.
-        let hup_wait = async {
-            match hup.as_mut() {
-                Some(h) => {
-                    h.recv().await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
         tokio::select! {
-            _ = &mut router_fut => {
-                warn!("router loop ended (all protocol senders dropped)");
-                break;
-            }
-            _ = hup_wait => {
-                info!("SIGHUP received; reloading configuration");
-                let (receipt, accepted) = begin_reload(&config_path, &reload_baseline, &reload_tx, &reload_status);
-                if receipt.state == "rejected" {
-                    warn!(generation = receipt.generation, reason = ?receipt.detail,
-                        "SIGHUP routing reload rejected; running generation unchanged");
-                }
-                if let Some(accepted) = accepted { deferred_reload = Some(accepted); }
-            }
-            Some(reply) = reload_requests_rx.recv() => {
-                // A timed-out admission which was never accepted cannot mutate.
-                if !reply.is_closed() {
-                    let (receipt, accepted) = begin_reload(&config_path, &reload_baseline, &reload_tx, &reload_status);
-                    if let Some(accepted) = accepted { deferred_reload = Some(accepted); }
-                    let _ = reply.send(receipt);
-                }
-            }
-            Ok(()) = reload_progress.changed() => {
-                let progress = reload_progress.borrow_and_update().clone();
-                if progress.is_adopted()
-                    && deferred_reload.as_ref().is_some_and(|(generation, _)| *generation == progress.generation) {
-                    let (_, reloaded) = deferred_reload.take().expect("checked pending generation");
-                    apply_protocol_reload(reloaded, &bgp_reload_tx, bgp_reconfig_enabled,
-                        &mut known_bgp_peers, &mut supervisor);
-                }
-            }
-            r = async {
-                // Shut down on either SIGINT (Ctrl-C) or SIGTERM (systemd `stop`).
-                match term.as_mut() {
-                    Some(t) => tokio::select! {
-                        r = tokio::signal::ctrl_c() => r,
-                        _ = t.recv() => Ok(()),
-                    },
-                    None => tokio::signal::ctrl_c().await,
+            // In this order: a shutdown comes before a reload, and a reload that waits for
+            // the end of a routing pass before the next pass.
+            biased;
+            // SIGTERM (systemd `stop`) or SIGINT (Ctrl-C).
+            _ = async {
+                tokio::select! {
+                    _ = received(&mut term) => {}
+                    _ = received(&mut int) => {}
                 }
             } => {
-                r.context("waiting for shutdown signal")?;
                 info!("shutting down; notifying peers");
                 // Tell every wired engine to send its protocol goodbye, then give them a
                 // bounded grace window to flush it before the process exits (M10). Routes
@@ -1640,9 +1590,45 @@ async fn main() -> Result<()> {
                 }
                 break;
             }
+            Ok(()) = reload_progress.changed() => {
+                if let Some(reloaded) = reloads.on_progress() {
+                    apply_protocol_reload(reloaded, &bgp_reload_tx, bgp_reconfig_enabled,
+                        &mut known_bgp_peers, &mut supervisor);
+                }
+            }
+            _ = received(&mut hup) => reloads.on_hangup(),
+            Some(reply) = reload_requests_rx.recv() => {
+                // A timed-out admission which was never accepted cannot mutate.
+                if !reply.is_closed() {
+                    let _ = reply.send(reloads.on_request());
+                }
+            }
+            _ = &mut router_fut => {
+                warn!("router loop ended (all protocol senders dropped)");
+                break;
+            }
         }
     }
     Ok(())
+}
+
+/// Catch a signal from now on. One that arrives before it is asked for is kept.
+fn listen(kind: SignalKind, name: &str) -> Option<Signal> {
+    signal(kind)
+        .inspect_err(
+            |e| warn!(error = %e, "cannot install the {name} handler; it keeps its default effect"),
+        )
+        .ok()
+}
+
+/// Wait for the next signal; for ever if it cannot be caught.
+async fn received(signal: &mut Option<Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Resolve the textual `[ospf]` config into the runner's [`ospf::OspfConfig`],

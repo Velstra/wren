@@ -240,6 +240,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A reload by `SIGHUP` is no longer lost while wren is busy.** While routes were
+  written to the kernel the signal was refused with a line in the log, and a changed
+  file never took effect. It is now remembered: one reload follows, however many signals
+  came, with the file as it is then. It also gets its turn when protocols send updates
+  without a pause, which held up the protocol part of an accepted reload as well.
+  `wren reload` still answers `busy`.
 - **BFD in a VRF.** With `vrf` set on a protocol, its BFD sessions never came up:
   the packets left through, and were received from, the default VRF. BFD now
   opens sockets of its own in every VRF it has a session in, which also works

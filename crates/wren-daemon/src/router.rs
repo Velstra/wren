@@ -655,6 +655,7 @@ pub async fn run(
                     publish_completion(&status, generation, &failed, &pass, &mut statics);
                     trigger.finish(Instant::now(), log.settled(&pass));
                     managed.retain(|key| failed.contains(key) || exported.contains_key(key));
+                    let_a_reload_in().await;
                 }
                 None => break, // every protocol sender dropped — shut the router down
             },
@@ -753,6 +754,7 @@ pub async fn run(
                 publish_completion(&status, generation, &failed, &pass, &mut statics);
                 trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
+                let_a_reload_in().await;
             }
         }
     }
@@ -868,6 +870,13 @@ impl Pass {
     fn converged(&self) -> bool {
         *self == Pass::Converged
     }
+}
+
+/// No reload is admitted during a pass, and with enough updates one pass follows another at
+/// once. The daemon runs the router and admits reloads in the same task, so it sees the end
+/// of a pass only if the router pauses there.
+async fn let_a_reload_in() {
+    tokio::task::yield_now().await;
 }
 
 fn begin_attempt(status: &watch::Sender<ReloadStatus>, generation: u64) {
