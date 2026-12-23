@@ -234,6 +234,13 @@ follows [Semantic Versioning](https://semver.org/).
     `redistribute = ["connected"]`, may stop matching. Adapt it to the new prefix.
   - OSPFv3 now uses `lo`. If `lo` is in another area than the other interfaces, the
     router becomes an area border router; move `lo` to their area if it should not.
+- **Upgrading: a router in several OSPF areas needs an interface in area 0.** Without one
+  Wren is no longer an area border router (RFC 3509, see *Fixed*). It then stops announcing
+  the default route into a stub area and the type-7 default into an NSSA, and stops
+  translating type-7 LSAs to type 5. Hosts that depend on such a default lose their way out.
+  Before the upgrade, give the router an interface in area 0. If no other router is in
+  area 0, `lo` is enough, with an address outside `127.0.0.0/8`. A router in a single area
+  is not affected.
 - **Addresses on a loopback are advertised as host routes.** With `lo` among the
   interfaces of OSPFv2, OSPFv3, RIP, RIPng, Babel or IS-IS, each of its addresses
   is now a `/32` or `/128`, also when it is configured with a shorter mask, and in
@@ -782,7 +789,35 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv2 and OSPFv3 start again after the last sequence number.** If a neighbour returned
   an LSA of ours with MaxSequenceNumber, for example a forged one, the two routers sent
   their copies to each other without end. Wren now withdraws the LSA and originates it
-  again with the first number once the neighbours have acknowledged that.
+  again with the first number once the neighbours have acknowledged that. **Upgrading:**
+  a neighbour with Wren 0.6 or older keeps the withdrawn copy and ignores the new LSA until
+  it is restarted. Upgrade it as well.
+- **OSPFv3 works with two interfaces on the same link.** A neighbor there tells each
+  interface what the other one sent. Wren took the Link-LSA of its other interface for an
+  old copy and announced it again with a higher number, without end.
+- **A late acknowledgment no longer ends the withdrawal of an OSPF LSA.** The withdrawal
+  has the same sequence number as the LSA. If an acknowledgment of the LSA came in after it
+  and the withdrawal itself was lost, it was not repeated, and the neighbor kept the LSA
+  for up to an hour. This concerned OSPFv2 and OSPFv3.
+- **After a restart an OSPF border router waits for all neighbors before it withdraws old
+  summaries.** One neighbor per link was enough. If a second one was slower, a summary that
+  was still valid could be withdrawn and announced again.
+- **A router in several OSPF areas, none of them the backbone, uses the summaries it
+  receives.** Wren called itself a border router then and ignored them, so it had no route
+  to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,
+  it leads no traffic between its areas. This concerned OSPFv2 and OSPFv3.
+- **External routes of a router in another area work in OSPFv2 and OSPFv3.** Wren neither
+  announced nor used the LSAs that lead to such a router (ASBR-summary, type 4, and
+  Inter-Area-Router-LSA). The routes were missing on Wren behind any border router, and on
+  any router behind Wren as the border router, also those with a forwarding address.
+- **Other routers use the external routes that Wren translates from an NSSA.** A border
+  router of an NSSA has to call itself an ASBR in its other areas (RFC 3101 §3.1). Wren did
+  so only if it had external routes of its own, so the translated ones were in everybody's
+  database and in nobody's routing table.
+- **An OSPF area gets the networks of all other areas.** As a border router Wren announced
+  only the backbone's own networks into another area. Networks of its other areas, and
+  those that other border routers announce into the backbone, were missing there, so two
+  areas could not reach each other. This concerned OSPFv2 and OSPFv3.
 - **OSPFv2 and OSPFv3 remove withdrawn LSAs from the database** once all neighbours have
   acknowledged them. They stayed in memory and in `wren show ospf database` until Wren
   was restarted.

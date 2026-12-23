@@ -45,9 +45,9 @@ use wren_core::Prefix;
 use wren_ospfv3::flood::{decide_flood, FloodDecision, FloodInput};
 use wren_ospfv3::interface::{Candidate, Interface, InterfaceEvent, InterfaceState, InterfaceType};
 use wren_ospfv3::lsa::{
-    AsExternalLsa, InterAreaPrefixLsa, IntraAreaPrefixLsa, IntraPrefix, LinkLsa, LsType, Lsa,
-    LsaBody, LsaHeader, NetworkLsa, Prefix as V3Prefix, RouterLink, RouterLinkType, RouterLsa,
-    PREFIX_LA, RTR_FLAG_B, RTR_FLAG_E,
+    AsExternalLsa, InterAreaPrefixLsa, InterAreaRouterLsa, IntraAreaPrefixLsa, IntraPrefix,
+    LinkLsa, LsType, Lsa, LsaBody, LsaHeader, NetworkLsa, Prefix as V3Prefix, RouterLink,
+    RouterLinkType, RouterLsa, PREFIX_LA, RTR_FLAG_B, RTR_FLAG_E,
 };
 use wren_ospfv3::lsdb::{LsaKey, Lsdb};
 use wren_ospfv3::neighbor::{
@@ -57,10 +57,10 @@ use wren_ospfv3::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE, OPTION_AT_BIT,
 };
-use wren_ospfv3::spf::{self, ForwardingPaths, SpfRoute};
+use wren_ospfv3::spf::{self, AsbrPath, ForwardingPaths, SpfRoute};
 use wren_ospfv3::{
-    ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_REFRESH_TIME, MAX_AGE,
-    MAX_SEQUENCE_NUMBER, OPT_E, OPT_R, OPT_V6,
+    ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
+    LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_R, OPT_V6,
 };
 
 use crate::auth_seq::{clock_secs, SeqStore};
@@ -332,7 +332,7 @@ struct Area {
     originated_networks: HashSet<LsaKey>,
     /// The Intra-Area-Prefix-LSAs we currently originate (for flush bookkeeping).
     originated_prefixes: HashSet<LsaKey>,
-    /// The Inter-Area-Prefix-LSAs we currently originate (as an ABR).
+    /// The Inter-Area-Prefix- and Inter-Area-Router-LSAs we currently originate (as an ABR).
     originated_summaries: HashSet<LsaKey>,
 }
 
@@ -1365,6 +1365,13 @@ impl Ospf {
                     match scope {
                         wren_ospfv3::lsa::Scope::LinkLocal => {
                             if !third_party {
+                                // Of another interface of ours, which is on the same link:
+                                // it is current, and not ours to renew here.
+                                let sender = u32::from(lsa.header.link_state_id);
+                                let mut others = self.ifaces.iter().enumerate();
+                                if others.any(|(i, o)| i != idx && o.interface_id == sender) {
+                                    continue;
+                                }
                                 // Reclaimed like the others: our Link-LSA from before a
                                 // restart must not replace the one we refresh.
                                 if let Some(last) = self.supersede(LINK_SCOPE, &lsa) {
@@ -1412,7 +1419,7 @@ impl Ospf {
                                     continue;
                                 }
                                 let state = self.areas.get_mut(&area).unwrap();
-                                if key.0 == LsType::InterAreaPrefix
+                                if is_inter_area(key.0)
                                     && !state.originated_summaries.contains(&key)
                                     && lsa.header.ls_age < MAX_AGE
                                 {
@@ -1724,6 +1731,41 @@ impl Ospf {
         })
     }
 
+    /// The Inter-Area-Router-LSAs for the area `dest`: the AS boundary routers of the other
+    /// areas (`intra`) and, outside the backbone, those `beyond` other border routers
+    /// (§4.4.3.5). The Link State ID has no meaning, so it is the Router ID.
+    fn build_asbr_lsas(
+        &self,
+        dest: Ipv4Addr,
+        intra: &BTreeMap<Ipv4Addr, spf::SpfResult>,
+        beyond: &BTreeMap<Ipv4Addr, AsbrPath>,
+    ) -> Vec<Lsa> {
+        let mut best: BTreeMap<Ipv4Addr, AsbrPath> = BTreeMap::new();
+        for (area, res) in intra.iter().filter(|(area, _)| **area != dest) {
+            for (id, path) in spf::asbrs(&self.areas[area].lsdb, res, self.cfg.router_id) {
+                if best.get(&id).is_none_or(|b| path.cost < b.cost) {
+                    best.insert(id, path);
+                }
+            }
+        }
+        if dest != BACKBONE {
+            best.extend(beyond.clone());
+        }
+        best.into_iter()
+            // The area needs no help with a router inside it.
+            .filter(|(id, _)| !intra[&dest].routers.contains_key(id))
+            .filter(|(_, path)| path.cost < LS_INFINITY)
+            .map(|(id, path)| Lsa {
+                header: self.self_header(LsType::InterAreaRouter, id),
+                body: LsaBody::InterAreaRouter(InterAreaRouterLsa {
+                    options: path.options,
+                    metric: path.cost,
+                    destination_router_id: id,
+                }),
+            })
+            .collect()
+    }
+
     /// Whether this router redistributes external routes (an AS boundary router).
     fn is_asbr(&self) -> bool {
         !self.cfg.redistribute.is_empty()
@@ -1854,7 +1896,7 @@ impl Ospf {
         for (area, state) in &self.areas {
             for lsa in state.lsdb.iter() {
                 let key = lsa.key();
-                let is_leftover = key.0 == LsType::InterAreaPrefix
+                let is_leftover = is_inter_area(key.0)
                     && lsa.header.advertising_router == self.cfg.router_id
                     && lsa.header.ls_age < MAX_AGE
                     && !state.originated_summaries.contains(&key);
@@ -1876,12 +1918,18 @@ impl Ospf {
     }
 
     /// Since when, after our start, the neighbours have told us what they know: every link
-    /// has a Full one, or the time to find one is over.
+    /// has a Full one and none is still in the exchange, or the time for it is over.
     fn routes_known_since(&mut self, now: u64) -> Option<u64> {
         let latest = u64::from(self.cfg.dead_interval);
         let is_full = |n: &Ospf3Neighbor| n.fsm.state == NeighborState::Full;
-        let mut links = self.ifaces.iter();
-        let all_full = links.all(|i| i.neighbors.values().any(is_full));
+        let in_exchange = |n: &Ospf3Neighbor| {
+            use NeighborState::{ExStart, Exchange, Loading};
+            matches!(n.fsm.state, ExStart | Exchange | Loading)
+        };
+        let all_full = self.ifaces.iter().all(|i| {
+            let mut neighbors = i.neighbors.values();
+            neighbors.clone().any(is_full) && !neighbors.any(in_exchange)
+        });
         if self.routes_known_at.is_none() && (all_full || now >= latest) {
             self.routes_known_at = Some(now.min(latest));
         }
@@ -1977,33 +2025,49 @@ impl Ospf {
 
     /// Originate the inter-area Inter-Area-Prefix-LSAs (§A.4.5) an ABR injects:
     /// into the backbone, every non-backbone area's intra-area routes; into each
-    /// non-backbone area, the backbone's — the §4.8.4 condensation.
+    /// non-backbone area, the routes of all other areas, also those known only from
+    /// the Inter-Area-Prefix-LSAs in the backbone (RFC 2328 §12.4.3).
     async fn originate_summaries(&mut self) {
         if !self.is_abr() {
             return;
         }
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
-        let mut intra: BTreeMap<Ipv4Addr, Vec<SpfRoute>> = BTreeMap::new();
         let links = self.link_union();
-        for a in &areas {
-            intra.insert(
-                *a,
-                spf::compute(&self.areas[a].lsdb, &links, self.cfg.router_id).routes,
-            );
-        }
+        let intra: BTreeMap<Ipv4Addr, spf::SpfResult> = areas
+            .iter()
+            .map(|a| {
+                let result = spf::compute(&self.areas[a].lsdb, &links, self.cfg.router_id);
+                (*a, result)
+            })
+            .collect();
+        // What other border routers announce into the backbone, and is not inside an area of
+        // ours.
+        let backbone = &self.areas[&BACKBONE].lsdb;
+        let mut beyond = spf::inter_area_routes(backbone, &intra[&BACKBONE], self.cfg.router_id);
+        let inside: HashSet<Prefix> = intra
+            .values()
+            .flat_map(|res| res.routes.iter().map(|r| r.prefix))
+            .collect();
+        beyond.retain(|r| !inside.contains(&r.prefix));
+        let mut asbrs_beyond =
+            spf::inter_area_asbrs(backbone, &intra[&BACKBONE], self.cfg.router_id);
+        asbrs_beyond.retain(|id, _| intra.values().all(|res| !res.routers.contains_key(id)));
 
         for &dest in &areas {
-            let sources: Vec<Ipv4Addr> = if dest == BACKBONE {
-                areas.iter().copied().filter(|a| *a != BACKBONE).collect()
-            } else {
-                areas.iter().copied().filter(|a| *a == BACKBONE).collect()
-            };
+            // The backbone gets only what is inside our areas, or the summaries would go round.
+            let sources = areas.iter().filter(|a| **a != dest);
+            let routes = sources
+                .flat_map(|a| &intra[a].routes)
+                .chain(beyond.iter().filter(|_| dest != BACKBONE))
+                .filter(|r| r.cost < LS_INFINITY);
             let mut want_routes: BTreeMap<Prefix, u32> = BTreeMap::new();
-            for src in &sources {
-                for r in &intra[src] {
-                    let slot = want_routes.entry(r.prefix).or_insert(r.cost);
-                    *slot = (*slot).min(r.cost);
-                }
+            for r in routes {
+                let slot = want_routes.entry(r.prefix).or_insert(r.cost);
+                *slot = (*slot).min(r.cost);
+            }
+            // The area needs no summary for what is inside it.
+            for r in &intra[&dest].routes {
+                want_routes.remove(&r.prefix);
             }
 
             let mut to_flood = Vec::new();
@@ -2013,6 +2077,10 @@ impl Ospf {
                     want_keys.insert(lsa.key());
                     to_flood.extend(self.install_originated(dest, lsa));
                 }
+            }
+            for lsa in self.build_asbr_lsas(dest, &intra, &asbrs_beyond) {
+                want_keys.insert(lsa.key());
+                to_flood.extend(self.install_originated(dest, lsa));
             }
             self.flush_stale(dest, &mut to_flood, want_keys, |a| {
                 &mut a.originated_summaries
@@ -2373,14 +2441,27 @@ impl Ospf {
         }
         let intra_prefixes: HashSet<Prefix> = chosen.keys().copied().collect();
 
-        // Inter-area routes: an ABR examines only the backbone; a non-ABR its area.
-        let inter_src = if self.is_abr() {
-            self.areas.contains_key(&BACKBONE).then_some(BACKBONE)
+        // Inter-area routes: an ABR examines only the backbone; a non-ABR all its areas (RFC
+        // 3509 §2.2).
+        let inside: HashSet<Ipv4Addr> = merged.routers.keys().copied().collect();
+        let sources = if self.is_abr() {
+            vec![BACKBONE]
         } else {
-            areas.first().copied()
+            areas.clone()
         };
-        if let Some(area) = inter_src {
+        for area in sources {
             let res = spf::compute(&self.areas[&area].lsdb, &links, self.cfg.router_id);
+            for (id, path) in
+                spf::inter_area_asbrs(&self.areas[&area].lsdb, &res, self.cfg.router_id)
+            {
+                if inside.contains(&id) {
+                    continue; // intra-area wins
+                }
+                if merged.routers.get(&id).is_none_or(|cost| path.cost < *cost) {
+                    merged.routers.insert(id, path.cost);
+                    merged.router_nexthops.insert(id, path.gateways);
+                }
+            }
             for r in spf::inter_area_routes(&self.areas[&area].lsdb, &res, self.cfg.router_id) {
                 if intra_prefixes.contains(&r.prefix) {
                     continue; // intra-area wins
@@ -2699,18 +2780,14 @@ impl Ospf {
         self.ifaces.iter().position(|i| i.ifindex == ifindex)
     }
 
-    /// Whether this router has interfaces in more than one area.
+    /// Whether this router is an area border router: it has interfaces in several areas, and
+    /// one of them is the backbone (RFC 3509 §2.1). Without the backbone it leads no traffic
+    /// from one area to the other.
     fn is_abr(&self) -> bool {
-        let mut seen: Option<Ipv4Addr> = None;
         let loopbacks = self.loopbacks.iter().map(|lo| lo.area);
-        for area in self.ifaces.iter().map(|i| i.area).chain(loopbacks) {
-            match seen {
-                None => seen = Some(area),
-                Some(a) if a != area => return true,
-                _ => {}
-            }
-        }
-        false
+        let ifaces = self.ifaces.iter().map(|i| i.area);
+        let areas: HashSet<Ipv4Addr> = ifaces.chain(loopbacks).collect();
+        areas.len() > 1 && areas.contains(&BACKBONE)
     }
 
     fn alloc_dd_seq(&mut self) -> u32 {
@@ -3032,15 +3109,21 @@ fn dd_identity(dd: &DatabaseDescription) -> DdIdentity {
 /// headers confirm (RFC 2328 §13.7, applied by RFC 5340). An entry is cleared only
 /// when the ack is for the same or a newer instance than the one we hold pending,
 /// so an ack for a stale instance leaves the newer copy on the list.
+/// The withdrawal of an LSA is newer than the live one with the same number (§13.1).
 fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, Lsa>, acked: &[LsaHeader]) {
     for hdr in acked {
         let key = (hdr.ls_type, hdr.link_state_id, hdr.advertising_router);
         if let Some(pending) = retransmit_list.get(&key) {
-            if hdr.ls_seq >= pending.header.ls_seq {
+            if hdr.compare_recency(&pending.header).is_ge() {
                 retransmit_list.remove(&key);
             }
         }
     }
+}
+
+/// Whether a border router originates LSAs of this type for what is in other areas.
+fn is_inter_area(ls_type: LsType) -> bool {
+    matches!(ls_type, LsType::InterAreaPrefix | LsType::InterAreaRouter)
 }
 
 /// Install `lsa`, an instance of an LSA of ours, at MaxAge and return it to be flooded.
@@ -3525,6 +3608,128 @@ mod tests {
             link_lsdb: Lsdb::new(),
         });
         speaker.areas.entry(area).or_insert_with(Area::new);
+    }
+
+    /// Two interfaces of ours on the same link, and a neighbour that tells each what the
+    /// other one sent: the Link-LSA of the other one is no old copy to be superseded.
+    #[tokio::test]
+    async fn the_link_lsa_of_our_other_interface_is_left_alone() {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.ifaces[0]
+            .neighbors
+            .get_mut(&HIGH)
+            .unwrap()
+            .fsm
+            .state = NeighborState::Full;
+        attach(&mut speaker, BACKBONE, 1);
+        speaker.reoriginate_and_flood().await;
+        let own = |s: &Ospf, i: usize| s.ifaces[i].link_lsdb.iter().next().unwrap().clone();
+        let (first, second) = (own(&speaker, 0), own(&speaker, 1));
+        assert_ne!(first.key(), second.key());
+        for now in [10, 20] {
+            let lsas = vec![own(&speaker, 1)];
+            speaker
+                .handle_lsu(0, HIGH, LinkStateUpdate { lsas }, now)
+                .await;
+            assert_eq!(own(&speaker, 1), second);
+            assert_eq!(speaker.ifaces[0].link_lsdb.iter().count(), 1);
+        }
+
+        // One from before a restart, with the number of an interface that is gone or of this
+        // one, still is.
+        let mut old = first.clone();
+        old.header.ls_seq += 5;
+        old.stamp();
+        let update = LinkStateUpdate {
+            lsas: vec![old.clone()],
+        };
+        speaker.handle_lsu(0, HIGH, update, 30).await;
+        assert_eq!(own(&speaker, 0).header.ls_seq, old.header.ls_seq + 2);
+    }
+
+    /// The network that `attach` gives an interface.
+    pub(super) fn attached(net: u8) -> Prefix {
+        let network = Ipv6Addr::new(0x2001, 0xdb8, net.into(), 0, 0, 0, 0, 0);
+        Prefix::new(network.into(), 64).unwrap()
+    }
+
+    /// The network that a summary is for, and its cost.
+    pub(super) fn summary_network(lsa: &Lsa) -> Option<(Prefix, u32)> {
+        let LsaBody::InterAreaPrefix(body) = &lsa.body else {
+            return None;
+        };
+        let network = Prefix::new(body.prefix.ipv6().into(), body.prefix.length).unwrap();
+        Some((network, body.metric))
+    }
+
+    pub(super) fn set_metric(lsa: &mut Lsa, metric: u32) {
+        let LsaBody::InterAreaPrefix(body) = &mut lsa.body else {
+            unreachable!()
+        };
+        body.metric = metric;
+    }
+
+    /// The AS boundary router that an LSA describes, and its cost.
+    pub(super) fn summary_asbr(lsa: &Lsa) -> Option<(Ipv4Addr, u32)> {
+        match &lsa.body {
+            LsaBody::InterAreaRouter(body) => Some((body.destination_router_id, body.metric)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn asbr_summary_of(abr: Ipv4Addr, asbr: Ipv4Addr, metric: u32) -> Lsa {
+        let mut lsa = router_lsa(asbr.octets(), abr.octets(), 1);
+        lsa.header.ls_type = LsType::InterAreaRouter;
+        lsa.body = LsaBody::InterAreaRouter(InterAreaRouterLsa {
+            options: SELF_OPTIONS,
+            metric,
+            destination_router_id: asbr,
+        });
+        lsa
+    }
+
+    pub(super) fn external_route_of(asbr: Ipv4Addr) -> (Prefix, Lsa) {
+        let network: Prefix = "2001:db8:203::/64".parse().unwrap();
+        let mut lsa = router_lsa([0, 0, 0, 1], asbr.octets(), 1);
+        lsa.header.ls_type = LsType::AsExternal;
+        lsa.body = LsaBody::AsExternal(AsExternalLsa {
+            external_type2: true,
+            metric: 20,
+            prefix: to_v3_prefix(network).unwrap(),
+            forwarding_address: None,
+            route_tag: None,
+            referenced_ls_type: 0,
+            referenced_link_state_id: None,
+        });
+        lsa.stamp();
+        (network, lsa)
+    }
+
+    /// The Link-LSA of `peer`, which the next hop comes from. The interface ID of a peer
+    /// that sent no Hello is 0.
+    pub(super) fn learn_link_lsa(speaker: &mut Ospf, peer: Ipv4Addr) {
+        let mut lsa = router_lsa([0, 0, 0, 0], peer.octets(), 1);
+        lsa.header.ls_type = LsType::Link;
+        lsa.body = LsaBody::Link(LinkLsa {
+            router_priority: 1,
+            options: SELF_OPTIONS,
+            link_local_address: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
+            prefixes: Vec::new(),
+        });
+        speaker.ifaces[0].link_lsdb.install(lsa);
+    }
+
+    pub(super) fn add_neighbor(speaker: &mut Ospf, id: Ipv4Addr, state: NeighborState) {
+        let mut neighbor = Ospf3Neighbor::new(id, Ipv6Addr::UNSPECIFIED, 0);
+        neighbor.fsm.state = state;
+        speaker.ifaces[0].neighbors.insert(id, neighbor);
+    }
+
+    pub(super) fn become_asbr(speaker: &mut Ospf) {
+        speaker.cfg.redistribute.push(RedistRoute {
+            prefix: "2001:db8:198::/64".parse().unwrap(),
+            metric: 20,
+        });
     }
 
     pub(super) const SUMMARY: LsType = LsType::InterAreaPrefix;

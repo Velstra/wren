@@ -123,6 +123,8 @@ Stub areas suppress external LSAs. An NSSA may originate local externals as type
 
 A type-7 LSA names a forwarding address, the router in the NSSA that traffic is sent to: the next hop of the redistributed route if it is on a network of the NSSA, or else an address of the ASBR there. A border router translates a type-7 LSA to type 5 only if it can reach that address in the NSSA. If an external route is missing although its LSA is in the database, run Wren with `RUST_LOG=wren=debug`: it names every external LSA whose forwarding address has no internal route or is an address of the router itself. The latter is normal on the router of a VRRP pair that holds the virtual address, if another router has a route via that address. The route is installed as soon as the address moves away.
 
+Give a router with several areas an interface in the backbone, area `0.0.0.0`. Only then is it an area border router that leads traffic from one area to the other (RFC 3509). A loopback interface is enough for the role, but the areas reach the rest of the network only over a backbone that is connected.
+
 ### Upgrade an NSSA from Wren 0.6 or older {#nssa-upgrade}
 
 Wren 0.6 and older ignores external routes with a forwarding address, and its own type-7 LSAs have none, so a new border router does not translate them. Upgrade in this order:
@@ -157,7 +159,8 @@ Configure redistribution deliberately on the ASBR and inspect the receiving rout
 
 If networks have the same address and different masks, such as 10.0.0.0/8 and 10.0.0.0/16, only one of them can have 10.0.0.0 as its Link State ID. The other one has an ID with host bits set, such as 10.0.255.255, in `wren show ospf database` (RFC 2328 appendix E). The mask in the LSA decides which network is meant. A network keeps its ID as long as it is announced. After a restart of Wren the networks can have swapped their IDs, because the one that comes first gets the plain address. Neighbors replace the old LSAs then.
 
+An LSA whose sequence number has reached the last one, `0x7fffffff`, is withdrawn and then originated again with the first number (RFC 2328 section 12.1.6). In normal operation this never happens, but a forged LSA can cause it. Until the new LSA has arrived, its routes are missing at the neighbors: for some seconds, and at an FRR neighbor for up to a minute. This applies to OSPFv3 too.
+
 ## Limits {#limits}
 
-- Wren neither originates nor uses ASBR-summary LSAs (type 4). An external route from an ASBR in another area is therefore only found if its LSA has a forwarding address that the router can reach. This concerns Wren behind any border router, and any router behind Wren as the border router.
 - Every Wren border router of an NSSA translates type-7 LSAs to type 5. RFC 3101 has the border routers elect one of them. The routes are the same, but the backbone carries an LSA from each.

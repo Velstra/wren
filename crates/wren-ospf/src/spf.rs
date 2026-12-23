@@ -33,7 +33,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
-use crate::lsa::{LsType, LsaBody, NetworkLsa, RouterLinkType, RouterLsa};
+use crate::lsa::{LsType, LsaBody, LsaHeader, NetworkLsa, RouterLinkType, RouterLsa, RTR_FLAG_E};
 use crate::lsdb::Lsdb;
 use crate::{LS_INFINITY, MAX_AGE};
 
@@ -136,24 +136,101 @@ pub fn inter_area_routes(lsdb: &Lsdb, intra: &SpfResult, self_id: Ipv4Addr) -> V
         let LsaBody::Summary(summary) = &lsa.body else {
             continue;
         };
-        let abr = lsa.header.advertising_router;
-        if abr == self_id || summary.metric >= LS_INFINITY || lsa.header.ls_age >= MAX_AGE {
-            continue;
-        }
-        // The ABR must be reachable within this area.
-        let Some(&cost_to_abr) = intra.routers.get(&abr) else {
+        let Some((total, gateways)) = path_via_abr(&lsa.header, summary.metric, intra, self_id)
+        else {
             continue;
         };
-        let total = cost_to_abr.saturating_add(summary.metric);
         let plen = mask_len(summary.network_mask);
         // A type-3 Summary-LSA's Link State ID is the destination network number.
         let Ok(prefix) = Prefix::new(IpAddr::V4(lsa.header.link_state_id), plen) else {
             continue;
         };
-        let gateways = intra.router_nexthops.get(&abr).cloned().unwrap_or_default();
         add_route(&mut by_prefix, prefix, total, &gateways);
     }
     by_prefix.into_values().collect()
+}
+
+/// The path to an AS boundary router.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AsbrPath {
+    /// The cost from the root.
+    pub cost: u32,
+    /// The next hops, as in [`SpfResult::router_nexthops`].
+    pub gateways: Vec<Ipv4Addr>,
+}
+
+/// The AS boundary routers inside the area of `lsdb`, without this router (`self_id`):
+/// those on the tree of `intra` whose Router-LSA has the E-bit.
+pub fn asbrs(lsdb: &Lsdb, intra: &SpfResult, self_id: Ipv4Addr) -> BTreeMap<Ipv4Addr, AsbrPath> {
+    lsdb.iter_type(LsType::Router)
+        .filter_map(|lsa| {
+            let LsaBody::Router(router) = &lsa.body else {
+                return None;
+            };
+            let id = lsa.header.advertising_router;
+            let has_e_bit = router.flags & RTR_FLAG_E != 0;
+            if !has_e_bit || id == self_id || lsa.header.ls_age >= MAX_AGE {
+                return None;
+            }
+            let path = AsbrPath {
+                cost: *intra.routers.get(&id)?,
+                gateways: intra.router_nexthops.get(&id).cloned().unwrap_or_default(),
+            };
+            Some((id, path))
+        })
+        .collect()
+}
+
+/// The paths to the AS boundary routers of other areas (RFC 2328 §16.2): like
+/// [`inter_area_routes`], from the ASBR-summary-LSAs (type 4) of the border
+/// routers.
+pub fn inter_area_asbrs(
+    lsdb: &Lsdb,
+    intra: &SpfResult,
+    self_id: Ipv4Addr,
+) -> BTreeMap<Ipv4Addr, AsbrPath> {
+    let mut paths: BTreeMap<Ipv4Addr, AsbrPath> = BTreeMap::new();
+    for lsa in lsdb.iter_type(LsType::SummaryAsbr) {
+        let LsaBody::Summary(summary) = &lsa.body else {
+            continue;
+        };
+        let asbr = lsa.header.link_state_id;
+        if asbr == self_id {
+            continue;
+        }
+        let Some((cost, gateways)) = path_via_abr(&lsa.header, summary.metric, intra, self_id)
+        else {
+            continue;
+        };
+        let path = AsbrPath { cost, gateways };
+        match paths.get_mut(&asbr) {
+            Some(best) if best.cost < path.cost => {}
+            Some(best) if best.cost == path.cost => {
+                merge_gateways(&mut best.gateways, &path.gateways);
+            }
+            _ => {
+                paths.insert(asbr, path);
+            }
+        }
+    }
+    paths
+}
+
+/// The cost and the next hops to what a border router announces at `metric` with the LSA
+/// of `header`. `None` if the LSA does not count or its router is not in the area.
+fn path_via_abr(
+    header: &LsaHeader,
+    metric: u32,
+    intra: &SpfResult,
+    self_id: Ipv4Addr,
+) -> Option<(u32, Vec<Ipv4Addr>)> {
+    let abr = header.advertising_router;
+    if abr == self_id || metric >= LS_INFINITY || header.ls_age >= MAX_AGE {
+        return None;
+    }
+    let cost = intra.routers.get(&abr)?.saturating_add(metric);
+    let gateways = intra.router_nexthops.get(&abr).cloned();
+    Some((cost, gateways.unwrap_or_default()))
 }
 
 /// What a non-zero forwarding address is looked up in (RFC 2328 §16.4 (3), RFC 3101
@@ -1135,6 +1212,48 @@ mod tests {
             .expect("default route present");
         assert_eq!(def.cost, 15); // 10 to the ABR + 5 default-cost
         assert_eq!(def.gateways, vec![ip([10, 0, 12, 2])]);
+    }
+
+    fn asbr_summary(abr: [u8; 4], asbr: [u8; 4], metric: u32, age: u16) -> Lsa {
+        let mut lsa = summary_lsa(abr, asbr, [0, 0, 0, 0], metric);
+        lsa.header.ls_type = LsType::SummaryAsbr;
+        lsa.header.ls_age = age;
+        lsa
+    }
+
+    #[test]
+    fn an_asbr_of_another_area_is_reached_through_the_abr() {
+        let mut db = area_with_abr();
+        db.install(asbr_summary([2, 2, 2, 2], [5, 5, 5, 5], 7, 1));
+        // None of these counts: it is unreachable, aged out, or the ABR is.
+        db.install(asbr_summary([2, 2, 2, 2], [6, 6, 6, 6], LS_INFINITY, 1));
+        db.install(asbr_summary([2, 2, 2, 2], [7, 7, 7, 7], 7, MAX_AGE));
+        db.install(asbr_summary([9, 9, 9, 9], [8, 8, 8, 8], 7, 1));
+        // The way to ourselves.
+        db.install(asbr_summary([2, 2, 2, 2], [1, 1, 1, 1], 7, 1));
+        let us = ip([1, 1, 1, 1]);
+        let paths = inter_area_asbrs(&db, &compute(&db, ip([1, 1, 1, 1])), us);
+        assert_eq!(paths.keys().collect::<Vec<_>>(), [&ip([5, 5, 5, 5])]);
+        let path = &paths[&ip([5, 5, 5, 5])];
+        assert_eq!(path.cost, 17); // 10 to the ABR + 7
+        assert_eq!(path.gateways, vec![ip([10, 0, 12, 2])]);
+    }
+
+    #[test]
+    fn only_routers_with_the_e_bit_are_asbrs() {
+        let abr = ip([2, 2, 2, 2]);
+        let db = area_with_abr();
+        let us = ip([1, 1, 1, 1]);
+        assert!(asbrs(&db, &compute(&db, ip([1, 1, 1, 1])), us).is_empty());
+        let db = area_with_asbr();
+        let intra = compute(&db, ip([1, 1, 1, 1]));
+        let found = asbrs(&db, &intra, us);
+        assert_eq!(found.keys().collect::<Vec<_>>(), [&abr]);
+        assert_eq!(found[&abr].cost, intra.routers[&abr]);
+        assert!(
+            asbrs(&db, &compute(&db, ip([2, 2, 2, 2])), abr).is_empty(),
+            "ourselves"
+        );
     }
 
     #[test]

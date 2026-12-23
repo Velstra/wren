@@ -350,5 +350,5 @@ async fn a_graceful_restart_withdraws_no_summary_before_the_grace_period_is_over
     link.restart(0).await;
     link.sides[0].cfg.graceful_restart = true;
     link.sides[0].cfg.grace_period = 90;
-    assert_eq!(link.leftover_withdrawn_at().await, 100);
+    assert_eq!(link.leftover_withdrawn_at(None).await, 100);
 }

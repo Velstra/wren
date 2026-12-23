@@ -957,11 +957,14 @@ async fn a_summary_from_before_a_restart_is_aged_out() {
 impl Link {
     /// The second after its start in which `sides[0]` withdraws a summary from before. The
     /// exchange is over in second 8.
-    pub(super) async fn leftover_withdrawn_at(&mut self) -> u64 {
+    pub(super) async fn leftover_withdrawn_at(&mut self, third: Option<NeighborState>) -> u64 {
         self.now = 3;
         self.sides[1].lsa_installed_at.clear();
         assert!(self.run(2, |_| 1).await, "{}", self.describe());
         assert_eq!(summaries(&self.sides[1]), 1);
+        if let Some(state) = third {
+            add_neighbor(&mut self.sides[0], Ipv4Addr::new(9, 9, 9, 9), state);
+        }
         for now in self.now..300 {
             self.sides[0].flush_leftovers(now).await;
             self.collect(0);
@@ -985,7 +988,21 @@ async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
         if other_link {
             attach(&mut link.sides[0], BACKBONE, 7);
         }
-        assert_eq!(link.leftover_withdrawn_at().await, expected);
+        assert_eq!(link.leftover_withdrawn_at(None).await, expected);
+    }
+}
+
+/// The same for a second neighbour on a link that is not done with the exchange yet.
+#[tokio::test]
+async fn a_summary_from_before_a_restart_waits_for_a_slow_neighbour() {
+    for (state, expected) in [
+        (NeighborState::TwoWay, 18), // as two routers that are not designated stay
+        (NeighborState::ExStart, 50),
+        (NeighborState::Loading, 50),
+    ] {
+        let mut link = Link::border_routers().await;
+        link.restart(0).await;
+        assert_eq!(link.leftover_withdrawn_at(Some(state)).await, expected);
     }
 }
 
@@ -1087,4 +1104,237 @@ async fn a_returned_copy_with_the_last_sequence_number_is_withdrawn() {
         let first = |n: &i32| (INITIAL_SEQUENCE_NUMBER..INITIAL_SEQUENCE_NUMBER + 5).contains(n);
         assert!(numbers.iter().all(first), "{seq}: {numbers:?}");
     }
+}
+
+const AREA_2: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 2);
+
+/// The networks that `speaker` announces into `area` in summaries, with the metric.
+pub(super) fn announced_into(speaker: &Ospf, area: Ipv4Addr) -> HashMap<Prefix, u32> {
+    speaker.areas[&area]
+        .lsdb
+        .iter()
+        .filter(|l| l.header.advertising_router == speaker.cfg.router_id)
+        .filter(|l| l.header.ls_age < MAX_AGE)
+        .filter_map(summary_network)
+        .collect()
+}
+
+/// An area gets the networks of all others from its border router, also those that other
+/// border routers announce into the backbone. The backbone gets only what is inside the
+/// areas of the border router (RFC 2328 §12.4.3).
+#[tokio::test]
+async fn an_area_gets_the_networks_of_all_other_areas() {
+    let mut link = Link::border_routers().await;
+    attach(&mut link.sides[0], AREA_2, 4);
+    attach(&mut link.sides[1], AREA_2, 5);
+    for side in 0..2 {
+        link.sides[side].reoriginate_and_flood().await;
+        link.collect(side);
+    }
+    link.run_spf().await;
+    // The first one has 1 in area 1 and 4 in area 2, the second one 2 in area 1, 3 in the
+    // backbone and 5 in area 2.
+    let into = |area| {
+        let all = announced_into(&link.sides[0], area);
+        (1..=5)
+            .filter(|net| all.contains_key(&attached(*net)))
+            .collect::<Vec<u8>>()
+    };
+    assert_eq!(into(BACKBONE), [1, 4]);
+    assert_eq!(into(AREA_1), [2, 3, 4, 5]);
+    assert_eq!(into(AREA_2), [1, 2, 3, 5]);
+
+    // Without the backbone it must not lead from one area to the other.
+    let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+    speaker.ifaces[0].area = AREA_1;
+    speaker.areas = BTreeMap::from([(AREA_1, Area::new())]);
+    attach(&mut speaker, AREA_2, 4);
+    speaker.reoriginate_and_flood().await;
+    assert_eq!(announced_into(&speaker, AREA_1), HashMap::new());
+}
+
+/// What a border router announces into an area follows the best path to a network outside
+/// the area: its cost, another path that is better, and its end.
+#[tokio::test]
+async fn a_summary_follows_the_best_path() {
+    let mut link = Link::border_routers().await;
+    let net_2 = |l: &&Lsa| summary_network(l).is_some_and(|(network, _)| network == attached(2));
+    let lsdb = &link.sides[1].areas[&BACKBONE].lsdb;
+    let mut lsa = lsdb.iter().find(net_2).unwrap().clone();
+    let first = &mut link.sides[0];
+    let into = |s: &Ospf, area| announced_into(s, area).get(&attached(2)).copied();
+    assert_eq!(into(first, AREA_1), Some(20)); // 10 to the other one, and 10
+    for (metric, age, cost) in [
+        (25, 1, Some(35)),
+        // LSInfinity means unreachable, and the metric has no more than 24 bits.
+        (LS_INFINITY - 1, 1, None),
+        (5, 1, Some(15)),
+        (5, MAX_AGE, None),
+        (5, 1, Some(15)),
+    ] {
+        set_metric(&mut lsa, metric);
+        lsa.header.ls_age = age;
+        lsa.header.ls_seq += 1;
+        lsa.stamp();
+        link.now += 2;
+        let lsas = vec![lsa.clone()];
+        first
+            .handle_lsu(0, HIGH, LinkStateUpdate { lsas }, link.now)
+            .await;
+        first.scheduled_spf().await;
+        assert_eq!(into(first, AREA_1), cost, "metric {metric}, age {age}");
+        assert_eq!(into(first, BACKBONE), None);
+    }
+
+    // A path inside an area of ours comes first, whatever the other one costs. The area
+    // itself gets no summary.
+    first.cfg.cost = 50;
+    attach(first, AREA_2, 2);
+    first.reoriginate_and_flood().await;
+    first.run_spf_and_announce().await;
+    first.reoriginate_and_flood().await;
+    assert_eq!(into(first, AREA_1), Some(50));
+    assert_eq!(into(first, BACKBONE), Some(50));
+    assert_eq!(into(first, AREA_2), None);
+    attach(first, AREA_1, 2);
+    first.reoriginate_and_flood().await;
+    assert_eq!(into(first, AREA_1), None);
+    assert_eq!(into(first, BACKBONE), Some(50));
+    assert_eq!(into(first, AREA_2), None);
+}
+
+/// The AS boundary routers that `speaker` announces into `area`, with the metric.
+pub(super) fn asbrs_announced_into(speaker: &Ospf, area: Ipv4Addr) -> Vec<(Ipv4Addr, u32)> {
+    speaker.areas[&area]
+        .lsdb
+        .iter()
+        .filter(|l| l.header.advertising_router == speaker.cfg.router_id)
+        .filter(|l| l.header.ls_age < MAX_AGE)
+        .filter_map(summary_asbr)
+        .collect()
+}
+
+/// A border router names the ASBRs of one area in the others, or their external routes
+/// could not be used there (RFC 2328 §12.4.3, §16.4).
+#[tokio::test]
+async fn an_asbr_is_announced_into_the_other_areas() {
+    let mut link = Link::border_routers().await;
+    assert_eq!(asbrs_announced_into(&link.sides[0], AREA_1), []);
+    become_asbr(&mut link.sides[1]);
+    link.now += 2; // past MinLSArrival
+    link.sides[1].reoriginate_and_flood().await;
+    link.collect(1);
+    link.run_spf().await;
+    assert_eq!(asbrs_announced_into(&link.sides[0], AREA_1), [(HIGH, 10)]);
+    assert_eq!(asbrs_announced_into(&link.sides[0], BACKBONE), []);
+    // The ASBR is a border router as well. It does not announce itself.
+    assert_eq!(asbrs_announced_into(&link.sides[1], AREA_1), []);
+
+    // Now it is in area 1 too, where everybody finds it without help.
+    let first = &mut link.sides[0];
+    attach(first, AREA_2, 4);
+    first.reoriginate_and_flood().await;
+    let mut routers: Vec<Lsa> = first.areas[&BACKBONE].lsdb.iter().cloned().collect();
+    routers.retain(|l| l.header.ls_type == LsType::Router);
+    let area_1 = &mut first.areas.get_mut(&AREA_1).unwrap().lsdb;
+    for mut lsa in routers {
+        lsa.header.ls_seq += 10; // newer than our own one there
+        lsa.stamp();
+        area_1.install(lsa);
+    }
+    first.originate_summaries().await;
+    assert_eq!(asbrs_announced_into(first, AREA_1), []);
+    assert_eq!(asbrs_announced_into(first, BACKBONE), []);
+    assert_eq!(asbrs_announced_into(first, AREA_2), [(HIGH, 10)]);
+}
+
+/// An ASBR in an area behind another border router: its external route is used, and it is
+/// announced into our area, until the other border router withdraws it.
+#[tokio::test]
+async fn an_asbr_behind_another_border_router_is_used_and_announced() {
+    let asbr = Ipv4Addr::new(9, 9, 9, 9);
+    let mut link = Link::border_routers().await;
+    learn_link_lsa(&mut link.sides[0], HIGH);
+    let (network, external) = external_route_of(asbr);
+    let mut lsas = vec![external, asbr_summary_of(HIGH, asbr, 7)];
+    link.now += 2;
+    for (age, announced) in [(1, vec![(asbr, 17)]), (MAX_AGE, vec![])] {
+        lsas[1].header.ls_age = age;
+        lsas[1].header.ls_seq += 1;
+        lsas[1].stamp();
+        let update = LinkStateUpdate { lsas: lsas.clone() };
+        let speaker = &mut link.sides[0];
+        speaker.handle_lsu(0, HIGH, update, link.now).await;
+        speaker.scheduled_spf().await;
+        assert_eq!(asbrs_announced_into(speaker, AREA_1), announced);
+        assert_eq!(asbrs_announced_into(speaker, BACKBONE), []);
+        let is_used = speaker.announced.contains(&network);
+        assert_eq!(is_used, !announced.is_empty());
+        link.now += 2;
+    }
+
+    // At LSInfinity it is unreachable.
+    let mut far = asbr_summary_of(HIGH, asbr, LS_INFINITY - 1);
+    far.header.ls_seq = lsas[1].header.ls_seq + 1;
+    far.stamp();
+    let update = LinkStateUpdate { lsas: vec![far] };
+    link.sides[0].handle_lsu(0, HIGH, update, link.now).await;
+    link.sides[0].scheduled_spf().await;
+    assert_eq!(asbrs_announced_into(&link.sides[0], AREA_1), []);
+}
+
+/// A router in several areas without the backbone is no border router (RFC 3509 §2.1). It
+/// does not say it is one, and it uses what the border routers announce into its areas.
+#[tokio::test]
+async fn a_router_without_the_backbone_uses_the_summaries_of_all_its_areas() {
+    let asbr = Ipv4Addr::new(9, 9, 9, 9);
+    let mut link = Link::border_routers().await;
+    learn_link_lsa(&mut link.sides[0], HIGH);
+    let (external, lsa) = external_route_of(asbr);
+    let mut lsas = vec![lsa, asbr_summary_of(HIGH, asbr, 7)];
+    lsas[1].stamp();
+    link.now += 2;
+    let speaker = &mut link.sides[0];
+    speaker
+        .handle_lsu(0, HIGH, LinkStateUpdate { lsas }, link.now)
+        .await;
+
+    // The link to the border router is in area 2 now, not in the backbone.
+    speaker.ifaces[0].area = AREA_2;
+    let area = speaker.areas.remove(&BACKBONE).unwrap();
+    speaker.areas.insert(AREA_2, area);
+    speaker.reoriginate_and_flood().await;
+    speaker.run_spf_and_announce().await;
+    assert!(
+        speaker.announced.contains(&attached(2)),
+        "{:?}",
+        speaker.announced
+    );
+    assert!(
+        speaker.announced.contains(&external),
+        "{:?}",
+        speaker.announced
+    );
+    let own = speaker.areas[&AREA_1].lsdb.iter();
+    let own = own.filter(|l| l.header.advertising_router == LOW);
+    let mut flags = own.filter_map(|l| match &l.body {
+        LsaBody::Router(router) => Some(router.flags),
+        _ => None,
+    });
+    assert_eq!(flags.next().unwrap() & RTR_FLAG_B, 0);
+}
+
+/// The withdrawal of an LSA has the number of the live one. A late acknowledgment of that
+/// does not confirm it (RFC 2328 §13.7).
+#[test]
+fn an_acknowledgment_of_the_live_lsa_does_not_confirm_its_withdrawal() {
+    let mut live = asbr_summary_of(LOW, HIGH, 7);
+    live.stamp();
+    let mut withdrawal = live.clone();
+    withdrawal.header.ls_age = MAX_AGE;
+    let mut pending = HashMap::from([(live.key(), withdrawal.clone())]);
+    clear_acked_lsas(&mut pending, &[live.header]);
+    assert_eq!(pending.len(), 1);
+    clear_acked_lsas(&mut pending, &[withdrawal.header]);
+    assert_eq!(pending.len(), 0);
 }

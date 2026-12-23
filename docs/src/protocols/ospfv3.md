@@ -75,7 +75,3 @@ Links without OSPFv3 authentication are not affected.
 ## Validate additional requirements {#what-is-implemented}
 
 Use [the OSPFv3/BFD lab](https://github.com/Velstra/wren/blob/main/scripts/ospf3-bfd-smoke.sh) to observe a failed BFD session tear down the adjacency. The [authentication lab](https://github.com/Velstra/wren/blob/main/scripts/ospf3-auth-smoke.sh) shows an authenticated adjacency, and none with different keys.
-
-## Limits {#limits}
-
-Wren neither originates nor uses Inter-Area-Router-LSAs. An external route from an ASBR in another area is therefore only found if its LSA has a forwarding address that the router can reach. This concerns Wren behind any border router, and any router behind Wren as the border router.
