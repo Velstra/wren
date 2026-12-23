@@ -159,6 +159,8 @@ Configure redistribution deliberately on the ASBR and inspect the receiving rout
 
 If networks have the same address and different masks, such as 10.0.0.0/8 and 10.0.0.0/16, only one of them can have 10.0.0.0 as its Link State ID. The other one has an ID with host bits set, such as 10.0.255.255, in `wren show ospf database` (RFC 2328 appendix E). The mask in the LSA decides which network is meant. A network keeps its ID as long as it is announced. After a restart of Wren the networks can have swapped their IDs, because the one that comes first gets the plain address. Neighbors replace the old LSAs then.
 
+An LSA whose sequence number has reached the last one, `0x7fffffff`, is withdrawn and then originated again with the first number (RFC 2328 section 12.1.6). In normal operation this never happens, but a forged LSA can cause it. Until the new LSA has arrived, its routes are missing at the neighbors: for some seconds, and at an FRR neighbor for up to a minute. This applies to OSPFv3 too.
+
 ## Limits {#limits}
 
 - Every Wren border router of an NSSA translates type-7 LSAs to type 5. RFC 3101 has the border routers elect one of them. The routes are the same, but the backbone carries an LSA from each.

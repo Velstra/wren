@@ -738,7 +738,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv2 and OSPFv3 start again after the last sequence number.** If a neighbour returned
   an LSA of ours with MaxSequenceNumber, for example a forged one, the two routers sent
   their copies to each other without end. Wren now withdraws the LSA and originates it
-  again with the first number once the neighbours have acknowledged that.
+  again with the first number once the neighbours have acknowledged that. **Upgrading:**
+  a neighbour with Wren 0.6 or older keeps the withdrawn copy and ignores the new LSA until
+  it is restarted. Upgrade it as well.
 - **OSPFv3 works with two interfaces on the same link.** A neighbor there tells each
   interface what the other one sent. Wren took the Link-LSA of its other interface for an
   old copy and announced it again with a higher number, without end.
