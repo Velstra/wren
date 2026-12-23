@@ -5,7 +5,8 @@
 //! pass (see [`crate::router`]). This module decides when such a pass is due besides
 //! the periodic one:
 //!
-//! * [`watch_kernel`] follows link, address and route changes;
+//! * [`watch_kernel`] follows link, address and route changes, for the engines as well
+//!   (see [`crate::links`]);
 //! * [`calls_for_pass`] drops those that cannot have cost or enabled a route, the
 //!   router's own writes among them;
 //! * [`Trigger`] folds a burst into one pass and bounds how often passes run;
@@ -22,6 +23,7 @@ use tracing::{info, warn};
 use wren_core::{NextHop, Prefix, Route};
 use wren_netlink::{same_kernel_route, KernelEvent, KernelMonitor, RouteChange};
 
+use crate::links;
 use crate::router::{ExportedRoutes, FIB_RECONCILE_INTERVAL};
 
 /// A pass waits until the kernel has been quiet this long. One link change is a
@@ -62,6 +64,7 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
             match subscription {
                 Ok(monitor) => match forward(monitor, &events).await {
                     Some(error) => {
+                        links::publish(None);
                         warn!(%error, "kernel change subscription failed; opening it again")
                     }
                     None => return,
@@ -83,8 +86,12 @@ pub fn watch_kernel() -> mpsc::Receiver<Vec<KernelEvent>> {
     receiver
 }
 
+/// Subscribe, and publish the state of the links for the engines.
 fn subscribe() -> anyhow::Result<AsyncFd<KernelMonitor>> {
-    let monitor = KernelMonitor::open().map_err(|error| anyhow::anyhow!(error))?;
+    let mut monitor = KernelMonitor::open().map_err(|error| anyhow::anyhow!(error))?;
+    if let Some(links) = monitor.take_links() {
+        links::publish(Some(links));
+    }
     // SAFETY: KernelMonitor exclusively owns the open descriptor and keeps it
     // unchanged until AsyncFd deregisters it and drops the owner.
     Ok(unsafe { AsyncFd::register(monitor) }?)
@@ -95,12 +102,21 @@ async fn forward(
     mut monitor: AsyncFd<KernelMonitor>,
     events: &mpsc::Sender<Vec<KernelEvent>>,
 ) -> Option<std::io::Error> {
+    let early = monitor.get_mut().take_early();
+    if !early.is_empty() {
+        events.send(early).await.ok()?;
+    }
     loop {
         let mut ready = match monitor.readable_mut().await {
             Ok(ready) => ready,
             Err(error) => return Some(error),
         };
-        match ready.try_io(|monitor| monitor.get_mut().read()) {
+        let batch = ready.try_io(|monitor| monitor.get_mut().read());
+        // The engines first: they do not wait for the router.
+        if let Some(links) = monitor.get_mut().take_links() {
+            links::publish(Some(links));
+        }
+        match batch {
             Ok(Ok(batch)) if batch.is_empty() => {}
             Ok(Ok(batch)) => events.send(batch).await.ok()?,
             Ok(Err(error)) => return Some(error),

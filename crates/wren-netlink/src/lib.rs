@@ -33,7 +33,7 @@ use wren_core::{Fib, FibChange, FibError, FibErrorKind, NextHop, Prefix, Protoco
 
 mod monitor;
 
-pub use monitor::{KernelEvent, KernelMonitor, RouteChange};
+pub use monitor::{KernelEvent, KernelMonitor, Link, RouteChange};
 
 // --- rtnetlink constants (stable kernel ABI; not all are in `libc`) ----------
 

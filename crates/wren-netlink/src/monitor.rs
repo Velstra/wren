@@ -8,8 +8,11 @@
 //! capability. An event is a hint to compare the kernel with the desired state, not
 //! a replacement for reading it back, so anything lost or unreadable is reported as
 //! a wider hint instead of being dropped.
+//!
+//! It also keeps a table of all links, complete from the start, for those who have to
+//! act on the state of a link itself: see [`KernelMonitor::take_links`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -24,6 +27,13 @@ use crate::{
 
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
+const RTM_GETLINK: u16 = 18;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 1;
+/// Set on every message of a dump, and on no notification about a link.
+const NLM_F_MULTI: u16 = 2;
+const NLM_F_DUMP: u16 = 0x300;
 const IFINFOMSG_LEN: usize = 16;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MASTER: u16 = 10;
@@ -84,12 +94,76 @@ struct LinkState {
     master: Vec<u8>,
 }
 
+impl LinkState {
+    /// Whether the link can carry traffic: administratively up, and with a carrier.
+    fn is_up(&self) -> bool {
+        const UP: u32 = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+        self.flags & UP == UP
+    }
+}
+
+/// A network interface as [`KernelMonitor::take_links`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// Its index. One that is deleted and created again gets another.
+    pub index: u32,
+    /// Its name.
+    pub name: String,
+    /// Whether it can carry traffic: administratively up, and with a carrier.
+    pub up: bool,
+    /// Whether it went down since the last report, however briefly.
+    pub dropped: bool,
+}
+
+/// The links the kernel has. The first listing and every one after a loss is requested
+/// (a dump); notifications keep it up to date.
+#[derive(Debug, Default)]
+struct LinkTable {
+    known: HashMap<i32, LinkState>,
+    /// Links that went down since the last report.
+    dropped: HashSet<i32>,
+    /// The sequence number of the last dump requested.
+    sequence: u32,
+    /// Whether that dump has ended.
+    complete: bool,
+    /// Whether another dump has to be requested.
+    stale: bool,
+    /// Whether anything changed since the last report.
+    changed: bool,
+}
+
+impl LinkTable {
+    fn set(&mut self, index: i32, state: LinkState) {
+        if self.known.get(&index).is_some_and(LinkState::is_up) && !state.is_up() {
+            self.dropped.insert(index);
+        }
+        self.known.insert(index, state);
+        self.changed = true;
+    }
+
+    /// A dump ended, or was refused with the error `errno`.
+    fn dump_ended(&mut self, sequence: u32, errno: i32) {
+        if self.complete {
+            return;
+        }
+        if sequence != self.sequence {
+            // One from before the loss, which kept the kernel from starting ours.
+            self.stale = true;
+        } else if errno == 0 {
+            self.complete = true;
+            self.changed = true;
+        }
+    }
+}
+
 /// A subscription to the kernel's link, address and route changes.
 #[derive(Debug)]
 pub struct KernelMonitor {
     fd: OwnedFd,
     buffer: Vec<u8>,
-    links: HashMap<i32, LinkState>,
+    links: LinkTable,
+    /// Changes that happened while the links were listed at the start.
+    early: Vec<KernelEvent>,
 }
 
 impl KernelMonitor {
@@ -139,11 +213,73 @@ impl KernelMonitor {
         if bound < 0 {
             return Err(failed("subscribing to kernel changes"));
         }
-        Ok(Self {
+        let mut monitor = Self {
             fd,
             buffer: vec![0; DATAGRAM],
-            links: HashMap::new(),
-        })
+            links: LinkTable::default(),
+            early: Vec::new(),
+        };
+        // The answer is there at once. If not, it is read along with the changes.
+        let failed = |error| FibError::new(format!("listing the links: {error}"));
+        monitor.request_links().map_err(failed)?;
+        while !monitor.links.complete {
+            match monitor.read() {
+                Ok(events) => monitor.early.extend(events),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        Ok(monitor)
+    }
+
+    /// All links, if any changed since the last call. `None` also as long as they are not
+    /// known completely, after changes were lost.
+    pub fn take_links(&mut self) -> Option<Vec<Link>> {
+        if !self.links.complete || !mem::take(&mut self.links.changed) {
+            return None;
+        }
+        let dropped = mem::take(&mut self.links.dropped);
+        let links = self.links.known.iter().map(|(index, state)| Link {
+            index: *index as u32,
+            name: String::from_utf8_lossy(state.name.strip_suffix(&[0]).unwrap_or(&state.name))
+                .into_owned(),
+            up: state.is_up(),
+            dropped: dropped.contains(index),
+        });
+        Some(links.collect())
+    }
+
+    /// The changes seen by [`Self::open`] already. Nothing else announces that there are any.
+    pub fn take_early(&mut self) -> Vec<KernelEvent> {
+        mem::take(&mut self.early)
+    }
+
+    /// Ask for all links, forgetting those known.
+    fn request_links(&mut self) -> io::Result<()> {
+        self.links = LinkTable {
+            sequence: self.links.sequence.wrapping_add(1),
+            ..LinkTable::default()
+        };
+        let mut request = [0u8; NLMSGHDR_LEN + IFINFOMSG_LEN];
+        let length = request.len() as u32;
+        request[0..4].copy_from_slice(&length.to_ne_bytes());
+        request[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
+        request[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+        request[8..12].copy_from_slice(&self.links.sequence.to_ne_bytes());
+        // SAFETY: the request is readable for its length; an unconnected netlink socket
+        // sends to the kernel.
+        let sent = unsafe {
+            libc::send(
+                self.fd.as_raw_fd(),
+                request.as_ptr().cast(),
+                request.len(),
+                0,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Take the queued changes. `WouldBlock` means there are none; any other error
@@ -155,6 +291,9 @@ impl KernelMonitor {
                 Ok(Some(length)) => {
                     let datagram = &self.buffer[..length];
                     decode(datagram, &mut self.links, &mut events);
+                    if self.links.stale {
+                        self.request_links()?;
+                    }
                 }
                 // Not from the kernel.
                 Ok(None) => {}
@@ -163,7 +302,7 @@ impl KernelMonitor {
                     // The socket stays usable: what no longer fitted is gone, the
                     // rest is still queued. The link states may be outdated.
                     Some(libc::ENOBUFS) => {
-                        self.links.clear();
+                        self.request_links()?;
                         events.push(KernelEvent::Lost);
                     }
                     _ if error.kind() == io::ErrorKind::WouldBlock && received > 0 => break,
@@ -209,7 +348,7 @@ impl AsRawFd for KernelMonitor {
 }
 
 /// Decode one datagram, appending what it announces to `events`.
-fn decode(mut bytes: &[u8], links: &mut HashMap<i32, LinkState>, events: &mut Vec<KernelEvent>) {
+fn decode(mut bytes: &[u8], links: &mut LinkTable, events: &mut Vec<KernelEvent>) {
     while !bytes.is_empty() {
         let length = bytes.get(..4).map_or(0, |raw| {
             u32::from_ne_bytes(raw.try_into().unwrap()) as usize
@@ -223,6 +362,14 @@ fn decode(mut bytes: &[u8], links: &mut HashMap<i32, LinkState>, events: &mut Ve
             kind @ (RTM_NEWLINK | RTM_DELLINK) => link_event(message, kind == RTM_DELLINK, links),
             RTM_NEWADDR | RTM_DELADDR => Some(KernelEvent::Address),
             kind @ (RTM_NEWROUTE | RTM_DELROUTE) => route_event(message, kind == RTM_DELROUTE),
+            kind @ (NLMSG_DONE | NLMSG_ERROR) => {
+                let word = |at: usize| Some(message.get(at..at + 4)?.try_into().unwrap());
+                let sequence = word(8).map_or(0, u32::from_ne_bytes);
+                let failed = kind == NLMSG_ERROR;
+                let errno = word(NLMSGHDR_LEN).map_or(0, i32::from_ne_bytes);
+                links.dump_ended(sequence, if failed { errno } else { 0 });
+                None
+            }
             _ => None,
         };
         // Repeats carry no information; a bulk change would only make the list long.
@@ -251,11 +398,7 @@ fn attributes(mut bytes: &[u8]) -> Option<Vec<(u16, &[u8])>> {
 }
 
 /// Whether a link message says anything new about which routes the link can carry.
-fn link_event(
-    message: &[u8],
-    removed: bool,
-    links: &mut HashMap<i32, LinkState>,
-) -> Option<KernelEvent> {
+fn link_event(message: &[u8], removed: bool, links: &mut LinkTable) -> Option<KernelEvent> {
     let Some(header) = message.get(NLMSGHDR_LEN..NLMSGHDR_LEN + IFINFOMSG_LEN) else {
         return Some(KernelEvent::Lost);
     };
@@ -266,7 +409,8 @@ fn link_event(
     }
     let index = i32::from_ne_bytes(header[4..8].try_into().unwrap());
     if removed {
-        links.remove(&index);
+        links.known.remove(&index);
+        links.changed = true;
         return Some(KernelEvent::Link);
     }
     let Some(found) = attributes(&message[NLMSGHDR_LEN + IFINFOMSG_LEN..]) else {
@@ -285,8 +429,19 @@ fn link_event(
         name: value(IFLA_IFNAME),
         master: value(IFLA_MASTER),
     };
-    let known = links.insert(index, state.clone());
-    (known != Some(state)).then_some(KernelEvent::Link)
+    let known = links.known.get(&index);
+    if u16::from_ne_bytes([message[6], message[7]]) & NLM_F_MULTI != 0 {
+        // A listing is no change, and a notification since its start is newer.
+        if known.is_none() {
+            links.set(index, state);
+        }
+        return None;
+    }
+    if known == Some(&state) {
+        return None;
+    }
+    links.set(index, state);
+    Some(KernelEvent::Link)
 }
 
 fn route_event(message: &[u8], removed: bool) -> Option<KernelEvent> {
@@ -362,7 +517,7 @@ mod tests {
         message(RTM_NEWLINK, &body)
     }
 
-    fn decoded(bytes: &[u8], links: &mut HashMap<i32, LinkState>) -> Vec<KernelEvent> {
+    fn decoded(bytes: &[u8], links: &mut LinkTable) -> Vec<KernelEvent> {
         let mut events = Vec::new();
         decode(bytes, links, &mut events);
         events
@@ -372,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_link_is_reported_when_its_state_changes_and_not_when_it_repeats() {
-        let mut links = HashMap::new();
+        let mut links = LinkTable::default();
         let up = link(0, 7, UP, "wan0", &[]);
         assert_eq!(decoded(&up, &mut links), vec![KernelEvent::Link]);
         // The same state again: statistics, MTU, promiscuity, …
@@ -395,21 +550,75 @@ mod tests {
 
     #[test]
     fn a_deleted_link_is_forgotten_so_its_return_is_reported() {
-        let mut links = HashMap::new();
+        let mut links = LinkTable::default();
         let up = link(0, 7, UP, "wan0", &[]);
         decoded(&up, &mut links);
         let mut gone = up.clone();
         gone[4..6].copy_from_slice(&RTM_DELLINK.to_ne_bytes());
         assert_eq!(decoded(&gone, &mut links), vec![KernelEvent::Link]);
-        assert!(links.is_empty());
+        assert!(links.known.is_empty());
         assert_eq!(decoded(&up, &mut links), vec![KernelEvent::Link]);
+    }
+
+    /// `bytes` as part of the dump number `sequence`.
+    fn dumped(mut bytes: Vec<u8>, sequence: u32) -> Vec<u8> {
+        bytes[6..8].copy_from_slice(&NLM_F_MULTI.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&sequence.to_ne_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_listing_fills_the_table_without_events_and_yields_to_notifications() {
+        let mut links = LinkTable::default();
+        let listed = dumped(link(0, 7, UP, "wan0", &[]), 0);
+        assert_eq!(decoded(&listed, &mut links), vec![]);
+        assert!(links.known[&7].is_up() && !links.complete);
+        // Known from the listing, so this is no change.
+        assert_eq!(decoded(&link(0, 7, UP, "wan0", &[]), &mut links), vec![]);
+        // Down since the listing began: the listing is older.
+        let down = link(0, 7, libc::IFF_UP, "wan0", &[]);
+        assert_eq!(decoded(&down, &mut links), vec![KernelEvent::Link]);
+        decoded(&listed, &mut links);
+        assert!(!links.known[&7].is_up());
+
+        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), 9), &mut links);
+        assert!(!links.complete && links.stale, "another listing's end");
+        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), 0), &mut links);
+        assert!(links.complete);
+    }
+
+    #[test]
+    fn a_refused_listing_is_not_complete() {
+        let mut links = LinkTable::default();
+        let refused = message(NLMSG_ERROR, &(-libc::EBUSY).to_ne_bytes());
+        decoded(&refused, &mut links);
+        assert!(!links.complete);
+    }
+
+    /// Needs no privileges.
+    #[test]
+    fn the_links_are_known_from_the_start() {
+        let mut monitor = KernelMonitor::open().unwrap();
+        let links = monitor.take_links().expect("complete");
+        let lo = links.iter().find(|link| link.name == "lo").unwrap();
+        assert_eq!(Some(lo.index), crate::interface_index("lo").unwrap());
+        assert_eq!(monitor.take_links(), None, "nothing changed");
+    }
+
+    #[test]
+    fn a_short_drop_is_not_missed() {
+        let mut links = LinkTable::default();
+        for flags in [UP, libc::IFF_UP, UP] {
+            decoded(&link(0, 7, flags, "wan0", &[]), &mut links);
+        }
+        assert!(links.known[&7].is_up() && links.dropped.contains(&7));
     }
 
     fn notified(kind: u16, route: &Route) -> KernelEvent {
         let request = build_route_msg(kind, 0, 1, &route.prefix, route.table, Some(route))
             .unwrap()
             .bytes;
-        let mut events = decoded(&request, &mut HashMap::new());
+        let mut events = decoded(&request, &mut LinkTable::default());
         assert_eq!(events.len(), 1);
         events.remove(0)
     }
@@ -452,7 +661,7 @@ mod tests {
         body.extend_from_slice(&[0; 4]);
         push_attr(&mut body, RTA_DST, &[192, 0, 2, 0]);
         push_attr(&mut body, crate::RTA_OIF, &7u32.to_ne_bytes());
-        let events = decoded(&message(RTM_NEWROUTE, &body), &mut HashMap::new());
+        let events = decoded(&message(RTM_NEWROUTE, &body), &mut LinkTable::default());
         assert_eq!(
             events,
             vec![KernelEvent::Route(RouteChange {
@@ -467,7 +676,7 @@ mod tests {
         // The local entry of the same address says nothing new.
         body[7] = 2;
         assert_eq!(
-            decoded(&message(RTM_NEWROUTE, &body), &mut HashMap::new()),
+            decoded(&message(RTM_NEWROUTE, &body), &mut LinkTable::default()),
             vec![]
         );
     }
@@ -480,7 +689,7 @@ mod tests {
         body.extend_from_slice(&[0; 4]);
         push_attr(&mut body, RTA_GATEWAY, &[192, 0, 2, 1]);
         push_attr(&mut body, crate::RTA_OIF, &i32::MAX.to_ne_bytes());
-        let events = decoded(&message(RTM_DELROUTE, &body), &mut HashMap::new());
+        let events = decoded(&message(RTM_DELROUTE, &body), &mut LinkTable::default());
         let [KernelEvent::Route(change)] = events.as_slice() else {
             panic!("{events:?}");
         };
@@ -491,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_datagram_carries_several_messages_and_a_broken_one_counts_as_lost() {
-        let mut links = HashMap::new();
+        let mut links = LinkTable::default();
         let mut datagram = link(0, 7, UP, "wan0", &[]);
         datagram.extend(message(RTM_NEWADDR, &[0; 8]));
         datagram.extend(message(RTM_DELADDR, &[0; 8]));
@@ -501,14 +710,14 @@ mod tests {
             decoded(&datagram, &mut links),
             vec![KernelEvent::Link, KernelEvent::Address, KernelEvent::Link]
         );
-        links.clear();
+        links.known.clear();
         assert_eq!(
             decoded(&datagram[..intact + 20], &mut links),
             vec![KernelEvent::Link, KernelEvent::Address, KernelEvent::Lost]
         );
         // Never a panic, whatever the kernel (or a truncation) leaves behind.
         for length in 0..datagram.len() {
-            decoded(&datagram[..length], &mut HashMap::new());
+            decoded(&datagram[..length], &mut LinkTable::default());
         }
     }
 
