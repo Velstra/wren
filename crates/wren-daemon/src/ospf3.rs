@@ -59,8 +59,8 @@ use wren_ospfv3::packet::{
 };
 use wren_ospfv3::spf::{self, ForwardingPaths, SpfRoute};
 use wren_ospfv3::{
-    ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_REFRESH_TIME, MAX_AGE,
-    MAX_SEQUENCE_NUMBER, OPT_E, OPT_R, OPT_V6,
+    ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
+    LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_R, OPT_V6,
 };
 
 use crate::auth_seq::{clock_secs, SeqStore};
@@ -1977,33 +1977,49 @@ impl Ospf {
 
     /// Originate the inter-area Inter-Area-Prefix-LSAs (§A.4.5) an ABR injects:
     /// into the backbone, every non-backbone area's intra-area routes; into each
-    /// non-backbone area, the backbone's — the §4.8.4 condensation.
+    /// non-backbone area, the routes of all other areas, also those known only from
+    /// the Inter-Area-Prefix-LSAs in the backbone (RFC 2328 §12.4.3).
     async fn originate_summaries(&mut self) {
         if !self.is_abr() {
             return;
         }
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
-        let mut intra: BTreeMap<Ipv4Addr, Vec<SpfRoute>> = BTreeMap::new();
         let links = self.link_union();
-        for a in &areas {
-            intra.insert(
-                *a,
-                spf::compute(&self.areas[a].lsdb, &links, self.cfg.router_id).routes,
-            );
-        }
+        let intra: BTreeMap<Ipv4Addr, spf::SpfResult> = areas
+            .iter()
+            .map(|a| {
+                let result = spf::compute(&self.areas[a].lsdb, &links, self.cfg.router_id);
+                (*a, result)
+            })
+            .collect();
+        // What other border routers announce into the backbone, and is not inside an area of
+        // ours.
+        let backbone = intra.get(&BACKBONE);
+        let mut beyond = backbone.map_or_else(Vec::new, |res| {
+            spf::inter_area_routes(&self.areas[&BACKBONE].lsdb, res, self.cfg.router_id)
+        });
+        let inside: HashSet<Prefix> = intra
+            .values()
+            .flat_map(|res| res.routes.iter().map(|r| r.prefix))
+            .collect();
+        beyond.retain(|r| !inside.contains(&r.prefix));
 
         for &dest in &areas {
-            let sources: Vec<Ipv4Addr> = if dest == BACKBONE {
-                areas.iter().copied().filter(|a| *a != BACKBONE).collect()
-            } else {
-                areas.iter().copied().filter(|a| *a == BACKBONE).collect()
-            };
+            // Nothing leads from one area to another without the backbone (RFC 2328 §3.1). It
+            // gets only what is inside our areas, or the summaries would go round.
+            let sources = areas.iter().filter(|a| **a != dest && backbone.is_some());
+            let routes = sources
+                .flat_map(|a| &intra[a].routes)
+                .chain(beyond.iter().filter(|_| dest != BACKBONE))
+                .filter(|r| r.cost < LS_INFINITY);
             let mut want_routes: BTreeMap<Prefix, u32> = BTreeMap::new();
-            for src in &sources {
-                for r in &intra[src] {
-                    let slot = want_routes.entry(r.prefix).or_insert(r.cost);
-                    *slot = (*slot).min(r.cost);
-                }
+            for r in routes {
+                let slot = want_routes.entry(r.prefix).or_insert(r.cost);
+                *slot = (*slot).min(r.cost);
+            }
+            // The area needs no summary for what is inside it.
+            for r in &intra[&dest].routes {
+                want_routes.remove(&r.prefix);
             }
 
             let mut to_flood = Vec::new();
@@ -3525,6 +3541,28 @@ mod tests {
             link_lsdb: Lsdb::new(),
         });
         speaker.areas.entry(area).or_insert_with(Area::new);
+    }
+
+    /// The network that `attach` gives an interface.
+    pub(super) fn attached(net: u8) -> Prefix {
+        let network = Ipv6Addr::new(0x2001, 0xdb8, net.into(), 0, 0, 0, 0, 0);
+        Prefix::new(network.into(), 64).unwrap()
+    }
+
+    /// The network that a summary is for, and its cost.
+    pub(super) fn summary_network(lsa: &Lsa) -> Option<(Prefix, u32)> {
+        let LsaBody::InterAreaPrefix(body) = &lsa.body else {
+            return None;
+        };
+        let network = Prefix::new(body.prefix.ipv6().into(), body.prefix.length).unwrap();
+        Some((network, body.metric))
+    }
+
+    pub(super) fn set_metric(lsa: &mut Lsa, metric: u32) {
+        let LsaBody::InterAreaPrefix(body) = &mut lsa.body else {
+            unreachable!()
+        };
+        body.metric = metric;
     }
 
     pub(super) const SUMMARY: LsType = LsType::InterAreaPrefix;

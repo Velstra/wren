@@ -56,8 +56,8 @@ use wren_ospf::packet::{
 };
 use wren_ospf::spf::{self, ForwardingPaths, SpfRoute};
 use wren_ospf::{
-    ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_REFRESH_TIME, MAX_AGE,
-    MAX_SEQUENCE_NUMBER, OPT_E, OPT_NP,
+    ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
+    LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_NP,
 };
 
 use crate::auth_seq::{clock_secs, SeqStore};
@@ -2506,8 +2506,8 @@ impl Ospf {
 
     /// Originate the inter-area Summary-LSAs (§12.4.3) an area border router
     /// injects: into the backbone, every non-backbone area's intra-area routes;
-    /// into each non-backbone area, the backbone's — the §16 condensation that
-    /// keeps inter-area routing loop-free.
+    /// into each non-backbone area, the routes of all other areas, also those known
+    /// only from the summaries in the backbone.
     async fn originate_summaries(&mut self) {
         if !self.is_abr() {
             return;
@@ -2521,19 +2521,35 @@ impl Ospf {
             })
             .collect();
 
+        // What other border routers announce into the backbone, and is not inside an area of
+        // ours.
+        let backbone = intra.get(&BACKBONE);
+        let mut beyond = backbone.map_or_else(Vec::new, |res| {
+            spf::inter_area_routes(&self.areas[&BACKBONE].lsdb, res, self.cfg.router_id)
+        });
+        let inside: HashSet<Prefix> = intra
+            .values()
+            .flat_map(|res| res.routes.iter().map(|r| r.prefix))
+            .collect();
+        beyond.retain(|r| !inside.contains(&r.prefix));
+
         for &dest in &areas {
-            let sources: Vec<Ipv4Addr> = if dest == BACKBONE {
-                areas.iter().copied().filter(|a| *a != BACKBONE).collect()
-            } else {
-                areas.iter().copied().filter(|a| *a == BACKBONE).collect()
-            };
-            // The lowest cost to each destination network from the source areas.
+            // Nothing leads from one area to another without the backbone (§3.1). It gets only
+            // what is inside our areas, or the summaries would go round.
+            let sources = areas.iter().filter(|a| **a != dest && backbone.is_some());
+            let routes = sources
+                .flat_map(|a| &intra[a].routes)
+                .chain(beyond.iter().filter(|_| dest != BACKBONE))
+                .filter(|r| r.cost < LS_INFINITY);
+            // The lowest cost to each destination network.
             let mut want_routes: BTreeMap<Prefix, u32> = BTreeMap::new();
-            for src in &sources {
-                for r in &intra[src].routes {
-                    let slot = want_routes.entry(r.prefix).or_insert(r.cost);
-                    *slot = (*slot).min(r.cost);
-                }
+            for r in routes {
+                let slot = want_routes.entry(r.prefix).or_insert(r.cost);
+                *slot = (*slot).min(r.cost);
+            }
+            // The area needs no summary for what is inside it.
+            for r in &intra[&dest].routes {
+                want_routes.remove(&r.prefix);
             }
             // Into a totally-stubby / totally-NSSA ("no-summary") area the ABR
             // suppresses the inter-area type-3 summaries entirely — the injected
@@ -4166,6 +4182,29 @@ mod tests {
     }
 
     /// The databases of a speaker with one interface.
+    /// The network that `attach` gives an interface.
+    pub(super) fn attached(net: u8) -> Prefix {
+        Prefix::new(Ipv4Addr::new(10, 0, net, 0).into(), 24).unwrap()
+    }
+
+    /// The network that a summary is for, and its cost.
+    pub(super) fn summary_network(lsa: &Lsa) -> Option<(Prefix, u32)> {
+        let LsaBody::Summary(body) = &lsa.body else {
+            return None;
+        };
+        let len = u32::from(body.network_mask).leading_ones() as u8;
+        let is_network = lsa.header.ls_type == LsType::SummaryNetwork;
+        let network = Prefix::new(lsa.header.link_state_id.into(), len).unwrap();
+        is_network.then_some((network, body.metric))
+    }
+
+    pub(super) fn set_metric(lsa: &mut Lsa, metric: u32) {
+        let LsaBody::Summary(body) = &mut lsa.body else {
+            unreachable!()
+        };
+        body.metric = metric;
+    }
+
     pub(super) const SUMMARY: LsType = LsType::SummaryNetwork;
 
     /// The place of the backbone in `lsdbs`.

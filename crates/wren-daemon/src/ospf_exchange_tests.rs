@@ -1088,3 +1088,100 @@ async fn a_returned_copy_with_the_last_sequence_number_is_withdrawn() {
         assert!(numbers.iter().all(first), "{seq}: {numbers:?}");
     }
 }
+
+const AREA_2: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 2);
+
+/// The networks that `speaker` announces into `area` in summaries, with the metric.
+fn announced_into(speaker: &Ospf, area: Ipv4Addr) -> HashMap<Prefix, u32> {
+    speaker.areas[&area]
+        .lsdb
+        .iter()
+        .filter(|l| l.header.advertising_router == speaker.cfg.router_id)
+        .filter(|l| l.header.ls_age < MAX_AGE)
+        .filter_map(summary_network)
+        .collect()
+}
+
+/// An area gets the networks of all others from its border router, also those that other
+/// border routers announce into the backbone. The backbone gets only what is inside the
+/// areas of the border router (RFC 2328 §12.4.3).
+#[tokio::test]
+async fn an_area_gets_the_networks_of_all_other_areas() {
+    let mut link = Link::border_routers().await;
+    attach(&mut link.sides[0], AREA_2, 4);
+    attach(&mut link.sides[1], AREA_2, 5);
+    for side in 0..2 {
+        link.sides[side].reoriginate_and_flood().await;
+        link.collect(side);
+    }
+    link.run_spf().await;
+    // The first one has 1 in area 1 and 4 in area 2, the second one 2 in area 1, 3 in the
+    // backbone and 5 in area 2.
+    let into = |area| {
+        let all = announced_into(&link.sides[0], area);
+        (1..=5)
+            .filter(|net| all.contains_key(&attached(*net)))
+            .collect::<Vec<u8>>()
+    };
+    assert_eq!(into(BACKBONE), [1, 4]);
+    assert_eq!(into(AREA_1), [2, 3, 4, 5]);
+    assert_eq!(into(AREA_2), [1, 2, 3, 5]);
+
+    // Without the backbone it must not lead from one area to the other.
+    let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+    speaker.ifaces[0].area = AREA_1;
+    speaker.areas = BTreeMap::from([(AREA_1, Area::new())]);
+    attach(&mut speaker, AREA_2, 4);
+    speaker.reoriginate_and_flood().await;
+    assert_eq!(announced_into(&speaker, AREA_1), HashMap::new());
+}
+
+/// What a border router announces into an area follows the best path to a network outside
+/// the area: its cost, another path that is better, and its end.
+#[tokio::test]
+async fn a_summary_follows_the_best_path() {
+    let mut link = Link::border_routers().await;
+    let net_2 = |l: &&Lsa| summary_network(l).is_some_and(|(network, _)| network == attached(2));
+    let lsdb = &link.sides[1].areas[&BACKBONE].lsdb;
+    let mut lsa = lsdb.iter().find(net_2).unwrap().clone();
+    let first = &mut link.sides[0];
+    let into = |s: &Ospf, area| announced_into(s, area).get(&attached(2)).copied();
+    assert_eq!(into(first, AREA_1), Some(20)); // 10 to the other one, and 10
+    for (metric, age, cost) in [
+        (25, 1, Some(35)),
+        // LSInfinity means unreachable, and the metric has no more than 24 bits.
+        (LS_INFINITY - 1, 1, None),
+        (5, 1, Some(15)),
+        (5, MAX_AGE, None),
+        (5, 1, Some(15)),
+    ] {
+        set_metric(&mut lsa, metric);
+        lsa.header.ls_age = age;
+        lsa.header.ls_seq += 1;
+        lsa.stamp();
+        link.now += 2;
+        let lsas = vec![lsa.clone()];
+        first
+            .handle_lsu(0, HIGH, LinkStateUpdate { lsas }, link.now)
+            .await;
+        first.scheduled_spf().await;
+        assert_eq!(into(first, AREA_1), cost, "metric {metric}, age {age}");
+        assert_eq!(into(first, BACKBONE), None);
+    }
+
+    // A path inside an area of ours comes first, whatever the other one costs. The area
+    // itself gets no summary.
+    first.cfg.cost = 50;
+    attach(first, AREA_2, 2);
+    first.reoriginate_and_flood().await;
+    first.run_spf_and_announce().await;
+    first.reoriginate_and_flood().await;
+    assert_eq!(into(first, AREA_1), Some(50));
+    assert_eq!(into(first, BACKBONE), Some(50));
+    assert_eq!(into(first, AREA_2), None);
+    attach(first, AREA_1, 2);
+    first.reoriginate_and_flood().await;
+    assert_eq!(into(first, AREA_1), None);
+    assert_eq!(into(first, BACKBONE), Some(50));
+    assert_eq!(into(first, AREA_2), None);
+}

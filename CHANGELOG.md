@@ -739,6 +739,10 @@ follows [Semantic Versioning](https://semver.org/).
   an LSA of ours with MaxSequenceNumber, for example a forged one, the two routers sent
   their copies to each other without end. Wren now withdraws the LSA and originates it
   again with the first number once the neighbours have acknowledged that.
+- **An OSPF area gets the networks of all other areas.** As a border router Wren announced
+  only the backbone's own networks into another area. Networks of its other areas, and
+  those that other border routers announce into the backbone, were missing there, so two
+  areas could not reach each other. This concerned OSPFv2 and OSPFv3.
 - **OSPFv2 and OSPFv3 remove withdrawn LSAs from the database** once all neighbours have
   acknowledged them. They stayed in memory and in `wren show ospf database` until Wren
   was restarted.
