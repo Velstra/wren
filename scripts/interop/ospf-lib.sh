@@ -248,7 +248,8 @@ ospf_lan_crash() {  # <seconds to converge> <seconds to notice a dead router>
   if [[ "$PEER/$IGP" == frr/ospf3 ]]; then
     # FRR's ospf6d takes the role again, also on a LAN of three FRR routers: when it hears
     # that there is a backup, it elects itself before the others have heard it.
-    check_within 20 dr-back-one "the old DR is back: everybody names the same DR" ospf_lan_one_dr
+    check_within 20 dr-back-again "the old DR is back: it is DR again, for everybody" \
+      eval 'ospf_lan_dr "$PEER_RID" peer && ospf_lan_dr "$PEER_RID" third'
   else
     check_within 5 dr-back-same "the old DR is back: the third router stays DR" ospf_lan_dr "$THIRD_RID" peer
   fi

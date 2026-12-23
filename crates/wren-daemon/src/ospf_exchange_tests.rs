@@ -1655,6 +1655,31 @@ async fn our_lsa_follows_a_designated_router_that_resigns() {
     assert_eq!(transit_dr(&speaker), Some(HIGH));
 }
 
+/// We are the designated router, until a better one takes the role and we stay up. Our
+/// Network-LSA has to go then: it would describe the LAN a second time.
+#[tokio::test]
+async fn our_network_lsa_goes_when_another_router_takes_the_role() {
+    let live = |speaker: &Ospf| {
+        let all = lsdbs(speaker).into_iter().flat_map(|db| db.iter());
+        all.filter(|l| l.header.ls_type == LsType::Network)
+            .filter(|l| l.header.advertising_router == LOW && l.header.ls_age < MAX_AGE)
+            .count()
+    };
+    let mut speaker = lan_speaker().await;
+    lan_hello(&mut speaker, says(HIGH, 0, NONE, NONE)).await;
+    speaker.ifaces[0].wait_deadline = Some(0);
+    speaker.fire_wait_timers(0).await;
+    assert_eq!(elected(&speaker), (LOW, NONE));
+    lan_neighbor(&mut speaker, HIGH).fsm.state = NeighborState::Full;
+    speaker.reoriginate_and_flood().await;
+    assert_eq!(live(&speaker), 1);
+
+    lan_hello(&mut speaker, says(HIGH, 9, HIGH, NONE)).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, HIGH);
+    assert_eq!(live(&speaker), 0);
+    sent();
+}
+
 /// Another router declares itself designated, as after a LAN that was split: the better one
 /// of the two keeps the role, and the one that loses it says so.
 #[tokio::test]
