@@ -56,6 +56,12 @@ follows [Semantic Versioning](https://semver.org/).
   peer and drops the working session, so the session and its routes came and
   went without end. Wren now opens no connection to a peer that is Established
   (RFC 4271 §8.2.2).
+- **A reload by `SIGHUP` is no longer lost while wren is busy.** While routes were
+  written to the kernel the signal was refused with a line in the log, and a changed
+  file never took effect. It is now remembered: one reload follows, however many signals
+  came, with the file as it is then. It also gets its turn when protocols send updates
+  without a pause, which held up the protocol part of an accepted reload as well.
+  `wren reload` still answers `busy`.
 - **A two-node member no longer drops its VIPs for one late agent report.**
   This corrects the 0.5.0 entry below that says that in two-node mode "the
   election refuses an ineligible request and zeroes the deadline, so the VIPs
