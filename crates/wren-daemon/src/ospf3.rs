@@ -43,7 +43,9 @@ use tracing::{debug, info, warn};
 
 use wren_core::Prefix;
 use wren_ospfv3::flood::{decide_flood, FloodDecision, FloodInput};
-use wren_ospfv3::interface::{Candidate, Interface, InterfaceEvent, InterfaceState, InterfaceType};
+use wren_ospfv3::interface::{
+    hello_event, Candidate, Interface, InterfaceEvent, InterfaceState, InterfaceType,
+};
 use wren_ospfv3::lsa::{
     AsExternalLsa, InterAreaPrefixLsa, InterAreaRouterLsa, IntraAreaPrefixLsa, IntraPrefix,
     LinkLsa, LsType, Lsa, LsaBody, LsaHeader, NetworkLsa, Prefix as V3Prefix, RouterLink,
@@ -199,6 +201,16 @@ struct Ospf3Neighbor {
 }
 
 impl Ospf3Neighbor {
+    /// What it brings into the election (§9.4).
+    fn candidate(&self) -> Candidate {
+        Candidate {
+            router_id: self.fsm.router_id,
+            priority: self.fsm.priority,
+            declared_dr: self.fsm.declared_dr,
+            declared_bdr: self.fsm.declared_bdr,
+        }
+    }
+
     fn new(router_id: Ipv4Addr, addr: Ipv6Addr, now: u64) -> Self {
         Ospf3Neighbor {
             fsm: Neighbor::new(router_id),
@@ -900,7 +912,7 @@ impl Ospf {
             .neighbors
             .entry(nbr_id)
             .or_insert_with(|| Ospf3Neighbor::new(nbr_id, src, now));
-        let was_bidir = entry.fsm.is_bidirectional();
+        let before = entry.fsm.is_bidirectional().then(|| entry.candidate());
         entry.addr = src;
         entry.last_seen = now;
         entry.fsm.priority = hello.router_priority;
@@ -922,25 +934,27 @@ impl Ospf {
         };
         acts.extend(entry.fsm.handle(ev, ctx));
         let new_state = entry.fsm.state;
-        let now_bidir = entry.fsm.is_bidirectional();
+        let after = entry.fsm.is_bidirectional().then(|| entry.candidate());
         if new_state != prev_state {
             info!(interface = %iface.name, neighbor = %nbr_id, from = ?prev_state, to = ?new_state, "OSPFv3 neighbour state change");
         }
 
-        let reveals_dr = !hello.designated_router.is_unspecified()
-            || !hello.backup_designated_router.is_unspecified();
-        let waiting = iface.fsm.state == InterfaceState::Waiting;
-        let election_changed = if waiting && reveals_dr {
-            self.run_interface_event(idx, InterfaceEvent::BackupSeen)
-        } else if was_bidir != now_bidir {
-            self.run_interface_event(idx, InterfaceEvent::NeighborChange)
-        } else {
-            false
-        };
+        let names_backup = !hello.backup_designated_router.is_unspecified();
+        let event = hello_event(
+            iface.fsm.state,
+            before.as_ref(),
+            after.as_ref(),
+            names_backup,
+        );
+        let election_changed = event.is_some_and(|event| self.run_interface_event(idx, event));
 
         self.act_on_neighbor(idx, nbr_id, acts).await;
         if election_changed {
             self.reeval_adjacencies(idx).await;
+            // Another DR, with all adjacencies as before: the link in our Router-LSA leads to
+            // it now, and a Network-LSA of ours comes or goes.
+            self.reoriginate_and_flood().await;
+            self.schedule_spf();
         }
     }
 
@@ -2981,12 +2995,7 @@ fn candidates(iface: &Iface) -> Vec<Candidate> {
         .neighbors
         .values()
         .filter(|n| n.fsm.is_bidirectional())
-        .map(|n| Candidate {
-            router_id: n.fsm.router_id,
-            priority: n.fsm.priority,
-            declared_dr: n.fsm.declared_dr,
-            declared_bdr: n.fsm.declared_bdr,
-        })
+        .map(Ospf3Neighbor::candidate)
         .collect()
 }
 
@@ -3805,6 +3814,48 @@ mod tests {
         speaker.ifaces.remove(0);
         speaker.areas.get_mut(&BACKBONE).unwrap().lsdb.install(lsa);
         speaker
+    }
+
+    /// `LOW` on a LAN, in Waiting state.
+    pub(super) async fn lan_speaker() -> Ospf {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.cfg.iface_type = InterfaceType::Broadcast;
+        let iface = &mut speaker.ifaces[0];
+        iface.fsm = Interface::new(LOW, 1, InterfaceType::Broadcast);
+        iface.fsm.handle(InterfaceEvent::InterfaceUp, &[]);
+        iface.neighbors.clear();
+        speaker
+    }
+
+    pub(super) async fn lan_hello(speaker: &mut Ospf, said: exchange_tests::LanHello) {
+        let hello = Hello {
+            interface_id: 7,
+            router_priority: said.priority,
+            options: SELF_OPTIONS,
+            hello_interval: 10,
+            dead_interval: 40,
+            designated_router: said.dr,
+            backup_designated_router: said.bdr,
+            neighbors: said.hears.to_vec(),
+        };
+        let src = "fe80::7".parse().unwrap();
+        speaker.handle_hello(0, said.from, src, &hello, 0).await;
+    }
+
+    pub(super) fn lan_neighbor(speaker: &mut Ospf, id: Ipv4Addr) -> &mut Ospf3Neighbor {
+        speaker.ifaces[0].neighbors.get_mut(&id).unwrap()
+    }
+
+    /// The designated router that the link in our Router-LSA in the database leads to.
+    pub(super) fn transit_dr(speaker: &Ospf) -> Option<Ipv4Addr> {
+        let lsdb = &speaker.areas[&BACKBONE].lsdb;
+        let ours = lsdb.iter().filter(|l| l.header.advertising_router == LOW);
+        let mut links = ours.flat_map(|l| match &l.body {
+            LsaBody::Router(body) => body.links.clone(),
+            _ => Vec::new(),
+        });
+        let link = links.find(|l| l.link_type == RouterLinkType::Transit)?;
+        Some(link.neighbor_router_id)
     }
 
     /// `HIGH` sends a Hello on the interface `idx` that does not list us.
