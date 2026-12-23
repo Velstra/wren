@@ -1467,9 +1467,10 @@ impl Ospf {
         }
         if n.fsm.state == NeighborState::Init {
             if n.helper.is_some() && iface.fsm.iface_type.elects_dr() {
-                // It restarts gracefully and has yet to name its role on the LAN. The helpers
-                // stop when all are Full, and one that does not know the role by then may
-                // elect another DR. The routes stay meanwhile, so wait for its next Hello.
+                // Not what §10.6 says. It restarts gracefully and has yet to name its role on
+                // the LAN. The helpers stop when all are Full, and one that does not know the
+                // role by then may elect another DR. The routes stay meanwhile, so wait for its
+                // next Hello, at most until the help ends.
                 return;
             }
             self.two_way_by_dd(idx, nbr_id).await;
@@ -5153,6 +5154,15 @@ mod tests {
             });
             low.handle_dd(0, HIGH, &init_dd(1500, 7)).await;
             assert_eq!(neighbor(&low).fsm.state, expected, "{iface_type:?}");
+
+            // The help ends and that Hello never came: now the next one counts.
+            if expected == NeighborState::Init {
+                low.ifaces[0].neighbors.get_mut(&HIGH).unwrap().last_seen = 59;
+                low.age_neighbors(60).await;
+                assert!(neighbor(&low).helper.is_none());
+                low.handle_dd(0, HIGH, &init_dd(1500, 8)).await;
+                assert_ne!(neighbor(&low).fsm.state, NeighborState::Init);
+            }
         }
     }
 
