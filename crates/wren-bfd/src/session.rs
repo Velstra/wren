@@ -99,8 +99,8 @@ impl Session {
         self.local_discr
     }
 
-    /// Go on with another discriminator, unique among the sessions here. Only for a session
-    /// the neighbour is not to be heard on any more, as its packets still name the old one.
+    /// Go on with another discriminator, unique among the sessions here. Not for a session
+    /// that is Up: the neighbour's packets still name the old one and are refused.
     pub fn set_local_discr(&mut self, discr: u32) {
         self.local_discr = discr;
     }

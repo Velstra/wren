@@ -701,23 +701,26 @@ fn new_discriminator(sessions: &HashMap<SessionKey, PeerSession>) -> u32 {
     }
 }
 
-/// Give each session whose detection time is over at `now` another discriminator. Its sequence
-/// number is forgotten soon after, and then a recording of the neighbour's packets could be
-/// played back to bring the session Up again if they still named it.
-fn renew_discriminators(sessions: &mut HashMap<SessionKey, PeerSession>, now: Instant) {
-    let is_over = |s: &PeerSession| s.detect_deadline.is_some_and(|end| now >= end);
-    let mut over = Vec::new();
-    over.extend(
-        sessions
-            .iter()
-            .filter(|(_, s)| is_over(s))
-            .map(|(key, _)| *key),
-    );
-    for key in over {
-        let discr = new_discriminator(sessions);
-        if let Some(s) = sessions.get_mut(&key) {
-            s.sess.set_local_discr(discr);
-        }
+/// Forget the sequence number of the neighbour of `key` once it no longer counts at `now`. A
+/// recording of its packets is accepted from then on. So that it cannot bring the session Up,
+/// the session gets another discriminator, which those packets do not name. Not when it fails
+/// already: BIRD hears of the failure only from the discriminator it knows.
+fn forget_sequence(sessions: &mut HashMap<SessionKey, PeerSession>, key: SessionKey, now: Instant) {
+    let is_over = |s: &PeerSession| s.auth_seq_until.is_some_and(|until| now >= until);
+    if !sessions.get(&key).is_some_and(is_over) {
+        return;
+    }
+    let discr = new_discriminator(sessions);
+    let Some(s) = sessions.get_mut(&key) else {
+        return;
+    };
+    s.auth_seq_until = None;
+    let Some(auth) = &mut s.auth else { return };
+    auth.forget_sequence();
+    if s.sess.state() != State::Up {
+        s.sess.set_local_discr(discr);
+        // A neighbour that is back still names the old one.
+        s.next_tx = now;
     }
 }
 
@@ -1267,10 +1270,11 @@ fn on_datagram(
 /// is administratively down: that says nothing about the path, and every subscriber has
 /// a liveness mechanism of its own (RFC 5882 §3.2, §4.2).
 fn on_receive(sessions: &mut HashMap<SessionKey, PeerSession>, buf: &[u8], key: SessionKey) {
-    let Some(s) = sessions.get_mut(&key) else {
+    let Some(pkt) = ControlPacket::decode(buf) else {
         return;
     };
-    let Some(pkt) = ControlPacket::decode(buf) else {
+    forget_sequence(sessions, key, Instant::now());
+    let Some(s) = sessions.get_mut(&key) else {
         return;
     };
     if !s.sess.accepts(&pkt) {
@@ -1282,11 +1286,6 @@ fn on_receive(sessions: &mut HashMap<SessionKey, PeerSession>, buf: &[u8], key: 
     // packet that carries one.
     match &mut s.auth {
         Some(st) => {
-            if s.auth_seq_until
-                .is_some_and(|until| Instant::now() >= until)
-            {
-                st.forget_sequence();
-            }
             if !pkt.auth_present || !st.verify(buf) {
                 debug!(peer = %s.peer, "BFD packet failed authentication; discarded");
                 return;
@@ -1335,7 +1334,6 @@ fn service(
     open: &mut dyn FnMut(SessionKey, Source) -> Result<Opened>,
 ) {
     let now = Instant::now();
-    renew_discriminators(sessions, now);
     for (key, s) in sessions.iter_mut() {
         if !s.pending_down.is_empty() {
             deliver_pending_down(key.to, s);
@@ -2786,13 +2784,14 @@ mod tests {
         tokio::time::advance(Duration::from_millis(900)).await;
         service(&mut sessions, &mut |_, _| bail!("no socket"));
         assert_eq!(sessions[&key].sess.state(), State::Down);
-        assert_ne!(sessions[&key].sess.local_discr(), 7);
+        assert_eq!(play(&mut sessions), State::Down, "in the old order");
+        let discr = sessions[&key].sess.local_discr();
+        assert_eq!(discr, 7, "the neighbour is told by the session it knows");
         tokio::time::advance(Duration::from_millis(900)).await;
-        assert_eq!(
-            play(&mut sessions),
-            State::Init,
-            "the first one names nobody"
-        );
+        // Of the recording only the first packet counts, as it names nobody.
+        assert_eq!(play(&mut sessions), State::Init);
+        assert_ne!(sessions[&key].sess.local_discr(), 7);
+        assert!(sessions[&key].next_tx <= Instant::now(), "told at once");
     }
 
     /// RFC 5880 §6.8.1: bfd.XmitAuthSeq starts at a random value.
