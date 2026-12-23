@@ -1464,6 +1464,12 @@ impl Ospf {
             return;
         }
         if n.fsm.state == NeighborState::Init {
+            if n.helper.is_some() && iface.fsm.iface_type.elects_dr() {
+                // It restarts gracefully and has yet to name its role on the LAN. The helpers
+                // stop when all are Full, and one that does not know the role by then may
+                // elect another DR. The routes stay meanwhile, so wait for its next Hello.
+                return;
+            }
             self.two_way_by_dd(idx, nbr_id).await;
         }
         let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
@@ -5121,6 +5127,31 @@ mod tests {
         let high = lan_neighbor(&mut speaker, HIGH);
         assert_eq!(high.fsm.state, NeighborState::TwoWay);
         assert!(high.helper.is_none());
+    }
+
+    /// On a LAN a router that restarts gracefully names its role only in its second Hello. If
+    /// all adjacencies are complete before, the restart is over, and another helper may elect
+    /// a designated router without it. Its routes stay meanwhile, so there is no hurry.
+    #[tokio::test]
+    async fn a_helped_neighbour_on_a_lan_first_names_its_role() {
+        for (iface_type, expected) in [
+            (InterfaceType::Broadcast, NeighborState::Init),
+            (InterfaceType::PointToPoint, NeighborState::Exchange),
+        ] {
+            let mut low = speaker(LOW, HIGH, 1500, 0).await;
+            low.cfg.iface_type = iface_type;
+            low.ifaces[0].fsm = Interface::new(LOW, 1, iface_type);
+            low.ifaces[0].fsm.handle(InterfaceEvent::InterfaceUp, &[]);
+            low.ifaces[0].fsm.dr = HIGH;
+            let high = low.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+            high.fsm.state = NeighborState::Init;
+            high.helper = Some(GrHelper {
+                deadline: 60,
+                was_down: true,
+            });
+            low.handle_dd(0, HIGH, &init_dd(1500, 7)).await;
+            assert_eq!(neighbor(&low).fsm.state, expected, "{iface_type:?}");
+        }
     }
 
     /// On a LAN a neighbour is known by its address, and its Grace-LSA can come from another
