@@ -63,6 +63,7 @@ use wren_ospf::{
 
 use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected::{self, IfaceAddrs};
+use crate::links::Housekeeping;
 use crate::local_addrs::LocalAddrs;
 
 use crate::ospf_exchange::dd_seqnum_mismatch;
@@ -848,6 +849,8 @@ pub async fn run(
     hello.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut housekeeping = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeeping.tick().await;
+    let names = ospf.cfg.interfaces.iter().map(|i| &i.name);
+    let mut housekeeping = Housekeeping::new(housekeeping, names);
     // Periodic self-LSA refresh (RFC 2328 §12.4 / §14.1). Without it our LSAs
     // carry their original age forever and every neighbour ages them out at
     // MaxAge (3600 s) even on a stable, Full adjacency — withdrawing all our

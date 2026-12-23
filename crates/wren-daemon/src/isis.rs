@@ -62,6 +62,7 @@ use wren_isis::{
 };
 
 use crate::connected::{self, IfaceAddrs};
+use crate::links::Housekeeping;
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::setsockopt_struct;
 use crate::waiting::{Receiver, Waiting};
@@ -830,6 +831,10 @@ pub async fn run(
     let start = Instant::now();
     let mut csnp = tokio::time::interval(Duration::from_secs(CSNP_SECS));
     csnp.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // On its own: the database ages by the ticks of the other one.
+    let links = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
+    let names = isis.cfg.interfaces.iter().map(|i| &i.name);
+    let mut links = Housekeeping::new(links, names);
     let mut house = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     house.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -847,8 +852,8 @@ pub async fn run(
             }
             _ = tokio::time::sleep_until(isis.next_hello().into()) => {}
             _ = csnp.tick() => isis.send_csnps().await,
+            _ = links.tick() => isis.follow_and_originate(&tx).await,
             _ = house.tick() => {
-                isis.follow_and_originate(&tx).await;
                 isis.housekeeping(start.elapsed().as_secs()).await;
                 isis.run_spf_and_announce().await;
             }
@@ -881,6 +886,7 @@ impl Isis {
             for level in self.active_levels() {
                 self.reoriginate(level).await;
             }
+            self.run_spf_and_announce().await;
         }
     }
 
