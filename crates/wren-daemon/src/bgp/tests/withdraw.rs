@@ -264,6 +264,49 @@ async fn an_originated_route_that_stops_being_exportable_is_withdrawn() {
     assert!(rig.routes.is_empty());
 }
 
+/// An export filter that replaces the communities of every route.
+fn tag_with(communities: Vec<u32>) -> Filter {
+    use wren_filter::{Action, Match, Modify, Rule};
+    Filter {
+        rules: vec![Rule {
+            matcher: Match::any(),
+            modify: Modify {
+                set_communities: Some(communities),
+                ..Modify::default()
+            },
+            action: Action::Accept,
+        }],
+        default: Action::Accept,
+    }
+}
+
+#[tokio::test]
+async fn no_export_set_by_the_export_filter_is_for_the_peer() {
+    // The community holds back a route that has it. One that the export filter adds is
+    // sent along: it asks the peer to keep the route in its AS. Removing it there does
+    // not release the route either. The same for our own routes and learned ones.
+    const TAG: u32 = 65001 << 16 | 1;
+    let prefix = pfx("10.5.0.0/16");
+    for (has, sets, announced) in [
+        (vec![], vec![NO_EXPORT], true),
+        (vec![NO_EXPORT], vec![TAG], false),
+    ] {
+        let own = SessionCmd::Advertise(vec![origin("10.5.0.0/16", has.clone())]);
+        let path = Path {
+            communities: has.clone(),
+            ..learned_path(true, TEACHER)
+        };
+        let learned = SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
+        for (what, cmd) in [("our own", own), ("learned", learned)] {
+            let local = with_export(test_local(), tag_with(sets.clone()));
+            let mut rig = Rig::new(local, ebgp_peer(), vec![]).await;
+            rig.run(cmd).await;
+            let held = rig.routes.contains(&(prefix, 0));
+            assert_eq!(held, announced, "{what}, has {has:x?}, sets {sets:x?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_summary_only_aggregate_withdraws_its_contributors() {
     // 10.3.0.0/16 aggregates with summary-only: the first contributor that appears

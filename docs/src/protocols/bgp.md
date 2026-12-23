@@ -78,6 +78,8 @@ For a directly connected peer the next hop may be link-local. Check the egress i
 
 The default eBGP policy requires explicit filters for each direction. The [configuration example](../configuration.md#route-filters--filter-and-import) admits one prefix per direction. Run `bash scripts/bgp-default-deny-smoke.sh` to compare the four cases: neither filter, import only, export only, and both. A peer can remain Established throughout while its usable route set changes.
 
+A route that carries `no-export`, `no-advertise` or `no-export-subconfed` (RFC 1997) is held back from the peers these name, whatever the export filter does with it. The community counts if the route has it before the export filter runs: from the peer it was learned from, from `community`, or from the filter it was redistributed through. When the export filter of a neighbor sets `no-export`, the route is sent with it, which asks that neighbor to keep the route in its own AS. To hold a route back from one neighbor, reject it in the export filter.
+
 
 ## Carry VRF routes between PEs with VPNv4 {#vpnv4-l3vpn-rfc-4364}
 

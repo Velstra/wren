@@ -194,6 +194,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **BGP: `no-export` set by a neighbor's export filter is sent to the neighbor.** For a
+  route wren originates, it used to hold the route back; for a learned one it was sent.
+  Now both are sent, so that the neighbor keeps the route in its AS. Only a community
+  the route has before the export filter runs holds it back, also if the filter removes
+  it. To keep a route from one neighbor, reject it in the filter.
 - **Upgrade both ends of an OSPF link together if its MTU is not 1500.** Wren 0.6
   and older names an MTU of 1500 on every link and rejects a neighbour that names
   more; this release names the real one (see *Fixed*). With only one end upgraded

@@ -7086,13 +7086,14 @@ impl Session<'_> {
             return Ok(());
         }
         // Per-neighbour outbound export policy: drop or re-tag originated routes before
-        // they are grouped into UPDATEs.
+        // they are grouped into UPDATEs. The well-known communities count as the route has
+        // them; one that the policy sets is an instruction to the peer (as for a learned
+        // route, see `should_propagate`).
         let mut allowed: Vec<OriginRoute> = Vec::with_capacity(routes.len());
         let mut refused: Vec<Prefix> = Vec::new();
         for r in routes {
-            match filter_origin(self.export.as_ref(), r)
-                .filter(|r| should_advertise(&r.communities, self.peer_type))
-            {
+            let allowed_here = should_advertise(&r.communities, self.peer_type);
+            match filter_origin(self.export.as_ref(), r).filter(|_| allowed_here) {
                 Some(r) => allowed.push(r),
                 None => refused.push(r.prefix),
             }
