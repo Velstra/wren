@@ -8,8 +8,8 @@
 //! Two layers:
 //!
 //! - [`EvpnRib`] — the raw BGP table (`show bgp evpn`): every EVPN route each
-//!   peer offered, keyed by the full NLRI (RD included), with single-best
-//!   selection per NLRI using the standard decision order.
+//!   peer offered, keyed by [`EvpnKey`] (RD included), with single-best selection
+//!   per route using the standard decision order.
 //! - [`EviTable`] — one EVPN instance's (MAC-VRF's) imported view: routes whose
 //!   Route Targets match the EVI's import set, collapsed across RDs into a
 //!   remote-MAC table (type 2) and a remote-VTEP flood set (type 3). This is
@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use wren_core::Prefix;
 
 use crate::decision::{is_better, Path};
-use crate::evpn::{Esi, EvpnNlri};
+use crate::evpn::{Esi, EvpnKey, EvpnNlri};
 
 /// Build the auto-derived Route Target of an EVI (RFC 7432 §7.10.1, adapted to
 /// the common AS:VNI convention): a two-octet-AS Route Target extended
@@ -43,16 +43,19 @@ pub enum EvpnRibEvent {
     Withdrawn(EvpnNlri),
 }
 
-/// The EVPN BGP table: per-peer Adj-RIB-In plus a selected best per NLRI.
-/// Keys are the **full** NLRI (RD included) — distinct PEs advertise the same
-/// MAC under distinct RDs and both stay in the table; collapsing across RDs is
-/// the import layer's job ([`EviTable`]).
+/// One version of a route, as a peer announced it: the NLRI with its labels, and the path.
+type Offer = (EvpnNlri, Path);
+
+/// The EVPN BGP table: per-peer Adj-RIB-In plus a selected best per route. A route is
+/// identified by its [`EvpnKey`], which holds the RD: distinct PEs advertise the same
+/// MAC under distinct RDs and both stay in the table; collapsing across RDs is the import
+/// layer's job ([`EviTable`]).
 #[derive(Clone, Default)]
 pub struct EvpnRib {
-    /// Every offered path per NLRI, keyed by `(peer, path_id)` like the IP RIB.
-    entries: BTreeMap<EvpnNlri, BTreeMap<(IpAddr, u32), Path>>,
-    /// The selected best path per NLRI (for change detection).
-    best: BTreeMap<EvpnNlri, Path>,
+    /// Every offered version of a route, keyed by `(peer, path_id)` like the IP RIB.
+    entries: BTreeMap<EvpnKey, BTreeMap<(IpAddr, u32), Offer>>,
+    /// The selected version of each route (for change detection).
+    best: BTreeMap<EvpnKey, Offer>,
 }
 
 impl EvpnRib {
@@ -64,60 +67,56 @@ impl EvpnRib {
     /// Record (or replace) the path `peer` offers for `nlri`, re-select, and
     /// return the resulting change.
     pub fn update(&mut self, peer: IpAddr, nlri: EvpnNlri, path: Path) -> Option<EvpnRibEvent> {
+        let key = nlri.key();
         self.entries
-            .entry(nlri.clone())
+            .entry(key.clone())
             .or_default()
-            .insert((peer, 0), path);
-        self.reselect(nlri)
+            .insert((peer, 0), (nlri, path));
+        self.reselect(key)
     }
 
     /// Withdraw the path `peer` offered for `nlri`, re-select, and return the
     /// resulting change, if any.
     pub fn withdraw(&mut self, peer: IpAddr, nlri: EvpnNlri) -> Option<EvpnRibEvent> {
-        if let Some(peers) = self.entries.get_mut(&nlri) {
-            peers.retain(|(p, _), _| *p != peer);
-            if peers.is_empty() {
-                self.entries.remove(&nlri);
-            }
-        }
-        self.reselect(nlri)
+        self.remove(peer, nlri.key())
     }
 
     /// Drop every EVPN route learned from `peer` (its session went down),
-    /// returning the change for each affected NLRI.
+    /// returning the change for each affected route.
     pub fn withdraw_peer(&mut self, peer: IpAddr) -> Vec<EvpnRibEvent> {
-        let affected: Vec<EvpnNlri> = self
+        let affected: Vec<EvpnKey> = self
             .entries
             .iter()
             .filter(|(_, peers)| peers.keys().any(|(p, _)| *p == peer))
-            .map(|(n, _)| n.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        let mut events = Vec::new();
-        for nlri in affected {
-            if let Some(peers) = self.entries.get_mut(&nlri) {
-                peers.retain(|(p, _), _| *p != peer);
-                if peers.is_empty() {
-                    self.entries.remove(&nlri);
-                }
-            }
-            if let Some(ev) = self.reselect(nlri) {
-                events.push(ev);
+        affected
+            .into_iter()
+            .filter_map(|key| self.remove(peer, key))
+            .collect()
+    }
+
+    fn remove(&mut self, peer: IpAddr, key: EvpnKey) -> Option<EvpnRibEvent> {
+        if let Some(peers) = self.entries.get_mut(&key) {
+            peers.retain(|(p, _), _| *p != peer);
+            if peers.is_empty() {
+                self.entries.remove(&key);
             }
         }
-        events
+        self.reselect(key)
     }
 
     /// The current best path for `nlri`, if any.
     pub fn best(&self, nlri: &EvpnNlri) -> Option<&Path> {
-        self.best.get(nlri)
+        self.best.get(&nlri.key()).map(|(_, path)| path)
     }
 
-    /// Iterate every NLRI's best path, in NLRI order (`show bgp evpn`).
+    /// Iterate the best version of every route, in key order (`show bgp evpn`).
     pub fn iter_best(&self) -> impl Iterator<Item = (&EvpnNlri, &Path)> {
-        self.best.iter()
+        self.best.values().map(|(nlri, path)| (nlri, path))
     }
 
-    /// Number of NLRI with a selected best path.
+    /// Number of routes with a selected best path.
     pub fn len(&self) -> usize {
         self.best.len()
     }
@@ -127,36 +126,36 @@ impl EvpnRib {
         self.best.is_empty()
     }
 
-    fn reselect(&mut self, nlri: EvpnNlri) -> Option<EvpnRibEvent> {
+    fn reselect(&mut self, key: EvpnKey) -> Option<EvpnRibEvent> {
         let best = self
             .entries
-            .get(&nlri)
+            .get(&key)
             .and_then(|peers| select_best(peers.values()))
             .cloned();
         match best {
-            Some(path) => {
-                if self.best.get(&nlri) == Some(&path) {
-                    None
-                } else {
-                    self.best.insert(nlri.clone(), path.clone());
-                    Some(EvpnRibEvent::Best { nlri, path })
+            Some(offer) => {
+                if self.best.get(&key) == Some(&offer) {
+                    return None;
                 }
+                let (nlri, path) = offer.clone();
+                self.best.insert(key, offer);
+                Some(EvpnRibEvent::Best { nlri, path })
             }
             None => self
                 .best
-                .remove(&nlri)
-                .map(|_| EvpnRibEvent::Withdrawn(nlri)),
+                .remove(&key)
+                .map(|(nlri, _)| EvpnRibEvent::Withdrawn(nlri)),
         }
     }
 }
 
-/// The best path among `paths` per the decision order, or `None` if empty.
-fn select_best<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<&'a Path> {
-    let mut best: Option<&Path> = None;
-    for p in paths {
+/// The offer with the best path per the decision order, or `None` if there is none.
+fn select_best<'a>(offers: impl Iterator<Item = &'a Offer>) -> Option<&'a Offer> {
+    let mut best: Option<&Offer> = None;
+    for offer in offers {
         match best {
-            Some(b) if !is_better(p, b) => {}
-            _ => best = Some(p),
+            Some(b) if !is_better(&offer.1, &b.1) => {}
+            _ => best = Some(offer),
         }
     }
     best
@@ -303,10 +302,10 @@ pub struct EviTable {
     /// route is currently best for its NLRI wins, and among NLRI that differ
     /// only in RD the map keeps the last applied (they should agree on VTEP).
     macs: BTreeMap<(u32, [u8; 6]), RemoteMac>,
-    /// Which NLRI currently backs each `(eth_tag, mac)` map entry, so a
+    /// Which route currently backs each `(eth_tag, mac)` map entry, so a
     /// withdrawal of a *different* RD's route for the same MAC does not tear
     /// down a mapping it doesn't own.
-    owners: BTreeMap<(u32, [u8; 6]), EvpnNlri>,
+    owners: BTreeMap<(u32, [u8; 6]), EvpnKey>,
     /// The MAC Mobility state currently in force for each `(eth_tag, mac)` (RFC
     /// 7432 §7.7), or `None` when the backing route carried no MAC Mobility
     /// community. A competing route from a different advertiser only displaces the
@@ -319,8 +318,8 @@ pub struct EviTable {
     /// with the `End.DT2M` service SID it advertised (`None` on a VXLAN peer) —
     /// the BUM flood set.
     vteps: BTreeMap<IpAddr, Option<crate::srv6::Srv6Sid>>,
-    /// Which NLRI backs each VTEP entry.
-    vtep_owners: BTreeMap<IpAddr, EvpnNlri>,
+    /// Which route backs each VTEP entry.
+    vtep_owners: BTreeMap<IpAddr, EvpnKey>,
 }
 
 impl EviTable {
@@ -377,7 +376,7 @@ impl EviTable {
                         // by a non-sticky one, and an equal-sequence route from a
                         // different VTEP is a duplicate (keep the incumbent rather
                         // than flap between the two).
-                        let same_owner = self.owners.get(&key) == Some(nlri);
+                        let same_owner = self.owners.get(&key) == Some(&nlri.key());
                         if !same_owner {
                             if let Some(cur) = self.mac_mobility.get(&key).copied() {
                                 let cur_seq = cur.map_or(0, |m| m.seq);
@@ -410,7 +409,7 @@ impl EviTable {
                         };
                         let changed = self.macs.get(&key) != Some(&entry);
                         self.macs.insert(key, entry.clone());
-                        self.owners.insert(key, nlri.clone());
+                        self.owners.insert(key, nlri.key());
                         self.mac_mobility.insert(key, mob);
                         changed.then_some(EviChange::MacLearned {
                             eth_tag: *eth_tag,
@@ -432,7 +431,7 @@ impl EviTable {
                         let srv6_sid = path.srv6_sid.map(|s| s.sid);
                         let changed = self.vteps.get(orig_ip) != Some(&srv6_sid);
                         self.vteps.insert(*orig_ip, srv6_sid);
-                        self.vtep_owners.insert(*orig_ip, nlri.clone());
+                        self.vtep_owners.insert(*orig_ip, nlri.key());
                         changed.then_some(EviChange::VtepAdded {
                             vtep: *orig_ip,
                             srv6_sid,
@@ -453,7 +452,7 @@ impl EviTable {
         match nlri {
             EvpnNlri::MacIp { eth_tag, mac, .. } => {
                 let key = (*eth_tag, *mac);
-                if self.owners.get(&key) == Some(nlri) {
+                if self.owners.get(&key) == Some(&nlri.key()) {
                     self.owners.remove(&key);
                     self.mac_mobility.remove(&key);
                     self.macs.remove(&key).map(|_| EviChange::MacForgotten {
@@ -464,7 +463,9 @@ impl EviTable {
                     None
                 }
             }
-            EvpnNlri::Imet { orig_ip, .. } if self.vtep_owners.get(orig_ip) == Some(nlri) => {
+            EvpnNlri::Imet { orig_ip, .. }
+                if self.vtep_owners.get(orig_ip) == Some(&nlri.key()) =>
+            {
                 self.vtep_owners.remove(orig_ip);
                 self.vteps
                     .remove(orig_ip)
@@ -552,10 +553,10 @@ pub struct IpVrfTable {
     pub import_rts: Vec<[u8; 8]>,
     /// Remote prefixes, collapsed across RDs.
     prefixes: BTreeMap<Prefix, RemotePrefix>,
-    /// Which NLRI backs each prefix, so a withdrawal of a *different* RD's route
+    /// Which route backs each prefix, so a withdrawal of a *different* RD's route
     /// for the same prefix does not tear down a route it does not own — the same
     /// hazard [`EviTable::owners`] guards against.
-    owners: BTreeMap<Prefix, EvpnNlri>,
+    owners: BTreeMap<Prefix, EvpnKey>,
 }
 
 impl IpVrfTable {
@@ -601,7 +602,7 @@ impl IpVrfTable {
                 };
                 let changed = self.prefixes.get(prefix) != Some(&entry);
                 self.prefixes.insert(*prefix, entry.clone());
-                self.owners.insert(*prefix, nlri.clone());
+                self.owners.insert(*prefix, nlri.key());
                 changed.then_some(IpVrfChange::PrefixLearned {
                     prefix: *prefix,
                     entry,
@@ -615,7 +616,7 @@ impl IpVrfTable {
         let EvpnNlri::IpPrefix { prefix, .. } = nlri else {
             return None;
         };
-        if self.owners.get(prefix) != Some(nlri) {
+        if self.owners.get(prefix) != Some(&nlri.key()) {
             return None;
         }
         self.owners.remove(prefix);
@@ -1156,5 +1157,98 @@ mod tests {
             evi.lookup_mac(0, [0x02, 0, 0, 0, 0, 0x01]).unwrap().esi,
             esi
         );
+    }
+
+    /// Two versions of every route type that have the same key, and one that does not.
+    fn versions() -> Vec<(EvpnNlri, EvpnNlri, EvpnNlri)> {
+        let rd = Rd::from_ip(Ipv4Addr::new(192, 0, 2, 1), 1);
+        let (esi, other_esi) = (Esi([1; 10]), Esi([2; 10]));
+        let ad = |eth_tag, label| EvpnNlri::EthernetAd {
+            rd,
+            esi,
+            eth_tag,
+            label,
+        };
+        let mac_ip = |esi, last, label1, label2| EvpnNlri::MacIp {
+            rd,
+            esi,
+            eth_tag: 0,
+            mac: [2, 0, 0, 0, 0, last],
+            ip: Some(ip([10, 1, 0, 1])),
+            label1,
+            label2,
+        };
+        let prefix = |esi, prefix: &str, gw, label| EvpnNlri::IpPrefix {
+            rd,
+            esi,
+            eth_tag: 0,
+            prefix: prefix.parse().unwrap(),
+            gw: ip([10, 1, 0, gw]),
+            label,
+        };
+        vec![
+            (ad(7, 100), ad(7, 200), ad(8, 100)),
+            (
+                mac_ip(esi, 1, 100, Some(50)),
+                mac_ip(other_esi, 1, 200, None),
+                mac_ip(esi, 2, 100, Some(50)),
+            ),
+            (
+                prefix(esi, "10.2.0.0/16", 1, 100),
+                prefix(other_esi, "10.2.0.0/16", 2, 200),
+                prefix(esi, "10.3.0.0/16", 1, 100),
+            ),
+        ]
+    }
+
+    #[test]
+    fn labels_esi_and_gateway_are_not_part_of_the_route_key() {
+        // RFC 7432 §7.1 and §7.2, RFC 9136 §3.1: they are treated as attributes of the
+        // route. A new version replaces the old one, and a withdrawal need not repeat
+        // them.
+        let peer = ip([10, 0, 0, 1]);
+        let p = path(100, [10, 0, 0, 1], vec![RT]);
+        for (old, new, unrelated) in versions() {
+            let mut rib = EvpnRib::new();
+            rib.update(peer, old.clone(), p.clone());
+            assert_eq!(rib.withdraw(peer, unrelated.clone()), None);
+            let ev = rib.update(peer, new.clone(), p.clone());
+            let best = EvpnRibEvent::Best {
+                nlri: new.clone(),
+                path: p.clone(),
+            };
+            assert_eq!(ev, Some(best), "a new label is a change");
+            assert_eq!(rib.len(), 1);
+            assert_eq!(rib.iter_best().next(), Some((&new, &p)));
+            let gone = rib.withdraw(peer, old.clone());
+            assert_eq!(gone, Some(EvpnRibEvent::Withdrawn(new)));
+            assert!(rib.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_import_views_follow_a_route_whose_label_changes() {
+        let p = path(100, [10, 0, 0, 1], vec![RT]);
+        let best = |nlri: &EvpnNlri| EvpnRibEvent::Best {
+            nlri: nlri.clone(),
+            path: p.clone(),
+        };
+        let all = versions();
+        let (old, new, _) = &all[1];
+        let mut evi = EviTable::new(vec![RT]);
+        evi.apply(&best(old));
+        evi.apply(&best(new));
+        assert_eq!(evi.lookup_mac(0, [2, 0, 0, 0, 0, 1]).unwrap().vni, 200);
+        assert!(evi.apply(&EvpnRibEvent::Withdrawn(old.clone())).is_some());
+        assert_eq!(evi.iter_macs().count(), 0);
+
+        let (old, new, _) = &all[2];
+        let mut vrf = IpVrfTable::new(vec![RT]);
+        vrf.apply(&best(old));
+        vrf.apply(&best(new));
+        let prefix = "10.2.0.0/16".parse().unwrap();
+        assert_eq!(vrf.lookup(&prefix).unwrap().vni, 200);
+        assert!(vrf.apply(&EvpnRibEvent::Withdrawn(old.clone())).is_some());
+        assert_eq!(vrf.iter_prefixes().count(), 0);
     }
 }

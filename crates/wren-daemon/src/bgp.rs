@@ -44,7 +44,7 @@ use wren_bgp::capability::{BgpRole, Capability, ADD_PATH_BOTH, ADD_PATH_RECEIVE,
 use wren_bgp::community::format_community;
 use wren_bgp::decision::{Path, DEFAULT_LOCAL_PREF};
 use wren_bgp::evpn::{
-    encap_ext_community, pmsi_ingress_replication, Esi, EvpnNlri, Rd, TUNNEL_TYPE_VXLAN,
+    encap_ext_community, pmsi_ingress_replication, Esi, EvpnKey, EvpnNlri, Rd, TUNNEL_TYPE_VXLAN,
 };
 use wren_bgp::evpn_mh::MhTable;
 use wren_bgp::evpn_rib::{
@@ -2296,7 +2296,7 @@ pub async fn run(
     // events and folding the type-5 routes the MAC-VRFs ignore (RFC 9136).
     let mut ip_vrfs: Vec<(IpVrfCfg, IpVrfTable)> = Vec::new();
     let mut evpn_originated: Vec<EvpnOriginRoute> = Vec::new();
-    let mut evpn_from: BTreeMap<EvpnNlri, IpAddr> = BTreeMap::new();
+    let mut evpn_from: BTreeMap<EvpnKey, IpAddr> = BTreeMap::new();
     // Open EVPN monitor subscriptions (`wren monitor evpn`); each receives the
     // MAC-VRF snapshot then live changes. Closed ones are pruned on the next
     // fan-out. This is the feed the fabric controller consumes (EVPN↔fabric bridge).
@@ -5071,7 +5071,7 @@ async fn handle_evpn_event(
     evis: &mut [(EvpnInstanceCfg, EviTable)],
     ip_vrfs: &mut [(IpVrfCfg, IpVrfTable)],
     mh: &mut MhTable,
-    evpn_from: &mut BTreeMap<EvpnNlri, IpAddr>,
+    evpn_from: &mut BTreeMap<EvpnKey, IpAddr>,
     evpn_subscribers: &mut Vec<Subscriber<EvpnEvent>>,
     local: &Local,
     sessions: &HashMap<IpAddr, mpsc::Sender<SessionCmd>>,
@@ -5112,12 +5112,12 @@ async fn handle_evpn_event(
     let (old, new, cmd) = match ev {
         EvpnRibEvent::Best { nlri, path } => {
             let new = path.peer_addr;
-            let old = evpn_from.insert(nlri.clone(), new);
+            let old = evpn_from.insert(nlri.key(), new);
             let route = EvpnPropRoute { nlri, path };
             (old, Some(new), SessionCmd::PropagateEvpn(vec![route]))
         }
         EvpnRibEvent::Withdrawn(nlri) => {
-            let old = evpn_from.remove(&nlri);
+            let old = evpn_from.remove(&nlri.key());
             let cmd = SessionCmd::WithdrawEvpn(RouteSource::Learned, vec![nlri]);
             (old, None, cmd)
         }
@@ -6827,7 +6827,7 @@ struct Session<'a> {
     /// session are tracked by the central task instead ([`AddPathState::out`]).
     out_unicast: Announced<Prefix>,
     /// The EVPN routes this peer holds from us.
-    out_evpn: Announced<EvpnNlri>,
+    out_evpn: Announced<EvpnKey>,
     /// The VPN-IPv4 routes this peer holds from us (always originated by a VRF).
     out_vpn: Announced<VpnKey>,
     hold_deadline: Instant,
@@ -7660,8 +7660,7 @@ impl Session<'_> {
             .await?;
         }
         for r in routes {
-            self.out_evpn
-                .insert(r.nlri.clone(), RouteSource::Originated);
+            self.out_evpn.insert(r.nlri.key(), RouteSource::Originated);
         }
         Ok(())
     }
@@ -7701,7 +7700,7 @@ impl Session<'_> {
                 ..Default::default()
             }))
             .await?;
-            self.out_evpn.insert(r.nlri.clone(), RouteSource::Learned);
+            self.out_evpn.insert(r.nlri.key(), RouteSource::Learned);
         }
         self.retract_evpn(RouteSource::Learned, &refused).await
     }
@@ -7789,7 +7788,7 @@ impl Session<'_> {
     async fn retract_evpn(&mut self, source: RouteSource, nlris: &[EvpnNlri]) -> Result<()> {
         let withdrawn: Vec<EvpnNlri> = nlris
             .iter()
-            .filter(|n| self.out_evpn.remove(n, source))
+            .filter(|n| self.out_evpn.remove(&n.key(), source))
             .cloned()
             .collect();
         if withdrawn.is_empty() {

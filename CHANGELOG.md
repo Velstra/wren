@@ -416,6 +416,11 @@ follows [Semantic Versioning](https://semver.org/).
   UPDATE could also pass for the IPv4 End-of-RIB marker and end a graceful restart
   early. A VPN-IPv4 UPDATE without ORIGIN or AS_PATH was accepted; it is now a
   withdrawal, as for the other families.
+- **BGP: an EVPN route is identified without its labels, ESI and gateway.** RFC 7432
+  §7.1 and §7.2 and RFC 9136 §3.1 treat these fields as attributes of the route. wren
+  took them for a part of its key, so a route announced again with another label or, for
+  a MAC or a prefix, another ESI stood beside the old one, and a withdrawal that did
+  not repeat them left the route in place.
 - **BGP: IPv4 routes in MP_REACH_NLRI with an IPv4 next hop are used.** RFC 4760 §3
   allows them; wren ignored them silently and kept an older route to the same prefix.
 - **BGP: IPv4 routes with an IPv6 next hop (RFC 8950) can be withdrawn in

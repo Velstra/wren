@@ -47,7 +47,7 @@ struct Rig {
     add_path: bool,
     /// The unicast routes the peer holds, as `(prefix, Path Identifier)`.
     routes: BTreeSet<(Prefix, u32)>,
-    evpn: BTreeSet<EvpnNlri>,
+    evpn: BTreeSet<EvpnKey>,
     vpn: BTreeSet<VpnKey>,
 }
 
@@ -103,7 +103,7 @@ impl Rig {
             withdrawn += 1;
         }
         for n in mp_unreach_evpn(u) {
-            assert!(self.evpn.remove(n), "{n:?} was not held");
+            assert!(self.evpn.remove(&n.key()), "{n:?} was not held");
             withdrawn += 1;
         }
         for n in mp_unreach_vpn(u) {
@@ -117,7 +117,7 @@ impl Rig {
             self.routes.extend(nlri.iter().map(|p| (*p, 0)));
         }
         if let Some((_, nlri)) = mp_reach_evpn(u) {
-            self.evpn.extend(nlri.iter().cloned());
+            self.evpn.extend(nlri.iter().map(|n| n.key()));
         }
         if let Some((_, nlri)) = mp_reach_vpn(u) {
             self.vpn.extend(nlri.iter().map(|n| n.key()));
@@ -376,7 +376,7 @@ async fn an_evpn_route_that_stops_being_exportable_is_withdrawn() {
     };
     for refused in [own, ibgp, no_advertise] {
         assert_eq!(rig.run(announce(good.clone())).await, 0);
-        assert!(rig.evpn.contains(&nlri));
+        assert!(rig.evpn.contains(&nlri.key()));
         assert_eq!(rig.run(announce(refused.clone())).await, 1);
         assert_eq!(rig.run(announce(refused)).await, 0);
     }
