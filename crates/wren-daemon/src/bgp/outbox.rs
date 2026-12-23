@@ -22,6 +22,9 @@ use wren_bgp::vpn::VpnKey;
 use super::pack::UnicastNlri;
 use super::{EvpnOriginRoute, FlowSpecRuleCfg, OriginRoute, VpnAdvert};
 
+/// How many routes of a whole table are written at a time.
+const TABLE_PORTION: usize = 1000;
+
 /// What is to be announced for a unicast route.
 #[derive(Clone)]
 pub(super) enum UnicastRoute {
@@ -168,6 +171,27 @@ impl Outbox {
         lanes.fresh = true;
     }
 
+    /// Write a whole table with `put`, in portions, so that the session can take routes
+    /// in between.
+    pub(super) fn write_table<T>(
+        &self,
+        table: impl IntoIterator<Item = T>,
+        put: impl Fn(&mut Lanes, T),
+    ) {
+        let mut table = table.into_iter();
+        loop {
+            let portion: Vec<T> = table.by_ref().take(TABLE_PORTION).collect();
+            if portion.is_empty() {
+                return;
+            }
+            self.write(|lanes| {
+                for route in portion {
+                    put(lanes, route);
+                }
+            });
+        }
+    }
+
     /// Take changes.
     pub(super) fn take<R>(&self, take: impl FnOnce(&mut Lanes) -> R) -> R {
         take(&mut self.lanes.lock().unwrap_or_else(PoisonError::into_inner))
@@ -192,6 +216,11 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::net::Ipv4Addr;
+
+    use wren_core::Prefix;
+
     use super::*;
 
     fn taken(lane: &mut Lane<u32, &'static str>, max: usize) -> Vec<(u32, Option<&'static str>)> {
@@ -256,6 +285,26 @@ mod tests {
         lane.put(1, Some("later"));
         assert_eq!(lane.take(10), (vec![], true));
         assert_eq!(lane.take(10), (vec![(1, Some("later"))], false));
+    }
+
+    #[test]
+    fn a_table_is_written_in_portions() {
+        let routes = 2 * TABLE_PORTION + 1;
+        let outbox = Outbox::default();
+        let waiting = || outbox.take(|lanes| lanes.ipv4.len());
+        let mut seen = BTreeSet::new();
+        let table = (0..routes as u32).map(|i| {
+            seen.insert(waiting());
+            UnicastNlri::from(Prefix::new(Ipv4Addr::from(i << 8).into(), 24).unwrap())
+        });
+        outbox.write_table(table, |lanes, nlri| lanes.ipv4.put(nlri, None));
+        assert_eq!(waiting(), routes);
+        let portions = [0, TABLE_PORTION, 2 * TABLE_PORTION];
+        assert_eq!(
+            seen,
+            BTreeSet::from(portions),
+            "the session is not shut out"
+        );
     }
 
     #[tokio::test]

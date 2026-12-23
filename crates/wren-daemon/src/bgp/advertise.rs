@@ -230,34 +230,38 @@ impl Tables<'_> {
         match (afi, safi) {
             (AFI_IPV4 | AFI_IPV6, SAFI_UNICAST) => self.offer_unicast(session, afi == AFI_IPV4),
             (AFI_L2VPN, SAFI_EVPN) => self.offer_evpn(session),
-            (AFI_IPV4 | AFI_IPV6, SAFI_FLOWSPEC) => session.routes.write(|lanes| {
-                for rule in self.flowspec.iter().filter(|r| r.nlri.afi == afi) {
-                    lanes
-                        .flowspec
-                        .put(rule.nlri.clone(), Some(Arc::clone(rule)));
-                }
-            }),
-            (AFI_IPV4 | AFI_IPV6, SAFI_SR_POLICY) => session.routes.write(|lanes| {
-                for (nlri, policy) in self.sr_policies {
-                    if nlri.endpoint.is_ipv6() == (afi == AFI_IPV6) {
+            (AFI_IPV4 | AFI_IPV6, SAFI_FLOWSPEC) => {
+                let rules = self.flowspec.iter().filter(|r| r.nlri.afi == afi);
+                session.routes.write_table(rules, |lanes, rule| {
+                    let nlri = rule.nlri.clone();
+                    lanes.flowspec.put(nlri, Some(Arc::clone(rule)));
+                });
+            }
+            (AFI_IPV4 | AFI_IPV6, SAFI_SR_POLICY) => {
+                let ipv6 = afi == AFI_IPV6;
+                let policies = self.sr_policies.iter();
+                let policies = policies.filter(|(nlri, _)| nlri.endpoint.is_ipv6() == ipv6);
+                session
+                    .routes
+                    .write_table(policies, |lanes, (nlri, policy)| {
                         lanes.sr_policy.put(*nlri, Some(Arc::clone(policy)));
-                    }
-                }
-            }),
-            (AFI_LINK_STATE, SAFI_LINK_STATE) => session.routes.write(|lanes| {
-                for (nlri, attribute) in self.link_state {
-                    lanes
-                        .link_state
-                        .put(nlri.clone(), Some(Arc::clone(attribute)));
-                }
-            }),
-            (AFI_IPV4, SAFI_MPLS_VPN) => session.routes.write(|lanes| {
-                for route in &self.vpnv4 {
-                    lanes
-                        .vpnv4
-                        .put(route.nlri.key(), Some(Arc::new(route.clone())));
-                }
-            }),
+                    });
+            }
+            (AFI_LINK_STATE, SAFI_LINK_STATE) => {
+                let objects = self.link_state;
+                session
+                    .routes
+                    .write_table(objects, |lanes, (nlri, attribute)| {
+                        let attribute = Arc::clone(attribute);
+                        lanes.link_state.put(nlri.clone(), Some(attribute));
+                    });
+            }
+            (AFI_IPV4, SAFI_MPLS_VPN) => {
+                session.routes.write_table(&self.vpnv4, |lanes, route| {
+                    let nlri = route.nlri.key();
+                    lanes.vpnv4.put(nlri, Some(Arc::new(route.clone())));
+                });
+            }
             _ => {}
         }
     }
@@ -287,33 +291,37 @@ impl Tables<'_> {
             .default_route
             .iter()
             .map(|route| (route.prefix, UnicastRoute::Originated(Arc::clone(route))));
-        session.routes.write(|lanes| {
-            for (prefix, route) in default.chain(ours).chain(learned) {
-                if prefix.is_ipv4() != ipv4 {
-                    continue;
-                }
-                if let Some(route) = session.own_view(prefix, Some(route)) {
-                    let nlri = UnicastNlri::from(prefix);
-                    lanes.unicast(&nlri).put(nlri, Some(route));
-                }
-            }
+        let routes = default.chain(ours).chain(learned);
+        let routes = routes
+            .filter(|(prefix, _)| prefix.is_ipv4() == ipv4)
+            .filter_map(|(prefix, route)| {
+                let route = session.own_view(prefix, Some(route))?;
+                Some((UnicastNlri::from(prefix), route))
+            });
+        session.routes.write_table(routes, |lanes, (nlri, route)| {
+            lanes.unicast(&nlri).put(nlri, Some(route));
         });
     }
 
     fn offer_evpn(&self, session: &SessionHandle) {
-        session.routes.write(|lanes| {
-            for (key, route) in self.evpn_originated {
-                let route = EvpnRoute::Originated(Arc::clone(route));
-                lanes.evpn.put(key.clone(), Some(route));
-            }
-            for (nlri, path) in self.evpn_rib.iter_best() {
-                let key = nlri.key();
-                if !self.evpn_originated.contains_key(&key) {
-                    let route = EvpnRoute::Learned(nlri.clone(), Arc::new(path.clone()));
-                    lanes.evpn.put(key, Some(route));
-                }
-            }
-        });
+        let ours = self
+            .evpn_originated
+            .iter()
+            .map(|(key, route)| (key.clone(), EvpnRoute::Originated(Arc::clone(route))));
+        let learned = self
+            .evpn_rib
+            .iter_best()
+            .map(|(nlri, path)| (nlri.key(), nlri, path))
+            .filter(|(key, ..)| !self.evpn_originated.contains_key(key))
+            .map(|(key, nlri, path)| {
+                let route = EvpnRoute::Learned(nlri.clone(), Arc::new(path.clone()));
+                (key, route)
+            });
+        session
+            .routes
+            .write_table(ours.chain(learned), |lanes, (key, route)| {
+                lanes.evpn.put(key, Some(route));
+            });
     }
 }
 
