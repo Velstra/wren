@@ -109,6 +109,8 @@ const FAR: Duration = Duration::from_secs(86_400);
 /// is 0 (keepalives disabled, so there is no hold time to tie it to): the "large"
 /// four-minute hold time RFC 4271 §8.2.2 suggests while the OPEN is outstanding.
 const WRITE_DEADLINE_NO_HOLD: Duration = Duration::from_secs(240);
+/// How many octets of a session may wait in the kernel to be sent; see [`limit_unsent`].
+const UNSENT_LIMIT: i32 = 16 * 1024;
 /// Cease NOTIFICATION subcode 7, "Connection Collision Resolution" (RFC 4486 §4) —
 /// sent to the connection that loses §6.8 collision detection.
 const CEASE_COLLISION: u8 = 7;
@@ -5631,6 +5633,19 @@ fn write_deadline(hold: u16) -> Duration {
     }
 }
 
+/// Keep at most [`UNSENT_LIMIT`] octets waiting in the kernel (`TCP_NOTSENT_LOWAT`).
+/// Without it, the kernel takes more data for a full socket only once a third of the
+/// send buffer is free. A peer that reads slowly but steadily can need longer for that
+/// than [`write_deadline`]. What waits in the session instead can still be replaced by a
+/// newer state of the route. A failure is logged but not fatal.
+fn limit_unsent(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    if let Err(e) = setsockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, UNSENT_LIMIT) {
+        debug!(error = %e, "could not set TCP_NOTSENT_LOWAT");
+    }
+}
+
 /// Set the session send TTL for a multihop eBGP peer (`ebgp-multihop`): a
 /// non-directly-connected eBGP neighbour is several hops away, so the default TTL
 /// (which BGP normally leaves at the system default) would not reach it. Raises the
@@ -5691,6 +5706,7 @@ async fn drive_session(
     // The Hold Time to propose in our OPEN: this neighbour's `hold-time` override if set,
     // else the global default.
     let local_hold = peer.hold_time.unwrap_or(local.hold_time);
+    limit_unsent(&stream);
     let (rd, wr) = stream.into_split();
     let mut rd = MessageReader::new(rd);
 
@@ -8753,6 +8769,39 @@ mod tests {
         assert_eq!(write_deadline(3), Duration::from_secs(3));
         // Hold time 0 disables keepalives, not the bound on a stuck write.
         assert_eq!(write_deadline(0), WRITE_DEADLINE_NO_HOLD);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_reads_slowly_but_steadily_meets_the_write_deadline() {
+        use std::os::fd::AsRawFd;
+        use tokio::io::AsyncReadExt as _;
+        const MESSAGES: usize = 70;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let set = |fd, option, value| setsockopt_i32(fd, libc::SOL_SOCKET, option, value).unwrap();
+        set(listener.as_raw_fd(), libc::SO_RCVBUF, 8 * 1024);
+        let ours = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        // Like one that has grown while the peer was faster.
+        set(ours.as_raw_fd(), libc::SO_SNDBUF, 128 * 1024);
+        limit_unsent(&ours);
+        let (mut theirs, _) = listener.accept().await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut part = [0; wren_bgp::MAX_MESSAGE_LEN];
+            for _ in 0..MESSAGES {
+                theirs.read_exact(&mut part).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        });
+        let (_rd, wr) = ours.into_split();
+        let mut writer = MessageWriter::new(wr);
+        for _ in 0..MESSAGES {
+            writer.push_update(vec![0; wren_bgp::MAX_MESSAGE_LEN]);
+        }
+        while !writer.is_idle() {
+            writer.write(Duration::from_secs(1)).await.unwrap();
+        }
+        reader.await.unwrap();
     }
 
     #[test]
