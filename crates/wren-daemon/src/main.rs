@@ -2503,6 +2503,13 @@ fn build_bgp_config(
         if let Some(0) = n.local_as {
             anyhow::bail!("bgp neighbor {addr} local-as must be non-zero");
         }
+        // ADD-PATH also puts Path Identifiers before the IPv4 routes in MP_REACH_NLRI and
+        // MP_UNREACH_NLRI (RFC 7911 §3), where this version neither writes nor reads them.
+        // A peer that sent them would give us routes that nobody announced.
+        let add_path = n.add_path && !n.extended_nexthop;
+        if n.add_path && !add_path {
+            warn!(peer = %addr, "add-path is not used on a neighbour with extended-nexthop");
+        }
         peers.push(bgp::BgpPeerCfg {
             addr,
             scope_id,
@@ -2515,7 +2522,7 @@ fn build_bgp_config(
             ao_key_id: n.ao_key_id.unwrap_or(100),
             max_prefix: n.max_prefix.filter(|&m| m > 0),
             default_originate: n.default_originate,
-            add_path: n.add_path,
+            add_path,
             ext_nexthop: n.extended_nexthop,
             evpn: n.evpn,
             flowspec: n.flowspec,
@@ -4043,6 +4050,22 @@ mod tests {
         assert_eq!(p.description.as_deref(), Some("transit"));
         assert!(p.shutdown);
         assert_eq!(p.hold_time, Some(30));
+    }
+
+    #[test]
+    fn bgp_add_path_is_not_offered_together_with_extended_nexthop() {
+        let offers = |options: &str| {
+            let neighbor = "address = \"192.0.2.1\"\nremote-as = 65001\n";
+            let bgp = "router-id = \"192.0.2.9\"\n[bgp]\nenabled = true\nlocal-as = 65000\n[[bgp.neighbor]]\n";
+            let resolved = resolve_bgp(&format!("{bgp}{neighbor}{options}")).unwrap();
+            let peer = &resolved.peers[0];
+            (peer.add_path, peer.ext_nexthop)
+        };
+        assert_eq!(offers("add-path = true"), (true, false));
+        assert_eq!(
+            offers("add-path = true\nextended-nexthop = true"),
+            (false, true)
+        );
     }
 
     #[test]

@@ -40,6 +40,12 @@ follows [Semantic Versioning](https://semver.org/).
   MP_UNREACH_NLRI. Wren ignored that, so the route stayed in the kernel until the
   session ended. After a graceful restart such routes were also removed although the peer
   had announced them again.
+- **No more invented routes with `add-path` and `extended-nexthop` on one neighbour.** Wren
+  did not read the path identifiers before IPv4 routes with an IPv6 next hop. It took
+  them for prefixes and installed routes that the peer never announced, among them a
+  default route. It did not write them either, so FRR ended the session again and again.
+  Wren now does not offer `add-path` to a neighbour with `extended-nexthop` and logs a
+  warning.
 - **OSPFv3 reaches Full with FRR.** The LSA headers in Wren's Database
   Description packets had length and checksum 0 for its own LSAs. FRR rejects
   such a packet as malformed, so no OSPFv3 adjacency with it reached Full. Both
