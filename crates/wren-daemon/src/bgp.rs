@@ -3359,49 +3359,18 @@ pub async fn run(
                         None => warn!(peer = %peer, "UPDATE with NLRI but no NEXT_HOP — ignored"),
                     }
                 }
-                // IPv6 reachability: MP_REACH_NLRI carries its own next hop (RFC 4760).
-                // A link-local next hop (RFC 2545) is pinned to the ingress interface.
-                if let Some((nh6, nlri, is_link_local)) =
-                    mp_reach_v6(&update).filter(|_| !import_deny)
+                // Unicast reachability in MP_REACH_NLRI, which carries its own next hop
+                // (RFC 4760). A link-local one (RFC 2545) is pinned to the ingress
+                // interface.
+                for (next_hop, nlri, is_link_local) in
+                    mp_reach_unicast(&update).filter(|_| !import_deny)
                 {
                     let iface = if is_link_local {
                         ingress_iface.clone()
                     } else {
                         None
                     };
-                    let mut path = build_path(&update, IpAddr::V6(nh6), iface, facts);
-                    path.otc = path.otc.or(otc_add);
-                    for p in nlri {
-                        import_and_install(
-                            import,
-                            peer,
-                            0,
-                            *p,
-                            &path,
-                            &roa,
-                            rpki_reject,
-                            &mut rib,
-                            vrf_table,
-                            &updates,
-                            &sessions,
-                            &teardown,
-                        )
-                        .await;
-                    }
-                }
-                // IPv4-over-IPv6 reachability (RFC 5549): MP_REACH_NLRI with IPv4 NLRI
-                // and an IPv6 next hop. The IPv4 prefix is installed via the IPv6
-                // gateway (the kernel uses RTA_VIA). A link-local next hop is pinned to
-                // the ingress interface, like the IPv6-unicast case.
-                if let Some((nh6, nlri, is_link_local)) =
-                    mp_reach_v4_over_v6(&update).filter(|_| !import_deny)
-                {
-                    let iface = if is_link_local {
-                        ingress_iface.clone()
-                    } else {
-                        None
-                    };
-                    let mut path = build_path(&update, IpAddr::V6(nh6), iface, facts);
+                    let mut path = build_path(&update, next_hop, iface, facts);
                     path.otc = path.otc.or(otc_add);
                     for p in nlri {
                         import_and_install(
@@ -4577,13 +4546,11 @@ fn mp_reach_to_unreach(attribute: PathAttribute) -> PathAttribute {
     }
 }
 
-/// Every unicast prefix an UPDATE announces: IPv4 NLRI, IPv6, and IPv4 with an IPv6
-/// next hop (RFC 8950).
+/// Every unicast prefix an UPDATE announces, in the IPv4 NLRI field and in
+/// MP_REACH_NLRI.
 fn reachable_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
-    let mp = mp_reach_v6(update)
-        .into_iter()
-        .chain(mp_reach_v4_over_v6(update));
-    update.nlri.iter().chain(mp.flat_map(|(_, nlri, _)| nlri))
+    let mp = mp_reach_unicast(update).flat_map(|(_, nlri, _)| nlri);
+    update.nlri.iter().chain(mp)
 }
 
 /// Whether a received UPDATE's reachability must be ignored for confederation loop
@@ -4625,49 +4592,25 @@ fn base_next_hop(update: &Update) -> Option<Ipv4Addr> {
     })
 }
 
-/// The MP_REACH_NLRI (IPv6 unicast) of an UPDATE: the next hop to install, the
-/// reachable prefixes, and whether the next hop is a link-local (RFC 4760 §3 /
-/// RFC 2545 §3). A 32-octet next hop carries the speaker's link-local after the
-/// global; we forward over that link-local (pinned to the ingress interface),
-/// which is what the peer intended on the shared link. Otherwise the global.
-fn mp_reach_v6(update: &Update) -> Option<(Ipv6Addr, &[Prefix], bool)> {
-    update.attributes.iter().find_map(|a| match a {
-        PathAttribute::MpReachNlri {
-            afi,
-            next_hop,
-            nlri,
-            ..
-        } if *afi == AFI_IPV6 => {
-            let (global, link_local) = wren_bgp::decode_v6_next_hop(next_hop)?;
-            match link_local {
-                Some(ll) => Some((ll, nlri.as_slice(), true)),
-                None => Some((global, nlri.as_slice(), false)),
-            }
+/// The unicast MP_REACH_NLRI of an UPDATE: the next hop to install, the reachable
+/// prefixes, and whether the next hop is a link-local. The prefixes are IPv6 or IPv4, and
+/// IPv4 ones have an IPv4 next hop (RFC 4760 §3) or an IPv6 one (RFC 8950), which the
+/// kernel installs with RTA_VIA.
+///
+/// A 32-octet next hop carries the speaker's link-local after the global one (RFC 2545
+/// §3). We forward over the link-local (pinned to the ingress interface), which is what
+/// the peer intended on the shared link.
+fn mp_reach_unicast(update: &Update) -> impl Iterator<Item = (IpAddr, &[Prefix], bool)> {
+    update.attributes.iter().filter_map(|a| {
+        let PathAttribute::MpReachNlri { next_hop, nlri, .. } = a else {
+            return None;
+        };
+        if let Ok(v4) = <[u8; 4]>::try_from(next_hop.as_slice()) {
+            return Some((IpAddr::from(v4), nlri.as_slice(), false));
         }
-        _ => None,
-    })
-}
-
-/// The MP_REACH_NLRI carrying **IPv4** NLRI with an **IPv6** next hop (RFC 5549 /
-/// RFC 8950): the IPv6 next hop to install, the reachable IPv4 prefixes, and whether
-/// the next hop is a link-local (a 32-octet next hop carries the link-local after the
-/// global; we forward over the link-local pinned to the ingress interface). The
-/// kernel installs each IPv4 prefix via this IPv6 gateway (RTA_VIA).
-fn mp_reach_v4_over_v6(update: &Update) -> Option<(Ipv6Addr, &[Prefix], bool)> {
-    update.attributes.iter().find_map(|a| match a {
-        PathAttribute::MpReachNlri {
-            afi,
-            safi,
-            next_hop,
-            nlri,
-        } if *afi == AFI_IPV4 && *safi == SAFI_UNICAST && next_hop.len() >= 16 => {
-            let (global, link_local) = wren_bgp::decode_v6_next_hop(next_hop)?;
-            match link_local {
-                Some(ll) => Some((ll, nlri.as_slice(), true)),
-                None => Some((global, nlri.as_slice(), false)),
-            }
-        }
-        _ => None,
+        let (global, link_local) = wren_bgp::decode_v6_next_hop(next_hop)?;
+        let next_hop = IpAddr::V6(link_local.unwrap_or(global));
+        Some((next_hop, nlri.as_slice(), link_local.is_some()))
     })
 }
 
@@ -9821,7 +9764,7 @@ mod tests {
                     .any(|a| matches!(a, PathAttribute::NextHop(_))),
                 "IPv4 NEXT_HOP sent"
             );
-            if mp_reach_v6(&u).is_some() {
+            if mp_reach_unicast(&u).next().is_some() {
                 saw_v6_route = true;
             }
             if u.end_of_rib() == Some((AFI_IPV6, SAFI_UNICAST)) {

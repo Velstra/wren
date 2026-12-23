@@ -416,6 +416,8 @@ follows [Semantic Versioning](https://semver.org/).
   UPDATE could also pass for the IPv4 End-of-RIB marker and end a graceful restart
   early. A VPN-IPv4 UPDATE without ORIGIN or AS_PATH was accepted; it is now a
   withdrawal, as for the other families.
+- **BGP: IPv4 routes in MP_REACH_NLRI with an IPv4 next hop are used.** RFC 4760 §3
+  allows them; wren ignored them silently and kept an older route to the same prefix.
 - **BGP: IPv4 routes with an IPv6 next hop (RFC 8950) can be withdrawn in
   MP_UNREACH_NLRI.** wren ignored such a withdrawal and kept the route. After a
   graceful restart it also flushed these routes at End-of-RIB although the peer had

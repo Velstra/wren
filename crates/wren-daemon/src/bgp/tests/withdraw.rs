@@ -113,7 +113,7 @@ impl Rig {
         for (i, p) in u.nlri.iter().enumerate() {
             self.routes.insert((*p, id(&u.nlri_path_ids, i)));
         }
-        if let Some((_, nlri, _)) = mp_reach_v6(u) {
+        for (_, nlri, _) in mp_reach_unicast(u) {
             self.routes.extend(nlri.iter().map(|p| (*p, 0)));
         }
         if let Some((_, nlri)) = mp_reach_evpn(u) {
@@ -747,4 +747,42 @@ fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() 
     assert_eq!(reachable_unicast(&announce).collect::<Vec<_>>(), [&prefix]);
     let withdraw = received(withdraw);
     assert_eq!(mp_unreach_unicast(&withdraw).collect::<Vec<_>>(), [&prefix]);
+}
+
+#[test]
+fn ipv4_in_mp_reach_may_have_an_ipv4_next_hop() {
+    // RFC 4760 §3 lets a speaker announce IPv4 unicast in MP_REACH_NLRI with the next
+    // hop of that family. The routes replace the ones announced before in any case.
+    let prefix = pfx("10.8.0.0/16");
+    let announce = |next_hop: Vec<u8>| Update {
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(vec![]),
+            PathAttribute::MpReachNlri {
+                afi: AFI_IPV4,
+                safi: SAFI_UNICAST,
+                next_hop,
+                nlri: vec![prefix],
+            },
+        ],
+        ..Default::default()
+    };
+    let received = |u: Update| {
+        let wire = Message::Update(u).encode(true, AddPath::ipv4(false));
+        match Message::decode(&wire, true, AddPath::ipv4(false)) {
+            Ok(Message::Update(u)) => u,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let u = received(announce(vec![192, 0, 2, 7]));
+    let next_hop = "192.0.2.7".parse().unwrap();
+    assert_eq!(
+        mp_reach_unicast(&u).collect::<Vec<_>>(),
+        [(next_hop, [prefix].as_slice(), false)]
+    );
+    assert_eq!(reachable_unicast(&u).collect::<Vec<_>>(), [&prefix]);
+    // A length that fits no address: the routes are withdrawn.
+    let u = received(announce(vec![192, 0, 2, 7, 0]));
+    assert_eq!(mp_reach_unicast(&u).count(), 0);
+    assert_eq!(mp_unreach_unicast(&u).collect::<Vec<_>>(), [&prefix]);
 }
