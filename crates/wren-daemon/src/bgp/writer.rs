@@ -42,10 +42,6 @@ impl<W: AsyncWrite + Unpin> MessageWriter<W> {
         }
     }
 
-    pub(super) fn get_ref(&self) -> &W {
-        &self.wr
-    }
-
     /// Queue an encoded UPDATE.
     pub(super) fn push_update(&mut self, message: Vec<u8>) {
         self.updates.push_back(message);
