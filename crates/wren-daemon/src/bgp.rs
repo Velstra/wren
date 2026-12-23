@@ -3242,7 +3242,7 @@ pub async fn run(
                 // rule into the FlowSpec RIB. The action rides in the path's
                 // ext-communities (RFC 8955 §7), captured by `build_path`. FlowSpec has
                 // no next hop, so the path's next hop is the advertising peer.
-                if let Some((afi, nlris)) = mp_reach_flowspec(&update) {
+                if let Some((afi, nlris)) = mp_reach_flowspec(&update, peer) {
                     let path = build_path(&update, peer, None, facts);
                     for spec in nlris {
                         let nlri = FlowSpecNlri { afi, spec };
@@ -4168,15 +4168,25 @@ fn mp_unreach_evpn(update: &Update) -> &[EvpnNlri] {
 /// The MP_REACH_NLRI carrying FlowSpec rules (SAFI 133, RFC 8955 §4): the AFI and
 /// the flow specifications (owned, so the caller can install them while `update`
 /// stays borrowed elsewhere). The next hop is ignored (§4).
-fn mp_reach_flowspec(update: &Update) -> Option<(u16, Vec<FlowSpec>)> {
-    update.attributes.iter().find_map(|a| match a {
-        PathAttribute::MpReachFlowSpec { afi, nlri, .. } => Some((*afi, nlri.clone())),
+///
+/// Leaves out the rules with an offset in a prefix (RFC 8956 §3.1). They are valid, but
+/// nothing behind the FlowSpec RIB can match on the middle of an address.
+fn mp_reach_flowspec(update: &Update, peer: IpAddr) -> Option<(u16, Vec<FlowSpec>)> {
+    let (afi, nlri) = update.attributes.iter().find_map(|a| match a {
+        PathAttribute::MpReachFlowSpec { afi, nlri, .. } => Some((*afi, nlri)),
         _ => None,
-    })
+    })?;
+    let (ignored, usable): (Vec<_>, Vec<_>) =
+        nlri.iter().cloned().partition(FlowSpec::has_prefix_offset);
+    if let Some(first) = ignored.first() {
+        warn!(%peer, rules = ignored.len(), %first, "FlowSpec rules with a prefix offset are not supported; ignored");
+    }
+    Some((afi, usable))
 }
 
 /// The MP_UNREACH_NLRI FlowSpec withdrawals of an UPDATE (SAFI 133, RFC 8955),
-/// returned as owned NLRI keyed by their AFI.
+/// returned as owned NLRI keyed by their AFI. Those that [`mp_reach_flowspec`] leaves
+/// out were never installed and are left out here too.
 fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
     update
         .attributes
@@ -4185,6 +4195,7 @@ fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
             PathAttribute::MpUnreachFlowSpec { afi, withdrawn } => Some(
                 withdrawn
                     .iter()
+                    .filter(|spec| !spec.has_prefix_offset())
                     .map(|spec| FlowSpecNlri {
                         afi: *afi,
                         spec: spec.clone(),
@@ -7158,6 +7169,34 @@ mod tests {
     /// A 32-bit BGP identifier (router id) — stays `Ipv4Addr` even for IPv6 sessions.
     fn id(o: [u8; 4]) -> Ipv4Addr {
         Ipv4Addr::from(o)
+    }
+
+    #[test]
+    fn flowspec_rules_with_a_prefix_offset_are_left_out_both_ways() {
+        // One UPDATE, both ways: a rule with an offset of 3, then one without.
+        let rules = [
+            6, 1, 20, 3, 0x45, 0x87, 0x80, 7, 1, 32, 0, 0x20, 1, 0xd, 0xb8,
+        ];
+        let reach = [&[0, 2, SAFI_FLOWSPEC, 0, 0][..], &rules].concat();
+        let unreach = [&[0, 2, SAFI_FLOWSPEC][..], &rules].concat();
+        let attributes = [(14, reach), (15, unreach)].map(|(ty, value)| {
+            let raw = [&[0x80, ty, value.len() as u8][..], &value].concat();
+            match PathAttribute::decode(&raw, true).expect("valid rules").0 {
+                wren_bgp::attr::AttrOutcome::Keep(attr) => attr,
+                other => panic!("{other:?}"),
+            }
+        });
+        let update = Update {
+            attributes: attributes.to_vec(),
+            ..Default::default()
+        };
+        let (afi, usable) = mp_reach_flowspec(&update, ip([192, 0, 2, 1])).unwrap();
+        assert_eq!(afi, AFI_IPV6);
+        let shown: Vec<String> = usable.iter().map(|r| r.to_string()).collect();
+        assert_eq!(shown, ["dst 2001:db8::/32"]);
+        let withdrawn = mp_unreach_flowspec(&update);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].spec, usable[0]);
     }
 
     #[test]

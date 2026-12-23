@@ -46,6 +46,11 @@ follows [Semantic Versioning](https://semver.org/).
   default route. It did not write them either, so FRR ended the session again and again.
   Wren now does not offer `add-path` to a neighbour with `extended-nexthop` and logs a
   warning.
+- **IPv6 FlowSpec rules are read as IPv6.** An IPv6 prefix in a rule carries an offset
+  between its length and its bits (RFC 8956), which wren did not know. It now installs
+  such rules with their IPv6 prefix, and they appear in `show bgp flowspec` and
+  `monitor flowspec`. A rule with an offset other than 0 is valid, but wren cannot use
+  it: it ignores that rule, logs the neighbour, and takes the other rules of the UPDATE.
 - **OSPFv3 reaches Full with FRR.** The LSA headers in Wren's Database
   Description packets had length and checksum 0 for its own LSAs. FRR rejects
   such a packet as malformed, so no OSPFv3 adjacency with it reached Full. Both

@@ -10,14 +10,17 @@
 //! components MUST appear in increasing type order.
 //!
 //! The matching traffic actions (rate-limit / discard, marking, …) ride as extended
-//! communities on the same UPDATE (§7). This module is the dependency-free codec;
-//! it is IPv4 (AFI 1) only.
+//! communities on the same UPDATE (§7). This module is the dependency-free codec for
+//! IPv4 (AFI 1) and IPv6 (AFI 2) rules. An IPv6 prefix component has an offset between
+//! its length and its bits (RFC 8956 §3.1); one that is not 0 is kept as a
+//! [`PrefixPart`]. The IPv6 flow label (type 13) is not known here.
 
 use std::fmt;
+use std::net::IpAddr;
 
 use wren_core::Prefix;
 
-use crate::{decode_prefix, encode_prefix};
+use crate::{decode_prefix, decode_prefix_v6, encode_prefix, AFI_IPV4, AFI_IPV6};
 
 /// SAFI for "Dissemination of Flow Specification rules" (RFC 8955 §3.1).
 pub const SAFI_FLOWSPEC: u8 = 133;
@@ -110,6 +113,21 @@ pub enum Component {
     Dscp(Vec<NumOp>),
     /// Type 12 — fragment (bitmask).
     Fragment(Vec<BitOp>),
+    /// Type 1 or 2 of an IPv6 rule that matches from the middle of the address.
+    PrefixPart(PrefixPart),
+}
+
+/// The bits `offset..len` of an IPv6 address (RFC 8956 §3.1), which no prefix can say.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PrefixPart {
+    /// The component type: destination or source prefix.
+    pub type_code: u8,
+    /// The end of the matched bits.
+    pub len: u8,
+    /// Their start, more than 0.
+    pub offset: u8,
+    /// The matched bits, from the first octet's top bit.
+    pub pattern: Vec<u8>,
 }
 
 impl Component {
@@ -129,6 +147,7 @@ impl Component {
             Component::PktLen(_) => PKT_LEN,
             Component::Dscp(_) => DSCP,
             Component::Fragment(_) => FRAGMENT,
+            Component::PrefixPart(part) => part.type_code,
         }
     }
 }
@@ -161,9 +180,15 @@ impl FlowSpec {
         out.extend_from_slice(&body);
     }
 
-    /// Decode one FlowSpec NLRI from the front of `buf`, returning it and the number
-    /// of bytes consumed.
-    pub fn decode(buf: &[u8]) -> Option<(FlowSpec, usize)> {
+    /// Whether the rule matches a part of an address that starts past its first bit.
+    pub fn has_prefix_offset(&self) -> bool {
+        let part = |c: &Component| matches!(c, Component::PrefixPart(_));
+        self.components.iter().any(part)
+    }
+
+    /// Decode one FlowSpec NLRI of the address family `afi` from the front of `buf`,
+    /// returning it and the number of bytes consumed.
+    pub fn decode(buf: &[u8], afi: u16) -> Option<(FlowSpec, usize)> {
         let first = *buf.first()?;
         let (len, hdr) = if first & 0xf0 == 0xf0 {
             let lo = *buf.get(1)? as usize;
@@ -175,7 +200,7 @@ impl FlowSpec {
         let mut components = Vec::new();
         let mut off = 0;
         while off < body.len() {
-            let (c, used) = decode_component(&body[off..])?;
+            let (c, used) = decode_component(&body[off..], afi)?;
             components.push(c);
             off += used;
         }
@@ -186,11 +211,14 @@ impl FlowSpec {
 /// Decode a run of concatenated FlowSpec NLRI — the body of an MP_REACH_NLRI /
 /// MP_UNREACH_NLRI FlowSpec attribute (RFC 8955 §4), which carries one or more
 /// length-prefixed flow specifications back to back. Returns `None` on a truncated
-/// or malformed rule.
-pub fn decode_nlris(mut buf: &[u8]) -> Option<Vec<FlowSpec>> {
+/// or malformed rule, or for a family that has no IP rules.
+pub fn decode_nlris(mut buf: &[u8], afi: u16) -> Option<Vec<FlowSpec>> {
+    if afi != AFI_IPV4 && afi != AFI_IPV6 {
+        return None;
+    }
     let mut out = Vec::new();
     while !buf.is_empty() {
-        let (fs, used) = FlowSpec::decode(buf)?;
+        let (fs, used) = FlowSpec::decode(buf, afi)?;
         out.push(fs);
         buf = &buf[used..];
     }
@@ -200,7 +228,17 @@ pub fn decode_nlris(mut buf: &[u8]) -> Option<Vec<FlowSpec>> {
 fn encode_component(c: &Component, out: &mut Vec<u8>) {
     out.push(c.type_code());
     match c {
-        Component::DestPrefix(p) | Component::SrcPrefix(p) => encode_prefix(out, p),
+        Component::DestPrefix(p) | Component::SrcPrefix(p) => match p.addr() {
+            IpAddr::V4(_) => encode_prefix(out, p),
+            IpAddr::V6(a) => {
+                out.extend([p.len(), 0]);
+                out.extend_from_slice(&a.octets()[..p.len().div_ceil(8) as usize]);
+            }
+        },
+        Component::PrefixPart(part) => {
+            out.extend([part.len, part.offset]);
+            out.extend_from_slice(&part.pattern);
+        }
         Component::IpProto(ops)
         | Component::Port(ops)
         | Component::DestPort(ops)
@@ -213,19 +251,41 @@ fn encode_component(c: &Component, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_component(buf: &[u8]) -> Option<(Component, usize)> {
+/// Decode a prefix component past its type octet.
+fn decode_prefix_component(ty: u8, buf: &[u8], afi: u16) -> Option<(Component, usize)> {
+    let whole = |p| match ty {
+        component_type::DEST_PREFIX => Component::DestPrefix(p),
+        _ => Component::SrcPrefix(p),
+    };
+    if afi != AFI_IPV6 {
+        let (p, used) = decode_prefix(buf)?;
+        return Some((whole(p), used));
+    }
+    let (len, offset) = (*buf.first()?, *buf.get(1)?);
+    if len > 128 || (offset != 0 && offset >= len) {
+        return None;
+    }
+    let used = 2 + (len - offset).div_ceil(8) as usize;
+    let pattern = buf.get(2..used)?;
+    if offset == 0 {
+        let (p, _) = decode_prefix_v6(&[&[len], pattern].concat())?;
+        return Some((whole(p), used));
+    }
+    let part = PrefixPart {
+        type_code: ty,
+        len,
+        offset,
+        pattern: pattern.to_vec(),
+    };
+    Some((Component::PrefixPart(part), used))
+}
+
+fn decode_component(buf: &[u8], afi: u16) -> Option<(Component, usize)> {
     use component_type::*;
     let ty = *buf.first()?;
     let rest = &buf[1..];
     let (comp, used) = match ty {
-        DEST_PREFIX => {
-            let (p, n) = decode_prefix(rest)?;
-            (Component::DestPrefix(p), n)
-        }
-        SRC_PREFIX => {
-            let (p, n) = decode_prefix(rest)?;
-            (Component::SrcPrefix(p), n)
-        }
+        DEST_PREFIX | SRC_PREFIX => decode_prefix_component(ty, rest, afi)?,
         TCP_FLAGS => {
             let (ops, n) = decode_bit_ops(rest)?;
             (Component::TcpFlags(ops), n)
@@ -488,6 +548,13 @@ impl fmt::Display for FlowSpec {
                 Component::PktLen(o) => format!("len {}", fmt_num_ops(o)),
                 Component::Dscp(o) => format!("dscp {}", fmt_num_ops(o)),
                 Component::Fragment(o) => format!("fragment {}", fmt_bit_ops(o)),
+                Component::PrefixPart(part) => {
+                    let end = match part.type_code {
+                        component_type::DEST_PREFIX => "dst",
+                        _ => "src",
+                    };
+                    format!("{end} bits {}-{}", part.offset, part.len)
+                }
             };
             parts.push(p);
         }
@@ -498,7 +565,6 @@ impl fmt::Display for FlowSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
 
     fn v4(a: [u8; 4], len: u8) -> Prefix {
         Prefix::new(IpAddr::V4(a.into()), len).expect("valid prefix")
@@ -515,7 +581,7 @@ mod tests {
         };
         let mut buf = Vec::new();
         fs.encode(&mut buf);
-        let (back, used) = FlowSpec::decode(&buf).expect("decode");
+        let (back, used) = FlowSpec::decode(&buf, AFI_IPV4).expect("decode");
         assert_eq!(used, buf.len());
         assert_eq!(back, fs);
         assert_eq!(back.to_string(), "dst 10.5.5.0/24 proto =6 dport =80");
@@ -560,7 +626,7 @@ mod tests {
         };
         let mut buf = Vec::new();
         fs.encode(&mut buf);
-        let (back, _) = FlowSpec::decode(&buf).unwrap();
+        let (back, _) = FlowSpec::decode(&buf, AFI_IPV4).unwrap();
         assert_eq!(back.components, vec![Component::DestPort(ops)]);
         assert_eq!(back.to_string(), "dport >=1024&<=2048");
     }
@@ -578,7 +644,7 @@ mod tests {
         };
         let mut buf = Vec::new();
         fs.encode(&mut buf);
-        let (back, _) = FlowSpec::decode(&buf).unwrap();
+        let (back, _) = FlowSpec::decode(&buf, AFI_IPV4).unwrap();
         assert_eq!(back, fs);
     }
 
@@ -591,7 +657,7 @@ mod tests {
         fs.encode(&mut buf);
         // body: type(1) + op(1) + value(2) = 4 ; length prefix 1 ; total 5
         assert_eq!(buf.len(), 5);
-        let (back, _) = FlowSpec::decode(&buf).unwrap();
+        let (back, _) = FlowSpec::decode(&buf, AFI_IPV4).unwrap();
         assert_eq!(back, fs);
     }
 

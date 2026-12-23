@@ -782,7 +782,7 @@ impl PathAttribute {
                     let nlri = decode_evpn_nlris(&value[nh_end + 1..])?;
                     PathAttribute::MpReachEvpn { next_hop, nlri }
                 } else if safi == SAFI_FLOWSPEC {
-                    let nlri = decode_flowspec_nlris(&value[nh_end + 1..])?;
+                    let nlri = decode_flowspec_nlris(&value[nh_end + 1..], afi)?;
                     PathAttribute::MpReachFlowSpec {
                         afi,
                         next_hop,
@@ -848,7 +848,7 @@ impl PathAttribute {
                     let withdrawn = decode_evpn_nlris(&value[3..])?;
                     PathAttribute::MpUnreachEvpn { withdrawn }
                 } else if safi == SAFI_FLOWSPEC {
-                    let withdrawn = decode_flowspec_nlris(&value[3..])?;
+                    let withdrawn = decode_flowspec_nlris(&value[3..], afi)?;
                     PathAttribute::MpUnreachFlowSpec { afi, withdrawn }
                 } else if safi == SAFI_SR_POLICY {
                     let withdrawn = decode_sr_policy_nlris(&value[3..], afi)?;
@@ -1634,6 +1634,107 @@ mod tests {
             afi: AFI_IPV4,
             withdrawn: vec![],
         });
+    }
+
+    /// The attribute with `rules`, each without its length octet.
+    fn flowspec_attr(ty: u8, afi: u16, rules: &[&[u8]]) -> Vec<u8> {
+        let mut value = [&afi.to_be_bytes()[..], &[SAFI_FLOWSPEC]].concat();
+        if ty == PathAttribute::MP_REACH_NLRI {
+            value.extend([0, 0]); // no next hop, Reserved
+        }
+        for rule in rules {
+            value.push(rule.len() as u8);
+            value.extend_from_slice(rule);
+        }
+        [&[FLAG_OPTIONAL, ty, value.len() as u8][..], &value].concat()
+    }
+
+    fn flowspec_rules(raw: &[u8]) -> Option<Vec<crate::flowspec::FlowSpec>> {
+        match PathAttribute::decode(raw, true)?.0 {
+            AttrOutcome::Keep(PathAttribute::MpReachFlowSpec { nlri, .. }) => Some(nlri),
+            AttrOutcome::Keep(PathAttribute::MpUnreachFlowSpec { withdrawn, .. }) => {
+                Some(withdrawn)
+            }
+            other => panic!("not a FlowSpec attribute: {other:?}"),
+        }
+    }
+
+    const FLOWSPEC_ATTRS: [u8; 2] = [PathAttribute::MP_REACH_NLRI, PathAttribute::MP_UNREACH_NLRI];
+
+    #[test]
+    fn an_ipv6_flowspec_prefix_is_read_as_ipv6() {
+        // RFC 8956 §3.1: length, offset, then the bits.
+        let to_host = [
+            1, 128, 0, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let from_net = [2, 32, 0, 0x20, 1, 0xd, 0xb8, 3, 0x81, 6];
+        let to_all = [1, 0, 0, 3, 0x81, 17];
+        for ty in FLOWSPEC_ATTRS {
+            let raw = flowspec_attr(ty, AFI_IPV6, &[&to_host, &from_net, &to_all]);
+            let rules = flowspec_rules(&raw).expect("three valid rules");
+            let shown: Vec<String> = rules.iter().map(|r| r.to_string()).collect();
+            assert_eq!(
+                shown,
+                [
+                    "dst 2001:db8::1/128",
+                    "src 2001:db8::/32 proto =6",
+                    "dst ::/0 proto =17"
+                ]
+            );
+            let mut back = Vec::new();
+            PathAttribute::decode(&raw, true)
+                .map(|(outcome, _)| match outcome {
+                    AttrOutcome::Keep(attr) => attr.encode(&mut back, true),
+                    other => panic!("{other:?}"),
+                })
+                .unwrap();
+            assert_eq!(back, raw, "written as it was read");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_flowspec_prefix_with_an_offset_stays_apart() {
+        let part = [1, 20, 3, 0x45, 0x87, 0x80, 3, 0x81, 6];
+        let next = [1, 32, 0, 0x20, 1, 0xd, 0xb8];
+        for ty in FLOWSPEC_ATTRS {
+            let raw = flowspec_attr(ty, AFI_IPV6, &[&part, &next]);
+            let rules = flowspec_rules(&raw).expect("both rules are valid");
+            assert_eq!(rules.len(), 2);
+            assert!(rules[0].has_prefix_offset());
+            assert_eq!(rules[0].to_string(), "dst bits 3-20 proto =6");
+            assert!(!rules[1].has_prefix_offset());
+            assert_eq!(rules[1].to_string(), "dst 2001:db8::/32");
+        }
+    }
+
+    #[test]
+    fn a_malformed_flowspec_prefix_is_refused() {
+        for ty in FLOWSPEC_ATTRS {
+            let refused = |afi, rule: &[u8]| {
+                let raw = flowspec_attr(ty, afi, &[rule]);
+                assert_eq!(flowspec_rules(&raw), None, "{afi} {rule:?}");
+            };
+            refused(AFI_IPV6, &[1, 129, 0]);
+            refused(AFI_IPV6, &[1, 32, 32]);
+            refused(AFI_IPV6, &[1, 0, 1]);
+            refused(AFI_IPV6, &[1, 32, 0, 0x20, 1]);
+            refused(AFI_IPV6, &[1, 32]);
+            refused(AFI_IPV4, &[1, 33, 10, 0, 0, 0, 0]);
+            // Rules of another kind, for a family that is not IP.
+            refused(AFI_L2VPN, &[1, 8, 10]);
+        }
+    }
+
+    #[test]
+    fn an_ipv4_flowspec_prefix_has_no_offset() {
+        let rule = [1, 24, 10, 50, 0, 2, 0, 3, 0x81, 6];
+        for ty in FLOWSPEC_ATTRS {
+            let rules = flowspec_rules(&flowspec_attr(ty, AFI_IPV4, &[&rule])).unwrap();
+            assert_eq!(
+                rules[0].to_string(),
+                "dst 10.50.0.0/24 src 0.0.0.0/0 proto =6"
+            );
+        }
     }
 
     #[test]
