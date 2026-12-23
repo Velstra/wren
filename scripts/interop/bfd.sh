@@ -13,7 +13,8 @@
 #   2. down:    the peer's BFD packets are dropped at its egress (nftables, or tc
 #               if nft is unavailable) — BGP's TCP session is untouched. Wren's BFD
 #               must go Down, Wren must tear BGP down within seconds, and the
-#               peer's route must leave Wren's FIB.
+#               peer's route must leave Wren's FIB. BIRD must accept the Down that
+#               Wren sends.
 #   3. recover: the drop is removed; BFD comes back Up, BGP re-establishes, and
 #               the route and the ping return.
 #   4. flap:    the peer's link goes down and up five times. Every session that comes
@@ -155,6 +156,11 @@ check down-bgp "Wren: BGP torn down by BFD within 4 s, not the 90 s hold timer (
 check_within 5 down-fib "Wren FIB: 10.22.0.1 withdrawn" bash -c '! ip -4 route show 10.22.0.1 | grep -q .'
 check down-fwd "forwarding: 10.22.0.1 unreachable from Wren" \
   bash -c '! ping -c 1 -W 1 -I 10.11.0.1 10.22.0.1 >/dev/null 2>&1'
+if [[ "$PEER" == bird ]]; then
+  # BIRD takes a Down for a session that is Up only from the discriminator it knows.
+  check down-told "peer: BIRD took the Down that Wren sent" \
+    bash -c '! grep -q "mismatched remote id" "$0"' "$CASE_DIR/bird.log"
+fi
 snapshot down
 wren_cli show bfd >"$CASE_DIR/snap-down/wren-show-bfd.txt"
 

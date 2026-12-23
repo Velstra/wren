@@ -15,8 +15,10 @@ mod auth_seq;
 #[cfg(feature = "babel")]
 mod babel;
 mod bfd;
+mod bfd_bgp;
 mod bfd_echo;
 mod bfd_net;
+mod bfd_path;
 mod bfd_rx;
 mod bfd_vrf;
 mod bgp;
@@ -354,7 +356,7 @@ async fn main() -> Result<()> {
     let cfg = wren_config::Config::load(&args.config)
         .with_context(|| format!("loading {}", args.config.display()))
         .map_err(for_stderr)?;
-    validate_bfd_auth(&cfg).with_context(|| format!("loading {}", args.config.display()))?;
+    validate_bfd(&cfg).with_context(|| format!("loading {}", args.config.display()))?;
     info!(router_id = ?cfg.router_id, "configuration loaded");
 
     // Pick the forwarding plane. `--dry-run` forces the in-memory backend.
@@ -488,8 +490,10 @@ async fn main() -> Result<()> {
     let (bfd_register_tx, bfd_register_rx) = mpsc::channel::<bfd::BfdCommand>(BFD_QUEUE);
     let (bfd_queries, bfd_query_route) =
         query::broker::<bfd::BfdQuery>(QUERY_QUEUE, query::Unrouted::protocol("bfd"));
-    let (bfd_down_tx, bfd_down_rx) = mpsc::channel::<bfd_net::Target>(QUERY_QUEUE);
+    let (bfd_down_tx, bfd_down_rx) = mpsc::channel::<bfd_path::Target>(QUERY_QUEUE);
     let mut bfd_down_rx = Some(bfd_down_rx);
+    // The BFD sessions of the BGP neighbours, once the BGP engine runs.
+    let mut bgp_bfd_sessions: Option<bfd_bgp::BgpSessions> = None;
     let bgp_bfd = cfg
         .bgp
         .as_ref()
@@ -959,7 +963,11 @@ async fn main() -> Result<()> {
                 let tx = updates_tx.clone();
                 let qrx = bgp_queries_rx.take().expect("bgp queries rx taken once");
                 let rrx = rtr_rx.take().expect("rtr rx taken once");
-                let bdrx = bfd_down_rx.take().expect("bfd down rx taken once");
+                let bfd_link = bfd::BgpLink {
+                    down: bfd_down_rx.take().expect("bfd down rx taken once"),
+                    register: bfd_register_tx.clone(),
+                    launcher: bfd_launcher.clone(),
+                };
                 let esrx = evpn_subscribe_rx
                     .take()
                     .expect("evpn subscribe rx taken once");
@@ -982,7 +990,7 @@ async fn main() -> Result<()> {
                         redist_rx,
                         rrx,
                         bmp_for_engine,
-                        bdrx,
+                        bfd_link,
                         esrx,
                         fsrx,
                         sd,
@@ -997,54 +1005,9 @@ async fn main() -> Result<()> {
                 // Register each `bfd = true` neighbour with the BFD engine (RFC 5880).
                 // When BFD reports the peer down, the engine notifies `bfd_down_tx`,
                 // which the BGP engine reads to tear the session down.
-                let vrf = bgpcfg.vrf.as_deref();
-                let table = vrf
-                    .and_then(|name| cfg.vrf_table(name))
-                    .unwrap_or(wren_core::RT_TABLE_MAIN);
-                for n in &bgpcfg.neighbor {
-                    if !n.bfd {
-                        continue;
-                    }
-                    if [n.ebgp_multihop, n.ttl_security]
-                        .iter()
-                        .flatten()
-                        .any(|&hops| hops > 1)
-                    {
-                        warn!(neighbor = %n.address, "BFD is single-hop only: with a router in between, its packets are discarded and the session stays down");
-                    }
-                    // A per-neighbour key overrides the global `[bfd]` one, so distinct
-                    // peers can authenticate with distinct passwords; `None` inherits
-                    // the global key (applied in the BFD engine).
-                    let auth = neighbor_bfd_auth(n)?;
-                    match parse_neighbor_addr(&n.address) {
-                        Ok((peer, Some(ifname))) => {
-                            proto_handles.push(tokio::spawn(waiting::follow_bfd_peer(
-                                peer,
-                                ifname,
-                                table,
-                                auth,
-                                bfd_register_tx.clone(),
-                                bfd_down_tx.clone(),
-                                shutdown_tx.subscribe(),
-                            )));
-                        }
-                        Ok((peer, None)) => {
-                            let _ = bfd_register_tx
-                                .send(bfd::BfdCommand::Register {
-                                    peer,
-                                    scope_id: 0,
-                                    table,
-                                    consumer: bfd::BfdConsumer::Bgp,
-                                    notify: bfd_down_tx.clone(),
-                                    auth,
-                                })
-                                .await;
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "skipping BFD for an unparsable neighbour address")
-                        }
-                    }
-                }
+                let (register, notify) = (bfd_register_tx.clone(), bfd_down_tx.clone());
+                bgp_bfd_sessions =
+                    Some(bfd_bgp::BgpSessions::start(&cfg, bgpcfg, register, notify).await);
             }
             Err(e) => error!(error = %e, "BGP not started"),
         }
@@ -1626,6 +1589,11 @@ async fn main() -> Result<()> {
             }
             Ok(()) = reload_progress.changed() => {
                 if let Some(reloaded) = reloads.on_progress() {
+                    if let Some(sessions) = &mut bgp_bfd_sessions {
+                        let bfd = reloaded.cfg.bfd.as_ref();
+                        let start = || bfd_launcher.ensure_running(|| bfd_engine_config(bfd));
+                        sessions.reload(&reloaded.cfg, start).await;
+                    }
                     apply_protocol_reload(reloaded, &bgp_reload_tx, bgp_reconfig_enabled,
                         &mut known_bgp_peers, &mut supervisor);
                 }
@@ -1991,11 +1959,12 @@ fn parse_bgp_role(s: &str) -> Result<wren_bgp::capability::BgpRole> {
 }
 
 /// Resolve the `[bfd]` section into the BFD engine's configuration (logged as the
-/// engine starts), which [`validate_bfd_auth`] has admitted.
+/// engine starts), which [`validate_bfd`] has admitted.
 fn bfd_engine_config(bfd: Option<&wren_config::Bfd>) -> bfd::BfdConfig {
     let session = bfd_session_config(bfd);
     let auth = bfd_auth_config(bfd).expect("an admitted BFD key");
     let echo = bfd_echo_config(bfd);
+    let multihop = bfd_multihop_config(bfd);
     info!(
         auth = auth.is_some(),
         echo = echo.is_some(),
@@ -2003,6 +1972,7 @@ fn bfd_engine_config(bfd: Option<&wren_config::Bfd>) -> bfd::BfdConfig {
     );
     bfd::BfdConfig {
         session,
+        multihop,
         auth,
         echo,
     }
@@ -2025,8 +1995,8 @@ fn bfd_generation(
     cfg: &wren_config::Config,
     enabled: bool,
 ) -> (
-    mpsc::Sender<bfd_net::Target>,
-    mpsc::Receiver<bfd_net::Target>,
+    mpsc::Sender<bfd_path::Target>,
+    mpsc::Receiver<bfd_path::Target>,
 ) {
     if enabled {
         launcher.ensure_running(|| bfd_engine_config(cfg.bfd.as_ref()));
@@ -2036,16 +2006,29 @@ fn bfd_generation(
 
 /// Resolve the shared BFD (RFC 5880) session timing from the `[bfd]` block: the
 /// `min-tx` / `min-rx` intervals (milliseconds, default 300) and `detect-mult`
-/// (default 3), converted to the microsecond units the session FSM uses. Every BFD
+/// (default 3), converted to the microsecond units the session FSM uses. Every single-hop
 /// session — across protocols — shares this timing.
 fn bfd_session_config(bfd: Option<&wren_config::Bfd>) -> wren_bfd::SessionConfig {
-    let min_tx_ms = bfd.and_then(|b| b.min_tx).unwrap_or(300).max(1);
-    let min_rx_ms = bfd.and_then(|b| b.min_rx).unwrap_or(300).max(1);
-    let detect_mult = bfd.and_then(|b| b.detect_mult).unwrap_or(3).max(1);
+    let min_tx = bfd.and_then(|b| b.min_tx).unwrap_or(300);
+    let min_rx = bfd.and_then(|b| b.min_rx).unwrap_or(300);
+    bfd_timing(min_tx, min_rx, bfd.and_then(|b| b.detect_mult))
+}
+
+/// Resolve the timing of multihop sessions (RFC 5883) from `[bfd.multihop]`: 1000 ms and a
+/// `detect-mult` of 3 by default, to outlast the time an IGP needs to go around a failure.
+fn bfd_multihop_config(bfd: Option<&wren_config::Bfd>) -> wren_bfd::SessionConfig {
+    let multihop = bfd.map(|b| b.multihop.clone()).unwrap_or_default();
+    let min_tx = multihop.min_tx.unwrap_or(1000);
+    let min_rx = multihop.min_rx.unwrap_or(1000);
+    bfd_timing(min_tx, min_rx, multihop.detect_mult)
+}
+
+/// Session timing from intervals in milliseconds, in the units the session FSM uses.
+fn bfd_timing(min_tx_ms: u32, min_rx_ms: u32, detect_mult: Option<u8>) -> wren_bfd::SessionConfig {
     wren_bfd::SessionConfig {
-        desired_min_tx_us: min_tx_ms.saturating_mul(1000),
-        required_min_rx_us: min_rx_ms.saturating_mul(1000),
-        detect_mult,
+        desired_min_tx_us: min_tx_ms.max(1).saturating_mul(1000),
+        required_min_rx_us: min_rx_ms.max(1).saturating_mul(1000),
+        detect_mult: detect_mult.unwrap_or(3).max(1),
     }
 }
 
@@ -2383,7 +2366,7 @@ fn validate_protocol_sections(
         build_redist_target(protocol, sources, export.map(String::as_str), by_name, tx).map(|_| ())
     };
     let export = cfg.export.clone().unwrap_or_default();
-    validate_bfd_auth(cfg)?;
+    validate_bfd(cfg)?;
     #[cfg(feature = "ospf")]
     if let Some(o) = cfg.ospf.as_ref().filter(|o| o.enabled) {
         build_ospf_config(cfg, o)?;
@@ -2672,8 +2655,19 @@ fn bfd_auth_config(bfd: Option<&wren_config::Bfd>) -> Result<Option<wren_bfd::Au
 }
 
 /// Refuse a BFD key that is not usable as configured, in `[bfd]` or on a neighbour: the
-/// sessions would run without authentication, or with another key.
-fn validate_bfd_auth(cfg: &wren_config::Config) -> Result<()> {
+/// sessions would run without authentication, or with another key. A multihop timing of zero
+/// is none either.
+fn validate_bfd(cfg: &wren_config::Config) -> Result<()> {
+    if let Some(timing) = cfg.bfd.as_ref().map(|b| &b.multihop) {
+        let detect_mult = timing.detect_mult.map(u32::from);
+        for (name, value) in [
+            ("min-tx", timing.min_tx),
+            ("min-rx", timing.min_rx),
+            ("detect-mult", detect_mult),
+        ] {
+            anyhow::ensure!(value != Some(0), "[bfd.multihop] {name} must be at least 1");
+        }
+    }
     bfd_auth_config(cfg.bfd.as_ref()).context("resolving [bfd]")?;
     for n in cfg.bgp.iter().flat_map(|b| &b.neighbor) {
         neighbor_bfd_auth(n)?;
@@ -2824,6 +2818,7 @@ fn build_bgp_config(
             }
             None => None,
         };
+        bfd_bgp::path_options(bgp, n, addr)?;
         // local-as: a full per-session AS override. It must be non-zero; keeping it equal
         // to the global local-as is harmless (the session behaves as an ordinary one).
         if let Some(0) = n.local_as {
@@ -4806,7 +4801,7 @@ default = "reject"
                 "[bfd]\n{bfd}\n[bgp]\nenabled = true\nlocal-as = 65001\n[[bgp.neighbor]]\naddress = \"192.0.2.2\"\nremote-as = 65002\nbfd = true\n{neighbor}\n"
             ))
             .expect("valid toml");
-            let error = validate_bfd_auth(&cfg).err().map(|e| format!("{e:#}"));
+            let error = validate_bfd(&cfg).err().map(|e| format!("{e:#}"));
             let reload = validate_protocol_sections(&cfg, &std::collections::HashMap::new());
             assert_eq!(reload.err().map(|e| format!("{e:#}")), error);
             error
@@ -4832,6 +4827,23 @@ default = "reject"
             let error = check("", &own);
             assert_eq!(error.is_none(), admitted, "neighbor {own}");
             assert!(error.is_none_or(|e| !e.replace("bfd-auth-", "").contains("auth-")));
+        }
+    }
+
+    #[test]
+    fn a_multihop_bfd_timing_of_zero_is_refused() {
+        let check = |timing: &str| {
+            let toml = format!("[bfd.multihop]\n{timing}\n");
+            let cfg = wren_config::Config::from_toml(&toml).expect("valid toml");
+            validate_bfd(&cfg).map_err(|e| e.to_string())
+        };
+        for name in ["min-tx", "min-rx", "detect-mult"] {
+            assert_eq!(check(&format!("{name} = 1")), Ok(()));
+            let error = check(&format!("{name} = 0")).unwrap_err();
+            assert!(
+                error.contains(&format!("[bfd.multihop] {name} ")),
+                "{error}"
+            );
         }
     }
 

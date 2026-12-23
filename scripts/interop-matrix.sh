@@ -9,6 +9,9 @@
 # --jobs runs N cells at the same time (default 1). The cells share nothing but the
 # CPU: they spend most of their time waiting for protocol timers.
 #
+# A BFD cell that fails on a busy machine may only have waited for a CPU. Real-time
+# priority rules that out: sudo chrt --rr 1 sudo -u "$USER" bash scripts/interop-matrix.sh ...
+#
 # Environment:
 #   WREN_INTEROP_OUT           evidence directory (default target/interop/<timestamp>)
 #   WREN                       the wren binary under test (default: target/debug/wren,
@@ -47,7 +50,7 @@ set -euo pipefail
 source "$(dirname "$0")/interop/lib.sh"
 
 ALL_CASES=(
-  dual-stack unnumbered filters max-prefix bfd evpn withdraw restart bgp-bfd-flap tcp-ao
+  dual-stack unnumbered filters max-prefix bfd bfd-multihop bfd-multihop-reroute evpn withdraw restart bgp-bfd-flap tcp-ao
   ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
   ospf-stub ospf-nssa ospf-nssa-address ospf-forward-addr ospf-loopback ospf-bfd
   ospf-lan ospf-parallel ospf-quick-restart ospf-restart-changed ospf-same-address

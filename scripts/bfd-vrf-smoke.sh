@@ -91,8 +91,8 @@ smoke_ns --timeout 170 bash -c '
   "$WREN" --config "$WORK/a.toml" --backend kernel --socket "$WORK/a.sock" >"$WORK/a.log" 2>&1 &
 
   bfd_a() { "$WREN" --socket "$WORK/a.sock" show bfd 2>/dev/null || true; }
-  blue_up() { bfd_a | grep -cE "^10\.0\.0\.2 +Up .* 100 *\$" || true; }
-  main_up() { bfd_a | grep -cE "^10\.0\.0\.2 +Up .* main *\$" || true; }
+  blue_up() { bfd_a | grep -cE "^10\.0\.0\.2 +Up .* 100 +single " || true; }
+  main_up() { bfd_a | grep -cE "^10\.0\.0\.2 +Up .* main +single " || true; }
   ll_up() { bfd_a | grep -cE "^fe80::2 +Up " || true; }
   state() { echo "$(blue_up)$(main_up)$(ll_up)"; }
   # expect NAME BLUE-MAIN-LINKLOCAL TENTHS
@@ -103,7 +103,7 @@ smoke_ns --timeout 170 bash -c '
   }
 
   sleep 3
-  bfd_a | grep -cE "^10\.0\.0\.2 +Down .* 100 *\$" >"$WORK/early.txt" || true
+  bfd_a | grep -cE "^10\.0\.0\.2 +Down .* 100 +single " >"$WORK/early.txt" || true
   grep -c "BFD cannot send to the peer yet.*no VRF device" "$WORK/a.log" >"$WORK/reasons.txt" || true
   blue
   expect up 111 400

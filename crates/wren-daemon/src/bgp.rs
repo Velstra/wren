@@ -2073,7 +2073,7 @@ pub async fn run(
     mut redist: mpsc::Receiver<Redistribution>,
     mut rtr_rx: mpsc::Receiver<Vec<Roa>>,
     bmp: Option<(crate::bmp_feed::BmpFeed, crate::bmp_feed::BmpLink)>,
-    mut bfd_down: mpsc::Receiver<crate::bfd_net::Target>,
+    mut bfd: crate::bfd::BgpLink,
     mut evpn_subscribes: mpsc::Receiver<EvpnSubscribe>,
     mut flowspec_subscribes: mpsc::Receiver<FlowSpecSubscribe>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -2556,7 +2556,7 @@ pub async fn run(
             // the peer is not currently established (no session to shut). A session
             // too far behind to take the command is evicted instead, which resets it
             // and reports Down just the same.
-            Some(crate::bfd_net::Target { peer, .. }) = bfd_down.recv() => {
+            Some(crate::bfd_path::Target { peer, .. }) = bfd.down.recv() => {
                 if let Some(cmd_tx) = sessions.get(&peer) {
                     info!(%peer, "BFD session down; tearing down BGP session");
                     fanout(cmd_tx, peer, SessionCmd::BfdDown, &teardown);
@@ -2796,6 +2796,7 @@ pub async fn run(
                     }
                 }
                 info!(peer = %p, "BGP session established");
+                bfd.local_address(p, cfg.vrf_table, local_addr);
                 // RFC 8212 default-deny, said out loud exactly once per session: a peer
                 // that is up but exchanging nothing looks identical to a broken one, so
                 // the reason is stated at the moment the session comes up rather than
