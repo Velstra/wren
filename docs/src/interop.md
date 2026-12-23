@@ -28,6 +28,7 @@ The results are those of the pinned FRR and BIRD 3. BIRD 2 gives the same result
 | `restart` | The peer's BGP process is killed. Without graceful restart, Wren withdraws at once and relearns after the restart. With graceful restart (RFC 4724), Wren keeps both families in its RIB and FIB while the peer is away, and the restart completes on End-of-RIB. | PASS | PASS |
 | `bgp-bfd-flap` | BGP with BFD at 200 ms × 3 over one IPv4 and one IPv6 session. The link goes down for 3 s, three times at each end. Each time every BFD session comes Up once and stays Up, and the routes return. | PASS | PASS |
 | `tcp-ao` | Two sessions with TCP-AO (HMAC-SHA-1). With the same key at both ends the session comes up and carries routes in both directions. With keys that differ in the last four characters it stays down. | N/A (no TCP-AO) | PASS |
+| `large-table` | 50,000 routes in each direction at once, half IPv4 and half IPv6. Each one is in Wren's RIB and FIB and in the peer's table. The peer then withdraws its routes, and all of them leave. No session is reset. | PASS | PASS |
 
 ### Interior protocols {#matrix-igp}
 
