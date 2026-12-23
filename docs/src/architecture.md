@@ -60,16 +60,7 @@ Linux accepts a multipath route only if all of its paths are possible. If it ref
 
 A static route of which Linux has no path is not passed on: protocols that redistribute static routes announce it once it is installed, and withdraw it when it is lost. A learned route for the same prefix is used in the meantime, and `wren show routes` lists both.
 
-What `show reload` reports, and whether `wren reload` succeeds, depends on what the reload changed:
-
-| Refused route | State | `wren reload` |
-| --- | --- | --- |
-| Learned, or static and unchanged | `degraded`, `detail applied; 2 routes pending` | succeeds |
-| Static, and added or changed by this reload | `pending` | fails after 30 s |
-
-A new static route Linux refuses may be a mistake; an old one has usually lost its link. The comparison is with the last configuration that was applied completely, so repeating a failed reload fails again until the route is installed or Wren restarts. A new static route behind a better route for the same prefix is not tried, and counts as applied. In both cases the rest of the file takes effect, changed protocol settings included; put the previous file back and reload to undo it.
-
-At startup there is nothing to compare with. Refused routes leave the state `degraded`, and a later reload that does not change them succeeds. A service manager sees a running daemon, so check `wren show reload` after a start if something depends on a particular route. It names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
+A refused route makes neither a start nor a reload fail, because Wren cannot tell a mistyped gateway from an uplink without a link. The rest of the file takes effect, `wren reload` succeeds, and it prints `state degraded`, `detail applied; 2 routes pending` and the `failed-route` lines. A service manager sees success in both cases, so check `wren show reload` after a start or a reload if something depends on a particular route. A new static route behind a better route for the same prefix is not tried and not named. `show reload` names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
 
 [Startup and reload test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh), [multipath test](https://github.com/Velstra/wren/blob/main/scripts/ecmp-partial-smoke.sh)
 

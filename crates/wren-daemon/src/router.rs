@@ -98,16 +98,11 @@ impl ReloadStatus {
         }
     }
 
-    /// This generation after a pass. A static route the kernel refuses keeps it
-    /// `pending` (retried, as an unknown pass is) if this configuration brought the
-    /// route: it may be a mistake. Any other refused route leaves it `degraded`, which
-    /// ends the reload. Either way the status names the routes, static ones first.
+    /// This generation after a pass. Routes the kernel refuses leave it `degraded`, which
+    /// ends the reload; the status names them, static ones first.
     fn after(&self, failed: &BTreeSet<(u32, Prefix)>, pass: &Pass, statics: &Statics) -> Self {
         let pending = statics.missing(failed).len();
         let is_static = |route: &FailedRoute| route.protocol == Protocol::Static;
-        let is_new = |route: &FailedRoute| {
-            is_static(route) && statics.is_changed(&(route.table, route.prefix))
-        };
         let statics_first = |routes: &Vec<FailedRoute>| {
             let (mut first, others): (Vec<_>, Vec<_>) = routes.iter().partition(|r| is_static(r));
             first.extend(others);
@@ -119,11 +114,6 @@ impl ReloadStatus {
                 "pending",
                 Some("forwarding-plane reconciliation incomplete; retry scheduled".into()),
                 Vec::new(),
-            ),
-            Pass::Refused(routes) if routes.iter().any(is_new) => (
-                "pending",
-                Some("the kernel refused a new or changed static route; retry scheduled".into()),
-                statics_first(routes),
             ),
             Pass::Refused(routes) => (
                 "degraded",
@@ -147,21 +137,17 @@ impl ReloadStatus {
     /// Whether this generation's reconciliation has finished: `converged`, or
     /// `degraded` — everything is applied except for routes the kernel does not
     /// take (they stay queued for retry and are named in the receipt). Such a route
-    /// must not hold a reload open unless it is part of what the reload changed: a
-    /// peer that announces an impossible one could otherwise keep every commit from
-    /// completing, and so could an unplugged uplink.
+    /// must not hold a reload open: a peer that announces an impossible one could
+    /// otherwise keep every commit from completing, and so could an unplugged uplink.
     #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         matches!(self.state, "converged" | "degraded")
     }
 
     /// Whether the router follows this generation and knows what the kernel took of
-    /// it, so that the protocols can follow it too. A refused route is no reason for
-    /// them to wait, not even one that makes the reload fail.
+    /// it, so that the protocols can follow it too.
     pub fn is_adopted(&self) -> bool {
-        // Only a pass that could not be completed names no route.
-        let known = self.state != "pending" || !self.failed_routes.is_empty();
-        known && self.state != "rejected" && !self.in_flight
+        !matches!(self.state, "pending" | "rejected") && !self.in_flight
     }
 
     pub fn render(&self) -> String {
@@ -198,9 +184,6 @@ impl ReloadStatus {
 struct Statics {
     /// Those of the running configuration.
     current: BTreeMap<(u32, Prefix), Route>,
-    /// Those of the last configuration that was applied completely, or that the daemon
-    /// started with. A reload that failed does not count, so repeating it fails again.
-    applied: BTreeMap<(u32, Prefix), Route>,
     /// Those of `current` that the kernel refuses. They are not in the RIB, so that no
     /// protocol passes them on and a learned route can stand in. Every pass tries them.
     held_back: BTreeMap<(u32, Prefix), Route>,
@@ -208,10 +191,8 @@ struct Statics {
 
 impl Statics {
     fn at_startup(routes: &[Route]) -> Self {
-        let current = by_key(routes.iter().cloned());
         Self {
-            applied: current.clone(),
-            current,
+            current: by_key(routes.iter().cloned()),
             held_back: BTreeMap::new(),
         }
     }
@@ -314,11 +295,6 @@ impl Statics {
         } else {
             Pass::Refused(routes)
         }
-    }
-
-    /// Whether a reload that is not complete yet added, changed or removed this one.
-    fn is_changed(&self, key: &(u32, Prefix)) -> bool {
-        self.current.get(key) != self.applied.get(key)
     }
 }
 
@@ -760,7 +736,7 @@ pub async fn run(
                     for change in coalesced.values() {
                         targets.redistribute(&redist_event(change));
                     }
-                    publish_completion(&status, generation, &failed, &pass, &mut statics);
+                    publish_completion(&status, generation, &failed, &pass, &statics);
                     trigger.finish(Instant::now(), log.settled(&pass));
                     managed.retain(|key| failed.contains(key) || exported.contains_key(key));
                     let_a_reload_in().await;
@@ -828,7 +804,7 @@ pub async fn run(
                 for change in changes.values() {
                     targets.redistribute(&redist_event(change));
                 }
-                publish_completion(&status, generation, &failed, &pass, &mut statics);
+                publish_completion(&status, generation, &failed, &pass, &statics);
                 trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
             }
@@ -866,7 +842,7 @@ pub async fn run(
                 for change in changes.values() {
                     targets.redistribute(&redist_event(change));
                 }
-                publish_completion(&status, generation, &failed, &pass, &mut statics);
+                publish_completion(&status, generation, &failed, &pass, &statics);
                 trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
                 let_a_reload_in().await;
@@ -1002,26 +978,20 @@ fn begin_attempt(status: &watch::Sender<ReloadStatus>, generation: u64) {
     });
 }
 
-/// Publish what a pass established (see [`ReloadStatus::after`]). If that completes the
-/// running configuration, the next reload is compared with it.
+/// Publish what a pass established (see [`ReloadStatus::after`]).
 fn publish_completion(
     status: &watch::Sender<ReloadStatus>,
     generation: u64,
     failed: &BTreeSet<(u32, Prefix)>,
     pass: &Pass,
-    statics: &mut Statics,
+    statics: &Statics,
 ) {
-    let mut complete = false;
     status.send_modify(|current| {
         // An older in-flight generation must not overwrite a newer admission.
         if current.generation == generation && current.state != "rejected" {
             *current = current.after(failed, pass, statics);
-            complete = current.state != "pending";
         }
     });
-    if complete {
-        statics.applied.clone_from(&statics.current);
-    }
 }
 
 /// Kernel dumps canonicalize inferred interface, IPv6 metric and single-path weight. Do not
@@ -3851,7 +3821,7 @@ mod tests {
             1,
             &BTreeSet::new(),
             &Pass::Converged,
-            &mut Statics::default(),
+            &Statics::default(),
         );
         assert_eq!(status.borrow().state, "pending");
         publish_completion(
@@ -3859,7 +3829,7 @@ mod tests {
             2,
             &BTreeSet::new(),
             &Pass::Unknown,
-            &mut Statics::default(),
+            &Statics::default(),
         );
         assert_eq!(status.borrow().state, "pending");
         publish_completion(
@@ -3867,7 +3837,7 @@ mod tests {
             2,
             &BTreeSet::new(),
             &Pass::Converged,
-            &mut Statics::default(),
+            &Statics::default(),
         );
         assert_eq!(status.borrow().state, "converged");
         assert_eq!(
@@ -4138,11 +4108,9 @@ mod tests {
             .contains("failed-route 254 2001:db8::/64 ospf\n"));
     }
 
-    /// A refused static route is the operator's own change missing from the
-    /// kernel: the generation stays `pending` (retried each tick) — a reload
-    /// that reports success here would hide it — but the receipt names it.
+    /// A refused static route ends the reload too, and the receipt names it.
     #[tokio::test]
-    async fn a_refused_static_route_keeps_the_reload_pending_and_names_it() {
+    async fn a_refused_static_route_completes_the_reload_as_degraded_and_names_it() {
         let configured = static_route("198.51.100.0/24");
         let fib = RefusingFib {
             inner: MemoryFib::default(),
@@ -4150,8 +4118,7 @@ mod tests {
             refuse: vec![configured.prefix],
         };
         let (outcome, installed) = reload_outcome(fib, vec![], vec![configured]).await;
-        assert_eq!(outcome.state, "pending", "{}", outcome.render());
-        assert!(!outcome.is_complete());
+        assert_eq!(outcome.state, "degraded", "{}", outcome.render());
         assert!(installed.is_empty());
         assert!(outcome
             .render()
@@ -4935,51 +4902,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_or_changed_static_route_that_is_refused_makes_the_reload_fail() {
+    async fn a_reload_that_brings_a_refused_static_route_succeeds_and_names_it() {
         let [lan, wan, typo] = lan_wan_and_mistake();
-        let missing = ["wan", "typo"];
         let statics = [lan.clone(), wan.clone()];
-        with_router(without(&missing), &statics, |mut ends| async move {
-            let changed = Route {
-                nexthops: typo.nexthops.clone(),
-                ..lan.clone()
-            };
-            let mistakes = [
-                (vec![lan.clone(), wan.clone(), typo.clone()], typo.prefix),
-                (vec![changed, wan.clone()], lan.prefix),
-            ];
-            for (statics, mistake) in mistakes {
-                // The same mistake again is still a mistake.
-                for _ in 0..2 {
+        with_router(
+            without(&["wan", "typo"]),
+            &statics.clone(),
+            |mut ends| async move {
+                let changed = Route {
+                    nexthops: typo.nexthops.clone(),
+                    ..lan.clone()
+                };
+                let mistakes = [
+                    (vec![lan.clone(), wan.clone(), typo.clone()], typo.prefix),
+                    (vec![changed, wan.clone()], lan.prefix),
+                ];
+                for (statics, mistake) in mistakes {
                     let status = ends.reload(&statics).await;
-                    assert_eq!(status.state, "pending");
+                    assert_eq!(status.state, "degraded");
                     let mut expected = vec![mistake, wan.prefix];
                     expected.sort();
                     assert_eq!(refused(&status), expected);
-                    assert!(status.is_adopted(), "the protocols follow regardless");
+                    assert!(status.is_adopted());
                 }
-                // Back to what was applied last.
-                let status = ends.reload(&[lan.clone(), wan.clone()]).await;
-                assert_eq!(status.state, "degraded");
+                let status = ends.reload(&statics).await;
                 assert_eq!(refused(&status), [wan.prefix]);
-            }
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn a_failed_reload_counts_as_applied_once_its_routes_are_installed() {
-        let [lan, _, typo] = lan_wan_and_mistake();
-        let start = [lan.clone()];
-        with_router(without(&["typo"]), &start, |mut ends| async move {
-            let statics = [lan, typo];
-            assert_eq!(ends.reload(&statics).await.state, "pending");
-            ends.kernel.with(|kernel| kernel.missing_links.clear());
-            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
-            assert!(ends.reaches("converged").await);
-            ends.lose_link("typo");
-            assert_eq!(ends.reload(&statics).await.state, "degraded");
-        })
+            },
+        )
         .await;
     }
 
@@ -5015,7 +4964,7 @@ mod tests {
             assert_eq!(ends.announced(wan.prefix).await, (false, false));
             // New with a reload.
             let status = ends.reload(&[lan, wan.clone(), typo.clone()]).await;
-            assert_eq!(status.state, "pending");
+            assert_eq!(status.state, "degraded");
             assert_eq!(ends.announced(typo.prefix).await, (false, false));
             let shown = ends.show_routes().await;
             for prefix in [wan.prefix, typo.prefix] {

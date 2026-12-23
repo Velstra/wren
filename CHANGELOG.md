@@ -689,13 +689,11 @@ follows [Semantic Versioning](https://semver.org/).
   route as it is. A dead next hop is found out once per comparison, not once
   per route. A route that gains a path is extended in place instead of being
   withdrawn first. `scripts/ecmp-partial-smoke.sh` checks IPv4 and IPv6.
-- **A static route that has lost its link no longer makes reloads fail.** While
-  the kernel refused any static route, `wren reload` waited 30 s and failed,
-  and changed protocol settings did not apply. This is now so only for a static
-  route which the reload adds or changes, compared with the last configuration
-  that was applied completely. Other refused routes leave `state degraded` with
-  their number, and the reload succeeds. Changed protocol settings apply in
-  either case.
+- **A static route the kernel refuses no longer makes reloads fail.** While it
+  refused any static route, `wren reload` waited 30 s and failed, and changed
+  protocol settings did not apply. The reload now succeeds with `state degraded`
+  and names the route, also one that it adds or changes. A script that has to know
+  whether every route is installed looks for `state converged`.
 - **IPv6 multipath routes are no longer logged as refused although the kernel
   took them.** Linux changes two flags in the request while it adds the paths,
   and wren rejected the acknowledgement because it no longer matched what was

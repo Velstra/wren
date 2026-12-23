@@ -15,7 +15,7 @@
 #   * each one is in the kernel within 1 s of the moment the kernel can take it, and
 #     is no longer reported as missing;
 #   * a reload succeeds while routes are missing, and starts the protocol it adds;
-#   * one that adds a route the kernel refuses does not, also when it is repeated;
+#   * one that adds a route the kernel refuses succeeds as well, and names the route;
 #   * a file with an error is still refused, by `wren check` and by the daemon; so is
 #     a start without the right to write routes.
 #
@@ -183,18 +183,16 @@ missing "254 0.0.0.0/0" "254 ::/0" "254 10.40.0.0/16" "254 2001:db8:40::/48" "10
 
 echo "=== a reload that adds a mistake ==="
 all=("254 0.0.0.0/0" "254 ::/0" "254 10.40.0.0/16" "254 2001:db8:40::/48" "100 0.0.0.0/0")
-for turn in first second; do
-  cp "$WORK/mistake.toml" "$WORK/a.toml"
-  reload >"$WORK/reload.log" 2>&1 & client=$!
-  missing "${all[@]}" "254 10.50.0.0/16"
-  if wren show reload | grep -qx "state pending"; then pass "the $turn attempt is not complete"
-  else fail "the $turn attempt is reported as complete"; fi
-done
-if kill -0 "$client" 2>/dev/null; then pass "its reload waits"; else fail "its reload has ended"; cat "$WORK/reload.log"; fi
+cp "$WORK/mistake.toml" "$WORK/a.toml"
+if reload >"$WORK/reload.log" 2>&1; then pass "the reload succeeds"
+else fail "the reload fails"; cat "$WORK/reload.log"; fi
+if grep -qx "state degraded" "$WORK/reload.log" &&
+   grep -qx "failed-route 254 10.50.0.0/16 static" "$WORK/reload.log"
+then pass "it names the route"; else fail "it does not name the route"; cat "$WORK/reload.log"; fi
+missing "${all[@]}" "254 10.50.0.0/16"
 cp "$WORK/ospf.toml" "$WORK/a.toml"
 if reload >"$WORK/reload.log" 2>&1; then pass "the previous file is accepted"
 else fail "the previous file is refused"; cat "$WORK/reload.log"; fi
-if wait "$client"; then fail "the reload with the mistake succeeded"; else pass "the reload with the mistake failed"; fi
 missing "${all[@]}"
 
 echo "=== the uplink gets its address ==="
