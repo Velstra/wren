@@ -164,6 +164,7 @@ fn nlri_of(update: &Update) -> (Vec<NlriKey>, Vec<NlriKey>) {
                 afi,
                 safi,
                 withdrawn: w,
+                ..
             } => withdrawn.extend(w.iter().map(|p| NlriKey::Mp {
                 afi: *afi,
                 safi: *safi,
@@ -244,6 +245,7 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
                 safi,
                 next_hop,
                 mut nlri,
+                ..
             } => {
                 nlri.retain(|p| {
                     take(NlriKey::Mp {
@@ -257,6 +259,7 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
                     safi,
                     next_hop,
                     nlri,
+                    path_ids: vec![],
                 })
             }
             PathAttribute::MpReachEvpn { next_hop, mut nlri } => {
@@ -516,6 +519,7 @@ mod tests {
                     safi: SAFI_UNICAST,
                     next_hop: vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
                     nlri: prefixes(v6),
+                    path_ids: vec![],
                 },
             ],
             nlri: prefixes(v4),
@@ -614,6 +618,7 @@ mod tests {
                 afi: AFI_IPV6,
                 safi: SAFI_UNICAST,
                 withdrawn: prefixes(&["2001:db8:1::/48"]),
+                path_ids: vec![],
             }],
             ..Update::default()
         });
@@ -635,6 +640,7 @@ mod tests {
                 afi: AFI_IPV6,
                 safi: SAFI_UNICAST,
                 withdrawn: prefixes(&["2001:db8:2::/48"]),
+                path_ids: vec![],
             }],
             ..Update::default()
         });

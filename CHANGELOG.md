@@ -427,6 +427,11 @@ follows [Semantic Versioning](https://semver.org/).
   took them for a part of its key, so a route announced again with another label or, for
   a MAC or a prefix, another ESI stood beside the old one, and a withdrawal that did
   not repeat them left the route in place.
+- **BGP: `add-path` works together with `extended-nexthop`.** IPv4 routes in
+  MP_REACH_NLRI and MP_UNREACH_NLRI carry a path identifier each when ADD-PATH is
+  negotiated (RFC 7911 §3). Wren took the identifiers for prefixes and installed routes
+  the peer never announced, among them a default route. It sent none itself, which FRR
+  answers by ending the session, again and again.
 - **BGP: IPv4 routes in MP_REACH_NLRI with an IPv4 next hop are used.** RFC 4760 §3
   allows them; wren ignored them silently and kept an older route to the same prefix.
 - **BGP: IPv4 routes with an IPv6 next hop (RFC 8950) can be withdrawn in

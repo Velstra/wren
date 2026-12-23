@@ -98,8 +98,8 @@ impl Rig {
             assert!(self.routes.remove(&key), "{key:?} was not held");
             withdrawn += 1;
         }
-        for p in mp_unreach_unicast(u) {
-            assert!(self.routes.remove(&(*p, 0)), "{p} was not held");
+        for (id, p) in mp_unreach_unicast(u) {
+            assert!(self.routes.remove(&(*p, id)), "{p} {id} was not held");
             withdrawn += 1;
         }
         for n in mp_unreach_evpn(u) {
@@ -114,7 +114,7 @@ impl Rig {
             self.routes.insert((*p, id(&u.nlri_path_ids, i)));
         }
         for (_, nlri, _) in mp_reach_unicast(u) {
-            self.routes.extend(nlri.iter().map(|p| (*p, 0)));
+            self.routes.extend(nlri.map(|(id, p)| (*p, id)));
         }
         if let Some((_, nlri)) = mp_reach_evpn(u) {
             self.evpn.extend(nlri.iter().map(|n| n.key()));
@@ -686,12 +686,14 @@ fn update_of_every_family(as_path: Vec<u32>, otc: Option<u32>) -> Update {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             withdrawn: vec![pfx("2001:db8:aa::/48")],
+            path_ids: vec![],
         },
         PathAttribute::MpReachNlri {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             next_hop: "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
             nlri: vec![pfx("2001:db8:1::/48")],
+            path_ids: vec![],
         },
         PathAttribute::MpReachEvpn {
             next_hop: vec![10, 0, 0, 7],
@@ -726,7 +728,7 @@ fn a_route_replaced_by_one_we_may_not_use_is_gone() {
         (u.withdrawn.as_slice(), &u.withdrawn_path_ids[..]),
         (&v4[..], &[3, 4, 5][..])
     );
-    let v6: Vec<Prefix> = mp_unreach_unicast(&u).copied().collect();
+    let v6: Vec<Prefix> = mp_unreach_unicast(&u).map(|(_, p)| *p).collect();
     assert_eq!(v6, ["2001:db8:aa::/48", "2001:db8:1::/48"].map(pfx));
     assert_eq!(mp_unreach_evpn(&u).collect::<Vec<_>>(), [&mac_route(1)]);
     assert_eq!(mp_unreach_vpn(&u), [vpn_advert().nlri]);
@@ -756,7 +758,7 @@ fn a_usable_update_is_left_alone() {
 #[test]
 fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() {
     // RFC 8950 §4: an IPv4 route announced in MP_REACH_NLRI (AFI 1) is withdrawn in
-    // MP_UNREACH_NLRI (AFI 1).
+    // MP_UNREACH_NLRI (AFI 1), with its Path Identifier where ADD-PATH is in effect.
     let prefix = pfx("10.8.0.0/16");
     let announce = Update {
         attributes: vec![
@@ -767,6 +769,7 @@ fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() 
                 safi: SAFI_UNICAST,
                 next_hop: "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
                 nlri: vec![prefix],
+                path_ids: vec![7],
             },
         ],
         ..Default::default()
@@ -776,20 +779,29 @@ fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() 
             afi: AFI_IPV4,
             safi: SAFI_UNICAST,
             withdrawn: vec![prefix],
+            path_ids: vec![7],
         }],
         ..Default::default()
     };
-    let received = |u: Update| {
-        let wire = Message::Update(u).encode(true, AddPath::ipv4(false));
-        match Message::decode(&wire, true, AddPath::ipv4(false)) {
-            Ok(Message::Update(u)) => u,
-            other => panic!("unexpected {other:?}"),
-        }
-    };
-    let announce = received(announce);
-    assert_eq!(reachable_unicast(&announce).collect::<Vec<_>>(), [&prefix]);
-    let withdraw = received(withdraw);
-    assert_eq!(mp_unreach_unicast(&withdraw).collect::<Vec<_>>(), [&prefix]);
+    for (add_path, id) in [(false, 0), (true, 7)] {
+        let received = |u: &Update| {
+            let add_path = AddPath::ipv4(add_path);
+            let wire = Message::Update(u.clone()).encode(true, add_path);
+            match Message::decode(&wire, true, add_path) {
+                Ok(Message::Update(u)) => u,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let announce = received(&announce);
+        let announced: Vec<_> = mp_reach_unicast(&announce)
+            .flat_map(|(_, routes, _)| routes)
+            .collect();
+        assert_eq!(announced, [(id, &prefix)]);
+        assert_eq!(reachable_unicast(&announce).collect::<Vec<_>>(), [&prefix]);
+        let withdraw = received(&withdraw);
+        let withdrawn: Vec<_> = mp_unreach_unicast(&withdraw).collect();
+        assert_eq!(withdrawn, [(id, &prefix)]);
+    }
 }
 
 #[test]
@@ -806,6 +818,7 @@ fn ipv4_in_mp_reach_may_have_an_ipv4_next_hop() {
                 safi: SAFI_UNICAST,
                 next_hop,
                 nlri: vec![prefix],
+                path_ids: vec![],
             },
         ],
         ..Default::default()
@@ -819,13 +832,13 @@ fn ipv4_in_mp_reach_may_have_an_ipv4_next_hop() {
     };
     let u = received(announce(vec![192, 0, 2, 7]));
     let next_hop = "192.0.2.7".parse().unwrap();
-    assert_eq!(
-        mp_reach_unicast(&u).collect::<Vec<_>>(),
-        [(next_hop, [prefix].as_slice(), false)]
-    );
+    let hops: Vec<_> = mp_reach_unicast(&u)
+        .map(|(hop, _, is_link_local)| (hop, is_link_local))
+        .collect();
+    assert_eq!(hops, [(next_hop, false)]);
     assert_eq!(reachable_unicast(&u).collect::<Vec<_>>(), [&prefix]);
     // A length that fits no address: the routes are withdrawn.
     let u = received(announce(vec![192, 0, 2, 7, 0]));
     assert_eq!(mp_reach_unicast(&u).count(), 0);
-    assert_eq!(mp_unreach_unicast(&u).collect::<Vec<_>>(), [&prefix]);
+    assert_eq!(mp_unreach_unicast(&u).collect::<Vec<_>>(), [(0, &prefix)]);
 }

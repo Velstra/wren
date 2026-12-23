@@ -24,6 +24,7 @@ use crate::flowspec::{decode_nlris as decode_flowspec_nlris, FlowSpec, SAFI_FLOW
 use crate::link_state::{
     decode_nlris as decode_ls_nlris, BgpLsAttribute, LinkStateNlri, AFI_LINK_STATE, SAFI_LINK_STATE,
 };
+use crate::message::AddPath;
 use crate::sr_policy::{
     decode_nlris as decode_sr_policy_nlris, decode_tunnel_encap, encode_tunnel_encap, SrPolicyNlri,
     TunnelTlv, SAFI_SR_POLICY,
@@ -208,6 +209,9 @@ pub enum PathAttribute {
         next_hop: Vec<u8>,
         /// The reachable prefixes (NLRI) in this family.
         nlri: Vec<Prefix>,
+        /// Their ADD-PATH Path Identifiers (RFC 7911 §3), aligned with `nlri`; empty if
+        /// the family has no ADD-PATH on the session.
+        path_ids: Vec<u32>,
     },
     /// MP_UNREACH_NLRI (type 15, optional non-transitive) — multiprotocol
     /// withdrawal (RFC 4760 §4): prefixes of one `(AFI, SAFI)` being withdrawn.
@@ -218,6 +222,8 @@ pub enum PathAttribute {
         safi: u8,
         /// The prefixes being withdrawn.
         withdrawn: Vec<Prefix>,
+        /// Their ADD-PATH Path Identifiers, as in [`PathAttribute::MpReachNlri`].
+        path_ids: Vec<u32>,
     },
     /// MP_REACH_NLRI carrying EVPN routes (AFI 25 / SAFI 70, RFC 7432 §7) — a
     /// separate variant because EVPN NLRI are not IP prefixes.
@@ -503,7 +509,7 @@ impl PathAttribute {
 
     /// Serialise just this attribute's value into `out`. `four_octet` chooses the
     /// AS_PATH / AGGREGATOR width; AS4_PATH / AS4_AGGREGATOR are always 4-octet.
-    fn encode_value(&self, out: &mut Vec<u8>, four_octet: bool) {
+    fn encode_value(&self, out: &mut Vec<u8>, four_octet: bool, add_path: AddPath) {
         match self {
             PathAttribute::Origin(o) => out.push(o.as_u8()),
             PathAttribute::AsPath(segs) => {
@@ -537,26 +543,24 @@ impl PathAttribute {
                 safi,
                 next_hop,
                 nlri,
+                path_ids,
             } => {
                 out.extend_from_slice(&afi.to_be_bytes());
                 out.push(*safi);
                 out.push(next_hop.len() as u8);
                 out.extend_from_slice(next_hop);
                 out.push(0); // Reserved (SNPA count, unused)
-                for p in nlri {
-                    encode_prefix_any(out, p);
-                }
+                encode_mp_prefixes(out, nlri, path_ids, add_path.covers(*afi, *safi));
             }
             PathAttribute::MpUnreachNlri {
                 afi,
                 safi,
                 withdrawn,
+                path_ids,
             } => {
                 out.extend_from_slice(&afi.to_be_bytes());
                 out.push(*safi);
-                for p in withdrawn {
-                    encode_prefix_any(out, p);
-                }
+                encode_mp_prefixes(out, withdrawn, path_ids, add_path.covers(*afi, *safi));
             }
             PathAttribute::MpReachEvpn { next_hop, nlri } => {
                 out.extend_from_slice(&AFI_L2VPN.to_be_bytes());
@@ -694,8 +698,14 @@ impl PathAttribute {
     /// Serialise the whole attribute (flags · type · length · value) into `out`.
     /// `four_octet` chooses the AS_PATH / AGGREGATOR width (RFC 6793).
     pub fn encode(&self, out: &mut Vec<u8>, four_octet: bool) {
+        self.encode_for(out, four_octet, AddPath::NONE);
+    }
+
+    /// [`Self::encode`] for a session on which `add_path` is in effect: it puts Path
+    /// Identifiers before the routes in MP_REACH_NLRI and MP_UNREACH_NLRI.
+    pub(crate) fn encode_for(&self, out: &mut Vec<u8>, four_octet: bool, add_path: AddPath) {
         let mut value = Vec::new();
-        self.encode_value(&mut value, four_octet);
+        self.encode_value(&mut value, four_octet, add_path);
         let extended = value.len() > 0xff;
         let mut flags = self.canonical_flags();
         if extended {
@@ -729,7 +739,11 @@ impl PathAttribute {
     /// The MP_UNREACH_NLRI that withdraws the routes in the value of an MP_REACH_NLRI
     /// (whatever its next hop) or an MP_UNREACH_NLRI. `None` for any other attribute, and
     /// if the routes cannot be read.
-    pub(crate) fn withdrawal_of(type_code: u8, value: &[u8]) -> Option<PathAttribute> {
+    pub(crate) fn withdrawal_of(
+        type_code: u8,
+        value: &[u8],
+        add_path: AddPath,
+    ) -> Option<PathAttribute> {
         let family = value.get(..3)?;
         let nlri = match type_code {
             Self::MP_UNREACH_NLRI => &value[3..],
@@ -737,11 +751,11 @@ impl PathAttribute {
             Self::MP_REACH_NLRI => value.get(4 + usize::from(*value.get(3)?) + 1..)?,
             _ => return None,
         };
-        Self::decode_mp_unreach(&[family, nlri].concat())
+        Self::decode_mp_unreach(&[family, nlri].concat(), add_path)
     }
 
     /// Decode the value of an MP_UNREACH_NLRI (RFC 4760 §4): AFI(2) · SAFI(1) · routes.
-    fn decode_mp_unreach(value: &[u8]) -> Option<PathAttribute> {
+    fn decode_mp_unreach(value: &[u8], add_path: AddPath) -> Option<PathAttribute> {
         if value.len() < 3 {
             return None;
         }
@@ -770,11 +784,13 @@ impl PathAttribute {
             if !known_family(afi, safi) {
                 return None;
             }
-            let withdrawn = decode_mp_prefixes(&value[3..], afi)?;
+            let (withdrawn, path_ids) =
+                decode_mp_prefixes(&value[3..], afi, add_path.covers(afi, safi))?;
             PathAttribute::MpUnreachNlri {
                 afi,
                 safi,
                 withdrawn,
+                path_ids,
             }
         })
     }
@@ -782,6 +798,16 @@ impl PathAttribute {
     /// Decode one attribute from the front of `buf`, returning it and the number
     /// of bytes consumed. `four_octet` chooses the AS_PATH / AGGREGATOR width.
     pub fn decode(buf: &[u8], four_octet: bool) -> Option<(AttrOutcome, usize)> {
+        Self::decode_for(buf, four_octet, AddPath::NONE)
+    }
+
+    /// [`Self::decode`] for a session on which `add_path` is in effect. Path Identifiers
+    /// cannot be told from routes on the wire, so it has to be known.
+    pub(crate) fn decode_for(
+        buf: &[u8],
+        four_octet: bool,
+        add_path: AddPath,
+    ) -> Option<(AttrOutcome, usize)> {
         let (type_code, value, end) = Self::split_first(buf)?;
         let flags = buf[0];
         let attr = match type_code {
@@ -929,16 +955,18 @@ impl PathAttribute {
                     if !unicast_next_hop_len(afi, nh_len) {
                         return None;
                     }
-                    let nlri = decode_mp_prefixes(&value[nh_end + 1..], afi)?;
+                    let with_ids = add_path.covers(afi, safi);
+                    let (nlri, path_ids) = decode_mp_prefixes(&value[nh_end + 1..], afi, with_ids)?;
                     PathAttribute::MpReachNlri {
                         afi,
                         safi,
                         next_hop,
                         nlri,
+                        path_ids,
                     }
                 }
             }
-            Self::MP_UNREACH_NLRI => Self::decode_mp_unreach(value)?,
+            Self::MP_UNREACH_NLRI => Self::decode_mp_unreach(value, add_path)?,
             Self::ORIGINATOR_ID => {
                 // RFC 7606 §5: ORIGINATOR_ID (RFC 4456) is exactly 4 octets — an
                 // over-long value is malformed, not truncated to its first four.
@@ -1039,8 +1067,6 @@ fn read_u32(b: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Decode a run of MP-BGP NLRI prefixes for the given address family (RFC 4760):
-/// IPv6 for [`AFI_IPV6`], IPv4 otherwise.
 /// Whether a Next Hop of `nh_len` octets is a length **unicast** defines.
 ///
 /// * **IPv4** — 4 (RFC 4760 §3), or 16/32 when the peer negotiated RFC 8950 and
@@ -1071,19 +1097,47 @@ fn known_family(afi: u16, safi: u8) -> bool {
     )
 }
 
-fn decode_mp_prefixes(buf: &[u8], afi: u16) -> Option<Vec<Prefix>> {
+/// Decode a run of prefixes: IPv6 for [`AFI_IPV6`], IPv4 otherwise. With `with_ids`, each
+/// is preceded by a 4-octet Path Identifier (RFC 7911 §3), and the returned identifiers
+/// are aligned with the prefixes; without, there are none.
+pub(crate) fn decode_mp_prefixes(
+    mut buf: &[u8],
+    afi: u16,
+    with_ids: bool,
+) -> Option<(Vec<Prefix>, Vec<u32>)> {
     let mut out = Vec::new();
-    let mut off = 0;
-    while off < buf.len() {
+    let mut ids = Vec::new();
+    while !buf.is_empty() {
+        if with_ids {
+            let (id, rest) = buf.split_first_chunk()?;
+            ids.push(u32::from_be_bytes(*id));
+            buf = rest;
+        }
         let (p, used) = if afi == AFI_IPV6 {
-            decode_prefix_v6(&buf[off..])?
+            decode_prefix_v6(buf)?
         } else {
-            decode_prefix(&buf[off..])?
+            decode_prefix(buf)?
         };
         out.push(p);
-        off += used;
+        buf = &buf[used..];
     }
-    Some(out)
+    Some((out, ids))
+}
+
+/// The counterpart of [`decode_mp_prefixes`]. A prefix without an identifier gets 0.
+pub(crate) fn encode_mp_prefixes(
+    out: &mut Vec<u8>,
+    prefixes: &[Prefix],
+    ids: &[u32],
+    with_ids: bool,
+) {
+    for (i, p) in prefixes.iter().enumerate() {
+        if with_ids {
+            let id = ids.get(i).copied().unwrap_or(0);
+            out.extend_from_slice(&id.to_be_bytes());
+        }
+        encode_prefix_any(out, p);
+    }
 }
 
 /// Decode a whole AS_PATH / AS4_PATH value (a run of segments) at the given width.
@@ -1461,6 +1515,7 @@ mod tests {
                 .octets()
                 .to_vec(),
             nlri: vec![p("2001:db8:99::/64"), p("2001:db8:a::/48")],
+            path_ids: vec![],
         };
         roundtrip(attr.clone());
         // Optional non-transitive, type 14.
@@ -1483,6 +1538,7 @@ mod tests {
             safi: SAFI_UNICAST,
             next_hop: nh,
             nlri: vec![p("2001:db8::/32")],
+            path_ids: vec![],
         });
     }
 
@@ -1493,6 +1549,7 @@ mod tests {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             withdrawn: vec![p("2001:db8:99::/64"), p("2001:db8::1/128")],
+            path_ids: vec![],
         };
         roundtrip(attr.clone());
         let mut buf = Vec::new();
@@ -1504,6 +1561,7 @@ mod tests {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             withdrawn: vec![],
+            path_ids: vec![],
         });
     }
 
@@ -2116,6 +2174,7 @@ mod tests {
                 safi: 1,
                 next_hop: vec![0u8; 16],
                 nlri: vec![],
+                path_ids: vec![],
             }),
             (0x80, 14),
             "MP_REACH_NLRI is optional non-transitive, type 14"
@@ -2124,7 +2183,8 @@ mod tests {
             code(PathAttribute::MpUnreachNlri {
                 afi: 2,
                 safi: 1,
-                withdrawn: vec![]
+                withdrawn: vec![],
+                path_ids: vec![],
             }),
             (0x80, 15),
             "MP_UNREACH_NLRI is optional non-transitive, type 15"
@@ -2223,6 +2283,7 @@ mod tests {
             safi: crate::SAFI_UNICAST,
             next_hop: nh.clone(),
             nlri: vec![p("2001:db8::/32")],
+            path_ids: vec![],
         }
         .encode(&mut b, true);
         let v = &b[3..]; // flags, type, 1-octet length
@@ -2247,6 +2308,7 @@ mod tests {
             afi: crate::AFI_IPV6,
             safi: crate::SAFI_UNICAST,
             withdrawn: vec![p("2001:db8::/32")],
+            path_ids: vec![],
         }
         .encode(&mut b, true);
         let v = &b[3..];

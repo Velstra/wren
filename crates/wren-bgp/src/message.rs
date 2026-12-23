@@ -12,11 +12,10 @@ use std::net::Ipv4Addr;
 
 use wren_core::Prefix;
 
-use crate::attr::{AttrOutcome, PathAttribute};
+use crate::attr::{decode_mp_prefixes, encode_mp_prefixes, AttrOutcome, PathAttribute};
 use crate::capability::{encode_optional_parameters, parse_optional_parameters, Capability};
 use crate::{
-    as_trans_fit, decode_prefix, encode_prefix, MessageType, AFI_IPV4, HEADER_LEN, MARKER,
-    MAX_MESSAGE_LEN, SAFI_UNICAST, VERSION,
+    as_trans_fit, MessageType, AFI_IPV4, HEADER_LEN, MARKER, MAX_MESSAGE_LEN, SAFI_UNICAST, VERSION,
 };
 
 /// An OPEN message body (§4.2): the parameters two speakers agree on to start a
@@ -223,8 +222,9 @@ impl Open {
 /// must be supplied from the negotiated session state, which is why the codec takes
 /// this alongside `four_octet`.
 ///
-/// Only IPv4 unicast (base NLRI) is modelled here; ADD-PATH for MP families (IPv6)
-/// is a future extension and is simply never negotiated, so it stays off-wire.
+/// Only IPv4 unicast is modelled here, wherever its routes are: in the base fields or,
+/// with an IPv6 next hop (RFC 8950), in MP_REACH_NLRI and MP_UNREACH_NLRI. ADD-PATH for
+/// the other families is a future extension and is simply never negotiated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct AddPath {
     /// ADD-PATH is in effect for IPv4 unicast in this direction.
@@ -240,6 +240,11 @@ impl AddPath {
     /// ADD-PATH for IPv4 unicast only.
     pub const fn ipv4(on: bool) -> AddPath {
         AddPath { ipv4_unicast: on }
+    }
+
+    /// Whether the routes of this family carry Path Identifiers.
+    pub(crate) fn covers(self, afi: u16, safi: u8) -> bool {
+        self.ipv4_unicast && afi == AFI_IPV4 && safi == SAFI_UNICAST
     }
 }
 
@@ -282,6 +287,7 @@ impl Update {
                     afi,
                     safi,
                     withdrawn: vec![],
+                    path_ids: vec![],
                 }],
                 nlri: vec![],
                 ..Default::default()
@@ -303,6 +309,7 @@ impl Update {
                 afi,
                 safi,
                 withdrawn,
+                ..
             }] if withdrawn.is_empty() => Some((*afi, *safi)),
             // An empty EVPN MP_UNREACH decodes into the EVPN-specific variant.
             [PathAttribute::MpUnreachEvpn { withdrawn }] if withdrawn.is_empty() => {
@@ -547,33 +554,21 @@ fn encode_update(u: &Update, out: &mut Vec<u8>, four_octet: bool, add_path: AddP
     // Withdrawn Routes, length-prefixed. With ADD-PATH each route is preceded by
     // its 4-octet Path Identifier (RFC 7911 §3).
     let mut withdrawn = Vec::new();
-    for (i, p) in u.withdrawn.iter().enumerate() {
-        if ap {
-            let id = u.withdrawn_path_ids.get(i).copied().unwrap_or(0);
-            withdrawn.extend_from_slice(&id.to_be_bytes());
-        }
-        encode_prefix(&mut withdrawn, p);
-    }
+    encode_mp_prefixes(&mut withdrawn, &u.withdrawn, &u.withdrawn_path_ids, ap);
     out.extend_from_slice(&(withdrawn.len() as u16).to_be_bytes());
     out.extend_from_slice(&withdrawn);
 
     // Path attributes, length-prefixed.
     let mut attrs = Vec::new();
     for a in &u.attributes {
-        a.encode(&mut attrs, four_octet);
+        a.encode_for(&mut attrs, four_octet, add_path);
     }
     out.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
     out.extend_from_slice(&attrs);
 
     // NLRI fills the rest (no length prefix), each preceded by its Path Identifier
     // under ADD-PATH.
-    for (i, p) in u.nlri.iter().enumerate() {
-        if ap {
-            let id = u.nlri_path_ids.get(i).copied().unwrap_or(0);
-            out.extend_from_slice(&id.to_be_bytes());
-        }
-        encode_prefix(out, p);
-    }
+    encode_mp_prefixes(out, &u.nlri, &u.nlri_path_ids, ap);
 }
 
 fn decode_update(body: &[u8], four_octet: bool, add_path: AddPath) -> Result<Update, DecodeError> {
@@ -588,7 +583,8 @@ fn decode_update(body: &[u8], four_octet: bool, add_path: AddPath) -> Result<Upd
     if body.len() < off + wlen {
         return Err(DecodeError::Malformed);
     }
-    let (mut withdrawn, mut withdrawn_path_ids) = decode_prefixes(&body[off..off + wlen], ap)?;
+    let (mut withdrawn, mut withdrawn_path_ids) =
+        decode_mp_prefixes(&body[off..off + wlen], AFI_IPV4, ap).ok_or(DecodeError::Malformed)?;
     off += wlen;
 
     if body.len() < off + 2 {
@@ -606,14 +602,15 @@ fn decode_update(body: &[u8], four_octet: bool, add_path: AddPath) -> Result<Upd
     // The NLRI boundary is fixed by `alen` regardless of any error *inside* the
     // attribute block, so the NLRI is always decodable here. A malformed NLRI field
     // itself, however, is framing-fatal (we cannot tell what to withdraw).
-    let (nlri, nlri_path_ids) = decode_prefixes(&body[off..], ap)?;
+    let (nlri, nlri_path_ids) =
+        decode_mp_prefixes(&body[off..], AFI_IPV4, ap).ok_or(DecodeError::Malformed)?;
 
     // RFC 7606 "treat-as-withdraw": rather than reset the session, a semantically
     // broken UPDATE has its advertised routes withdrawn. This applies when a path
     // attribute fails to decode (a single malformed optional attribute must not tear
     // the session down) or when a mandatory well-known attribute is missing from an
     // UPDATE that advertises routes (RFC 4271 §5 mandates ORIGIN, AS_PATH and NEXT_HOP).
-    let (attributes, malformed) = match decode_attributes(attr_bytes, four_octet) {
+    let (attributes, malformed) = match decode_attributes(attr_bytes, four_octet, add_path) {
         Ok(d) if mandatory_attributes_present(&d.attributes, !nlri.is_empty()) => {
             (d.attributes, d.discarded)
         }
@@ -624,7 +621,7 @@ fn decode_update(body: &[u8], four_octet: bool, add_path: AddPath) -> Result<Upd
             withdrawn_path_ids.extend(nlri_path_ids);
             return Ok(Update {
                 withdrawn,
-                attributes: multiprotocol_withdrawals(attr_bytes),
+                attributes: multiprotocol_withdrawals(attr_bytes, add_path),
                 withdrawn_path_ids,
                 malformed: true,
                 ..Default::default()
@@ -650,11 +647,11 @@ fn decode_update(body: &[u8], four_octet: bool, add_path: AddPath) -> Result<Upd
 /// next hop of a wrong length or wrong flags do not hide which routes are meant. Routes
 /// behind an attribute that overruns the block, and an NLRI field that does not parse,
 /// cannot be known and are left out.
-fn multiprotocol_withdrawals(block: &[u8]) -> Vec<PathAttribute> {
+fn multiprotocol_withdrawals(block: &[u8], add_path: AddPath) -> Vec<PathAttribute> {
     let mut out = Vec::new();
     let mut rest = block;
     while let Some((type_code, value, used)) = PathAttribute::split_first(rest) {
-        out.extend(PathAttribute::withdrawal_of(type_code, value));
+        out.extend(PathAttribute::withdrawal_of(type_code, value, add_path));
         rest = &rest[used..];
     }
     out
@@ -717,27 +714,6 @@ fn mandatory_attributes_present(attrs: &[PathAttribute], has_ipv4_nlri: bool) ->
     origin && as_path && (!has_ipv4_nlri || next_hop)
 }
 
-/// Decode a run of NLRI prefixes (IPv4 base NLRI). With `add_path`, each prefix is
-/// preceded by a 4-octet Path Identifier (RFC 7911 §3); the returned id vector is
-/// then aligned 1:1 with the prefixes (and empty otherwise).
-fn decode_prefixes(mut buf: &[u8], add_path: bool) -> Result<(Vec<Prefix>, Vec<u32>), DecodeError> {
-    let mut out = Vec::new();
-    let mut ids = Vec::new();
-    while !buf.is_empty() {
-        if add_path {
-            if buf.len() < 4 {
-                return Err(DecodeError::Malformed);
-            }
-            ids.push(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]));
-            buf = &buf[4..];
-        }
-        let (p, used) = decode_prefix(buf).ok_or(DecodeError::Malformed)?;
-        out.push(p);
-        buf = &buf[used..];
-    }
-    Ok((out, ids))
-}
-
 /// The path attributes of an UPDATE that can be used.
 struct DecodedAttributes {
     attributes: Vec<PathAttribute>,
@@ -745,7 +721,11 @@ struct DecodedAttributes {
     discarded: bool,
 }
 
-fn decode_attributes(mut buf: &[u8], four_octet: bool) -> Result<DecodedAttributes, DecodeError> {
+fn decode_attributes(
+    mut buf: &[u8],
+    four_octet: bool,
+    add_path: AddPath,
+) -> Result<DecodedAttributes, DecodeError> {
     let mut attributes = Vec::new();
     let mut discarded = false;
     // RFC 7606 §3(g): a path attribute (any type) that appears more than once in
@@ -754,7 +734,7 @@ fn decode_attributes(mut buf: &[u8], four_octet: bool) -> Result<DecodedAttribut
     let mut seen = [false; 256];
     while !buf.is_empty() {
         let (outcome, used) =
-            PathAttribute::decode(buf, four_octet).ok_or(DecodeError::Malformed)?;
+            PathAttribute::decode_for(buf, four_octet, add_path).ok_or(DecodeError::Malformed)?;
         // §3(g) counts an attribute that *appeared*, so a discarded one still
         // occupies its type code.
         let tc = match &outcome {
@@ -810,8 +790,8 @@ mod tests {
     fn duplicate_attribute_is_rejected_rfc7606() {
         // A single ORIGIN decodes; two ORIGINs in one attribute list make the
         // UPDATE malformed (RFC 7606 §3(g)) rather than silently first/last-wins.
-        assert!(decode_attributes(&[0x40, 1, 1, 0], false).is_ok());
-        assert!(decode_attributes(&[0x40, 1, 1, 0, 0x40, 1, 1, 0], false).is_err());
+        assert!(decode_attributes(&[0x40, 1, 1, 0], false, AddPath::NONE).is_ok());
+        assert!(decode_attributes(&[0x40, 1, 1, 0, 0x40, 1, 1, 0], false, AddPath::NONE).is_err());
     }
 
     fn ip(o: [u8; 4]) -> Ipv4Addr {
@@ -962,6 +942,7 @@ mod tests {
                 afi: AFI_IPV6,
                 safi: SAFI_UNICAST,
                 withdrawn: vec![p("2001:db8::/64")],
+                path_ids: vec![],
             }],
             "an MP_REACH with no ORIGIN or AS_PATH withdraws its routes"
         );
@@ -1137,8 +1118,8 @@ mod tests {
         // RFC 7606 §3(g) is about an attribute *appearing* twice, so discarding the
         // second copy must not hide the duplicate. Two malformed ATOMIC_AGGREGATEs
         // make the UPDATE malformed even though neither would be kept.
-        assert!(decode_attributes(&[0x40, 6, 1, 0], false).is_ok());
-        assert!(decode_attributes(&[0x40, 6, 1, 0, 0x40, 6, 1, 0], false).is_err());
+        assert!(decode_attributes(&[0x40, 6, 1, 0], false, AddPath::NONE).is_ok());
+        assert!(decode_attributes(&[0x40, 6, 1, 0, 0x40, 6, 1, 0], false, AddPath::NONE).is_err());
     }
 
     #[test]
@@ -1243,11 +1224,13 @@ mod tests {
                     safi: SAFI_UNICAST,
                     next_hop: v6_next_hop.clone(),
                     nlri: vec![prefix],
+                    path_ids: vec![],
                 },
                 PathAttribute::MpUnreachNlri {
                     afi,
                     safi: SAFI_UNICAST,
                     withdrawn: vec![prefix],
+                    path_ids: vec![],
                 },
             )
         };
@@ -1297,12 +1280,74 @@ mod tests {
         }
     }
 
+    /// With ADD-PATH for IPv4 unicast, its routes carry Path Identifiers in MP_REACH_NLRI
+    /// and MP_UNREACH_NLRI too (RFC 7911 §3, RFC 8950). Taken for routes, those octets
+    /// are `0.0.0.0/0` and worse.
+    #[test]
+    fn multiprotocol_ipv4_routes_carry_path_identifiers_with_add_path() {
+        let path = encoded(&[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65001])]),
+        ]);
+        for next_hop in [vec![10, 0, 0, 1], vec![0x20; 16]] {
+            let mut reach = vec![0, 1, 1, next_hop.len() as u8];
+            reach.extend_from_slice(&next_hop);
+            reach.push(0); // Reserved
+            reach.extend_from_slice(&[0, 0, 0, 1, 24, 10, 1, 2]);
+            reach.extend_from_slice(&[0, 0, 0, 2, 24, 10, 1, 2]);
+            let unreach = [0, 1, 1, 0, 0, 0, 7, 24, 10, 1, 3];
+            let mut attrs = vec![0x80, 14, reach.len() as u8];
+            attrs.extend_from_slice(&reach);
+            attrs.extend_from_slice(&[0x80, 15, unreach.len() as u8]);
+            attrs.extend_from_slice(&unreach);
+            attrs.extend_from_slice(&path);
+            let wire = frame_update(&mp_only_body(&attrs));
+            let ap = AddPath::ipv4(true);
+            let Message::Update(u) = Message::decode(&wire, true, ap).unwrap() else {
+                panic!("expected UPDATE")
+            };
+            let reach = PathAttribute::MpReachNlri {
+                afi: AFI_IPV4,
+                safi: SAFI_UNICAST,
+                next_hop,
+                nlri: vec![p("10.1.2.0/24"), p("10.1.2.0/24")],
+                path_ids: vec![1, 2],
+            };
+            let unreach = PathAttribute::MpUnreachNlri {
+                afi: AFI_IPV4,
+                safi: SAFI_UNICAST,
+                withdrawn: vec![p("10.1.3.0/24")],
+                path_ids: vec![7],
+            };
+            assert_eq!(u.attributes[..2], [reach, unreach]);
+            assert_eq!(Message::Update(u).encode(true, ap), wire);
+        }
+        // IPv6 has no ADD-PATH on such a session.
+        let v6 = PathAttribute::MpUnreachNlri {
+            afi: AFI_IPV6,
+            safi: SAFI_UNICAST,
+            withdrawn: vec![p("2001:db8:1::/48")],
+            path_ids: vec![],
+        };
+        let update = Message::Update(Update {
+            attributes: vec![v6],
+            ..Default::default()
+        });
+        let wire = update.encode(true, AddPath::ipv4(true));
+        assert_eq!(wire, update.encode(true, AddPath::NONE));
+        assert_eq!(
+            Message::decode(&wire, true, AddPath::ipv4(true)),
+            Ok(update)
+        );
+    }
+
     #[test]
     fn treat_as_withdraw_keeps_the_withdrawals_of_mp_unreach() {
         let unreach = PathAttribute::MpUnreachNlri {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             withdrawn: vec![p("2001:db8:2::/48")],
+            path_ids: vec![],
         };
         let attrs = [encoded(std::slice::from_ref(&unreach)), BAD_MED.to_vec()].concat();
         assert_eq!(decode_mp_only(&attrs).attributes, vec![unreach]);
@@ -1316,6 +1361,7 @@ mod tests {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             withdrawn: vec![p("2001:db8::/64")],
+            path_ids: vec![],
         };
         let short_next_hop = mp_reach_ipv6(&[10, 0, 0, 1]);
         let mut wrong_flags = mp_reach_ipv6(&[0x20; 16]);

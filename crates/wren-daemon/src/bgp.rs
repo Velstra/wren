@@ -3240,15 +3240,15 @@ pub async fn run(
                 }
                 // Withdrawals: base-NLRI IPv4 (the Withdrawn Routes field, carrying a
                 // per-route ADD-PATH Path Identifier when negotiated) and MP_UNREACH_NLRI
-                // (RFC 4760 §4, never ADD-PATH here → path-id 0).
+                // (RFC 4760 §4, the same for IPv4).
                 for (i, w) in update.withdrawn.iter().enumerate() {
                     let path_id = update.withdrawn_path_ids.get(i).copied().unwrap_or(0);
                     if let Some(ev) = rib.withdraw_with_id(peer, path_id, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
-                for w in mp_unreach_unicast(&update) {
-                    if let Some(ev) = rib.withdraw(peer, *w) {
+                for (path_id, w) in mp_unreach_unicast(&update) {
+                    if let Some(ev) = rib.withdraw_with_id(peer, path_id, *w) {
                         apply_event(ev, vrf_table, &updates, &sessions, &teardown).await;
                     }
                 }
@@ -3362,7 +3362,7 @@ pub async fn run(
                 // Unicast reachability in MP_REACH_NLRI, which carries its own next hop
                 // (RFC 4760). A link-local one (RFC 2545) is pinned to the ingress
                 // interface.
-                for (next_hop, nlri, is_link_local) in
+                for (next_hop, routes, is_link_local) in
                     mp_reach_unicast(&update).filter(|_| !import_deny)
                 {
                     let iface = if is_link_local {
@@ -3372,11 +3372,11 @@ pub async fn run(
                     };
                     let mut path = build_path(&update, next_hop, iface, facts);
                     path.otc = path.otc.or(otc_add);
-                    for p in nlri {
+                    for (path_id, p) in routes {
                         import_and_install(
                             import,
                             peer,
-                            0,
+                            path_id,
                             *p,
                             &path,
                             &roa,
@@ -3563,7 +3563,7 @@ pub async fn run(
                 if !addpath_send.is_empty() {
                     let mut touched: Vec<Prefix> = reachable_unicast(&update)
                         .chain(&update.withdrawn)
-                        .chain(mp_unreach_unicast(&update))
+                        .chain(mp_unreach_unicast(&update).map(|(_, p)| p))
                         .copied()
                         .filter(|p| p.is_ipv4())
                         .collect();
@@ -4525,11 +4525,16 @@ fn mp_reach_to_unreach(attribute: PathAttribute) -> PathAttribute {
     use PathAttribute as A;
     match attribute {
         A::MpReachNlri {
-            afi, safi, nlri, ..
+            afi,
+            safi,
+            nlri,
+            path_ids,
+            ..
         } => A::MpUnreachNlri {
             afi,
             safi,
             withdrawn: nlri,
+            path_ids,
         },
         A::MpReachEvpn { nlri, .. } => A::MpUnreachEvpn { withdrawn: nlri },
         A::MpReachFlowSpec { afi, nlri, .. } => A::MpUnreachFlowSpec {
@@ -4549,7 +4554,7 @@ fn mp_reach_to_unreach(attribute: PathAttribute) -> PathAttribute {
 /// Every unicast prefix an UPDATE announces, in the IPv4 NLRI field and in
 /// MP_REACH_NLRI.
 fn reachable_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
-    let mp = mp_reach_unicast(update).flat_map(|(_, nlri, _)| nlri);
+    let mp = mp_reach_unicast(update).flat_map(|(_, routes, _)| routes.map(|(_, p)| p));
     update.nlri.iter().chain(mp)
 }
 
@@ -4592,31 +4597,50 @@ fn base_next_hop(update: &Update) -> Option<Ipv4Addr> {
     })
 }
 
+/// Prefixes with their ADD-PATH Path Identifiers, 0 where there are none.
+fn with_path_ids<'a>(
+    prefixes: &'a [Prefix],
+    ids: &'a [u32],
+) -> impl Iterator<Item = (u32, &'a Prefix)> {
+    let ids = ids.iter().copied().chain(std::iter::repeat(0));
+    ids.zip(prefixes)
+}
+
 /// The unicast MP_REACH_NLRI of an UPDATE: the next hop to install, the reachable
-/// prefixes, and whether the next hop is a link-local. The prefixes are IPv6 or IPv4, and
+/// prefixes with their Path Identifiers, and whether the next hop is a link-local. The prefixes are IPv6 or IPv4, and
 /// IPv4 ones have an IPv4 next hop (RFC 4760 §3) or an IPv6 one (RFC 8950), which the
 /// kernel installs with RTA_VIA.
 ///
 /// A 32-octet next hop carries the speaker's link-local after the global one (RFC 2545
 /// §3). We forward over the link-local (pinned to the ingress interface), which is what
 /// the peer intended on the shared link.
-fn mp_reach_unicast(update: &Update) -> impl Iterator<Item = (IpAddr, &[Prefix], bool)> {
+fn mp_reach_unicast(
+    update: &Update,
+) -> impl Iterator<Item = (IpAddr, impl Iterator<Item = (u32, &Prefix)>, bool)> {
     update.attributes.iter().filter_map(|a| {
-        let PathAttribute::MpReachNlri { next_hop, nlri, .. } = a else {
+        let PathAttribute::MpReachNlri {
+            next_hop,
+            nlri,
+            path_ids,
+            ..
+        } = a
+        else {
             return None;
         };
+        let routes = with_path_ids(nlri, path_ids);
         if let Ok(v4) = <[u8; 4]>::try_from(next_hop.as_slice()) {
-            return Some((IpAddr::from(v4), nlri.as_slice(), false));
+            return Some((IpAddr::from(v4), routes, false));
         }
         let (global, link_local) = wren_bgp::decode_v6_next_hop(next_hop)?;
         let next_hop = IpAddr::V6(link_local.unwrap_or(global));
-        Some((next_hop, nlri.as_slice(), link_local.is_some()))
+        Some((next_hop, routes, link_local.is_some()))
     })
 }
 
 /// The MP_UNREACH_NLRI unicast withdrawals of an UPDATE (RFC 4760 §4): IPv6, and IPv4
-/// from a peer that announces it with an IPv6 next hop (RFC 8950).
-fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
+/// from a peer that announces it with an IPv6 next hop (RFC 8950), with their Path
+/// Identifiers.
+fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = (u32, &Prefix)> {
     update
         .attributes
         .iter()
@@ -4625,7 +4649,10 @@ fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
                 afi,
                 safi,
                 withdrawn,
-            } if *afi == AFI_IPV6 || (*afi == AFI_IPV4 && *safi == SAFI_UNICAST) => Some(withdrawn),
+                path_ids,
+            } if *afi == AFI_IPV6 || (*afi == AFI_IPV4 && *safi == SAFI_UNICAST) => {
+                Some(with_path_ids(withdrawn, path_ids))
+            }
             _ => None,
         })
         .flatten()
@@ -7271,11 +7298,11 @@ impl Session<'_> {
             match (self.ext_nexthop_send, self.local.next_hop6) {
                 (true, Some(nh6)) => {
                     // MP_REACH (AFI IPv4): the prefixes live inside the attribute,
-                    // like IPv6 below, so they are chunked the same way and carry
-                    // no ADD-PATH ids.
+                    // like IPv6 below, and carry ADD-PATH ids like the base NLRI.
                     let next_hop = self.v6_next_hop_field(nh6, true);
                     let base = &base;
-                    for msg in Self::split_updates(&v4, false, self.four_octet, |nlri| Update {
+                    let add_path = self.add_path_send;
+                    for msg in Self::split_updates(&v4, add_path, self.four_octet, |nlri| Update {
                         withdrawn: vec![],
                         attributes: {
                             let mut a = base.clone();
@@ -7284,6 +7311,7 @@ impl Session<'_> {
                                 safi: SAFI_UNICAST,
                                 next_hop: next_hop.clone(),
                                 nlri,
+                                path_ids: vec![],
                             });
                             a
                         },
@@ -7334,6 +7362,7 @@ impl Session<'_> {
                                 safi: SAFI_UNICAST,
                                 next_hop: next_hop.clone(),
                                 nlri,
+                                path_ids: vec![],
                             });
                             a
                         },
@@ -7442,6 +7471,7 @@ impl Session<'_> {
                         afi: AFI_IPV6,
                         safi: SAFI_UNICAST,
                         withdrawn,
+                        path_ids: vec![],
                     }],
                     ..Default::default()
                 },
@@ -7524,6 +7554,7 @@ impl Session<'_> {
             // link); toward iBGP the global next hop is preserved.
             next_hop: self.v6_next_hop_field(nh6, self.from_ebgp),
             nlri: vec![r.prefix],
+            path_ids: vec![],
         });
         Some(Update {
             attributes,
@@ -8795,6 +8826,7 @@ mod tests {
             safi: SAFI_UNICAST,
             next_hop: next_hop.clone(),
             nlri: vec![prefix],
+            path_ids: vec![],
         };
         let announced = |nlri, attributes| {
             let update = Update {
@@ -10452,6 +10484,7 @@ mod split_updates_tests {
                 .octets()
                 .to_vec(),
             nlri,
+            path_ids: vec![],
         });
         Update {
             withdrawn: vec![],
