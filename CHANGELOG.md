@@ -891,6 +891,9 @@ follows [Semantic Versioning](https://semver.org/).
   `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
   took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
   the addresses as it follows the links, for BFD too.
+- **IS-IS announces a link-local address that appears after its start.** The kernel only
+  has one a second or two after the link came up. IS-IS did not look again, so its
+  neighbours had no IPv6 next hop over that link until it was restarted.
 - **BFD sessions come up on a host that creates and deletes links all the time.** Every
   packet was discarded as received on the wrong interface, because the list of VRFs was
   thrown away whenever a link changed while it was read.
