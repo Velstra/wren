@@ -335,8 +335,14 @@ follows [Semantic Versioning](https://semver.org/).
 - **An unusable BFD key refuses the configuration.** With an unknown `auth-type`, or
   without a key, `[bfd]` ran without authentication and a BGP neighbour with the key of
   `[bfd]`; an error or a warning in the log was all. Now wren does not start with it, a
-  reload keeps the running configuration, and `wren check` reports it. A key or a key ID
-  without a type is refused as well. **Upgrading:** run `wren check` first.
+  reload keeps the running configuration, and `wren check` reports it.
+  **Upgrading:** run `wren check` with the new version first. It also refuses
+  - a neighbour with only `bfd-auth-key-id`, or with `bfd-auth-key` but no
+    `bfd-auth-type`. The rest was never taken from `[bfd]`: the neighbour used the key of
+    `[bfd]` as a whole, and that is what removing the lines keeps.
+  - such options on a neighbour with `bfd = false`, or while `[bgp]` is disabled.
+- **The log says why a reload was refused.** It had only "invalid configuration". For a
+  TOML error it has the position, as the line itself may hold a key; `wren check` shows it.
 - **BFD used a whole CPU when Echo was configured but not possible.** Without
   `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
   a session was Up. Such sessions now run without Echo, and `show bfd` says so.

@@ -2471,6 +2471,24 @@ impl ReloadBaseline {
     }
 }
 
+/// Why a configuration was refused, for the log. An error of the TOML parser quotes the line
+/// it is about, and that can hold a key or a password: only its position is logged.
+fn loggable(error: &anyhow::Error) -> String {
+    match error.downcast_ref() {
+        Some(wren_config::ConfigError::Toml(e)) => {
+            let position = e
+                .lines()
+                .next()
+                .filter(|l| l.starts_with("TOML parse error at"));
+            format!(
+                "{}; `wren check` shows the details",
+                position.unwrap_or("TOML parse error")
+            )
+        }
+        _ => format!("{error:#}"),
+    }
+}
+
 /// Admission never waits for the router, which is polled by this same task.
 fn begin_reload(
     config_path: &std::path::Path,
@@ -2492,8 +2510,11 @@ fn begin_reload(
     }
     let reloaded = match reload_config(config_path) {
         Ok(config) => config,
-        Err(_) => {
-            warn!("reload rejected before mutation: invalid configuration");
+        Err(e) => {
+            warn!(
+                error = %loggable(&e),
+                "reload rejected before mutation: invalid configuration"
+            );
             return reject(
                 receipt,
                 "invalid configuration; running generation unchanged",
@@ -2641,6 +2662,7 @@ fn build_vrf_infos(cfg: &wren_config::Config) -> Result<Vec<router::VrfInfo>> {
 fn bfd_auth_config(bfd: Option<&wren_config::Bfd>) -> Result<Option<wren_bfd::AuthConfig>> {
     let Some(bfd) = bfd else { return Ok(None) };
     resolve_bfd_auth(
+        "",
         bfd.auth_type.as_deref(),
         bfd.auth_key_id,
         bfd.auth_key.as_deref(),
@@ -2660,6 +2682,7 @@ fn validate_bfd_auth(cfg: &wren_config::Config) -> Result<()> {
 /// The BFD key of a BGP neighbour, `None` to use the one of `[bfd]`.
 fn neighbor_bfd_auth(n: &wren_config::BgpNeighbor) -> Result<Option<wren_bfd::AuthConfig>> {
     resolve_bfd_auth(
+        "bfd-",
         n.bfd_auth_type.as_deref(),
         n.bfd_auth_key_id,
         n.bfd_auth_key.as_deref(),
@@ -2670,15 +2693,18 @@ fn neighbor_bfd_auth(n: &wren_config::BgpNeighbor) -> Result<Option<wren_bfd::Au
 /// Resolve a BFD authentication block from its three fields, shared by the global
 /// `[bfd]` key and any per-neighbour override (so different sessions can use different
 /// keys). No type and no key → no authentication; one without the other, or an unknown
-/// type, is an error.
+/// type, is an error. `prefix` is what the names of the options start with there.
 fn resolve_bfd_auth(
+    prefix: &str,
     auth_type: Option<&str>,
     key_id: Option<u8>,
     key: Option<&str>,
 ) -> Result<Option<wren_bfd::AuthConfig>> {
     let Some(ty) = auth_type else {
         if key.is_some() || key_id.is_some() {
-            anyhow::bail!("bfd auth-key or auth-key-id is set but auth-type is missing");
+            anyhow::bail!(
+                "{prefix}auth-key or {prefix}auth-key-id is set but {prefix}auth-type is missing"
+            );
         }
         return Ok(None);
     };
@@ -2689,16 +2715,19 @@ fn resolve_bfd_auth(
         "keyed-sha1" => wren_bfd::AuthType::KeyedSha1,
         "meticulous-sha1" => wren_bfd::AuthType::MeticulousKeyedSha1,
         other => anyhow::bail!(
-            "unknown bfd auth-type {other:?} (expected one of simple, keyed-md5, meticulous-md5, keyed-sha1, meticulous-sha1)"
+            "unknown {prefix}auth-type {other:?} (expected one of simple, keyed-md5, meticulous-md5, keyed-sha1, meticulous-sha1)"
         ),
     };
-    let key = key.context("bfd auth-type is set but auth-key is missing")?;
+    let key =
+        key.with_context(|| format!("{prefix}auth-type is set but {prefix}auth-key is missing"))?;
     if key.is_empty() {
-        anyhow::bail!("bfd auth-key must not be empty");
+        anyhow::bail!("{prefix}auth-key must not be empty");
     }
     // The Simple Password section caps the key at 16 octets (RFC 5880 §4.2).
     if matches!(auth_type, wren_bfd::AuthType::SimplePassword) && key.len() > 16 {
-        anyhow::bail!("bfd simple-password auth-key must be at most 16 bytes");
+        anyhow::bail!(
+            "{prefix}auth-key must be at most 16 bytes with {prefix}auth-type \"simple\""
+        );
     }
     Ok(Some(wren_bfd::AuthConfig {
         auth_type,
@@ -4775,10 +4804,10 @@ default = "reject"
                 "[bfd]\n{bfd}\n[bgp]\nenabled = true\nlocal-as = 65001\n[[bgp.neighbor]]\naddress = \"192.0.2.2\"\nremote-as = 65002\nbfd = true\n{neighbor}\n"
             ))
             .expect("valid toml");
-            let admitted = validate_bfd_auth(&cfg).is_ok();
+            let error = validate_bfd_auth(&cfg).err().map(|e| format!("{e:#}"));
             let reload = validate_protocol_sections(&cfg, &std::collections::HashMap::new());
-            assert_eq!(reload.is_ok(), admitted);
-            admitted
+            assert_eq!(reload.err().map(|e| format!("{e:#}")), error);
+            error
         };
         for (fields, admitted) in [
             ("", true),
@@ -4793,10 +4822,48 @@ default = "reject"
             ("auth-key = \"k\"", false),
             ("auth-key-id = 9", false),
         ] {
-            assert_eq!(check(fields, ""), admitted, "[bfd] {fields}");
+            // The error names the options as they are written there.
+            let error = check(fields, "");
+            assert_eq!(error.is_none(), admitted, "[bfd] {fields}");
+            assert!(error.is_none_or(|e| e.contains("auth-") && !e.contains("bfd-auth-")));
             let own = fields.replace("auth-", "bfd-auth-");
-            assert_eq!(check("", &own), admitted, "neighbor {own}");
+            let error = check("", &own);
+            assert_eq!(error.is_none(), admitted, "neighbor {own}");
+            assert!(error.is_none_or(|e| !e.replace("bfd-auth-", "").contains("auth-")));
         }
+    }
+
+    /// The log says why a reload was refused. It must not repeat a line of the file, which may
+    /// hold a key: a TOML error quotes the line it is about.
+    #[test]
+    fn the_reason_of_a_refused_reload_is_logged_without_keys() {
+        let path = std::env::temp_dir().join(format!("wren-reason-{}.toml", std::process::id()));
+        let reason = |toml: &str| {
+            std::fs::write(&path, toml).unwrap();
+            let error = reload_config(&path).err().expect("refused");
+            std::fs::remove_file(&path).unwrap();
+            loggable(&error)
+        };
+        for key in [
+            "auth-key = 5550123",
+            "auth-key = \"5550123",
+            "auth-key = \"5550123\" x",
+            "auth-key = [\"5550123\"]",
+            "auth-kye = \"5550123\"",
+        ] {
+            let reason = reason(&format!("[bfd]\nauth-type = \"keyed-sha1\"\n{key}\n"));
+            assert!(!reason.contains("5550123"), "{reason}");
+            assert!(
+                reason.contains("line 3") && !reason.contains('\n'),
+                "{reason}"
+            );
+        }
+        let reason = reason("[bfd]\nauth-type = \"keyed-sha\"\nauth-key = \"5550123\"\n");
+        assert!(
+            reason.contains("unknown auth-type \"keyed-sha\""),
+            "{reason}"
+        );
+        assert!(!reason.contains("5550123"), "{reason}");
     }
 
     /// Issue #34: redistribution follows the engine generation that is running. A

@@ -57,6 +57,8 @@ A neighbor that takes BFD **administratively** down (`shutdown` on its BFD sessi
 
 Wren tells its peer the same when it removes a session that is up while the protocol keeps running, for example because no RIP route uses the gateway any more. It sends three packets with the state `AdminDown`. When Wren itself stops, it sends nothing, and the peer detects a failure.
 
+That silence is on purpose. With `AdminDown` at a stop, a peer with OSPFv2 graceful restart would keep the routes until its dead interval ends: if Wren did not come back, traffic was lost for about 37 seconds in our tests with FRR, and for less than one second without it. BGP and RIP tell the neighbor themselves within milliseconds, so they gain nothing.
+
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/bgp-bfd-smoke.sh).
 
 ## Packets from beyond the link {#single-hop}
