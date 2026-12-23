@@ -906,8 +906,10 @@ pub async fn run(
             _ = shutdown.changed() => {
                 // Graceful restart (RFC 3623) restarting side: flood a Grace-LSA so
                 // neighbours hold our adjacency and keep forwarding through the restart.
-                // The kernel keeps our installed (proto-ospf) routes across the process
-                // restart, so the data plane is preserved on both sides.
+                // The kernel keeps our routes while we are down, but the next instance
+                // removes them when it starts (`router::reconcile_startup`), and its first
+                // Router-LSA does not have all links yet. So forwarding through us stops for
+                // some seconds then.
                 if ospf.cfg.graceful_restart {
                     ospf.originate_grace_lsas().await;
                 } else {
