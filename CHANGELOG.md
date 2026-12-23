@@ -876,6 +876,13 @@ follows [Semantic Versioning](https://semver.org/).
   but VRRP stayed deaf on it until a restart. RIP and RIPng withdraw the routes and
   networks of a deleted interface at once, and follow addresses assigned or removed
   later. OSPFv2, OSPFv3, IS-IS and Babel still need their interfaces at startup.
+- **RIP, RIPng, PIM-SM and BGP react to a link that goes down at once.** They kept
+  their neighbours, and the routes through them, until a hold or route timeout: up to
+  three minutes. Now they drop them as soon as the interface is set down or loses its
+  carrier, also during a graceful restart, and start again when it is back. A link that
+  keeps going down is held back for up to 30 seconds. RIP and RIPng no longer advertise
+  the network of an interface without a carrier. BGP does this for neighbours that are
+  directly connected. OSPFv2, OSPFv3, IS-IS and Babel still wait for missing Hellos.
 - **`wren check` warns about a missing interface instead of refusing the file.**
 - **RIP ignores a datagram with the source address 0.0.0.0.** It installed
   routes with that address as their gateway.
