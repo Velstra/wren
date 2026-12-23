@@ -620,7 +620,9 @@ pub struct KernelFib {
     dumps: u32,
 }
 
-/// How long [`KernelFib`] relies on what it read before it reads all routes again.
+/// How long [`KernelFib`] relies on what it read, at least, counted from the request. With
+/// many routes it is twice the time the read took, so the inventory is used for about as
+/// long as reading it takes.
 const INVENTORY_LIFETIME: Duration = Duration::from_millis(100);
 
 /// The IPv4 routes the kernel held a moment ago, for the check before a deletion that
@@ -1407,9 +1409,13 @@ impl KernelFib {
     /// after a lost ACK or a transient error.
     ///
     /// A recent inventory can only say yes, and once per route: the caller forgets the
-    /// prefix as soon as it sends something for it. Everything else is read anew. This
-    /// is not atomic exclusion against concurrent foreign FIB writers: rtnetlink
-    /// provides no compare-and-delete for zero.
+    /// prefix as soon as it sends something for it. Everything else is read anew.
+    ///
+    /// This is not atomic exclusion against concurrent foreign FIB writers: rtnetlink
+    /// provides no compare-and-delete for zero. If someone else removes the route while
+    /// the inventory is in use ([`INVENTORY_LIFETIME`] or, with many routes, about the
+    /// time one read takes), the request can remove another route of the same prefix,
+    /// protocol and next hops.
     fn holds(
         &mut self,
         route: &Route,
@@ -2800,6 +2806,33 @@ mod tests {
         let left = fib.owned_routes().unwrap();
         assert!(left.iter().any(|route| same_kernel_route(&sibling, route)));
         fib.remove_owned(&sibling).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN + d0/d1; run scripts/netlink-kernel-smoke.sh"]
+    fn a_route_we_replaced_is_not_mistaken_for_another() {
+        let mut fib = KernelFib::new().unwrap();
+        let route = |prefix, gateway: &str, metric| {
+            let hops = vec![NextHop::via(gateway.parse().unwrap())];
+            Route::new(p(prefix), Protocol::Ospf, hops, metric)
+        };
+        let other = route("198.18.249.0/24", "192.168.2.2", 0);
+        let old = route("198.18.250.0/24", "192.168.2.2", 0);
+        let sibling = route("198.18.250.0/24", "192.168.2.2", 20);
+        let new = route("198.18.250.0/24", "192.168.2.3", 0);
+        for route in [&other, &old, &sibling] {
+            fib.apply(&FibChange::Install(route.clone())).unwrap();
+        }
+        fib.remove_owned(&other).unwrap(); // reads the inventory
+        fib.inventory.as_mut().unwrap().lifetime = Duration::from_secs(3600);
+        fib.apply(&FibChange::Install(new.clone())).unwrap();
+        // The new route took its place, so there is nothing to remove.
+        fib.remove_owned(&old).unwrap();
+        let left = fib.owned_routes().unwrap();
+        for route in [&new, &sibling] {
+            assert!(left.iter().any(|held| same_kernel_route(route, held)));
+            fib.remove_owned(route).unwrap();
+        }
     }
 
     #[test]

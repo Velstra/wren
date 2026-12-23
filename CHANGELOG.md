@@ -281,9 +281,9 @@ follows [Semantic Versioning](https://semver.org/).
   meanwhile.** Before it removed a route with metric 0, wren read all routes back
   from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,
   and of 10,000 not a tenth was removed after 90 s. Removals in a row now share what
-  was read for 0.1 s, or longer if reading takes long, and 10,000 routes take a few
-  seconds. As before, wren does not remove a route of the same prefix with another
-  metric by mistake.
+  was read, for 0.1 s or, with many routes, for about as long as reading takes, and
+  10,000 routes take a few seconds. As before, wren looks for the exact route first, so
+  as not to remove one of the same prefix with another metric.
 - **A route that changes no longer disappears first.** wren used to remove every
   route that differed from the wanted one and to install the new ones afterwards, so
   a new gateway or metric left each destination without a route in between, IPv6
