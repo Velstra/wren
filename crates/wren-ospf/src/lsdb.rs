@@ -12,7 +12,7 @@
 //! area router keeps one of these per area plus one for externals; that wiring
 //! lives a layer up.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 
 use crate::lsa::{LsType, Lsa, LsaHeader};
@@ -157,6 +157,13 @@ impl Lsdb {
             }
         }
         maxaged
+    }
+
+    /// Remove the LSAs at MaxAge except those in `pending`, which a neighbour has not
+    /// acknowledged yet (RFC 2328 §14).
+    pub fn remove_max_aged(&mut self, pending: &HashSet<LsaKey>) {
+        self.entries
+            .retain(|key, lsa| lsa.header.ls_age < MAX_AGE || pending.contains(key));
     }
 }
 

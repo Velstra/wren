@@ -31,6 +31,7 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,19 +57,30 @@ use wren_ospfv3::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE, OPTION_AT_BIT,
 };
-use wren_ospfv3::spf::{self, SpfRoute};
+use wren_ospfv3::spf::{self, ForwardingPaths, SpfRoute};
 use wren_ospfv3::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_REFRESH_TIME, MAX_AGE,
-    OPT_E, OPT_R, OPT_V6,
+    MAX_SEQUENCE_NUMBER, OPT_E, OPT_R, OPT_V6,
 };
 
+use crate::auth_seq::{clock_secs, SeqStore};
 use crate::connected;
+use crate::local_addrs::LocalAddrs;
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 
 /// How often (seconds) the housekeeping timer advances dead/wait timers.
 const HOUSEKEEPING_SECS: u64 = 1;
+
+/// How much older (seconds) than ours a neighbour's copy of an LSA of ours can be if it is
+/// the same one: what flooding adds and rounding.
+const COPY_AGE_SLACK: u16 = 5;
+
+/// How long (seconds) an inter-area LSA of ours from before a restart may wait for us to
+/// originate it again.
+const LEFTOVER_SECS: u64 = 10;
+
 /// The retransmission interval RxmtInterval (RFC 2328 §C.5, applied by RFC 5340):
 /// an LSA on a neighbour's link-state retransmission list, or an unanswered Link
 /// State Request, is resent every this-many seconds until it is acknowledged.
@@ -169,6 +181,8 @@ struct Ospf3Neighbor {
     /// The LSAs we still need from this neighbour (§10.9 request list), with the
     /// header of the instance it has.
     request_list: BTreeMap<LsaKey, LsaHeader>,
+    /// Whether it has described an LSA of ours from before a restart.
+    has_old_copies: bool,
     /// The LSAs our last Link State Request asked for.
     requested: Vec<LsaKey>,
     /// The link-state retransmission list (RFC 2328 §13.5 as applied by RFC 5340):
@@ -176,6 +190,10 @@ struct Ospf3Neighbor {
     /// [`RXMT_INTERVAL_SECS`] timer resends everything here until a matching Link
     /// State Acknowledgment removes it — the self-healing path for a lost LSU.
     retransmit_list: HashMap<LsaKey, Lsa>,
+    /// The highest cryptographic sequence number accepted from this neighbour, by packet
+    /// type (RFC 7166 §4.1): one that is not above it is a replay. They go with the
+    /// neighbour, so one that lost its numbers is accepted again after the dead interval.
+    crypto_seqs: HashMap<u8, u64>,
 }
 
 impl Ospf3Neighbor {
@@ -191,8 +209,10 @@ impl Ospf3Neighbor {
             last_received_dd: None,
             mtu_check: MtuCheck::default(),
             request_list: BTreeMap::new(),
+            has_old_copies: false,
             requested: Vec::new(),
             retransmit_list: HashMap::new(),
+            crypto_seqs: HashMap::new(),
         }
     }
 
@@ -347,7 +367,8 @@ struct Ospf {
     originated_externals: HashSet<LsaKey>,
     /// The next sequence number to use for each LSA we originate, keyed by
     /// `(scope, LSA identity)` — the same key recurs across areas.
-    lsa_seqs: HashMap<(Ipv4Addr, LsaKey), i32>,
+    /// Beyond `MAX_SEQUENCE_NUMBER` it has to be withdrawn before it starts again.
+    lsa_seqs: HashMap<(Ipv4Addr, LsaKey), i64>,
     /// When we last installed each flooded (area / AS-scope) LSA instance, in
     /// monotonic seconds since start. Drives the MinLSArrival rate limit (RFC 2328
     /// §13 step 5a, RFC 5340): a newer instance received within `MIN_LS_ARRIVAL`
@@ -379,18 +400,21 @@ struct Ospf {
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: mpsc::Sender<crate::bfd_net::Target>,
     bfd_registered: HashSet<(Ipv6Addr, u32)>,
-    /// RFC 7166 anti-replay: the highest cryptographic sequence number accepted
-    /// from each `(interface index, neighbour link-local)`. A received packet
-    /// whose sequence does not exceed the stored one is a replay and is dropped.
-    /// Empty (and unused) when `cfg.auth` is [`Auth::None`].
-    crypto_seqs: HashMap<(u32, Ipv6Addr), u64>,
-    /// The next cryptographic sequence number to stamp on an outgoing
-    /// authenticated packet. Seeded from the wall clock (`seconds << 32`) so it is
-    /// strictly increasing *across restarts* — a peer enforcing anti-replay keeps
-    /// accepting us after we restart. Atomic so the single-choke-point `encode`
-    /// (which is `&self`, held across `.await`) can bump it while `&Ospf` stays
-    /// `Sync`/`Send`.
-    next_crypto_seq: std::sync::atomic::AtomicU64,
+    /// The cryptographic sequence number of the last packet sent (RFC 7166 §4.1), the
+    /// one before the first in `crypto_seq_base` (`seconds << 32` at the start, which no
+    /// number of packets catches up with), and the store that keeps them rising when
+    /// the clock was set back before a restart.
+    crypto_seq: AtomicU64,
+    crypto_seq_base: u64,
+    seq_store: SeqStore,
+    /// The addresses of this machine, which no route may have as its gateway.
+    local: LocalAddrs,
+    /// Whether the last SPF run looked a forwarding address up. Only then does a change
+    /// of `local` concern the routes.
+    uses_forwarding: bool,
+    /// Since when we know what the neighbours know after our start: see
+    /// [`Self::routes_known_since`].
+    routes_known_at: Option<u64>,
 }
 
 /// Run OSPFv3 on the configured interfaces, announcing SPF routes to `updates`.
@@ -589,6 +613,19 @@ pub async fn run(
     }
     drop(pkt_tx);
 
+    let seq_store = match cfg.auth {
+        Auth::Hmac { .. } => SeqStore::open(&format!("ospf3-auth-seq-{}", cfg.router_id), u64::MAX),
+        Auth::None => SeqStore::default(),
+    };
+    let local = LocalAddrs::read(ifaces.iter().map(|i| {
+        (
+            i.name.clone(),
+            connected::addresses(&i.name)
+                .into_iter()
+                .map(|a| a.addr)
+                .collect(),
+        )
+    }));
     let mut ospf = Ospf {
         cfg,
         ifaces,
@@ -609,19 +646,14 @@ pub async fn run(
         bfd_register,
         bfd_notify,
         bfd_registered: HashSet::new(),
-        crypto_seqs: HashMap::new(),
-        // Seed the send sequence from the wall clock so it keeps rising across a
-        // restart (RFC 7166 anti-replay). `seconds << 32` leaves 2^32 packets of
-        // per-second headroom before the next second's base.
-        next_crypto_seq: std::sync::atomic::AtomicU64::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-                << 32,
-        ),
+        crypto_seq: AtomicU64::new(0),
+        crypto_seq_base: clock_secs() << 32,
+        seq_store,
+        local,
+        uses_forwarding: false,
+        routes_known_at: None,
     };
-    ospf.originate_externals();
+    ospf.originate_externals().await;
     ospf.reoriginate_and_flood().await;
     ospf.run_spf_and_announce().await;
 
@@ -683,9 +715,11 @@ pub async fn run(
             _ = housekeeping.tick() => {
                 let now = start.elapsed().as_secs();
                 ospf.refresh_mtus();
+                ospf.follow_local_addresses();
                 ospf.age_neighbors(now).await;
                 ospf.fire_wait_timers(now).await;
                 ospf.retransmit_init_dds().await;
+                ospf.flush_leftovers(now).await;
                 // Advance LSDB age by the true elapsed seconds and reap any LSA
                 // that has reached MaxAge (a dead neighbour's LSAs, or ones we
                 // flushed) so the database stays bounded and SPF drops them.
@@ -698,10 +732,7 @@ pub async fn run(
             _ = tokio::time::sleep_until(spf_due.unwrap_or_else(tokio::time::Instant::now)), if spf_due.is_some() => {
                 ospf.scheduled_spf().await;
             }
-            _ = refresh.tick() => {
-                ospf.originate_externals();
-                ospf.reoriginate_and_flood().await;
-            }
+            _ = refresh.tick() => ospf.refresh_own_lsas().await,
             _ = rxmt.tick() => {
                 ospf.retransmit_pending().await;
             }
@@ -801,22 +832,23 @@ impl Ospf {
         {
             return;
         }
-        // RFC 7166 anti-replay: an authenticated packet's cryptographic sequence
-        // number must strictly exceed the last one accepted from this neighbour,
-        // so a captured packet cannot be replayed.
-        if self.cfg.auth_replay_protection {
-            if let Some(seq) = Packet::crypto_seq(&pkt.data) {
-                let key = (pkt.ifindex, pkt.src);
-                if self.crypto_seqs.get(&key).is_some_and(|&last| seq <= last) {
-                    debug!(src = %pkt.src, seq, "dropping replayed OSPFv3 packet");
-                    return;
-                }
-                self.crypto_seqs.insert(key, seq);
-            }
-        }
         let nbr_id = packet.header.router_id;
         if acks_only && !matches!(&packet.body, Body::LinkStateAck(_)) {
             return;
+        }
+        // RFC 7166 §4.1: a captured packet has a valid digest, but its number is not
+        // above the last one of the neighbour for this packet type.
+        let kind = pkt.data[1];
+        let seq = Packet::crypto_seq(&pkt.data).filter(|_| self.cfg.auth_replay_protection);
+        let last = self.ifaces[idx]
+            .neighbors
+            .get(&nbr_id)
+            .and_then(|n| n.crypto_seqs.get(&kind).copied());
+        if let (Some(seq), Some(last)) = (seq, last) {
+            if seq <= last {
+                debug!(src = %pkt.src, seq, last, "dropping replayed OSPFv3 packet");
+                return;
+            }
         }
         match packet.body {
             Body::Hello(h) => self.handle_hello(idx, nbr_id, pkt.src, &h, now).await,
@@ -824,6 +856,11 @@ impl Ospf {
             Body::LinkStateRequest(req) => self.handle_lsr(idx, nbr_id, &req).await,
             Body::LinkStateUpdate(upd) => self.handle_lsu(idx, nbr_id, upd, now).await,
             Body::LinkStateAck(ack) => self.handle_lsack(idx, nbr_id, &ack),
+        }
+        // Only now: the first Hello is what creates the neighbour.
+        let neighbor = self.ifaces[idx].neighbors.get_mut(&nbr_id);
+        if let (Some(n), Some(seq)) = (neighbor, seq) {
+            n.crypto_seqs.insert(kind, seq);
         }
     }
 
@@ -992,6 +1029,7 @@ impl Ospf {
             n.summary_list.clear();
             n.last_dd = None;
             n.last_received_dd = None;
+            n.has_old_copies = false;
             n.request_list.clear();
             n.requested.clear();
             n.retransmit_list.clear();
@@ -1171,12 +1209,17 @@ impl Ospf {
 
     /// Note which of the neighbour's advertised LSAs we need (§10.6 / §10.9).
     fn process_dd_headers(&mut self, idx: usize, nbr_id: Ipv4Addr, headers: &[LsaHeader]) {
+        let has_old_copies = headers.iter().any(|h| {
+            h.advertising_router == self.cfg.router_id
+                && (self.need_lsa(idx, h) || self.is_old_copy(idx, h))
+        });
         let needed: Vec<LsaHeader> = headers
             .iter()
             .filter(|h| self.need_lsa(idx, h))
             .copied()
             .collect();
         let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+        n.has_old_copies |= has_old_copies;
         n.request_list
             .extend(needed.into_iter().map(|h| (h.key(), h)));
     }
@@ -1323,6 +1366,16 @@ impl Ospf {
                     let third_party = lsa.header.advertising_router != self_id;
                     match scope {
                         wren_ospfv3::lsa::Scope::LinkLocal => {
+                            if !third_party {
+                                // Reclaimed like the others: our Link-LSA from before a
+                                // restart must not replace the one we refresh.
+                                if let Some(last) = self.supersede(LINK_SCOPE, &lsa) {
+                                    self.flood_link_lsa(idx, &last).await;
+                                    continue;
+                                }
+                                reclaim_self = true;
+                                continue;
+                            }
                             // Link-LSAs are single-hop: install, ack, never reflood.
                             self.ifaces[idx].link_lsdb.install(lsa);
                         }
@@ -1331,11 +1384,11 @@ impl Ospf {
                                 // RFC 2328 §13.4 (RFC 5340): reclaim our own LSA
                                 // rather than install a foreign more-recent copy —
                                 // advance our sequence past it and re-originate.
-                                let slot = self
-                                    .lsa_seqs
-                                    .entry((AS_SCOPE, key))
-                                    .or_insert(INITIAL_SEQUENCE_NUMBER);
-                                *slot = lsa.header.ls_seq.wrapping_add(1);
+                                if let Some(last) = self.supersede(AS_SCOPE, &lsa) {
+                                    self.flood_external_except(&last, Ipv6Addr::UNSPECIFIED)
+                                        .await;
+                                    continue;
+                                }
                                 if let Some(retired) = retired_self_external(
                                     self_id,
                                     self.originated_externals.contains(&key),
@@ -1356,11 +1409,21 @@ impl Ospf {
                         }
                         _ => {
                             if !third_party {
-                                let slot = self
-                                    .lsa_seqs
-                                    .entry((area, key))
-                                    .or_insert(INITIAL_SEQUENCE_NUMBER);
-                                *slot = lsa.header.ls_seq.wrapping_add(1);
+                                if let Some(last) = self.supersede(area, &lsa) {
+                                    self.flood_lsa(area, &last).await;
+                                    continue;
+                                }
+                                let state = self.areas.get_mut(&area).unwrap();
+                                if key.0 == LsType::InterAreaPrefix
+                                    && !state.originated_summaries.contains(&key)
+                                    && lsa.header.ls_age < MAX_AGE
+                                {
+                                    // We may only not know the route again yet: see
+                                    // `flush_leftovers`.
+                                    state.lsdb.install(lsa);
+                                    self.lsa_installed_at.insert((area, key), now);
+                                    continue;
+                                }
                                 reclaim_self = true;
                                 continue;
                             }
@@ -1425,7 +1488,7 @@ impl Ospf {
         if reclaim_self {
             // Re-originate our LSAs with the advanced sequence numbers so the fresh
             // instances supersede the foreign copies of our own LSAs.
-            self.originate_externals();
+            self.originate_externals().await;
             self.reoriginate_and_flood().await;
         }
 
@@ -1668,10 +1731,9 @@ impl Ospf {
         !self.cfg.redistribute.is_empty()
     }
 
-    /// Build and install this ASBR's AS-external LSAs into the AS-wide database,
-    /// and flush (MaxAge) the ones it no longer redistributes. Returns every LSA
-    /// installed, fresh or flushed, for a caller that floods them.
-    fn originate_externals(&mut self) -> Vec<Lsa> {
+    /// Originate this ASBR's AS-external LSAs that are new or changed, age out the ones
+    /// it no longer redistributes, and flood them.
+    async fn originate_externals(&mut self) {
         let mut want = HashSet::new();
         let mut changed = Vec::new();
         for r in 0..self.cfg.redistribute.len() {
@@ -1681,7 +1743,7 @@ impl Ospf {
                 continue; // OSPFv3 carries IPv6 prefixes only
             };
             let lsid = self.alloc_external_id(prefix);
-            let mut lsa = Lsa {
+            let lsa = Lsa {
                 header: self.self_header(LsType::AsExternal, lsid),
                 body: LsaBody::AsExternal(AsExternalLsa {
                     external_type2: true,
@@ -1693,25 +1755,25 @@ impl Ospf {
                     referenced_link_state_id: None,
                 }),
             };
-            let key = lsa.key();
-            lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-            let lsa = self.external_lsdb.originate(lsa);
-            want.insert(key);
-            changed.push(lsa);
-            info!(prefix = %prefix, metric, "OSPFv3 redistributing external route");
+            want.insert(lsa.key());
+            if let Some(lsa) = self.install_originated(AS_SCOPE, lsa) {
+                info!(prefix = %prefix, metric, "OSPFv3 redistributing external route");
+                changed.push(lsa);
+            }
         }
         // Age out what we no longer originate, AS-wide, so neighbours drop it now
         // rather than at MaxAge.
         for key in retired_externals(&self.originated_externals, &want) {
             if let Some(mut lsa) = self.external_lsdb.get(&key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
-                lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-                let lsa = self.external_lsdb.originate(lsa);
-                changed.push(lsa);
+                info!(lsid = %lsa.header.link_state_id, "OSPFv3 withdrawing redistributed external route");
+                changed.extend(self.install_originated(AS_SCOPE, lsa));
             }
         }
         self.originated_externals = want;
-        changed
+        for lsa in &changed {
+            self.flood_external_except(lsa, Ipv6Addr::UNSPECIFIED).await;
+        }
     }
 
     /// Fold a redistribution change from the central router into the external
@@ -1727,13 +1789,7 @@ impl Ospf {
         if !fold_redistribution(&mut self.cfg.redistribute, r, metric) {
             return;
         }
-        for lsa in self.originate_externals() {
-            if lsa.header.ls_age == MAX_AGE {
-                info!(lsid = %lsa.header.link_state_id, "OSPFv3 withdrawing redistributed external route");
-            }
-            self.flood_external_except(&lsa, Ipv6Addr::UNSPECIFIED)
-                .await;
-        }
+        self.originate_externals().await;
         if self.is_asbr() != was_asbr {
             self.reoriginate_and_flood().await;
         }
@@ -1753,12 +1809,96 @@ impl Ospf {
         }
     }
 
-    /// Set the next sequence number for `lsa` in the area scope, install it into
-    /// the area database and return it.
-    fn install_area(&mut self, area: Ipv4Addr, mut lsa: Lsa) -> Lsa {
+    /// Install `lsa` in the database of `scope` with its next sequence number and return
+    /// it to be flooded. `None` if our last instance is still in the database and says
+    /// the same: a new one would make every router compute its routes again, and two
+    /// border routers would answer each other's for ever. Only the refresh renews such an
+    /// LSA, see [`Self::refresh_own_lsas`].
+    fn install_originated(&mut self, scope: Ipv4Addr, mut lsa: Lsa) -> Option<Lsa> {
         let key = lsa.key();
-        lsa.header.ls_seq = self.next_seq(area, key);
-        self.areas.get_mut(&area).unwrap().lsdb.originate(lsa)
+        let next_seq = self.lsa_seqs.get(&(scope, key)).copied();
+        let mut next_seq = next_seq.unwrap_or(INITIAL_SEQUENCE_NUMBER.into());
+        let db = self.lsdb_mut(scope, &key)?;
+        let held = db.get(&key);
+        let is_current = held.is_some_and(|held| {
+            i64::from(held.header.ls_seq) + 1 == next_seq
+                && held.header.ls_age.max(lsa.header.ls_age) < MAX_AGE
+                && held.body == lsa.body
+        });
+        if is_current {
+            return None;
+        }
+        if next_seq > MAX_SEQUENCE_NUMBER.into() {
+            if let Some(held) = held.cloned() {
+                // Withdraw the last instance first (RFC 2328 §12.1.6). `age_lsdbs` has the
+                // LSA originated again when that has left the database.
+                return (held.header.ls_age < MAX_AGE).then(|| withdraw(db, held));
+            }
+            next_seq = INITIAL_SEQUENCE_NUMBER.into();
+        }
+        lsa.header.ls_seq = next_seq as i32;
+        let lsa = db.originate(lsa);
+        self.lsa_seqs.insert((scope, key), next_seq + 1);
+        Some(lsa)
+    }
+
+    /// Age out the inter-area LSAs of ours from before a restart that we have not
+    /// originated again within `LEFTOVER_SECS` (RFC 2328 §13.4). The neighbours would use
+    /// them for up to an hour. Our Link State IDs are numbers that a restart gives out
+    /// anew, so the same network can have another one now. Right after the restart is too
+    /// early: the routes from other neighbours are not there yet, and an LSA that is aged
+    /// out and comes back within a second is ignored at first (MinLSArrival).
+    async fn flush_leftovers(&mut self, now: u64) {
+        let Some(known_at) = self.routes_known_since(now) else {
+            return;
+        };
+        let mut due = Vec::new();
+        for (area, state) in &self.areas {
+            for lsa in state.lsdb.iter() {
+                let key = lsa.key();
+                let is_leftover = key.0 == LsType::InterAreaPrefix
+                    && lsa.header.advertising_router == self.cfg.router_id
+                    && lsa.header.ls_age < MAX_AGE
+                    && !state.originated_summaries.contains(&key);
+                let since = self.lsa_installed_at.get(&(*area, key));
+                if is_leftover
+                    && now >= since.map_or(known_at, |at| known_at.max(*at)) + LEFTOVER_SECS
+                {
+                    due.push((*area, lsa.clone()));
+                }
+            }
+        }
+        for (area, mut lsa) in due {
+            info!(id = %lsa.header.link_state_id, "OSPFv3 withdrawing an inter-area LSA of ours from before the restart");
+            lsa.header.ls_age = MAX_AGE;
+            if let Some(lsa) = self.install_originated(area, lsa) {
+                self.flood_lsa(area, &lsa).await;
+            }
+        }
+    }
+
+    /// Since when, after our start, the neighbours have told us what they know: every link
+    /// has a Full one, or the time to find one is over.
+    fn routes_known_since(&mut self, now: u64) -> Option<u64> {
+        let latest = u64::from(self.cfg.dead_interval);
+        let is_full = |n: &Ospf3Neighbor| n.fsm.state == NeighborState::Full;
+        let mut links = self.ifaces.iter();
+        let all_full = links.all(|i| i.neighbors.values().any(is_full));
+        if self.routes_known_at.is_none() && (all_full || now >= latest) {
+            self.routes_known_at = Some(now.min(latest));
+        }
+        self.routes_known_at
+    }
+
+    /// Originate all our LSAs anew, before the neighbours age them out (RFC 2328 §12.4).
+    /// No LSA in the database counts as current once its sequence number is not the last
+    /// one any more, so that also those without a change are renewed.
+    async fn refresh_own_lsas(&mut self) {
+        for next_seq in self.lsa_seqs.values_mut() {
+            *next_seq += 1;
+        }
+        self.originate_externals().await;
+        self.reoriginate_and_flood().await;
     }
 
     /// Re-originate all of this router's LSAs into every area and onto every link
@@ -1768,20 +1908,19 @@ impl Ospf {
     async fn reoriginate_and_flood(&mut self) {
         // Per-link: the Link-LSA (link-local scope).
         for idx in 0..self.ifaces.len() {
-            let mut lsa = self.build_link_lsa(idx);
-            let key = lsa.key();
-            lsa.header.ls_seq = self.next_seq(LINK_SCOPE, key);
-            let lsa = self.ifaces[idx].link_lsdb.originate(lsa);
-            self.flood_link_lsa(idx, &lsa).await;
+            let lsa = self.build_link_lsa(idx);
+            if let Some(lsa) = self.install_originated(LINK_SCOPE, lsa) {
+                self.flood_link_lsa(idx, &lsa).await;
+            }
         }
 
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
         for area in areas {
             let mut to_flood = Vec::new();
             let rl = self.build_router_lsa(area);
-            to_flood.push(self.install_area(area, rl));
+            to_flood.extend(self.install_originated(area, rl));
             let rp = self.build_router_prefix_lsa(area);
-            to_flood.push(self.install_area(area, rp));
+            to_flood.extend(self.install_originated(area, rp));
 
             let mut want_net = HashSet::new();
             let mut want_pfx = HashSet::new();
@@ -1798,11 +1937,11 @@ impl Ospf {
                 }
                 if let Some(lsa) = self.build_network_lsa(idx) {
                     want_net.insert(lsa.key());
-                    to_flood.push(self.install_area(area, lsa));
+                    to_flood.extend(self.install_originated(area, lsa));
                 }
                 if let Some(lsa) = self.build_network_prefix_lsa(idx) {
                     want_pfx.insert(lsa.key());
-                    to_flood.push(self.install_area(area, lsa));
+                    to_flood.extend(self.install_originated(area, lsa));
                 }
             }
             self.flush_stale(area, &mut to_flood, want_net, |a| {
@@ -1832,7 +1971,7 @@ impl Ospf {
         for key in prev.difference(&want) {
             if let Some(mut lsa) = self.areas[&area].lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
-                to_flood.push(self.install_area(area, lsa));
+                to_flood.extend(self.install_originated(area, lsa));
             }
         }
         *slot(self.areas.get_mut(&area).unwrap()) = want;
@@ -1874,7 +2013,7 @@ impl Ospf {
             for (prefix, cost) in &want_routes {
                 if let Some(lsa) = self.build_summary_lsa(dest, *prefix, *cost) {
                     want_keys.insert(lsa.key());
-                    to_flood.push(self.install_area(dest, lsa));
+                    to_flood.extend(self.install_originated(dest, lsa));
                 }
             }
             self.flush_stale(dest, &mut to_flood, want_keys, |a| {
@@ -1887,22 +2026,80 @@ impl Ospf {
         }
     }
 
+    /// Have our LSA in `scope` originated again so that it supersedes `foreign`, a newer
+    /// copy of it (RFC 2328 §13.4). This leaves a number out: the instance we hold can have
+    /// the number of the foreign one, which is newer by its checksum or because it is at
+    /// MaxAge, and must not count as our last one.
+    ///
+    /// If there is no such number any more, the foreign copy is withdrawn instead, and
+    /// returned to be flooded: see [`Self::install_originated`].
+    fn supersede(&mut self, scope: Ipv4Addr, foreign: &Lsa) -> Option<Lsa> {
+        let next_seq = i64::from(foreign.header.ls_seq) + 2;
+        self.lsa_seqs.insert((scope, foreign.key()), next_seq);
+        if next_seq <= MAX_SEQUENCE_NUMBER.into() {
+            return None;
+        }
+        let db = self.lsdb_mut(scope, &foreign.key())?;
+        Some(withdraw(db, foreign.clone()))
+    }
+
+    /// Have all our LSAs that a neighbour in `area` can hold originated again.
+    ///
+    /// An old copy of ours can have the same number and checksum as the LSA we originate
+    /// now, although the content differs: the checksum is a sum modulo 255 and the same for
+    /// 2001:db8::/64 and 2001:db8:ff::/64. All routers take the two for one instance then (RFC
+    /// 2328 §13.1). We cannot tell which LSAs this concerns, since some neighbours do not
+    /// describe what we have described with the same number and checksum (RFC 5243).
+    fn supersede_old_copies(&mut self, area: Ipv4Addr) {
+        for ((scope, _), next_seq) in &mut self.lsa_seqs {
+            if [area, AS_SCOPE, LINK_SCOPE].contains(scope) {
+                *next_seq += 1;
+            }
+        }
+    }
+
     /// On reaching Full: re-originate our LSAs, flood them and re-run SPF.
     async fn on_adjacency_full(&mut self, idx: usize, nbr_id: Ipv4Addr) {
         info!(interface = %self.ifaces[idx].name, neighbor = %nbr_id, "OSPFv3 adjacency Full");
-        self.originate_externals();
-        let externals: Vec<Lsa> = self
-            .external_lsdb
-            .iter()
-            .filter(|lsa| lsa.header.advertising_router == self.cfg.router_id)
-            .cloned()
-            .collect();
-        for lsa in externals {
-            self.flood_external_except(&lsa, Ipv6Addr::UNSPECIFIED)
-                .await;
+        let n = self.ifaces[idx].neighbors.get_mut(&nbr_id);
+        if n.is_some_and(|n| mem::take(&mut n.has_old_copies)) {
+            self.supersede_old_copies(self.ifaces[idx].area);
         }
+        self.originate_externals().await;
         self.reoriginate_and_flood().await;
+        self.send_own_lsas(idx, nbr_id).await;
         self.run_spf_and_announce().await;
+    }
+
+    /// Send a new neighbour our own LSAs, also those it did not ask for. After a quick
+    /// restart it may still hold the ones we withdrew. These count as newer, so it wants
+    /// none of ours, and it does not tell, because a Database Description leaves out what
+    /// has reached MaxAge (RFC 2328 §10.3). Now it takes ours or answers with its own copy
+    /// (§13 step 8), which we then supersede (§13.4).
+    async fn send_own_lsas(&mut self, idx: usize, nbr_id: Ipv4Addr) {
+        let iface = &self.ifaces[idx];
+        let lsas: Vec<Lsa> = [
+            &iface.link_lsdb,
+            &self.areas[&iface.area].lsdb,
+            &self.external_lsdb,
+        ]
+        .into_iter()
+        .flat_map(|db| db.iter())
+        .filter(|lsa| lsa.header.advertising_router == self.cfg.router_id)
+        .cloned()
+        .collect();
+        let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) else {
+            return;
+        };
+        let addr = n.addr;
+        // What was just flooded to it is on the list already.
+        let lsas: Vec<Lsa> = lsas
+            .into_iter()
+            .filter(|lsa| n.retransmit_list.insert(lsa.key(), lsa.clone()).is_none())
+            .collect();
+        let iface = &self.ifaces[idx];
+        let packets = self.update_packets(iface, lsas, addr);
+        send_all(&iface.sock, addr, iface.ifindex, &packets).await;
     }
 
     /// Withdraw our link-, area- and AS-scoped LSAs before a configuration
@@ -2051,8 +2248,90 @@ impl Ospf {
             self.external_lsdb.remove(&key);
             changed = true;
         }
+        self.remove_withdrawn();
+        if self.forget_last_numbers() {
+            self.originate_externals().await;
+            self.reoriginate_and_flood().await;
+            changed = true;
+        }
         if changed {
+            self.originate_summaries().await;
             self.run_spf_and_announce().await;
+        }
+    }
+
+    /// Let the LSAs start with the first sequence number again whose last instance has left
+    /// the database. Returns whether there are any.
+    fn forget_last_numbers(&mut self) -> bool {
+        let last = i64::from(MAX_SEQUENCE_NUMBER);
+        let mut gone: Vec<(Ipv4Addr, LsaKey)> = self
+            .lsa_seqs
+            .iter()
+            .filter(|(_, next_seq)| **next_seq > last)
+            .map(|(key, _)| *key)
+            .collect();
+        gone.retain(|(scope, key)| {
+            let db = self.lsdb_mut(*scope, key);
+            db.is_none_or(|db| db.get(key).is_none())
+        });
+        for key in &gone {
+            self.lsa_seqs.remove(key);
+        }
+        !gone.is_empty()
+    }
+
+    /// The database of `scope`: an area, `AS_SCOPE`, or `LINK_SCOPE` with the link of `key`.
+    fn lsdb_mut(&mut self, scope: Ipv4Addr, key: &LsaKey) -> Option<&mut Lsdb> {
+        match scope {
+            AS_SCOPE => Some(&mut self.external_lsdb),
+            LINK_SCOPE => {
+                // The Link State ID is the Interface ID.
+                let id = u32::from(key.1);
+                let iface = self.ifaces.iter_mut().find(|i| i.interface_id == id)?;
+                Some(&mut iface.link_lsdb)
+            }
+            area => Some(&mut self.areas.get_mut(&area)?.lsdb),
+        }
+    }
+
+    /// Remove the withdrawn LSAs that no neighbour has to acknowledge any more, except
+    /// while a database exchange is under way (RFC 2328 §14).
+    fn remove_withdrawn(&mut self) {
+        if self.any_neighbor_exchanging() {
+            return;
+        }
+        let neighbors = self.ifaces.iter().flat_map(|i| i.neighbors.values());
+        let pending: HashSet<LsaKey> = neighbors
+            .flat_map(|n| n.retransmit_list.keys().copied())
+            .collect();
+        for area in self.areas.values_mut() {
+            area.lsdb.remove_max_aged(&pending);
+        }
+        for iface in &mut self.ifaces {
+            iface.link_lsdb.remove_max_aged(&pending);
+        }
+        self.external_lsdb.remove_max_aged(&pending);
+    }
+
+    /// Name the externals that yield no route because of their forwarding address.
+    fn log_unusable_externals(&self, paths: ForwardingPaths<'_>) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        for lsa in self.external_lsdb.iter_type(LsType::AsExternal) {
+            let router = lsa.header.advertising_router;
+            let LsaBody::AsExternal(body) = &lsa.body else {
+                continue;
+            };
+            let Some(address) = body.forwarding_address else {
+                continue;
+            };
+            if router != self.cfg.router_id
+                && lsa.header.ls_age < MAX_AGE
+                && paths.resolve(address).is_none()
+            {
+                debug!(id = %lsa.header.link_state_id, %router, %address, "OSPFv3 external not used: no internal path to its forwarding address, or it is our own");
+            }
         }
     }
 
@@ -2060,6 +2339,11 @@ impl Ospf {
     /// reconcile the announced routes with the router. Intra-area beats inter-area
     /// beats external (§4.8 preference).
     async fn run_spf_and_announce(&mut self) {
+        self.local.refresh();
+        self.uses_forwarding = self
+            .external_lsdb
+            .iter_type(LsType::AsExternal)
+            .any(|lsa| matches!(&lsa.body, LsaBody::AsExternal(body) if body.forwarding_address.is_some()));
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
         let links = self.link_union();
         let mut chosen: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
@@ -2113,7 +2397,23 @@ impl Ospf {
         }
 
         // AS-external routes — least preferred.
-        for r in spf::external_routes(&self.external_lsdb, &merged, self.cfg.router_id) {
+        let own: Vec<(Ipv6Addr, u8, u32)> = self
+            .ifaces
+            .iter()
+            .flat_map(|i| {
+                i.prefixes
+                    .iter()
+                    .map(|(net, len)| (*net, *len, i.interface_id))
+            })
+            .collect();
+        let internal = chosen.clone();
+        let paths = ForwardingPaths {
+            routes: &internal,
+            own: &own,
+            local: self.local.addrs(),
+        };
+        self.log_unusable_externals(paths);
+        for r in spf::external_routes(&self.external_lsdb, &merged, paths, self.cfg.router_id) {
             chosen.entry(r.prefix).or_insert(r);
         }
 
@@ -2341,6 +2641,18 @@ impl Ospf {
         }
     }
 
+    /// Notice a local address that came or went while we run, like the virtual address of
+    /// a VRRP router. It decides whether an external with this forwarding address is used.
+    fn follow_local_addresses(&mut self) {
+        if !self.uses_forwarding {
+            return;
+        }
+        self.local.refresh();
+        if self.local.take_change() {
+            self.schedule_spf();
+        }
+    }
+
     /// Notice an interface MTU that was changed while we run.
     fn refresh_mtus(&mut self) {
         for iface in &mut self.ifaces {
@@ -2433,17 +2745,6 @@ impl Ospf {
         id
     }
 
-    /// The next LS sequence number for the LSA `key` in `scope`.
-    fn next_seq(&mut self, scope: Ipv4Addr, key: LsaKey) -> i32 {
-        let slot = self
-            .lsa_seqs
-            .entry((scope, key))
-            .or_insert(INITIAL_SEQUENCE_NUMBER);
-        let v = *slot;
-        *slot = slot.wrapping_add(1);
-        v
-    }
-
     /// The database that holds `ls_type` arriving on interface `idx`: the
     /// interface's link-local database for a Link-LSA, the AS-wide database for an
     /// AS-external LSA, otherwise the interface's area database.
@@ -2461,6 +2762,17 @@ impl Ospf {
             None => true,
             Some(cur) => h.compare_recency(cur) == std::cmp::Ordering::Greater,
         }
+    }
+
+    /// Whether the neighbour's `h`, an LSA of ours, is much older than the one we hold with
+    /// the same number and checksum, and so from before a restart.
+    fn is_old_copy(&self, idx: usize, h: &LsaHeader) -> bool {
+        let Some(held) = self.lsdb_for(idx, h.ls_type).header(&h.key()) else {
+            return false;
+        };
+        (h.ls_seq, h.ls_checksum) == (held.ls_seq, held.ls_checksum)
+            && h.ls_age < MAX_AGE
+            && h.ls_age > held.ls_age.saturating_add(COPY_AGE_SLACK)
     }
 
     fn any_neighbor_exchanging(&self) -> bool {
@@ -2534,21 +2846,17 @@ impl Ospf {
         Packet { header, body }.encode_auth(iface.link_local, dst, &self.send_auth())
     }
 
-    /// The authentication to stamp on an outgoing packet: the configured key and
-    /// Security Association with a fresh, strictly increasing cryptographic
-    /// sequence number (RFC 7166 anti-replay). [`Auth::None`] when auth is off.
+    /// The authentication to stamp on an outgoing packet: the configured one with the
+    /// next cryptographic sequence number.
     fn send_auth(&self) -> Auth {
         match &self.cfg.auth {
-            Auth::Hmac { sa_id, key, .. } => {
-                let seq = self
-                    .next_crypto_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Auth::Hmac {
-                    sa_id: *sa_id,
-                    key: key.clone(),
-                    seq,
-                }
-            }
+            Auth::Hmac { sa_id, key, .. } => Auth::Hmac {
+                sa_id: *sa_id,
+                key: key.clone(),
+                seq: self
+                    .seq_store
+                    .next(&self.crypto_seq, self.crypto_seq_base, u64::MAX),
+            },
             Auth::None => Auth::None,
         }
     }
@@ -2737,6 +3045,13 @@ fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, Lsa>, acked: &[LsaHead
     }
 }
 
+/// Install `lsa`, an instance of an LSA of ours, at MaxAge and return it to be flooded.
+fn withdraw(db: &mut Lsdb, mut lsa: Lsa) -> Lsa {
+    lsa.header.ls_age = MAX_AGE;
+    db.install(lsa.clone());
+    lsa
+}
+
 fn shutdown_lsas<'a>(router_id: Ipv4Addr, lsas: impl Iterator<Item = &'a Lsa>) -> Vec<Lsa> {
     lsas.filter(|lsa| lsa.header.advertising_router == router_id && lsa.header.ls_age < MAX_AGE)
         .map(|lsa| {
@@ -2853,6 +3168,107 @@ mod tests {
         assert_eq!(set.len(), 1);
     }
 
+    /// As in OSPFv2: the forwarding address of an external is a virtual address that moves
+    /// to us and away, on the shared network or on an interface without OSPF.
+    #[tokio::test]
+    async fn a_forwarding_address_that_moves_to_us_and_away_is_followed() {
+        const LOW: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+        const HIGH: Ipv4Addr = Ipv4Addr::new(2, 2, 2, 2);
+        let ip = |a: &str| a.parse::<Ipv6Addr>().unwrap();
+        let neighbour = ip("fe80::2");
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.ifaces[0].prefixes = vec![(ip("2001:db8:1::"), 64)];
+        let lsa = |ls_type, router, body| {
+            let mut lsa = router_lsa([0, 0, 0, 1], router, 1);
+            lsa.header.ls_type = ls_type;
+            lsa.body = body;
+            lsa
+        };
+        let mut area = Area::new();
+        for (router, peer, network) in [
+            (LOW, HIGH, "2001:db8:1::/64"),
+            (HIGH, LOW, "2001:db8:2::/64"),
+        ] {
+            let mut own = router_lsa([0; 4], router.octets(), 1);
+            let LsaBody::Router(body) = &mut own.body else {
+                unreachable!()
+            };
+            body.flags = RTR_FLAG_E;
+            body.links = vec![RouterLink {
+                link_type: RouterLinkType::PointToPoint,
+                metric: 10,
+                interface_id: 1,
+                neighbor_interface_id: 1,
+                neighbor_router_id: peer,
+            }];
+            area.lsdb.install(own);
+            let prefixes = IntraAreaPrefixLsa {
+                referenced_ls_type: LsType::Router.as_u16(),
+                referenced_link_state_id: Ipv4Addr::UNSPECIFIED,
+                referenced_advertising_router: router,
+                prefixes: vec![IntraPrefix {
+                    metric: 10,
+                    prefix: to_v3_prefix(network.parse().unwrap()).unwrap(),
+                }],
+            };
+            area.lsdb.install(lsa(
+                LsType::IntraAreaPrefix,
+                router.octets(),
+                LsaBody::IntraAreaPrefix(prefixes),
+            ));
+        }
+        speaker.areas = BTreeMap::from([(BACKBONE, area)]);
+        let link = LinkLsa {
+            router_priority: 1,
+            options: OPT_V6 | OPT_R,
+            link_local_address: neighbour,
+            prefixes: Vec::new(),
+        };
+        speaker.ifaces[0]
+            .link_lsdb
+            .install(lsa(LsType::Link, HIGH.octets(), LsaBody::Link(link)));
+
+        for (address, elsewhere) in [
+            ("2001:db8:1::9", ip("2001:db8:1::9")),
+            ("2001:db8:2::9", neighbour),
+        ] {
+            let external = AsExternalLsa {
+                external_type2: true,
+                metric: 20,
+                prefix: to_v3_prefix("2001:db8:aa::/64".parse().unwrap()).unwrap(),
+                forwarding_address: Some(ip(address)),
+                route_tag: None,
+                referenced_ls_type: 0,
+                referenced_link_state_id: None,
+            };
+            speaker.external_lsdb = Lsdb::new();
+            speaker.external_lsdb.install(lsa(
+                LsType::AsExternal,
+                HIGH.octets(),
+                LsaBody::AsExternal(external),
+            ));
+            for (local, expected) in [
+                (vec!["2001:db8:1::1"], Some(IpAddr::V6(elsewhere))),
+                (vec!["2001:db8:1::1", address], None),
+                (vec!["2001:db8:1::1"], Some(IpAddr::V6(elsewhere))),
+            ] {
+                speaker.local = LocalAddrs::fixed(&local, &["test0"]);
+                let (tx, mut rx) = mpsc::channel(100);
+                speaker.updates = tx;
+                speaker.run_spf_and_announce().await;
+                let mut gateway = None;
+                while let Ok(update) = rx.try_recv() {
+                    if let RouteUpdate::Announce(route) = update {
+                        if route.prefix.to_string() == "2001:db8:aa::/64" {
+                            gateway = route.nexthops[0].gateway;
+                        }
+                    }
+                }
+                assert_eq!(gateway, expected, "{address} with {local:?}");
+            }
+        }
+    }
+
     #[test]
     fn externals_no_longer_wanted_are_retired() {
         let key = |id: [u8; 4]| router_lsa(id, [1; 4], 1).key();
@@ -2941,6 +3357,45 @@ mod tests {
         assert!(rxmt.is_empty());
     }
 
+    /// A router may let a Hello overtake its other packets, so RFC 7166 §4.1 keeps
+    /// one number per neighbour and packet type.
+    #[tokio::test]
+    async fn a_hello_that_overtakes_another_packet_does_not_make_it_a_replay() {
+        let mut low = speaker(LOW, HIGH, 1500, 0).await;
+        authenticate(&mut low);
+        let packet = |body, seq| {
+            let header = Header {
+                router_id: HIGH,
+                area_id: BACKBONE,
+                instance_id: 0,
+            };
+            let auth = Auth::Hmac {
+                sa_id: 1,
+                key: b"secret".to_vec(),
+                seq,
+            };
+            let src = Ipv6Addr::LOCALHOST;
+            raw(&Packet { header, body }.encode_auth(src, ALL_SPF_ROUTERS, &auth))
+        };
+        let hello = Hello {
+            interface_id: 1,
+            router_priority: 1,
+            options: SELF_OPTIONS | OPTION_AT_BIT,
+            hello_interval: 10,
+            dead_interval: 40,
+            designated_router: Ipv4Addr::UNSPECIFIED,
+            backup_designated_router: Ipv4Addr::UNSPECIFIED,
+            neighbors: vec![LOW],
+        };
+        let mut dd = init_dd(1500, 7);
+        dd.options |= OPTION_AT_BIT;
+        low.handle_packet(&packet(Body::Hello(hello), 9), 10, false)
+            .await;
+        low.handle_packet(&packet(Body::DatabaseDescription(dd), 8), 10, false)
+            .await;
+        assert_eq!(neighbor(&low).fsm.state, NeighborState::Exchange);
+    }
+
     #[test]
     fn to_v3_prefix_rejects_ipv4() {
         let v6: Prefix = "2001:db8::/32".parse().unwrap();
@@ -3015,9 +3470,27 @@ mod tests {
             bfd_register: mpsc::channel(1).0,
             bfd_notify: mpsc::channel(1).0,
             bfd_registered: HashSet::new(),
-            crypto_seqs: HashMap::new(),
-            next_crypto_seq: std::sync::atomic::AtomicU64::new(0),
+            crypto_seq: AtomicU64::new(0),
+            crypto_seq_base: 0,
+            seq_store: SeqStore::default(),
+            local: LocalAddrs::fixed(&[], &["test0", "test1"]),
+            uses_forwarding: false,
+            routes_known_at: None,
         }
+    }
+
+    /// Have `speaker` authenticate with a sequence number.
+    pub(super) fn authenticate(speaker: &mut Ospf) {
+        speaker.cfg.auth = Auth::Hmac {
+            sa_id: 1,
+            key: b"secret".to_vec(),
+            seq: 0,
+        };
+    }
+
+    /// The cryptographic sequence number of an encoded packet.
+    pub(super) fn number(packet: &[u8]) -> Option<u64> {
+        Packet::crypto_seq(packet)
     }
 
     /// A route to redistribute.
@@ -3035,6 +3508,32 @@ mod tests {
     }
 
     /// The databases of a speaker with one interface.
+    /// Give `speaker` another interface, on the network `net` in `area`.
+    pub(super) fn attach(speaker: &mut Ospf, area: Ipv4Addr, net: u8) {
+        let id = speaker.ifaces.len() as u32 + 1;
+        let network = Ipv6Addr::new(0x2001, 0xdb8, net.into(), 0, 0, 0, 0, 0);
+        speaker.ifaces.push(Iface {
+            name: "test1".into(),
+            ifindex: id,
+            interface_id: id,
+            link_local: Ipv6Addr::LOCALHOST,
+            prefixes: vec![(network, 64)],
+            area,
+            sock: speaker.ifaces[0].sock.clone(),
+            mtu: LinkMtu::fixed(1500),
+            fsm: Interface::new(speaker.cfg.router_id, 1, InterfaceType::PointToPoint),
+            neighbors: HashMap::new(),
+            wait_deadline: None,
+            link_lsdb: Lsdb::new(),
+        });
+        speaker.areas.entry(area).or_insert_with(Area::new);
+    }
+
+    pub(super) const SUMMARY: LsType = LsType::InterAreaPrefix;
+
+    /// The place of the backbone in `lsdbs`.
+    pub(super) const AREA_DB: usize = 1;
+
     pub(super) fn lsdbs(speaker: &Ospf) -> [&Lsdb; 3] {
         [
             &speaker.ifaces[0].link_lsdb,

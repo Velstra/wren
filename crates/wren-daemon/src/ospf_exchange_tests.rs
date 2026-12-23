@@ -47,15 +47,17 @@ fn state(speaker: &Ospf) -> NeighborState {
 }
 
 /// The slave (`sides[0]`) and the master (`sides[1]`) of one adjacency.
-struct Link {
-    sides: [Ospf; 2],
+pub(super) struct Link {
+    pub(super) sides: [Ospf; 2],
     /// The packets underway, each with the side it goes to.
-    wire: VecDeque<(usize, Vec<u8>)>,
-    now: u64,
+    pub(super) wire: VecDeque<(usize, Vec<u8>)>,
+    pub(super) now: u64,
+    /// How many packets were delivered or lost, to notice an exchange without an end.
+    packets: usize,
 }
 
 impl Link {
-    async fn new(mtu: u16, lsas: [u32; 2]) -> Self {
+    pub(super) async fn new(mtu: u16, lsas: [u32; 2]) -> Self {
         let mut link = Link {
             sides: [
                 speaker(LOW, HIGH, mtu, lsas[0]).await,
@@ -63,6 +65,7 @@ impl Link {
             ],
             wire: VecDeque::new(),
             now: 100,
+            packets: 0,
         };
         sent();
         for (side, peer) in [(0, HIGH), (1, LOW)] {
@@ -73,13 +76,15 @@ impl Link {
     }
 
     /// Put what `side` has just sent on the wire.
-    fn collect(&mut self, side: usize) {
+    pub(super) fn collect(&mut self, side: usize) {
         self.wire.extend(sent().into_iter().map(|p| (1 - side, p)));
     }
 
     /// Deliver the next packet `copies` times (0: it is lost).
-    async fn step(&mut self, copies: usize) {
+    pub(super) async fn step(&mut self, copies: usize) {
         let (to, packet) = self.wire.pop_front().expect("a packet underway");
+        self.packets += 1;
+        assert!(self.packets < 20_000, "no end: {}", self.describe());
         for _ in 0..copies {
             self.sides[to]
                 .handle_packet(&raw(&packet), self.now, false)
@@ -118,7 +123,11 @@ impl Link {
     }
 
     /// Run for up to `ticks` RxmtIntervals; `copies` decides on every packet.
-    async fn run(&mut self, ticks: usize, mut copies: impl FnMut(&[u8]) -> usize) -> bool {
+    pub(super) async fn run(
+        &mut self,
+        ticks: usize,
+        mut copies: impl FnMut(&[u8]) -> usize,
+    ) -> bool {
         for _ in 0..ticks {
             while let Some((_, packet)) = self.wire.front() {
                 let copies = copies(packet);
@@ -132,12 +141,29 @@ impl Link {
         false
     }
 
+    /// `side` starts anew after a minute, with an interface on the link only, and the other
+    /// one notices.
+    pub(super) async fn restart(&mut self, side: usize) {
+        self.now += 60;
+        self.sides[1 - side].age_lsdbs(60).await;
+        let (router_id, peer) = [(LOW, HIGH), (HIGH, LOW)][side];
+        self.sides[side] = speaker(router_id, peer, 1500, 0).await;
+        let fresh = speaker(peer, router_id, 1500, 0).await.ifaces.remove(0);
+        self.sides[1 - side].ifaces[0].neighbors = fresh.neighbors;
+        self.wire.clear();
+        sent();
+        for (side, peer) in [(0, HIGH), (1, LOW)] {
+            self.sides[side].start_dd_exchange(0, peer).await;
+            self.collect(side);
+        }
+    }
+
     /// How often either side started the exchange over.
     fn restarts(&self) -> u32 {
         self.sides.iter().map(|s| s.next_dd_seq - 1).sum()
     }
 
-    fn describe(&self) -> String {
+    pub(super) fn describe(&self) -> String {
         self.sides
             .iter()
             .map(|s| {
@@ -518,5 +544,547 @@ async fn an_answer_with_another_checksum_completes_the_request() {
         settle(&mut speaker).await;
         assert_eq!(state(&speaker), expected);
         sent();
+    }
+}
+
+/// Two authenticated speakers in ExStart, and nothing underway.
+async fn authenticated_link() -> Link {
+    let mut link = Link::new(1500, [150, 200]).await;
+    link.sides.iter_mut().for_each(authenticate);
+    link.wire.clear();
+    link
+}
+
+/// Some implementations drop a packet whose cryptographic sequence number is not
+/// above the last one, although OSPFv2 allows equal numbers (RFC 2328 §D.3).
+#[tokio::test]
+async fn every_authenticated_packet_has_a_higher_number_than_the_last() {
+    let mut link = authenticated_link().await;
+    let mut packets: [Vec<u64>; 2] = Default::default();
+    for _ in 0..8 {
+        for side in 0..2 {
+            link.sides[side].send_hellos().await;
+            link.collect(side);
+        }
+        link.tick().await;
+        while let Some((to, packet)) = link.wire.front() {
+            packets[1 - to].push(number(packet).expect("an authenticated packet"));
+            link.step(1).await;
+        }
+    }
+    assert!(link.converged(), "{}", link.describe());
+    for numbers in packets {
+        assert!(numbers.len() > 15, "{numbers:?}");
+        assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+    }
+}
+
+/// A replayed packet is dropped while its neighbour is known. A neighbour that comes
+/// back with lower numbers, after losing its clock for example, is a new one as soon
+/// as the old one is gone.
+#[tokio::test]
+async fn lower_numbers_are_dropped_only_while_the_neighbour_is_known() {
+    let mut low = speaker(LOW, HIGH, 1500, 1).await;
+    let mut high = speaker(HIGH, LOW, 1500, 1).await;
+    authenticate(&mut low);
+    authenticate(&mut high);
+    sent();
+    high.send_hellos().await;
+    let old = sent().remove(0);
+    high.send_hellos().await;
+    let new = sent().remove(0);
+    assert!(number(&old) < number(&new));
+
+    low.handle_packet(&raw(&new), 10, false).await;
+    assert_eq!(neighbor(&low).last_seen, 10);
+    low.handle_packet(&raw(&old), 20, false).await;
+    assert_eq!(neighbor(&low).last_seen, 10, "a replay was accepted");
+
+    low.age_neighbors(10 + u64::from(low.cfg.dead_interval))
+        .await;
+    assert!(low.ifaces[0].neighbors.is_empty());
+    low.handle_packet(&raw(&old), 60, false).await;
+    assert_eq!(neighbor(&low).last_seen, 60);
+}
+
+pub(super) const AREA_1: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
+
+/// Every LSA of its own that a speaker holds, with the sequence number and the age.
+fn own_lsas(speaker: &Ospf) -> BTreeMap<(usize, LsaKey), (i32, u16)> {
+    lsdbs(speaker)
+        .into_iter()
+        .chain([&speaker.areas[&AREA_1].lsdb])
+        .enumerate()
+        .flat_map(|(i, db)| db.iter().map(move |l| (i, l.header)))
+        .filter(|(_, h)| h.advertising_router == speaker.cfg.router_id)
+        .map(|(i, h)| ((i, h.key()), (h.ls_seq, h.ls_age)))
+        .collect()
+}
+
+/// The LSAs that are new or another instance in `after`.
+fn changes(
+    before: &BTreeMap<(usize, LsaKey), (i32, u16)>,
+    after: &BTreeMap<(usize, LsaKey), (i32, u16)>,
+) -> Vec<(usize, LsaKey)> {
+    let changed = |key| before.get(key).map(|v| v.0) != after.get(key).map(|v| v.0);
+    after.keys().filter(|k| changed(k)).copied().collect()
+}
+
+impl Link {
+    /// Two area border routers, Full on the backbone, each with a network in area 1 and
+    /// the second one with another in the backbone.
+    pub(super) async fn border_routers() -> Self {
+        let mut link = Link::new(1500, [0, 0]).await;
+        attach(&mut link.sides[0], AREA_1, 1);
+        attach(&mut link.sides[1], AREA_1, 2);
+        attach(&mut link.sides[1], BACKBONE, 3);
+        assert!(link.run(5, |_| 1).await, "{}", link.describe());
+        link.run_spf().await;
+        assert!(link.run(5, |_| 1).await, "{}", link.describe());
+        link
+    }
+
+    /// Deliver everything and run the SPFs that are due until nothing is. Returns how
+    /// many it took.
+    pub(super) async fn run_spf(&mut self) -> usize {
+        for runs in 0..20 {
+            while !self.wire.is_empty() {
+                self.step(1).await;
+            }
+            let due = |s: &Ospf| s.spf_due.is_some();
+            let Some(side) = self.sides.iter().position(due) else {
+                return runs;
+            };
+            self.sides[side].scheduled_spf().await;
+            self.collect(side);
+        }
+        panic!("the SPF runs do not end");
+    }
+}
+
+/// Neither an SPF nor an adjacency that is complete makes a router originate the same
+/// LSA again: two border routers would keep each other busy for ever.
+#[tokio::test]
+async fn an_lsa_that_did_not_change_is_not_originated_again() {
+    let mut link = Link::border_routers().await;
+    let before = link.sides.each_ref().map(own_lsas);
+    // A Router-LSA for each area, a summary into each.
+    assert!(before.iter().all(|own| own.len() >= 4), "{before:?}");
+    for side in 0..2 {
+        link.sides[side].scheduled_spf().await;
+        link.sides[side].reoriginate_and_flood().await;
+        link.collect(side);
+    }
+    assert!(link.wire.is_empty());
+    assert_eq!(link.sides.each_ref().map(own_lsas), before);
+}
+
+/// A change goes out at once, and only what changed.
+#[tokio::test]
+async fn an_lsa_that_changed_is_originated_at_once() {
+    let mut link = Link::border_routers().await;
+    let external = |own: &BTreeMap<(usize, LsaKey), (i32, u16)>| {
+        let mut found = own
+            .iter()
+            .filter(|((_, key), _)| key.0 == LsType::AsExternal);
+        found.next().map(|(_, instance)| *instance)
+    };
+    for (step, metric) in [("announced", 20), ("metric", 30)] {
+        link.now += 2; // past MinLSArrival
+        let before = own_lsas(&link.sides[0]);
+        link.sides[0].cfg.redistribute_metric = metric;
+        let announce = Redistribution::Announce(external_route());
+        link.sides[0].apply_redistribution(announce).await;
+        link.collect(0);
+        let after = own_lsas(&link.sides[0]);
+        // At first the Router-LSAs of both areas change too, they get the E-bit.
+        let expected = if metric == 20 { 3 } else { 1 };
+        assert_eq!(changes(&before, &after).len(), expected, "{step}");
+        assert_eq!(link.run_spf().await, 1, "{step}");
+        assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+    }
+    // Withdrawn and announced again, before it is gone from the database.
+    let (seq, _) = external(&own_lsas(&link.sides[0])).unwrap();
+    let withdraw = Redistribution::Withdraw(external_route().prefix);
+    link.sides[0].apply_redistribution(withdraw).await;
+    let withdrawn = external(&own_lsas(&link.sides[0]));
+    assert_eq!(withdrawn, Some((seq + 1, MAX_AGE)));
+    let announce = Redistribution::Announce(external_route());
+    link.sides[0].apply_redistribution(announce).await;
+    assert_eq!(external(&own_lsas(&link.sides[0])), Some((seq + 2, 0)));
+}
+
+/// The refresh timer renews every LSA, also those that did not change, and the
+/// neighbour gets them.
+#[tokio::test]
+async fn the_refresh_renews_every_lsa() {
+    let mut link = Link::border_routers().await;
+    let announce = Redistribution::Announce(external_route());
+    link.sides[0].apply_redistribution(announce).await;
+    link.collect(0);
+    link.run_spf().await;
+    let before = own_lsas(&link.sides[0]);
+    link.now += 2; // past MinLSArrival
+    link.sides[0].refresh_own_lsas().await;
+    link.collect(0);
+    let after = own_lsas(&link.sides[0]);
+    assert_eq!(changes(&before, &after).len(), before.len());
+    assert!(link.run_spf().await <= 1);
+    assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+}
+
+/// A newer instance of an LSA of ours, from before a restart, is superseded (RFC 2328
+/// §13.4), although its content is the same. So is one with our number that somebody has
+/// aged out. The other LSAs stay.
+#[tokio::test]
+async fn a_newer_copy_of_our_own_lsa_is_superseded() {
+    for (ahead, age) in [(10, 1), (1, MAX_AGE), (0, MAX_AGE)] {
+        let mut link = Link::border_routers().await;
+        for db in 0..lsdbs(&link.sides[0]).len() {
+            let own = |l: &&Lsa| l.header.advertising_router == LOW;
+            let Some(mut lsa) = lsdbs(&link.sides[0])[db].iter().find(own).cloned() else {
+                continue;
+            };
+            let before = own_lsas(&link.sides[0]);
+            let key = (db, lsa.key());
+            lsa.header.ls_seq += ahead;
+            lsa.header.ls_age = age;
+            lsa.stamp();
+            let newer = lsa.header.ls_seq;
+            let update = LinkStateUpdate { lsas: vec![lsa] };
+            link.sides[0].handle_lsu(0, HIGH, update, 200).await;
+            let after = own_lsas(&link.sides[0]);
+            assert!(after[&key].0 > newer, "{key:?} {ahead} {age}");
+            assert!(after[&key].1 < MAX_AGE, "{key:?} {ahead} {age}");
+            assert_eq!(changes(&before, &after), [key], "{ahead} {age}");
+        }
+    }
+}
+
+/// The first instance after a restart has the number of the first one before it. If the
+/// content is another one, the checksum decides which is newer (RFC 2328 §13.1), and ours
+/// has to win in the end.
+#[tokio::test]
+async fn a_copy_with_our_number_and_other_content_is_superseded() {
+    for metric in 1..10 {
+        let mut link = Link::new(1500, [0, 0]).await;
+        let route = Redistribution::Announce(external_route());
+        link.sides[0].cfg.redistribute_metric = 20 - metric;
+        link.sides[0].apply_redistribution(route.clone()).await;
+        link.collect(0);
+        assert!(link.run(5, |_| 1).await, "{metric}: {}", link.describe());
+        link.restart(0).await;
+        link.sides[0].cfg.redistribute_metric = metric;
+        link.sides[0].apply_redistribution(route).await;
+        link.collect(0);
+        assert!(link.run(5, |_| 1).await, "{metric}: {}", link.describe());
+    }
+}
+
+/// The checksum is a sum modulo 255, so it is the same for 0 and 255. With the same number
+/// as well, all routers take the old copy and ours for one instance: only the age of the
+/// neighbour's tells that it is from before the restart.
+#[tokio::test]
+async fn a_copy_that_only_looks_like_ours_is_superseded() {
+    let mut link = Link::new(1500, [0, 0]).await;
+    let route = Redistribution::Announce(external_route());
+    for (round, metric) in [255, 0].into_iter().enumerate() {
+        if round == 1 {
+            link.restart(0).await;
+        }
+        link.sides[0].cfg.redistribute_metric = metric;
+        link.sides[0].apply_redistribution(route.clone()).await;
+        link.collect(0);
+        assert!(link.run(5, |_| 1).await, "{metric}: {}", link.describe());
+        let mut lsas = lsdbs(&link.sides[1]).into_iter().flat_map(|db| db.iter());
+        let theirs = lsas.find_map(|l| match &l.body {
+            LsaBody::AsExternal(body) => Some(body.metric),
+            _ => None,
+        });
+        assert_eq!(theirs, Some(metric));
+    }
+}
+
+/// Some neighbours do not list what we have described ourselves with the same number and
+/// checksum (RFC 5243), so nothing tells of such a copy. But they list our old Router-LSA,
+/// and then all our LSAs are originated again. Not so for a neighbour without old copies.
+#[tokio::test]
+async fn a_neighbour_with_an_old_copy_gets_new_instances_of_all_our_lsas() {
+    for old_copy in [true, false] {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let announce = Redistribution::Announce(external_route());
+        speaker.apply_redistribution(announce).await;
+        speaker.reoriginate_and_flood().await;
+        let all = |speaker: &Ospf| -> Vec<(LsaKey, i32)> {
+            let dbs = lsdbs(speaker).into_iter();
+            dbs.flat_map(|db| db.iter().map(|l| (l.key(), l.header.ls_seq)))
+                .collect()
+        };
+        let before = all(&speaker);
+        let ours = |(key, _): &&(LsaKey, i32)| key.0 == LsType::Router;
+        let (router, seq) = *before.iter().find(ours).unwrap();
+        let mut dbs = lsdbs(&speaker).into_iter();
+        let mut header = *dbs.find_map(|db| db.header(&router)).unwrap();
+        header.ls_seq = if old_copy { seq + 7 } else { seq };
+        drop(dbs);
+        speaker.process_dd_headers(0, HIGH, &[header]);
+        let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        n.request_list.clear();
+        n.fsm.state = NeighborState::Loading;
+        settle(&mut speaker).await;
+        assert_eq!(state(&speaker), NeighborState::Full);
+        // The Router-LSA changes in any case: it gets the link to the neighbour.
+        for ((key, before), (_, after)) in before.iter().zip(all(&speaker)) {
+            assert_eq!(
+                after > *before,
+                old_copy || key.0 == LsType::Router,
+                "{key:?}"
+            );
+        }
+        sent();
+    }
+}
+
+/// A route that ends because an LSA has reached MaxAge is withdrawn from the other
+/// areas, too.
+#[tokio::test]
+async fn an_lsa_that_ages_out_takes_its_summaries_along() {
+    let mut link = Link::border_routers().await;
+    let low = &mut link.sides[0];
+    let summaries = |own: BTreeMap<(usize, LsaKey), (i32, u16)>| {
+        let last = own.keys().map(|k| k.0).max().unwrap();
+        own.into_iter()
+            .filter(|((db, key), (_, age))| *db == last && key.0 == SUMMARY && *age < MAX_AGE)
+            .count()
+    };
+    let before = summaries(own_lsas(low));
+    let backbone = &mut low.areas.get_mut(&BACKBONE).unwrap().lsdb;
+    let theirs: Vec<Lsa> = backbone
+        .iter()
+        .filter(|l| l.header.advertising_router == HIGH)
+        .cloned()
+        .collect();
+    for mut lsa in theirs {
+        backbone.remove(&lsa.key());
+        lsa.header.ls_age = MAX_AGE - 1;
+        backbone.install(lsa);
+    }
+    low.age_lsdbs(1).await;
+    assert!(summaries(own_lsas(low)) < before, "{before}");
+}
+
+/// After a quick restart a neighbour may still hold our LSAs as we withdrew them. They
+/// count as newer than the first ones we originate now, so it does not ask for those, and
+/// it need not list what has reached MaxAge. It gets them when the adjacency is complete.
+#[tokio::test]
+async fn a_new_neighbour_is_sent_our_own_lsas() {
+    let mut speaker = speaker(LOW, HIGH, 1500, 3).await;
+    attach(&mut speaker, AREA_1, 1);
+    let announce = Redistribution::Announce(external_route());
+    speaker.apply_redistribution(announce).await;
+    speaker.reoriginate_and_flood().await;
+    let theirs = router_lsa([9, 9, 9, 9], [9, 9, 9, 9], 1);
+    let area = speaker.areas.get_mut(&BACKBONE).unwrap();
+    area.lsdb.install(theirs);
+    let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+    n.fsm.state = NeighborState::Loading;
+    sent();
+
+    settle(&mut speaker).await;
+    assert_eq!(state(&speaker), NeighborState::Full);
+    let own: Vec<(LsaKey, i32)> = lsdbs(&speaker)
+        .into_iter()
+        .flat_map(|db| db.iter().map(|l| (l.key(), l.header.ls_seq)))
+        .filter(|(key, _)| key.2 == LOW)
+        .collect();
+    let list = &neighbor(&speaker).retransmit_list;
+    assert!(own.len() >= 3, "{own:?}");
+    assert_eq!(list.len(), own.len());
+    for (key, seq) in &own {
+        assert_eq!(list[key].header.ls_seq, *seq, "{key:?}");
+    }
+    let updates = sent().iter().filter(|p| kind(p) == UPDATE).count();
+    assert!((1..=own.len()).contains(&updates), "{updates}");
+}
+
+/// How many summaries of the first border router a speaker holds.
+pub(super) fn summaries(speaker: &Ospf) -> usize {
+    let ours = |l: &&Lsa| l.header.advertising_router == LOW && l.key().0 == SUMMARY;
+    lsdbs(speaker)
+        .into_iter()
+        .flat_map(|db| db.iter().filter(ours))
+        .filter(|l| l.header.ls_age < MAX_AGE)
+        .count()
+}
+
+/// After a restart with fewer networks the neighbour still has our summaries from before.
+/// Those we no longer originate are aged out (RFC 2328 §13.4), but only after a while: a
+/// network that is slow to return gets its LSA back without a gap.
+#[tokio::test]
+async fn a_summary_from_before_a_restart_is_aged_out() {
+    let mut link = Link::border_routers().await;
+    attach(&mut link.sides[0], AREA_1, 4);
+    attach(&mut link.sides[0], AREA_1, 5);
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.run_spf().await;
+    assert_eq!(summaries(&link.sides[1]), 3);
+
+    // The first network of area 1 is missing at first, the last one for good.
+    link.restart(0).await;
+    attach(&mut link.sides[0], AREA_1, 4);
+    assert!(link.run(5, |_| 1).await, "{}", link.describe());
+    link.run_spf().await;
+    assert_eq!(summaries(&link.sides[1]), 3);
+    link.now += 2; // past MinLSArrival
+    attach(&mut link.sides[0], AREA_1, 1);
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.run_spf().await;
+    assert_eq!(summaries(&link.sides[1]), 3);
+
+    link.sides[0].flush_leftovers(link.now).await;
+    link.collect(0);
+    assert!(link.wire.is_empty(), "too early");
+    link.now += 60;
+    link.sides[0].flush_leftovers(link.now).await;
+    link.collect(0);
+    link.run_spf().await;
+    assert_eq!(summaries(&link.sides[1]), 2);
+    assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+}
+
+impl Link {
+    /// The second after its start in which `sides[0]` withdraws a summary from before. The
+    /// exchange is over in second 8.
+    pub(super) async fn leftover_withdrawn_at(&mut self) -> u64 {
+        self.now = 3;
+        self.sides[1].lsa_installed_at.clear();
+        assert!(self.run(2, |_| 1).await, "{}", self.describe());
+        assert_eq!(summaries(&self.sides[1]), 1);
+        for now in self.now..300 {
+            self.sides[0].flush_leftovers(now).await;
+            self.collect(0);
+            if !self.wire.is_empty() {
+                self.run_spf().await;
+                assert_eq!(summaries(&self.sides[1]), 0);
+                return now;
+            }
+        }
+        panic!("not withdrawn");
+    }
+}
+
+/// What a summary stands for can still be missing as long as another link has no neighbour
+/// yet. On a broadcast link that takes until the wait timer is over (RFC 2328 §9.4).
+#[tokio::test]
+async fn a_summary_from_before_a_restart_waits_for_the_neighbours() {
+    for (other_link, expected) in [(false, 18), (true, 50)] {
+        let mut link = Link::border_routers().await;
+        link.restart(0).await;
+        if other_link {
+            attach(&mut link.sides[0], BACKBONE, 7);
+        }
+        assert_eq!(link.leftover_withdrawn_at().await, expected);
+    }
+}
+
+/// A withdrawn LSA leaves the database once every neighbour has acknowledged it (RFC 2328
+/// §14).
+#[tokio::test]
+async fn a_withdrawn_lsa_is_removed_once_it_is_acknowledged() {
+    let mut link = Link::border_routers().await;
+    attach(&mut link.sides[0], AREA_1, 4);
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.run_spf().await;
+    let held = |speaker: &Ospf| {
+        let ours = |l: &&Lsa| l.header.advertising_router == LOW && l.key().0 == SUMMARY;
+        lsdbs(speaker)[AREA_DB].iter().filter(ours).count()
+    };
+    assert_eq!([held(&link.sides[0]), held(&link.sides[1])], [2, 2]);
+    link.now += 2; // past MinLSArrival
+    link.sides[0].ifaces.pop();
+    link.sides[0].reoriginate_and_flood().await;
+    link.collect(0);
+    link.sides[0].age_lsdbs(1).await;
+    assert_eq!(held(&link.sides[0]), 2, "not acknowledged yet");
+    link.run_spf().await;
+    for side in &mut link.sides {
+        assert_eq!(held(side), 2);
+        side.age_lsdbs(1).await;
+        assert_eq!(held(side), 1);
+    }
+}
+
+impl Link {
+    /// Let four retransmission intervals pass, with what is done every second.
+    async fn wait(&mut self) {
+        for _ in 0..4 {
+            self.tick().await;
+            for side in 0..2 {
+                self.sides[side].age_lsdbs(RXMT_INTERVAL_SECS as u16).await;
+                self.collect(side);
+            }
+            self.run_spf().await;
+        }
+    }
+
+    /// The sequence numbers of the LSAs of `sides[0]` that both sides have.
+    fn numbers(&self) -> Vec<i32> {
+        assert!(self.converged(), "{}", self.describe());
+        lsdbs(&self.sides[0])
+            .into_iter()
+            .flat_map(|db| db.iter().map(|l| l.header))
+            .filter(|h| h.advertising_router == LOW)
+            .inspect(|h| assert!(h.ls_age < MAX_AGE, "{h:?}"))
+            .map(|h| h.ls_seq)
+            .collect()
+    }
+}
+
+impl Link {
+    /// Have `sides[0]` originate all its LSAs with the sequence number `seq`.
+    async fn advance_numbers(&mut self, seq: i32) {
+        for next_seq in self.sides[0].lsa_seqs.values_mut() {
+            *next_seq = (seq - 1).into();
+        }
+        self.renew().await;
+        let numbers = self.numbers();
+        assert!(numbers.iter().all(|n| *n == seq), "{numbers:?}");
+    }
+
+    async fn renew(&mut self) {
+        self.now += 2; // past MinLSArrival
+        self.sides[0].refresh_own_lsas().await;
+        self.collect(0);
+        self.wait().await;
+    }
+}
+
+/// After MaxSequenceNumber an LSA is withdrawn first and then starts again (RFC 2328
+/// §12.1.6), at every router.
+#[tokio::test]
+async fn sequence_numbers_start_again_after_the_last_one() {
+    let mut link = Link::border_routers().await;
+    link.advance_numbers(MAX_SEQUENCE_NUMBER).await;
+    let count = link.numbers().len();
+    link.renew().await;
+    assert_eq!(link.numbers(), vec![INITIAL_SEQUENCE_NUMBER; count]);
+}
+
+/// The same if a neighbour returns such an LSA after a restart. It must not come back for
+/// ever.
+#[tokio::test]
+async fn a_returned_copy_with_the_last_sequence_number_is_withdrawn() {
+    for seq in [MAX_SEQUENCE_NUMBER, MAX_SEQUENCE_NUMBER - 1] {
+        let mut link = Link::border_routers().await;
+        link.advance_numbers(seq).await;
+        link.restart(0).await;
+        link.wait().await;
+        let numbers = link.numbers();
+        assert!(!numbers.is_empty());
+        let first = |n: &i32| (INITIAL_SEQUENCE_NUMBER..INITIAL_SEQUENCE_NUMBER + 5).contains(n);
+        assert!(numbers.iter().all(first), "{seq}: {numbers:?}");
     }
 }

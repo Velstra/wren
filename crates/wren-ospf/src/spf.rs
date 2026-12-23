@@ -28,7 +28,7 @@
 //! with no sockets and no clock, so it is fully unit-testable from a hand-built
 //! database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use wren_core::{NextHop, Prefix, Protocol, Route};
@@ -156,29 +156,80 @@ pub fn inter_area_routes(lsdb: &Lsdb, intra: &SpfResult, self_id: Ipv4Addr) -> V
     by_prefix.into_values().collect()
 }
 
+/// What a non-zero forwarding address is looked up in (RFC 2328 §16.4 (3), RFC 3101
+/// §2.5 (3)).
+#[derive(Clone, Copy, Debug)]
+pub struct ForwardingPaths<'a> {
+    /// For type-5 LSAs the intra-area and inter-area routes, for type-7 LSAs the
+    /// intra-area routes of the NSSA they are in.
+    pub routes: &'a BTreeMap<Prefix, SpfRoute>,
+    /// Those of `routes` that do not count for the LSAs at hand, although they may be the
+    /// best match: for type-5 LSAs the ones through a stub area or an NSSA.
+    pub excluded: &'a HashSet<Prefix>,
+    /// The address and prefix length of this router's OSPF interfaces.
+    pub own: &'a [(Ipv4Addr, u8)],
+    /// Every address of this machine, also those of other interfaces and virtual ones.
+    pub local: &'a BTreeSet<IpAddr>,
+}
+
+impl ForwardingPaths<'_> {
+    /// The cost and the next hops to `addr`: the address itself on an attached network.
+    /// `None` if it has no usable path, or is our own (which would be a loop).
+    pub fn resolve(&self, addr: Ipv4Addr) -> Option<(u32, Vec<Ipv4Addr>)> {
+        if self.local.contains(&addr.into()) {
+            return None;
+        }
+        let network = |addr: Ipv4Addr, len| Prefix::new(IpAddr::V4(addr), len).ok();
+        let route = (0..=32)
+            .rev()
+            .find_map(|len| self.routes.get(&network(addr, len)?))?;
+        if self.excluded.contains(&route.prefix) {
+            return None;
+        }
+        if !route.gateways.is_empty() {
+            return Some((route.cost, route.gateways.clone()));
+        }
+        // No gateway: attached, or a path whose next hop is not known.
+        let attached = |(own, len): &(Ipv4Addr, u8)| network(*own, *len) == network(addr, *len);
+        self.own
+            .iter()
+            .any(attached)
+            .then(|| (route.cost, vec![addr]))
+    }
+}
+
 /// The AS-external routes (RFC 2328 §16.4): examine the AS-external-LSAs (type 5)
 /// in `lsdb` (the AS-wide external database) and, for each, compute the route to
-/// the destination. With a type-1 (E1) external metric the cost is the intra-area
-/// cost of reaching the originating ASBR plus the advertised metric; with type-2
-/// (E2) the cost is the advertised metric alone (E2 always outranks any internal
-/// cost). The next hops are inherited from the path to the ASBR.
+/// the destination. The path is the one to the forwarding address, looked up in
+/// `forwarding`, or to the originating ASBR if the address is `0.0.0.0`; the next hops
+/// are inherited from it. With a type-1 (E1) external metric the cost is the cost of
+/// that path plus the advertised metric; with type-2 (E2) the cost is the advertised
+/// metric alone (E2 always outranks any internal cost).
 ///
-/// Only a forwarding address of `0.0.0.0` (forward via the ASBR) is handled here;
-/// an explicit forwarding address (resolved against the routing table) is a
-/// refinement. Self-originated, unreachable, MaxAge and LSInfinity LSAs are
-/// skipped. As with [`inter_area_routes`], the caller lets more-preferred
-/// (intra/inter-area) routes win.
-pub fn external_routes(lsdb: &Lsdb, intra: &SpfResult, self_id: Ipv4Addr) -> Vec<SpfRoute> {
-    external_routes_of_type(lsdb, intra, self_id, LsType::AsExternal)
+/// LSAs that are self-originated, MaxAge or LSInfinity, whose ASBR is unreachable or
+/// whose forwarding address has no path are skipped. As with [`inter_area_routes`], the
+/// caller lets more-preferred (intra/inter-area) routes win.
+pub fn external_routes(
+    lsdb: &Lsdb,
+    intra: &SpfResult,
+    forwarding: ForwardingPaths<'_>,
+    self_id: Ipv4Addr,
+) -> Vec<SpfRoute> {
+    external_routes_of_type(lsdb, intra, forwarding, self_id, LsType::AsExternal)
 }
 
 /// The NSSA-external routes (RFC 3101): exactly like [`external_routes`], but
 /// reading the area-scoped type-7 LSAs from an NSSA area's own database. A router
 /// inside an NSSA reaches the area's external destinations this way; the area
 /// border router additionally translates the type-7s to type-5 for the rest of the
-/// AS (done in the runner).
-pub fn nssa_routes(lsdb: &Lsdb, intra: &SpfResult, self_id: Ipv4Addr) -> Vec<SpfRoute> {
-    external_routes_of_type(lsdb, intra, self_id, LsType::Nssa)
+/// AS (done in the runner). `intra` is the result for this area alone.
+pub fn nssa_routes(
+    lsdb: &Lsdb,
+    intra: &SpfResult,
+    forwarding: ForwardingPaths<'_>,
+    self_id: Ipv4Addr,
+) -> Vec<SpfRoute> {
+    external_routes_of_type(lsdb, intra, forwarding, self_id, LsType::Nssa)
 }
 
 /// Shared body of [`external_routes`] / [`nssa_routes`]: type-5 and type-7 carry
@@ -187,6 +238,7 @@ pub fn nssa_routes(lsdb: &Lsdb, intra: &SpfResult, self_id: Ipv4Addr) -> Vec<Spf
 fn external_routes_of_type(
     lsdb: &Lsdb,
     intra: &SpfResult,
+    forwarding: ForwardingPaths<'_>,
     self_id: Ipv4Addr,
     ls_type: LsType,
 ) -> Vec<SpfRoute> {
@@ -205,29 +257,29 @@ fn external_routes_of_type(
         if asbr == self_id || ext.metric >= LS_INFINITY || lsa.header.ls_age >= MAX_AGE {
             continue;
         }
-        // Only "forward via the ASBR" (forwarding address 0.0.0.0) is handled.
-        if !ext.forwarding_address.is_unspecified() {
-            continue;
-        }
+        // The ASBR has to be reachable even if the path does not go to it.
         let Some(&cost_to_asbr) = intra.routers.get(&asbr) else {
             continue;
         };
-        // Type-2 cost is the advertised metric alone (the ASBR distance is only a
-        // tiebreak, deferred); Type-1 cost adds the intra-area path to the ASBR.
+        let (path_cost, gateways) = if ext.forwarding_address.is_unspecified() {
+            let gateways = intra.router_nexthops.get(&asbr);
+            (cost_to_asbr, gateways.cloned().unwrap_or_default())
+        } else if let Some(path) = forwarding.resolve(ext.forwarding_address) {
+            path
+        } else {
+            continue;
+        };
+        // Type-2 cost is the advertised metric alone (the distance is only a tiebreak,
+        // deferred); Type-1 cost adds the internal path.
         let (total, map) = if ext.external_type2 {
             (ext.metric, &mut e2)
         } else {
-            (cost_to_asbr.saturating_add(ext.metric), &mut e1)
+            (path_cost.saturating_add(ext.metric), &mut e1)
         };
         let plen = mask_len(ext.network_mask);
         let Ok(prefix) = Prefix::new(IpAddr::V4(lsa.header.link_state_id), plen) else {
             continue;
         };
-        let gateways = intra
-            .router_nexthops
-            .get(&asbr)
-            .cloned()
-            .unwrap_or_default();
         add_route(map, prefix, total, &gateways);
     }
     // Merge: an E1 route wins outright, so only take an E2 route for a prefix no
@@ -643,6 +695,20 @@ mod tests {
                 network_mask: ip(mask),
                 metric,
             }),
+        }
+    }
+
+    /// For LSAs without a forwarding address.
+    fn no_paths() -> ForwardingPaths<'static> {
+        static ROUTES: BTreeMap<Prefix, SpfRoute> = BTreeMap::new();
+        static LOCAL: BTreeSet<IpAddr> = BTreeSet::new();
+        static EXCLUDED: std::sync::LazyLock<HashSet<Prefix>> =
+            std::sync::LazyLock::new(HashSet::new);
+        ForwardingPaths {
+            routes: &ROUTES,
+            excluded: &EXCLUDED,
+            own: &[],
+            local: &LOCAL,
         }
     }
 
@@ -1164,7 +1230,7 @@ mod tests {
             20,
             true,
         ));
-        let routes = external_routes(&ext, &intra, ip(me));
+        let routes = external_routes(&ext, &intra, no_paths(), ip(me));
         let r = routes
             .iter()
             .find(|r| r.prefix.to_string() == "203.0.113.0/24")
@@ -1186,7 +1252,7 @@ mod tests {
             20,
             true,
         ));
-        let routes = external_routes(&ext, &intra, ip([1, 1, 1, 1]));
+        let routes = external_routes(&ext, &intra, no_paths(), ip([1, 1, 1, 1]));
         let r = routes
             .iter()
             .find(|r| r.prefix.to_string() == "203.0.113.0/24")
@@ -1207,7 +1273,7 @@ mod tests {
             20,
         ));
         let intra = compute(&db, ip([1, 1, 1, 1]));
-        let routes = nssa_routes(&db, &intra, ip([1, 1, 1, 1]));
+        let routes = nssa_routes(&db, &intra, no_paths(), ip([1, 1, 1, 1]));
         let r = routes
             .iter()
             .find(|r| r.prefix.to_string() == "10.99.0.0/24")
@@ -1215,7 +1281,12 @@ mod tests {
         assert_eq!(r.cost, 20); // E2 metric alone
         assert_eq!(r.gateways, vec![ip([10, 0, 12, 2])]); // via the ASBR
                                                           // The originating ASBR derives no route from its own type-7.
-        let self_routes = nssa_routes(&db, &compute(&db, ip([2, 2, 2, 2])), ip([2, 2, 2, 2]));
+        let self_routes = nssa_routes(
+            &db,
+            &compute(&db, ip([2, 2, 2, 2])),
+            no_paths(),
+            ip([2, 2, 2, 2]),
+        );
         assert!(self_routes
             .iter()
             .all(|r| r.prefix.to_string() != "10.99.0.0/24"));
@@ -1233,7 +1304,7 @@ mod tests {
             20,
             false,
         ));
-        let routes = external_routes(&ext, &intra, ip([1, 1, 1, 1]));
+        let routes = external_routes(&ext, &intra, no_paths(), ip([1, 1, 1, 1]));
         let r = routes
             .iter()
             .find(|r| r.prefix.to_string() == "203.0.113.0/24")
@@ -1286,7 +1357,7 @@ mod tests {
             5,
             true,
         ));
-        let routes = external_routes(&ext, &intra, ip([1, 1, 1, 1]));
+        let routes = external_routes(&ext, &intra, no_paths(), ip([1, 1, 1, 1]));
         let r = routes
             .iter()
             .find(|r| r.prefix.to_string() == "203.0.113.0/24")
@@ -1307,7 +1378,7 @@ mod tests {
         ));
         // ASBR 9.9.9.9 is not on the tree → skipped.
         let intra = compute(&area, ip([1, 1, 1, 1]));
-        assert!(external_routes(&ext, &intra, ip([1, 1, 1, 1])).is_empty());
+        assert!(external_routes(&ext, &intra, no_paths(), ip([1, 1, 1, 1])).is_empty());
         // From the ASBR's own perspective its self-originated LSA is skipped.
         let mut ours = Lsdb::new();
         ours.install(external_lsa(
@@ -1318,7 +1389,7 @@ mod tests {
             true,
         ));
         let intra2 = compute(&area, ip([2, 2, 2, 2]));
-        assert!(external_routes(&ours, &intra2, ip([2, 2, 2, 2])).is_empty());
+        assert!(external_routes(&ours, &intra2, no_paths(), ip([2, 2, 2, 2])).is_empty());
     }
 
     #[test]
@@ -1331,5 +1402,82 @@ mod tests {
         // A malformed non-contiguous mask has bit count 16 but only 8 leading ones;
         // the prefix must stop at the real boundary, not the population count.
         assert_eq!(mask_len(Ipv4Addr::new(255, 0, 255, 0)), 8);
+    }
+
+    #[test]
+    fn a_forwarding_address_takes_the_longest_match_that_counts() {
+        let route = |prefix: &str, cost, gateways: &[[u8; 4]]| SpfRoute {
+            prefix: prefix.parse().unwrap(),
+            cost,
+            gateways: gateways.iter().copied().map(ip).collect(),
+        };
+        let routes: BTreeMap<Prefix, SpfRoute> = [
+            route("0.0.0.0/0", 1, &[[10, 0, 0, 9]]),
+            route("192.0.2.0/24", 20, &[[10, 0, 0, 2], [10, 0, 0, 3]]),
+            route("192.0.2.128/25", 30, &[[10, 0, 0, 4]]),
+            route("10.0.0.0/24", 10, &[]),
+            route("10.9.0.0/24", 15, &[]), // the next hop is not known
+        ]
+        .map(|r| (r.prefix, r))
+        .into();
+        let excluded = HashSet::from(["192.0.2.128/25".parse().unwrap()]);
+        let paths = ForwardingPaths {
+            routes: &routes,
+            excluded: &excluded,
+            own: &[(ip([10, 0, 0, 1]), 24)],
+            local: &["10.0.0.1", "10.0.0.5", "192.0.2.5"]
+                .map(|a| a.parse().unwrap())
+                .into(),
+        };
+        for (addr, expected) in [
+            (
+                [192, 0, 2, 1],
+                Some((20, vec![[10, 0, 0, 2], [10, 0, 0, 3]])),
+            ),
+            ([192, 0, 2, 200], None), // not the /24 instead of the excluded /25
+            ([10, 0, 0, 77], Some((10, vec![[10, 0, 0, 77]]))),
+            ([10, 0, 0, 1], None),
+            // Also ours: a second address there, and one where OSPF does not run.
+            ([10, 0, 0, 5], None),
+            ([192, 0, 2, 5], None),
+            ([10, 9, 0, 1], None),
+            ([198, 51, 100, 1], Some((1, vec![[10, 0, 0, 9]]))),
+        ] {
+            let expected = expected.map(|(cost, gws)| (cost, gws.into_iter().map(ip).collect()));
+            assert_eq!(paths.resolve(ip(addr)), expected, "{addr:?}");
+        }
+    }
+
+    #[test]
+    fn a_type1_external_costs_the_path_to_its_forwarding_address() {
+        let intra = compute(&area_with_asbr(), ip([1, 1, 1, 1]));
+        let to = |cost| SpfRoute {
+            prefix: "192.0.2.0/24".parse().unwrap(),
+            cost,
+            gateways: vec![ip([10, 0, 13, 3])],
+        };
+        let routes = BTreeMap::from([(to(7).prefix, to(7))]);
+        let paths = ForwardingPaths {
+            routes: &routes,
+            ..no_paths()
+        };
+        let mut ext = Lsdb::new();
+        let mut reached = |asbr, e2| {
+            let mut lsa = external_lsa(asbr, [203, 0, 113, 0], [255, 255, 255, 0], 20, e2);
+            if let LsaBody::AsExternal(body) = &mut lsa.body {
+                body.forwarding_address = ip([192, 0, 2, 1]);
+            }
+            ext = Lsdb::new();
+            ext.install(lsa);
+            external_routes(&ext, &intra, paths, ip([1, 1, 1, 1]))
+                .into_iter()
+                .map(|r| (r.cost, r.gateways))
+                .collect::<Vec<_>>()
+        };
+        let via = vec![ip([10, 0, 13, 3])];
+        assert_eq!(reached([2, 2, 2, 2], false), [(27, via.clone())]);
+        assert_eq!(reached([2, 2, 2, 2], true), [(20, via)]);
+        // The ASBR is gone, its LSA is not to be used any more.
+        assert_eq!(reached([9, 9, 9, 9], true), []);
     }
 }

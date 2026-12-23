@@ -12,7 +12,8 @@
 #     B ──(area 0.0.0.1, NSSA)── A ──(area 0.0.0.0, backbone)── C
 #
 #   * B (10.0.0.2) is a pure NSSA-internal router AND an ASBR: it redistributes a
-#     static 10.99.0.0/24, which it must originate as a type-7 LSA (not type-5).
+#     static 10.99.0.0/24 behind a router outside OSPF (172.16.0.2), which it must
+#     originate as a type-7 LSA (not type-5) with its own address to forward to.
 #   * A (10.0.0.1 / 10.1.0.1) is the ABR: it learns 10.99.0.0/24 from B's type-7
 #     and translates it into a type-5 flooded into the backbone.
 #   * C (10.1.0.2) is a backbone-internal router: it must learn 10.99.0.0/24 as a
@@ -59,7 +60,7 @@ cat >"$WORK/b.toml" <<EOF
 router-id = "10.0.0.2"
 [[static]]
 prefix = "10.99.0.0/24"
-via    = "10.0.0.1"
+via    = "172.16.0.2"
 [ospf]
 enabled      = true
 network-type = "point-to-point"
@@ -96,6 +97,9 @@ smoke_ns bash -c '
   ip addr add 10.1.0.1/24 dev veth_ac; ip link set veth_ac up
   nsenter -t $BPID -n ip addr add 10.0.0.2/24 dev veth_ba
   nsenter -t $BPID -n ip link set veth_ba up; nsenter -t $BPID -n ip link set lo up
+  nsenter -t $BPID -n ip link add out0 type dummy
+  nsenter -t $BPID -n ip addr add 172.16.0.1/24 dev out0
+  nsenter -t $BPID -n ip link set out0 up
   nsenter -t $CPID -n ip addr add 10.1.0.2/24 dev veth_ca
   nsenter -t $CPID -n ip link set veth_ca up; nsenter -t $CPID -n ip link set lo up
 

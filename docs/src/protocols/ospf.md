@@ -121,9 +121,43 @@ Two old routers also became neighbors when the MTUs of their interfaces differed
 
 Stub areas suppress external LSAs. An NSSA may originate local externals as type 7. An ABR can inject a default into a plain NSSA. Use the [stub](https://github.com/Velstra/wren/blob/main/scripts/ospf-stub-area-smoke.sh), [NSSA default](https://github.com/Velstra/wren/blob/main/scripts/ospf-nssa-default-smoke.sh), or [totally stubby](https://github.com/Velstra/wren/blob/main/scripts/ospf-totally-stubby-smoke.sh) lab to check what each router learns.
 
+A type-7 LSA names a forwarding address, the router in the NSSA that traffic is sent to: the next hop of the redistributed route if it is on a network of the NSSA, or else an address of the ASBR there. A border router translates a type-7 LSA to type 5 only if it can reach that address in the NSSA. If an external route is missing although its LSA is in the database, run Wren with `RUST_LOG=wren=debug`: it names every external LSA whose forwarding address has no internal route or is an address of the router itself. The latter is normal on the router of a VRRP pair that holds the virtual address, if another router has a route via that address. The route is installed as soon as the address moves away.
+
+### Upgrade an NSSA from Wren 0.6 or older {#nssa-upgrade}
+
+Wren 0.6 and older ignores external routes with a forwarding address, and its own type-7 LSAs have none, so a new border router does not translate them. Upgrade in this order:
+
+1. The Wren routers that have no interface in the NSSA.
+2. All Wren routers of the NSSA together. Its area border routers belong to this step.
+
+Do not upgrade an area border router in the first step. It would stop translating the type-7 LSAs of the older ASBRs, and their external routes would be missing in the whole AS until the ASBRs are upgraded too. Between the two steps nothing is missing. OSPF without an NSSA is not affected.
+
 <a id="authentication-rfc-2328-d"></a>
+
+## Authenticate the packets {#authentication}
+
+Set the same key and key ID on every router of the link. The key has at most 16 bytes. There is only one key at a time: when you change it, the adjacencies are down until every router of the link has the new one.
+
+```toml
+[ospf]
+auth-type = "md5"
+auth-key = "a-secret-key"
+auth-key-id = 1
+```
+
+Every packet carries a sequence number that starts from the clock and rises with each packet. A neighbor drops lower ones as replays, so the numbers must not fall back when Wren restarts, even if the clock was set back in the meantime. Wren therefore keeps the highest number in a small file, `ospf-auth-seq-<router-id>` (`ospf3-auth-seq-<router-id>` for OSPFv3). It is written to `$STATE_DIRECTORY`, which systemd sets for a unit with `StateDirectory=`, or else to the directory of the control socket. The default there, `/run/wren`, survives a restart of Wren but not a reboot. Use a state directory on a router whose clock may be wrong after a reboot.
+
+If the file is lost and the clock was set back, the neighbors drop Wren's packets until the dead interval is over and then accept it as a new neighbor. Wren treats its neighbors the same way.
+
 <a id="not-yet-implemented"></a>
 
 ## Redistribution and authentication {#redistribution-from-the-rib}
 
 Configure redistribution deliberately on the ASBR and inspect the receiving router’s database. Separate regression cases cover [redistribution](https://github.com/Velstra/wren/blob/main/scripts/ospf-redistribute-smoke.sh) and [authentication](https://github.com/Velstra/wren/blob/main/scripts/ospf-auth-smoke.sh). Review the [coverage notes](../roadmap.md) before relying on an optional extension.
+
+If networks have the same address and different masks, such as 10.0.0.0/8 and 10.0.0.0/16, only one of them can have 10.0.0.0 as its Link State ID. The other one has an ID with host bits set, such as 10.0.255.255, in `wren show ospf database` (RFC 2328 appendix E). The mask in the LSA decides which network is meant. A network keeps its ID as long as it is announced. After a restart of Wren the networks can have swapped their IDs, because the one that comes first gets the plain address. Neighbors replace the old LSAs then.
+
+## Limits {#limits}
+
+- Wren neither originates nor uses ASBR-summary LSAs (type 4). An external route from an ASBR in another area is therefore only found if its LSA has a forwarding address that the router can reach. This concerns Wren behind any border router, and any router behind Wren as the border router.
+- Every Wren border router of an NSSA translates type-7 LSAs to type 5. RFC 3101 has the border routers elect one of them. The routes are the same, but the backbone carries an LSA from each.

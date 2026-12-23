@@ -351,3 +351,46 @@ ospf_one_link() {  # as it was when the check failed
     && [[ "$(awk -v net="${PEER_NET[$FAMS]}" '/^[^\t ]/ { mine = $1 == net } mine' "$d/wren-$t-route.txt" \
       | grep -o 'dev wren[01]' | wc -l)" == 1 ]]
 }
+
+# Wren restarts right after a crash with other external metrics and without its second
+# external network. Both directions of the metric: the checksum decides which copy is newer.
+ospf_restart_changed() {  # <seconds to converge>
+  local f metric gone
+  f="$FAMS"
+  gone=10.11.7.0/24
+  if [[ $f == 6 ]]; then gone=2001:db8:11:7::/64; fi
+  ospf_restart_conf 20 "${WREN_EXT[$f]}" "$gone"
+  igp_topology
+  peer_conf
+  igp_peer_start
+  pcap_start
+  wren_start
+  require_within "$1" first "Wren's two external networks at the peer" eval "in_peer_all $f ${WREN_EXT[$f]} && in_peer_all $f $gone"
+  check_within 10 first-metric "the peer has metric 20" ospf_peer_metric "$f" "${WREN_EXT[$f]}" 20
+  for metric in 30 7 29; do
+    sleep 6 # longer than MinLSArrival, and the peer's copies get older than the new ones
+    ospf_restart_conf "$metric" "${WREN_EXT[$f]}"
+    kill -KILL "$WREN_PID"
+    wren_stop
+    wren_start
+    check_within "$1" "metric-$metric" "restarted with metric $metric: the peer has it" ospf_peer_metric "$f" "${WREN_EXT[$f]}" "$metric"
+    check_within "$1" "gone-$metric" "restarted without $gone: it left the peer's RIB and FIB" gone_from_peer "$f" "$gone"
+    igp_snapshot "metric-$metric"
+    # Back to two networks for the next round.
+    ospf_restart_conf "$metric" "${WREN_EXT[$f]}" "$gone"
+    wren_reload
+    check_within 20 "back-$metric" "$gone is announced again" in_peer_all "$f" "$gone"
+  done
+}
+ospf_restart_conf() {  # <metric> <networks...>
+  local metric="$1"
+  shift
+  wren_conf "$@"
+  sed -i "s/^redistribute.*static.*/&\nredistribute-metric = $metric/" "$CASE_DIR/wren.toml"
+}
+ospf_peer_metric() {  # <4|6> <prefix> <metric>
+  local v=ip
+  if [[ $1 == 6 ]]; then v=ipv6; fi
+  if [[ "$PEER" == frr ]]; then out_has "metric $3([^0-9]|\$)" vtysh -c "show $v route $2"
+  else out_has "/$3\\)" birdc show route "$2"; fi
+}

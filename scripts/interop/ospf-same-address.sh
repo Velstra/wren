@@ -28,8 +28,6 @@ else echo "protocol static wide { ipv4; route 10.22.8.0/22 blackhole; }" >>"$CAS
 igp_peer_start
 pcap_start
 wren_start
-interop_known_fail "peer-wide fwd-wide" "Wren gives both networks the same Link State ID, so only the one it originated last is announced" \
-  not out_has "^as-external external id 10.11.(8.255|9|11).* adv-router $WREN_RID" wren_cli show ospf database
 wren_has() { in_wren_rib "$1" && in_wren_fib 4 "$1"; }
 igp_converged up 30
 check_within 10 wren-wide "Wren: 10.22.8.0/22 in RIB and FIB" wren_has 10.22.8.0/22

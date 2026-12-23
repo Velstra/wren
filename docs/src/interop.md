@@ -38,20 +38,23 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-broadcast` | OSPFv2 on a broadcast link: the life cycle, once with Wren and once with the peer as designated router. Both sides name the same router. | PASS | PASS |
 | `ospf-mtu9000` | OSPFv2 at MTU 9000: adjacency, routes, and a 9000-byte packet that may not be fragmented. | PASS | PASS |
 | `ospf-rid-order` | OSPFv2 when the router with the lower address has the higher Router ID. | PASS | PASS |
-| `ospf-auth-text`, `ospf-auth-md5` | OSPFv2 with a password or an MD5 key. A wrong key keeps the adjacency and the routes away, and the right one brings them back. | PASS, XFAIL | PASS, PASS |
+| `ospf-auth-text`, `ospf-auth-md5` | OSPFv2 with a password or an MD5 key. A wrong key keeps the adjacency and the routes away, and the right one brings them back. | PASS | PASS |
 | `ospf-stub` | A stub area: the default route arrives, external routes do not. | PASS | PASS |
-| `ospf-nssa` | An NSSA: external routes of either side as type-7 LSAs, and their translation for the backbone. | XFAIL | XFAIL |
-| `ospf-forward-addr`, `ospf3-forward-addr` | An AS-external LSA whose forwarding address is not zero. | XFAIL | XFAIL |
+| `ospf-nssa` | An NSSA: external routes of either side as type-7 LSAs, and their translation for the backbone. | PASS | PASS |
+| `ospf-forward-addr`, `ospf3-forward-addr` | An AS-external LSA whose forwarding address is not zero. | PASS | PASS |
 | `ospf-bfd`, `ospf3-bfd` | OSPF with BFD, over IPv4 and over IPv6 link-local addresses. The peer's BFD goes silent: the adjacency and the routes are gone within 5 s, not after the dead interval. Then six link flaps, as in `bgp-bfd-flap`. | PASS | PASS |
 | `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | PASS | PASS |
 | `ospf-lan` | OSPFv2 with three routers on one LAN. The designated router crashes, its backup takes over and keeps the role when the old one returns. Then the new one is cut off without losing its link, so for a while there are two. | PASS | PASS |
 | `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops. Then the link that carries the traffic fails: down at Wren, down at the peer, and silently. The other one has to take over; a ping every 100 ms measures the outage (`timing.txt`). | XFAIL | XFAIL |
 | `ospf-quick-restart`, `ospf3-quick-restart` | The peer, then Wren, crashes, is back within a second and announces another external prefix than before. The old one has to go. | PASS | PASS |
-| `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | XFAIL | XFAIL |
+| `ospf-ids` | External networks with the same address and up to four masks come and go one by one, and the others keep their routes. Then Wren restarts with other networks while the peer has the old LSAs. | PASS | PASS |
+| `ospf-ids-area` | The same for summaries, with a restart, and for type-7 LSAs that the peer or Wren translates. | PASS | PASS |
+| `ospf-restart-changed`, `ospf3-restart-changed` | Wren crashes and is back at once with another external metric and one network less. The peer replaces its old copies, which have the same sequence number. | PASS | PASS |
+| `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | PASS | PASS |
 | `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
 | `ospf3-lan`, `ospf3-lan-split` | OSPFv3 with three routers on one LAN: the crash and return of the designated router, and the LAN with two of them. | PASS | PASS |
 | `ospf3-mtu9000` | OSPFv3 at MTU 9000. | PASS | PASS |
-| `ospf3-auth` | OSPFv3 with the authentication trailer (RFC 7166, HMAC-SHA-256), right and wrong key. | XFAIL | XFAIL |
+| `ospf3-auth` | OSPFv3 with the authentication trailer (RFC 7166, HMAC-SHA-256), right and wrong key. | PASS | PASS |
 | `rip`, `ripng` | RIPv2 and RIPng: life cycle, with external routes. | PASS | PASS |
 | `babel` | Babel with IPv6 routes: exchange, restart of Wren and of BIRD. | PASS | PASS |
 | `babel-dual` | Babel with IPv4 and IPv6 routes on one link. | PASS | PASS |
@@ -169,12 +172,8 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 
 | Defect | Cases |
 | --- | --- |
-| The OSPFv3 authentication key lacks the Cryptographic Protocol ID (RFC 7166 section 4.5). | `ospf3-auth` |
-| The OSPFv2 sequence number for MD5 is the time in seconds, so two packets can carry the same one. RFC 2328 allows that; FRR drops the second. | `ospf-auth-md5` |
-| Wren ignores an external route with a forwarding address. Its own type-7 LSAs have none, so FRR does not translate them. | `ospf-forward-addr`, `ospf3-forward-addr`, `ospf-nssa` |
 | OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
 | No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: about ten seconds for Babel, up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
-| OSPFv2: two networks with the same address and different masks get the same Link State ID, so only one is announced. | `ospf-same-address` |
 
 ## Defects the matrix found {#found}
 

@@ -575,8 +575,9 @@ pub struct Ospf {
     /// `auth-type = "text"`, or the secret (≤ 16 bytes) for `auth-type = "md5"`.
     #[serde(rename = "auth-key")]
     pub auth_key: Option<String>,
-    /// The MD5 key identifier (`auth-type = "md5"` only), letting keys be rolled.
-    /// Defaults to 1.
+    /// The MD5 key identifier (`auth-type = "md5"` only), the same on every router of the
+    /// link. There is one key with one identifier, so a new key interrupts the
+    /// adjacencies until all routers have it. Defaults to 1.
     #[serde(rename = "auth-key-id")]
     pub auth_key_id: Option<u8>,
     /// Enforce RFC 2328 §D.3 anti-replay for `auth-type = "md5"`: drop a received
@@ -688,12 +689,13 @@ pub struct Ospf3 {
     /// OSPFv3 has no cleartext-password mode.
     #[serde(rename = "auth-type")]
     pub auth_type: Option<String>,
-    /// The shared HMAC key (`auth-type = "hmac-sha256"`). Any length — it is fed
-    /// straight into HMAC (keys longer than the 64-byte block are hashed first).
+    /// The shared key (`auth-type = "hmac-sha256"`), of any length. BIRD does not
+    /// follow RFC 7166 §4.5 for keys of 31 to 62 bytes.
     #[serde(rename = "auth-key")]
     pub auth_key: Option<String>,
-    /// The RFC 7166 Security Association identifier stamped into the trailer,
-    /// letting keys be rolled. Defaults to 1.
+    /// The RFC 7166 Security Association identifier stamped into the trailer, the same on
+    /// every router of the link. There is one key with one identifier, so a new key
+    /// interrupts the adjacencies until all routers have it. Defaults to 1.
     #[serde(rename = "auth-sa-id")]
     pub auth_sa_id: Option<u16>,
     /// Enforce RFC 7166 anti-replay: drop a received packet whose cryptographic

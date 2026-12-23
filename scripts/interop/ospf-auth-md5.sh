@@ -20,10 +20,6 @@ md5_replay_drops() {
   [[ "$PEER" == frr ]] && grep -q 'ospf_auth_check_md5_digest bad sequence' "$CASE_DIR/frr/ospfd.log"
 }
 ospf_start
-if [[ "$PEER" == frr ]]; then
-  interop_known_fail "md5-replay md5-adj" "Wren uses the time in seconds as the cryptographic sequence number; FRR wants every packet to have a higher one and drops all but the first of a second" \
-    md5_replay_drops
-fi
 # The adjacency forms now and then in spite of the drops, so look for them as well.
 wait_until 30 "adjacency" adjacent || true
 check md5-replay "the peer takes none of Wren's packets for a replay" not md5_replay_drops

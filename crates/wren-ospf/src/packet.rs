@@ -99,7 +99,7 @@ pub enum Auth {
     /// non-decreasing sequence number. An attacker without the key cannot forge a
     /// packet the digest will accept.
     Md5 {
-        /// The key identifier (lets a router roll keys without a flag day).
+        /// The key identifier. A packet with another one is dropped.
         key_id: u8,
         /// The shared secret; padded with zeros (or truncated) to 16 bytes for MD5.
         key: Vec<u8>,

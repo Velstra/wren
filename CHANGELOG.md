@@ -233,6 +233,24 @@ follows [Semantic Versioning](https://semver.org/).
   prefix that another router leaked down from level 2; only between equals does the
   metric decide (RFC 5302 §3.2, RFC 5308 §5). **Upgrading:** where a prefix is known at
   both levels, a level-1-2 router may use another path than before.
+- **Upgrade all routers of a link with OSPFv3 authentication together.** The digest
+  of `[ospf3] auth-type = "hmac-sha256"` was not the one of RFC 7166 (see *Fixed*).
+  Wren 0.6 and older and this release drop each other's packets, so there is no
+  adjacency between them until both are upgraded, and there is no option for the old
+  digest. To keep routing in the meantime, remove `auth-type` and `auth-key` from
+  `[ospf3]` on every router of the link first and set them again after the upgrade.
+  Links without OSPFv3 authentication and OSPFv2 are not affected.
+- **Upgrade all wren routers of an OSPFv2 NSSA together, its area border routers
+  included, and those with no interface in it first.** The type-7 LSAs of this release
+  name a forwarding address (see *Fixed*). Wren 0.6 and older ignores an external
+  route that does, also after its translation to type 5. The other way round, a border
+  router with this release does not translate the type-7 LSAs of an older router,
+  which name none: if it is upgraded before the ASBRs of the NSSA, their external
+  routes are missing in the whole AS until the ASBRs follow. OSPF without an NSSA is
+  not affected.
+- **`external_routes` in `wren_ospf::spf` and `wren_ospfv3::spf`, and
+  `wren_ospf::spf::nssa_routes`, take the `ForwardingPaths`** to look a forwarding
+  address up in, a source change for code embedding the crates.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -590,6 +608,83 @@ follows [Semantic Versioning](https://semver.org/).
   `redistribute = ["connected"]`.
 - **An address with a label, such as `lo:1`, is no longer overlooked.** It counted for
   an interface of that name, not for `lo`.
+- **OSPFv3 authentication works with other implementations (RFC 7166).** Wren
+  computed the HMAC-SHA-256 digest with the bare key. The RFC appends the OSPFv3
+  Cryptographic Protocol ID to it (§4.4) and hashes the result when it is longer than
+  32 bytes (§4.5), so FRR and BIRD dropped every packet from wren and wren every
+  packet from them. A Link-Local Signaling block in front of the trailer is now
+  skipped instead of making the packet invalid, and a Hello or Database Description
+  without the AT-bit is dropped (§4.6). BIRD treats keys of 31 to 62 bytes
+  differently from the RFC; use a key of at most 30 bytes with it.
+- **OSPFv2 with MD5 authentication reaches Full with FRR.** The sequence number was
+  the time in seconds, so all packets of one second had the same. RFC 2328 §D.3 allows
+  that, but FRR drops them as replays and the adjacency stayed in ExStart. The number
+  now rises with every packet, per interface. OSPFv2 and OSPFv3 also keep the highest
+  number in a file, in `$STATE_DIRECTORY` or next to the control socket, so that it
+  still rises after a restart when the clock was set back.
+- **An authenticated OSPF neighbour that comes back with lower sequence numbers is
+  accepted again.** OSPFv2 and OSPFv3 kept the last number of a neighbour for ever and
+  dropped everything below it until wren was restarted. The number now goes with the
+  neighbour, after the dead interval. OSPFv3 also keeps one per packet type (RFC 7166
+  §4.1), so a Hello that overtakes another packet no longer makes that one a replay.
+- **OSPFv2 and OSPFv3 use external routes with a forwarding address.** Such an LSA,
+  type 5 or type 7, was ignored without a log line. FRR and BIRD send them for a
+  route whose next hop is on an OSPF network, and in an NSSA for every route. The
+  address is now looked up in the internal routes (RFC 2328 §16.4 (3)), for a type-7
+  LSA in those of its NSSA (RFC 3101 §2.5), and an LSA that yields no route because of
+  it is named in the debug log. An address of the router itself yields none, also a
+  virtual one or one on an interface without OSPF. When such an address moves to
+  another router, or comes from there, the routes follow within a second or two.
+- **OSPFv2 originates type-7 LSAs that others translate (RFC 3101 §2.3).** They asked
+  for the translation to type 5 with the P-bit but named no forwarding address, so an
+  FRR border router did not translate them. They now name the next hop of the route
+  if it is on a network of the NSSA, or else an address of the router there, in both
+  cases on an interface that is up. A border
+  router leaves the P-bit clear, because it originates the type-5 LSA itself (§2.4).
+- **An OSPFv2 border router translates only the type-7 LSAs it may (RFC 3101 §3.2):**
+  those with the P-bit and a forwarding address that is reachable in the NSSA. It
+  translated all of them.
+- **Two OSPF border routers no longer keep each other busy for ever.** After every
+  route computation OSPFv2 and OSPFv3 originated all summaries again, with a new
+  sequence number and the same content. Another border router of the same areas took
+  them for news, computed its routes and did the same. An idle pair flooded about
+  three updates a second. An LSA is now originated again only when its content
+  changed, or by the refresh every 30 minutes. This goes for all LSAs of the router.
+- **The refresh of OSPFv3 external routes reaches the neighbours.** The new instance
+  stayed in wren's own database, so the neighbours dropped the route after an hour.
+- **OSPFv3 keeps refreshing its Link-LSA after a restart.** A neighbour's copy from
+  before the restart replaced the current one, and the refreshes were older than it.
+- **Summaries of a route end with the route** when its LSA reaches the maximum age,
+  not only at the next change in the area.
+- **A restart no longer leaves the old content of an LSA with the neighbours.** The first
+  LSAs after a restart have the sequence number the ones before it started with. A
+  neighbour kept its old copy for up to 30 minutes if the new LSA had another content,
+  such as a new metric, and the lower checksum. The same happened when the checksums were
+  equal, which they are for 10.0.0.0/8 and 10.0.0.0/16. OSPFv2 and OSPFv3 now replace
+  such a copy as soon as the adjacency is complete.
+- **OSPFv2 announces networks with the same address and different masks (RFC 2328
+  appendix E).** Of 10.0.0.0/8 and 10.0.0.0/16 only one was announced, the more
+  specific one, because both LSAs had the Link State ID 10.0.0.0. This concerned the
+  summaries of border routers, external routes (type 5 and 7), and type-7 LSAs
+  translated to type 5. The network that comes second now has a Link State ID with host
+  bits set, such as 10.0.255.255. A network keeps its ID while others come and go, so
+  neighbours never lose its route. An external route that a border router both
+  redistributes and translates is announced once, with its own metric.
+- **Summaries from before a restart are withdrawn.** If a border router came back with
+  fewer networks, its neighbours used the old summaries for up to an hour and sent the
+  traffic there. OSPFv2 and OSPFv3 now age out a summary, and OSPFv2 a type-7 LSA, that
+  they have not originated again 10 seconds after a neighbour returned it. The 10 seconds
+  start when every link has a Full neighbour or the dead interval is over. With
+  `graceful-restart` they start after the grace period.
+- **OSPFv2 and OSPFv3 start again after the last sequence number.** If a neighbour returned
+  an LSA of ours with MaxSequenceNumber, for example a forged one, the two routers sent
+  their copies to each other without end. Wren now withdraws the LSA and originates it
+  again with the first number once the neighbours have acknowledged that.
+- **OSPFv2 and OSPFv3 remove withdrawn LSAs from the database** once all neighbours have
+  acknowledged them. They stayed in memory and in `wren show ospf database` until Wren
+  was restarted.
+- **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
+  an NSSA announce it. The translations of all of them replaced each other.
 
 - **Babel works with other implementations, and its routes come back.** The
   protocol was rewritten after RFC 8966 and tested against FRR 10.7.1 and BIRD

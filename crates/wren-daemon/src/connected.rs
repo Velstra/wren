@@ -20,6 +20,8 @@
 //! the daemon's platform glue.
 
 use std::ffi::CStr;
+#[cfg(feature = "_ifaddr")]
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
 
@@ -80,14 +82,14 @@ impl IfaceAddr {
 }
 
 /// Call `f` with the name and the entry of every interface address, and once more
-/// for each interface itself (family `AF_PACKET`). Does nothing if they can't be read.
+/// for each interface itself (family `AF_PACKET`).
 #[cfg(feature = "_ifaddr")]
-fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) {
+pub fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) -> io::Result<()> {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a linked list into `head`; we check its result
     // and free the list below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return;
+        return Err(io::Error::last_os_error());
     }
     let mut cur = head;
     while !cur.is_null() {
@@ -100,6 +102,7 @@ fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) {
     }
     // SAFETY: freeing exactly the list getifaddrs allocated above.
     unsafe { libc::freeifaddrs(head) };
+    Ok(())
 }
 
 /// The interface of an address that getifaddrs names by its label, such as `lo:1`.
@@ -114,24 +117,25 @@ fn has_loopback_flag(ifa: &libc::ifaddrs) -> bool {
     ifa.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0
 }
 
-/// Whether `ifname` is a loopback interface: it has addresses, but no neighbours.
+/// Whether `ifname` is a loopback interface: it has addresses, but no neighbours. No if
+/// the interfaces can't be read.
 #[cfg(feature = "_ifaddr")]
 pub fn is_loopback(ifname: &str) -> bool {
     let mut loopback = false;
-    for_each_ifaddr(|name, ifa| loopback |= name == ifname && has_loopback_flag(ifa));
+    let _ = for_each_ifaddr(|name, ifa| loopback |= name == ifname && has_loopback_flag(ifa));
     loopback
 }
 
 /// The IPv4 and IPv6 addresses of `ifname`, in the kernel's order (the primary
 /// first), without those that no other host may see: `127.0.0.0/8` and `::1`
 /// (RFC 1122 §3.2.1.3, RFC 4291 §2.5.3), on whatever interface they are, and without
-/// the virtual addresses of our VRRP routers.
+/// the virtual addresses of our VRRP routers. None if they can't be read.
 #[cfg(feature = "_ifaddr")]
 pub fn addresses(ifname: &str) -> Vec<IfaceAddr> {
     let managed = VIRTUAL.read().unwrap_or_else(|e| e.into_inner());
     let is_virtual = |addr: IpAddr| managed.iter().any(|(n, a)| n == ifname && *a == addr);
     let mut out = Vec::new();
-    for_each_ifaddr(|name, ifa| {
+    let _ = for_each_ifaddr(|name, ifa| {
         if name != ifname || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
             return;
         }
@@ -337,17 +341,24 @@ pub fn resolve_link6(local_v6: Ipv6Addr) -> Option<(String, Ipv6Addr)> {
 /// mask.
 #[cfg(feature = "_ifaddr")]
 fn addr_of(addr: *const libc::sockaddr, netmask: *const libc::sockaddr) -> Option<(IpAddr, u8)> {
-    // SAFETY: `addr` points to a sockaddr; reading sa_family is always valid.
-    let family = unsafe { (*addr).sa_family } as i32;
-    match family {
-        libc::AF_INET => {
-            let len = netmask_to_len(read_sin_addr(netmask))?;
-            Some((IpAddr::V4(read_sin_addr(addr)), len))
-        }
-        libc::AF_INET6 => {
-            let len = v6_mask_len(read_sin6_addr(netmask))?;
-            Some((IpAddr::V6(read_sin6_addr(addr)), len))
-        }
+    let addr = ip_of(addr)?;
+    let len = match addr {
+        IpAddr::V4(_) => netmask_to_len(read_sin_addr(netmask))?,
+        IpAddr::V6(_) => v6_mask_len(read_sin6_addr(netmask))?,
+    };
+    Some((addr, len))
+}
+
+/// The IP address in a socket address of `getifaddrs`, if there is one.
+#[cfg(feature = "_ifaddr")]
+pub fn ip_of(addr: *const libc::sockaddr) -> Option<IpAddr> {
+    if addr.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null `addr` points to a sockaddr, whose family says which one it is.
+    match i32::from(unsafe { (*addr).sa_family }) {
+        libc::AF_INET => Some(read_sin_addr(addr).into()),
+        libc::AF_INET6 => Some(read_sin6_addr(addr).into()),
         _ => None,
     }
 }

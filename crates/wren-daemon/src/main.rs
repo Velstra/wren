@@ -10,6 +10,8 @@
 //! announces them to the router, which installs the winners via the chosen
 //! [`Fib`] backend (the kernel over netlink, or the in-memory dry-run plane).
 
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
+mod auth_seq;
 #[cfg(feature = "babel")]
 mod babel;
 mod bfd;
@@ -30,6 +32,8 @@ mod fibwatch;
 mod igmp;
 #[cfg(feature = "isis")]
 mod isis;
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
+mod local_addrs;
 mod logwriter;
 mod metrics;
 #[cfg(feature = "igmp")]
@@ -323,6 +327,8 @@ async fn main() -> Result<()> {
     // Before the configuration is read: whoever changes the file afterwards and says so gets
     // a reload as soon as the daemon runs. Without a handler the signal would end it.
     let mut hup = listen(SignalKind::hangup(), "SIGHUP");
+    #[cfg(any(feature = "ospf", feature = "ospf3"))]
+    auth_seq::set_dir(&args.socket);
 
     let cfg = wren_config::Config::load(&args.config)
         .with_context(|| format!("loading {}", args.config.display()))?;
@@ -1695,6 +1701,7 @@ fn build_ospf_config(
             .map(|r| ospf::RedistRoute {
                 prefix: r.prefix,
                 metric,
+                next_hop: ospf::next_hop(&r),
             })
             .collect()
     } else {

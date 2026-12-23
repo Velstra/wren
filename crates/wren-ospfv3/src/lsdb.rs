@@ -14,7 +14,7 @@
 //! that wiring lives a layer up. Because the [`LsType`] already carries its scope
 //! bits, [`Lsdb::scope_is_consistent`] lets the wiring assert it never mixed two.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 
 use crate::lsa::{LsType, Lsa, LsaHeader, Scope};
@@ -162,6 +162,13 @@ impl Lsdb {
             }
         }
         maxaged
+    }
+
+    /// Remove the LSAs at MaxAge except those in `pending`, which a neighbour has not
+    /// acknowledged yet (RFC 2328 §14).
+    pub fn remove_max_aged(&mut self, pending: &HashSet<LsaKey>) {
+        self.entries
+            .retain(|key, lsa| lsa.header.ls_age < MAX_AGE || pending.contains(key));
     }
 }
 
