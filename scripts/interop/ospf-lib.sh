@@ -341,12 +341,6 @@ in_peer_lsdb_127() {
   fi
 }
 
-# Known: Wren does not notice that an interface is down (RFC 2328 sections 9.2 and 10.2).
-OSPF_LINK_DOWN="Wren does not react when an interface goes down: the neighbour on it stays Full until the dead interval ends (OSPFv3: 40 s)"
-ospf_link_down_stays() {  # both neighbours are still Full 5 s after the link went down
-  [[ "$(grep -c 'state Full' "$CASE_DIR/down-wren-neighbors.txt")" == 2 ]]
-}
-
 # Wren restarts right after a crash with other external metrics and without its second
 # external network. Both directions of the metric: the checksum decides which copy is newer.
 ospf_restart_changed() {  # <seconds to converge>

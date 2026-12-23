@@ -24,9 +24,5 @@ peer_conf
 igp_peer_start
 pcap_start
 wren_start
-# Both neighbours are still Up 5 s after the link went down.
-isis_stays() { [[ "$(grep -c 'state Up' "$CASE_DIR/down-wren-neighbors.txt")" == 2 ]]; }
-interop_known_fail "down-wren-adj down-peer-adj" \
-  "Wren does not react when an interface goes down: the neighbour on it stays until the hold time ends" isis_stays
 parallel_case 40 20
 interop_finish
