@@ -222,6 +222,17 @@ follows [Semantic Versioning](https://semver.org/).
   is now a `/32` or `/128`, also when it is configured with a shorter mask, and in
   OSPF its metric is 0. No protocol packets are sent on a loopback any more; RIPng
   and Babel logged a warning for each one.
+- **Upgrading IS-IS: a level-1 router in a network with a single area loses the
+  default route it used to get from wren.** A level-1-2 router now sets the attached
+  bit only when its level 2 reaches another area (ISO 10589 §7.2.9.2), no longer for
+  every level-2 adjacency. To keep a default route, redistribute one into IS-IS on the
+  router that leads out (a static `0.0.0.0/0` or `::/0` and
+  `redistribute = ["static"]`), or give the backbone routers an `area` of their own.
+- **IS-IS prefers level 1 to level 2, whatever the metric.** A level-1-2 router took
+  the lower metric of the two. Now a level-1 path comes first, then level 2, then a
+  prefix that another router leaked down from level 2; only between equals does the
+  metric decide (RFC 5302 §3.2, RFC 5308 §5). **Upgrading:** where a prefix is known at
+  both levels, a level-1-2 router may use another path than before.
 - **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
   two bridges advertise now belongs to the bridge with the *least* Bridge ID;
   wren used to give it to the highest, after RFC 6329 §14.1. This is a
@@ -346,6 +357,63 @@ follows [Semantic Versioning](https://semver.org/).
   (RFC 5882 §4.2). A peer heard while the session was Down that then fell silent
   left an elapsed detection timer armed, and the BFD task busy-looped until the
   next packet.
+- **IS-IS: a router with a working level 2 no longer takes a default route from the
+  attached bit.** Two level-1-2 routers in one area sent each other everything
+  neither had a route for, and passed the default route on into level 2. Only a
+  router without a level-2 adjacency follows the bit now, and an advertised default
+  route comes before it (ISO 10589 §7.2.9).
+- **IS-IS takes the attached bit back when level 2 no longer reaches another area.**
+  The level-1 LSP was not sent again when that changed, so level-1 routers learned of
+  it up to 15 minutes late. See *Changed* for when it is set.
+- **IS-IS routes reach the kernel when a neighbour has more than one address.**
+  Wren took the next hops of a neighbour from the interface addresses in its LSP,
+  which are those of the whole router: a loopback address, or the address of
+  another link, became a next hop, and the kernel refused the route. IPv6 next hops
+  had no interface, which the kernel refuses for link-local addresses. A next hop is
+  now the address from the neighbour's Hellos on the outgoing interface, always with
+  that interface. For IPv6 that is the link-local address, where it was a global one if
+  the neighbour had any. Parallel links to one neighbour give one next hop each, also when
+  they are LANs, where one of them could be lost before. A neighbour without an
+  address of a family gives no routes for that family, neither for itself nor for
+  the routers behind it. On a LAN the same goes for one whose IPv4 addresses are all
+  outside the networks of the link; wren warns once about it. BFD sessions use the
+  same address.
+- **IS-IS gives IPv4 routes over unnumbered point-to-point links.** If the neighbour's
+  address is on no network of the link, wren installs the route with the interface and
+  the `onlink` flag, so nobody has to add a route to the neighbour by hand. An
+  interface without an IPv4 address announces the router's own `/32`, from the first
+  of its IS-IS interfaces that has one. BFD uses the link-local IPv6 address there, so
+  that parallel links do not share a session. `wren show routes` marks these next hops with
+  `onlink`. For programs that use `wren-core`: `NextHop` has a new field, `onlink`.
+- **IS-IS: IPv6 routes through wren reach the kernel of an FRR router.** Wren listed
+  all IPv6 addresses of an interface in its Hellos, a global one first. FRR took that
+  one as next hop and did not install the route. A Hello now lists the link-local
+  addresses only, and an LSP all others (RFC 5308 §3). Older wren versions still take
+  their next hop from the LSP: give an upgraded router a global IPv6 address on each
+  link to an older neighbour, or that one has no IPv6 routes through it. An address on
+  a loopback is not enough.
+- **IS-IS: a leaked prefix disappears when its router is gone.** With
+  `l2-to-l1-leaking = true`, a level-1-2 router leaked its own copy of a prefix back to
+  the level it came from, and two such routers also did it with each other's. The
+  prefix stayed advertised, and routes pointed at it, for as long as one of them ran.
+  Wren now leaks only the route it uses itself, and never sends a prefix up again that
+  came down to level 1 (RFC 5302 §3.1). Nor does it fall back to a leaked prefix when
+  its better path has no usable next hop: the two routers could send packets in a loop.
+- **IS-IS on a LAN: a router no longer keeps an empty LAN ID for good.** The
+  designated router names the LAN in its Hellos only after it has elected itself.
+  A neighbour whose adjacency came up before that took the empty ID and never
+  looked again, so its LSP pointed at a LAN that does not exist and no route led
+  over that link. Whether it happened depended on the timing of the first Hellos.
+  Wren now follows the LAN ID the designated router announces, and its own LSP
+  follows every change of the designated router.
+- **IS-IS on a LAN: a change of the designated router no longer interrupts the traffic
+  of the others.** All routes over the LAN were withdrawn until the new one had named
+  the LAN in a Hello, for 11 s in a test with the default interval. Wren now keeps the
+  LAN ID of the former designated router until the new one has named its own, and then
+  lists both until every neighbour uses the new one. A Hello goes out at once when a
+  neighbour appears or disappears or the LAN ID changes, and the designated router
+  sends its Hellos three times as often, with a third of the holding time, so that its
+  failure is noticed sooner (ISO 10589 §8.4.3).
 - **HA witness: a commit that takes longer than the lease no longer fences
   both members.** If the owner was busy applying a configuration until its lease
   had expired, the witness refused it because its policy had changed. With an

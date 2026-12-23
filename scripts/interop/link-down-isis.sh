@@ -22,6 +22,6 @@ source "$INTEROP_LIB_DIR/parallel-lib.sh"
 source "$INTEROP_LIB_DIR/link-down-lib.sh"
 
 IGP=isis FAMS=4 IGP_EXT=0
-interop_known_fail up "$ISIS_NEXTHOP" isis_no_nexthop
+interop_known_fail "down-outage4 carrier-outage4" "$LINK_DOWN_STAYS" link_down_stays
 link_down_case 40
 interop_finish

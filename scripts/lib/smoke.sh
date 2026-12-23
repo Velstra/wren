@@ -37,6 +37,25 @@ smoke_ns() {
   fi
 }
 
+# smoke_wait_netns PID...
+#
+# Wait until each PID, started with `unshare -n`, has its own network namespace. On a
+# busy host that can take longer than any fixed sleep, and an interface moved to PID
+# before that stays in the namespace it came from.
+smoke_wait_netns() {
+  local pid own tries
+  own=$(readlink /proc/self/ns/net)
+  for pid in "$@"; do
+    for ((tries = 0; tries < 200; tries++)); do
+      [[ "$(readlink "/proc/$pid/ns/net")" == "$own" ]] || continue 2
+      sleep 0.05
+    done
+    echo "no network namespace for process $pid" >&2
+    return 1
+  done
+}
+export -f smoke_wait_netns
+
 # smoke_now_ms — milliseconds on the monotonic clock (system uptime).
 #
 # For measuring a delay inside a smoke. `date +%s%3N` reads the wall clock,

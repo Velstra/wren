@@ -34,6 +34,7 @@ pub fn installed_paths(want: &Route, have: &Route) -> Option<BTreeSet<usize>> {
                 !found.contains(&i)
                     && want.gateway == have.gateway
                     && (want.iface.is_none() || want.iface == have.iface)
+                    && want.onlink == have.onlink
                     // The kernel keeps no weight for a single path.
                     && (single || want.weight.clamp(1, 256) == have.weight)
             })?;
@@ -198,6 +199,7 @@ mod tests {
             gateway: Some([192, 0, 2, n].into()),
             iface: iface.map(Into::into),
             weight,
+            onlink: false,
         }
     }
 

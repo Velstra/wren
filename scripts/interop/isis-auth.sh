@@ -24,7 +24,6 @@ isis_auth_refused() {  # <phase> <what>
 adjacent_somewhere() { wren_adj || peer_adj; }
 WREN_AUTH=hmac-md5 PEER_AUTH=hmac-md5
 isis_start
-interop_known_fail md5-fib4 "$ISIS_NEXTHOP" isis_no_nexthop
 igp_converged md5 40
 WREN_KEY=wrongkey
 isis_auth_refused md5-wrong "wrong HMAC-MD5 key"

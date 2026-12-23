@@ -108,7 +108,7 @@ echo "=== checks ==="
 ok=1
 check() { if eval "$2"; then echo "OK: $1"; else echo "FAIL: $1"; ok=0; fi; }
 
-check "B learned 2001:db8:99::/64 via IS-IS into table 100"  "grep -q '2001:db8:99::/64 via 2001:db8::1' '$WORK/t100.out'"
+check "B learned 2001:db8:99::/64 via IS-IS into table 100"  "grep -q '2001:db8:99::/64 via fe80::' '$WORK/t100.out'"
 check "the learned route is proto isis"                      "grep -q '2001:db8:99::/64 .*proto isis' '$WORK/t100.out'"
 check "2001:db8:99::/64 is NOT in B's main table"            "! grep -q '2001:db8:99::/64' '$WORK/main.out'"
 check "show routes tags it table 100 proto isis"             "grep -Eq '2001:db8:99::/64 .*table 100 proto isis' '$WORK/routes.out'"

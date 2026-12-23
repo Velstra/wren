@@ -168,6 +168,8 @@ jobs:
           echo "veth, dummy and vrf can be made inside a user namespace."
 
       - name: Run rootless convergence smokes
+        env:
+          DIS_CASES: dies # the two other cases of isis-dis-smoke.sh run nightly
         run: |
           set -uo pipefail
           # A representative subset — one per major protocol path — kept small so
@@ -179,6 +181,9 @@ jobs:
             ospf3-show-smoke.sh            # OSPFv3
             rip-redistribute-smoke.sh      # RIPv2
             ripng-redistribute-smoke.sh    # RIPng
+            isis-nexthop-smoke.sh          # IS-IS next hops, ECMP, default route
+            isis-dis-smoke.sh              # IS-IS LAN while its DIS dies
+            isis-leak-withdraw-smoke.sh    # IS-IS leaking between the levels
             config-hotreload-smoke.sh      # full-config SIGHUP hot-reload
             pim-sm-smoke.sh                # PIM-SM sparse-mode multicast
           )

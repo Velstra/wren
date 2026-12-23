@@ -18,7 +18,5 @@ source "$INTEROP_LIB_DIR/isis-lib.sh"
 IGP=isis FAMS="4 6"
 
 isis_start
-interop_known_fail up-fib4 "Wren takes the next hop from the interface addresses in the neighbour's LSP, where FRR puts its loopback address, and not from its Hellos: no route can be installed" \
-  not out_has "^${PEER_NET[4]//./\\.} via 10\.0\.0\.2 " wren_cli show routes
 igp_lifecycle 40
 interop_finish

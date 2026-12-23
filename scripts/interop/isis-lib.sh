@@ -36,6 +36,8 @@ CONF
 }
 isis_sysid() { echo "0000.0000.000${1##*.}"; }  # <router-id>
 
+# FRR waits up to 30 s before it originates its LSP again. Until then it keeps a next hop
+# over a link that is gone, or leaves out one that is back, so let it wait 2 s.
 peer_conf() {
   local i links="$PEER_IF" key="" how=md5
   if (( ISIS_LINK2 )); then links+=" peer1"; fi
@@ -61,6 +63,7 @@ router isis dut
  net $PEER_AREA.$(isis_sysid "$PEER_RID").00
  is-type $PEER_LEVEL
  metric-style wide
+ lsp-gen-interval 2
 CONF
     if [[ "$PEER_AUTH" != none ]]; then
       key="$how $PEER_KEY authenticate snp validate"
@@ -92,7 +95,3 @@ isis_again() {
   wren_start
   wait_until 10 "wren answers" wren_cli show routes
 }
-
-# Known: the next hop comes from the neighbour's LSP; on a LAN the zero LAN ID stays.
-ISIS_NEXTHOP="Wren takes the next hop from the interface addresses in the neighbour's LSP and not from its Hellos, or keeps an all-zero LAN ID and has no path: no route can be installed"
-isis_no_nexthop() { not out_has "via 10\\.0\\.[01]\\.[23] .*proto isis" wren_cli show routes; }

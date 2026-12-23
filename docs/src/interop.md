@@ -58,12 +58,12 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `babel-withdraw` | A prefix is withdrawn at either end and announced again. BIRD sends a retraction; FRR stops announcing, so the route has to expire. | PASS | PASS |
 | `babel-flap` | The link goes down for 3 s at either end, and for 20 s. | PASS | PASS |
 | `babel-quick-restart` | As `ospf-quick-restart`. With FRR only Wren restarts; see [Known limitations](#limitations). | PASS | PASS |
-| `isis` | IS-IS level 2 on a point-to-point link, IPv4 and IPv6: life cycle. BIRD has no IS-IS. | XFAIL | N/A |
-| `isis-v6` | The same with IPv6 only. | XFAIL | N/A |
-| `isis-lan` | IS-IS level 2 with three routers on one LAN. The designated router crashes, Wren takes over and gives the role back. Then the third router is cut off and returns. | XFAIL | N/A |
+| `isis` | IS-IS level 2 on a point-to-point link, IPv4 and IPv6: life cycle. BIRD has no IS-IS. | PASS | N/A |
+| `isis-v6` | The same with IPv6 only. | PASS | N/A |
+| `isis-lan` | IS-IS level 2 with three routers on one LAN. The designated router crashes, Wren takes over and gives the role back. Then the third router is cut off and returns. | PASS | N/A |
 | `isis-parallel` | Two parallel LANs of the same cost, IPv4 and IPv6, as `ospf-parallel`. | XFAIL | N/A |
-| `isis-attached` | The attached bit (ISO/IEC 10589 section 7.2.9): the default route of a level-1 router towards Wren as level-1-2 router, gone while the other area is cut off, and the same with the roles swapped. | XFAIL | N/A |
-| `isis-auth` | A password and HMAC-MD5 (RFC 5304). A wrong key and no key keep the adjacency and the routes away. | XFAIL | N/A |
+| `isis-attached` | The attached bit (ISO/IEC 10589 section 7.2.9): the default route of a level-1 router towards Wren as level-1-2 router, gone while the other area is cut off, and the same with the roles swapped. | PASS | N/A |
+| `isis-auth` | A password and HMAC-MD5 (RFC 5304). A wrong key and no key keep the adjacency and the routes away. | PASS | N/A |
 | `link-down-ospf`, `link-down-ospf3`, `link-down-rip`, `link-down-ripng`, `link-down-babel`, `link-down-bgp` | The link in use fails, and there is a second path over another router. The interface goes down at Wren, or loses its carrier while the router keeps it. Traffic has to move within a second. | XFAIL | XFAIL |
 | `link-down-isis` | The same for IS-IS. | XFAIL | N/A |
 | `link-down-ospf3-bfd` | The same for OSPFv3 with BFD at 200 ms × 3. | PASS | PASS |
@@ -160,7 +160,7 @@ These limits come from what the matrix does, not from what Wren can do. Do not r
 - **Authentication is limited to what Wren has:** passwords and MD5 for OSPFv2, HMAC-SHA-256 for OSPFv3. Wren has no authentication for RIPv2, RIPng and Babel, so there is nothing to test there. FRR has no RFC 5310, so HMAC-SHA-256 for IS-IS is not covered.
 - **IS-IS has no life cycle at level 1.** Only `isis-attached` uses that level.
 - **OSPFv3 has no stub or NSSA case,** because Wren does not support these areas in OSPFv3.
-- **Not every interior protocol gets every event.** `babel` and `babel-quick-restart` do not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes. A case stops at its open defect, so on this version the later phases of the IS-IS and parallel-link cases do not run.
+- **Not every interior protocol gets every event.** `babel` and `babel-quick-restart` do not check a restart of FRR: FRR starts at a random sequence number, and an older one is rightly refused for three minutes. A case stops at its open defect, so on this version the later phases of the OSPF parallel-link cases do not run.
 - **Not in the matrix:** ADD-PATH, route reflection, communities, RPKI, FlowSpec, BGP-LS, Shortest Path Bridging, VRRP and multicast. Most of these have smoke tests against Wren itself; see [Coverage and release status](roadmap.md). There is no vendor appliance and no scale or throughput measurement.
 
 ## Open defects {#open}
@@ -172,12 +172,8 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 | The OSPFv3 authentication key lacks the Cryptographic Protocol ID (RFC 7166 section 4.5). | `ospf3-auth` |
 | The OSPFv2 sequence number for MD5 is the time in seconds, so two packets can carry the same one. RFC 2328 allows that; FRR drops the second. | `ospf-auth-md5` |
 | Wren ignores an external route with a forwarding address. Its own type-7 LSAs have none, so FRR does not translate them. | `ospf-forward-addr`, `ospf3-forward-addr`, `ospf-nssa` |
-| IS-IS: the next hop comes from the neighbour's LSP, where FRR puts its loopback address and no IPv6 address at all, and not from its Hellos. | `isis`, `isis-v6`, `isis-lan`, `isis-parallel`, `isis-attached`, `isis-auth`, `link-down-isis` |
-| IS-IS: on a LAN, Wren can keep an all-zero LAN ID, and then has no path. | `isis-lan`, `isis-parallel` |
-| IS-IS: the attached bit does not follow whether level 2 reaches another area. | `isis-attached` |
-| IS-IS: Hellos list global IPv6 addresses. RFC 5308 section 3 allows only link-local ones there, and FRR installs no route through Wren. It shows once the next hop is right. | `isis`, `isis-v6`, `isis-parallel` |
 | OSPFv2 and OSPFv3: of two parallel point-to-point links to one neighbour, only one next hop is installed. | `ospf-parallel`, `ospf3-parallel` |
-| No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: about ten seconds for Babel, up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel` |
+| No protocol reacts when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour or route times out: about ten seconds for Babel, up to 40 s for OSPFv3, about three minutes for RIPv2, RIPng and BGP. BFD at 200 ms × 3 keeps it under a second for BGP, OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). With RIPv2 it takes up to 30 s even then, until the other router sends its next update. RIPng has no BFD. | `link-down-*`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
 | OSPFv2: two networks with the same address and different masks get the same Link State ID, so only one is announced. | `ospf-same-address` |
 
 ## Defects the matrix found {#found}

@@ -29,8 +29,7 @@
 //! point-to-point, L1/L2). Deliberately left for later, all without reshaping this
 //! code: the point-to-point three-way-handshake TLV (p2p adjacencies come up
 //! classic two-way here), SRM/SSN retransmit lists (flooding is reflood-on-change
-//! plus periodic CSNP reconciliation), LSP fragmentation (one fragment per node),
-//! and L1↔L2 route leaking beyond the attached-bit default the SPF already emits.
+//! plus periodic CSNP reconciliation) and LSP fragmentation (one fragment per node).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
@@ -75,6 +74,13 @@ const LSP_LIFETIME: u16 = 1200;
 const MAX_NEIGHBORS_PER_IFACE: usize = 1024;
 /// Re-originate our LSPs once their remaining lifetime drops below this.
 const LSP_REFRESH_BELOW: u16 = 300;
+/// The DIS sends its Hellos this many times as often as the others, with a holding time
+/// that is as much shorter, so that its failure is noticed soon (ISO 10589 §8.4.3).
+const DIS_HELLO_FACTOR: u64 = 3;
+/// The least time between two Hellos, or two changes of the LAN ID, that a neighbour
+/// sets off on one interface. Without it one that keeps changing its mind has us send a
+/// Hello and an LSP for each of its frames.
+const MIN_CHANGE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often (seconds) the housekeeping timer ages the database and the holding
 /// timers, and re-runs the SPF.
 const HOUSEKEEPING_SECS: u64 = 1;
@@ -167,12 +173,48 @@ fn level_mac(level: IsLevel) -> [u8; 6] {
     }
 }
 
+/// The System ID in a node ID.
+fn system_of(node: &spf::NodeId) -> SystemId {
+    let mut sys = [0u8; 6];
+    sys.copy_from_slice(&node[..6]);
+    SystemId(sys)
+}
+
 /// Build the 7-byte node ID (System ID + pseudonode number) used in TLV 22.
 fn node_id(sys: SystemId, pseudonode: u8) -> [u8; 7] {
     let mut n = [0u8; 7];
     n[..6].copy_from_slice(&sys.0);
     n[6] = pseudonode;
     n
+}
+
+/// A neighbour's addresses on the link we share with it, one per family.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct NbrAddrs {
+    v4: Option<Ipv4Addr>,
+    /// Whether `v4` is on no network of ours here, as on an unnumbered link.
+    v4_onlink: bool,
+    v6: Option<Ipv6Addr>,
+    /// The family it has addresses of, but none that we can use as a next hop.
+    off_link: Option<&'static str>,
+}
+
+impl NbrAddrs {
+    /// The address for a BFD session, IPv4 first, with the interface scope an IPv6
+    /// link-local one needs. On an unnumbered link IPv6 goes first: the IPv4 address is
+    /// the neighbour's on all such links, and a session with it is on none in
+    /// particular, so parallel links would share one.
+    fn bfd(&self, ifindex: u32) -> Option<(IpAddr, u32)> {
+        let v6 = |a: Ipv6Addr| {
+            let scope = if is_link_local(&a) { ifindex } else { 0 };
+            (IpAddr::V6(a), scope)
+        };
+        let shared = self.v4_onlink && self.v6.is_some_and(|a| is_link_local(&a));
+        self.v4
+            .filter(|_| !shared)
+            .map(|a| (IpAddr::V4(a), 0))
+            .or_else(|| self.v6.map(v6))
+    }
 }
 
 /// A neighbour on one interface: its per-level adjacency FSMs plus runtime facts.
@@ -185,11 +227,13 @@ struct Nbr {
     adj: [Option<Adjacency>; 2],
     /// The LAN ID (DIS System ID + pseudonode) the neighbour advertised, per level.
     lan_id: [Option<(SystemId, u8)>; 2],
-    /// The neighbour's IP address for BFD, learned from the IP Interface Address TLV
-    /// in its Hellos (TLV 132 for IPv4, 232 for IPv6), and the interface scope for an
-    /// IPv6 link-local one. `None` until a usable address is heard. IS-IS adjacencies
-    /// are over SNPA/MAC, so this is the only place a neighbour IP appears.
-    bfd_addr: Option<(IpAddr, u32)>,
+    /// The neighbour's addresses on this link, from the IP Interface Address TLVs of
+    /// its last Hello (TLV 132 for IPv4, 232 for IPv6): the next hops of the routes
+    /// through it, and its BFD peer address. IS-IS adjacencies are over SNPA/MAC, so
+    /// this is the only place where a neighbour's address on the link appears.
+    addrs: NbrAddrs,
+    /// Whether we have warned that `addrs` lacks a next hop.
+    off_link_warned: bool,
     /// The neighbour's Extended Local Circuit ID from its RFC 5303 three-way TLV on
     /// a point-to-point link, cached so our next Hello can echo it back (letting the
     /// neighbour confirm the link is bidirectional). `None` on LAN circuits or until
@@ -206,9 +250,20 @@ impl Nbr {
             holding,
             adj: [None, None],
             lan_id: [None, None],
-            bfd_addr: None,
+            addrs: NbrAddrs::default(),
+            off_link_warned: false,
             p2p_neighbor_ext_id: None,
         }
+    }
+
+    /// Take the addresses of a new Hello. If they are of no use, warn once: the routes
+    /// over this neighbour are missing, while the adjacency looks healthy.
+    fn set_addrs(&mut self, addrs: NbrAddrs, sys: SystemId, ifname: &str) {
+        if let Some(family) = addrs.off_link.filter(|_| !self.off_link_warned) {
+            warn!(neighbor = %sys, interface = %ifname, family, "this IS-IS neighbour announces no address that can be a next hop on the link: no routes of that family over it");
+            self.off_link_warned = true;
+        }
+        self.addrs = addrs;
     }
 
     fn up(&self, lidx: usize) -> bool {
@@ -232,13 +287,110 @@ struct Iface {
     sock: Arc<PacketSock>,
     v4: Vec<Ipv4Addr>,
     v6: Vec<Ipv6Addr>,
+    /// The networks attached to this interface.
+    networks: Vec<Prefix>,
+    /// The addresses at the other end of a point-to-point address.
+    peers: Vec<IpAddr>,
     neighbors: HashMap<SystemId, Nbr>,
     /// The elected LAN ID (DIS System ID + pseudonode) per level.
-    dis: [Option<(SystemId, u8)>; 2],
+    dis: [Option<LanId>; 2],
     /// Whether we are the DIS per level.
     is_dis: [bool; 2],
+    /// The LAN ID before the last change of DIS, per level, until all have moved.
+    old_lan: [Option<OldLan>; 2],
+    /// When the current LAN ID ends, per level, if its DIS is gone and the next one has
+    /// not named the LAN.
+    lan_ends: [Option<Instant>; 2],
+    /// When the LAN ID may change again, per level, and whether it is to.
+    lan_settled: [Instant; 2],
+    lan_pending: [bool; 2],
     /// The pseudonode LSP sequence number we have originated, per level.
     pn_seq: [u32; 2],
+    /// When our next Hello is due, per level. A point-to-point link has one for all
+    /// levels, under the first.
+    next_hello: [Instant; 2],
+    /// Whether our last Hello is out of date and the next must not wait, per level, and
+    /// the earliest time to send that one.
+    hello_changed: [bool; 2],
+    hello_settled: [Instant; 2],
+}
+
+/// The outcome of a DIS election.
+enum Election {
+    /// No neighbour is up, so there is no LAN to speak of.
+    Alone,
+    /// The winner has not given the LAN an ID yet.
+    Unnamed,
+    /// The LAN ID of the winner, which may be us.
+    Lan(LanId),
+}
+
+/// The System ID of a DIS and the pseudonode number it gave the LAN.
+type LanId = (SystemId, u8);
+
+/// A LAN ID that a new one has replaced. The routers of a LAN do not notice a change of
+/// DIS at the same moment, and two of them reach each other only over a pseudonode that
+/// both list. So we list the old one beside the new until every neighbour names the new
+/// one, at the latest until `until`.
+#[derive(Clone, Copy, Debug)]
+struct OldLan {
+    id: LanId,
+    until: Instant,
+}
+
+impl Iface {
+    /// The LAN IDs our own LSP lists at `li`: the current one and the one it replaced.
+    fn lans(&self, li: usize) -> impl Iterator<Item = LanId> {
+        let old = self.old_lan[li].map(|old| old.id);
+        self.dis[li].into_iter().chain(old)
+    }
+
+    /// The addresses to reach a neighbour at on this link, out of those its Hello
+    /// lists. For IPv4 that is one on a network of ours here. If there is none, a
+    /// point-to-point link is unnumbered, and the first address is as good as any: only
+    /// this neighbour can be at the other end. On a LAN it could be anywhere, so there
+    /// it is no next hop. For IPv6 it is the link-local one. A Hello may list no other kind
+    /// (RFC 5308 §3), but wren up to 0.6 does, and lists those first.
+    fn neighbor_addrs(&self, tlvs: &[Tlv]) -> NbrAddrs {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for t in tlvs {
+            match t {
+                Tlv::Ipv4InterfaceAddresses(a) => v4.extend(
+                    a.iter()
+                        .copied()
+                        .filter(|a| usable_v4(a) && !self.v4.contains(a)),
+                ),
+                Tlv::Ipv6InterfaceAddresses(a) => v6.extend(
+                    a.iter()
+                        .copied()
+                        .filter(|a| usable_v6(a) && !self.v6.contains(a)),
+                ),
+                _ => {}
+            }
+        }
+        let attached =
+            |a: IpAddr| self.networks.iter().any(|n| n.contains(a)) || self.peers.contains(&a);
+        let on_v4 = v4.iter().find(|a| attached(IpAddr::V4(**a))).copied();
+        let unnumbered = v4
+            .first()
+            .filter(|_| on_v4.is_none() && self.iface_type == IfaceType::PointToPoint)
+            .copied();
+        let on_v6 = v6.iter().find(|a| is_link_local(a)).copied();
+        let off_link = if on_v4.or(unnumbered).is_none() && !v4.is_empty() {
+            Some("IPv4")
+        } else if on_v6.is_none() && !v6.is_empty() {
+            Some("IPv6")
+        } else {
+            None
+        };
+        NbrAddrs {
+            v4: on_v4.or(unnumbered),
+            v4_onlink: unnumbered.is_some(),
+            v6: on_v6,
+            off_link,
+        }
+    }
 }
 
 /// The central IS-IS state, owned by one task.
@@ -265,6 +417,9 @@ struct Isis {
     /// prefix → best metric.
     leaked_into_l2: BTreeMap<Prefix, u32>,
     leaked_into_l1: BTreeMap<Prefix, u32>,
+    /// Whether the last Level-2 SPF reached another area: the attached bit of our
+    /// Level-1 LSP (ISO 10589 §7.2.9.2).
+    attached: bool,
     /// The prefixes currently announced to the router, for withdraw reconciliation.
     announced: HashSet<Prefix>,
     updates: mpsc::Sender<RouteUpdate>,
@@ -539,7 +694,11 @@ pub async fn run(
         }
         let (ifindex, snpa, sock) = open_isis_socket(&ic.name)
             .with_context(|| format!("opening IS-IS socket on {:?}", ic.name))?;
-        let (v4, v6) = iface_ips(&ic.name);
+        let (mut v4, v6) = iface_ips(&ic.name);
+        if v4.is_empty() && ic.iface_type == IfaceType::PointToPoint {
+            // The neighbour needs some address to send to, or has no IPv4 over us.
+            v4.extend(router_address(&cfg.interfaces));
+        }
         info!(interface = %ic.name, ifindex, snpa = %mac_str(&snpa), "IS-IS listening (802.2 LLC)");
         ifaces.push(Iface {
             name: ic.name.clone(),
@@ -550,10 +709,19 @@ pub async fn run(
             sock: Arc::new(sock),
             v4,
             v6,
+            networks: Vec::new(),
+            peers: connected::peer_addresses(&ic.name),
             neighbors: HashMap::new(),
             dis: [None, None],
             is_dis: [false, false],
+            old_lan: [None, None],
+            lan_ends: [None, None],
+            lan_settled: [Instant::now(); 2],
+            lan_pending: [false, false],
             pn_seq: [0, 0],
+            next_hello: [Instant::now(); 2],
+            hello_changed: [false, false],
+            hello_settled: [Instant::now(); 2],
         });
     }
     if ifaces.is_empty() {
@@ -577,6 +745,9 @@ pub async fn run(
     let mut v6_reach = Vec::new();
     for net in connected::discover(&names) {
         info!(prefix = %net.prefix, interface = %net.ifname, "IS-IS advertising connected network");
+        if let Some(iface) = ifaces.iter_mut().find(|f| f.name == net.ifname) {
+            iface.networks.push(net.prefix);
+        }
         let route = Route::new(
             net.prefix,
             Protocol::Connected,
@@ -603,6 +774,7 @@ pub async fn run(
         ext_v6: BTreeMap::new(),
         leaked_into_l2: BTreeMap::new(),
         leaked_into_l1: BTreeMap::new(),
+        attached: false,
         announced: HashSet::new(),
         updates,
         bfd_register,
@@ -614,11 +786,9 @@ pub async fn run(
     for level in isis.active_levels() {
         isis.reoriginate(level).await;
     }
-    isis.send_hellos().await;
+    isis.send_due_hellos(Instant::now()).await;
 
     let start = Instant::now();
-    let mut hello = tokio::time::interval(Duration::from_secs(isis.cfg.hello_interval));
-    hello.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut csnp = tokio::time::interval(Duration::from_secs(CSNP_SECS));
     csnp.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut house = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
@@ -637,7 +807,7 @@ pub async fn run(
                 let Some(frame) = frame else { return Ok(()) };
                 isis.handle_frame(frame, start.elapsed().as_secs()).await;
             }
-            _ = hello.tick() => isis.send_hellos().await,
+            _ = tokio::time::sleep_until(isis.next_hello().into()) => {}
             _ = csnp.tick() => isis.send_csnps().await,
             _ = house.tick() => {
                 isis.housekeeping(start.elapsed().as_secs()).await;
@@ -657,6 +827,8 @@ pub async fn run(
             // expiry would, instead of waiting for the holding time.
             Some(down) = bfd_down.recv() => isis.force_neighbor_down(down).await,
         }
+        // On time, and at once after a change that the neighbours are to know of.
+        isis.send_due_hellos(Instant::now()).await;
         // Keep the set of registered BFD sessions in step with the up adjacencies
         // (a no-op when `[isis] bfd` is off).
         isis.reconcile_bfd().await;
@@ -741,11 +913,53 @@ impl Isis {
         }
     }
 
-    /// Whether we have at least one Up Level-2 adjacency (drives the ATT bit).
+    /// Whether we have at least one Up Level-2 adjacency.
     fn have_l2_adjacency(&self) -> bool {
         self.ifaces
             .iter()
             .any(|f| f.neighbors.values().any(|n| n.up(1)))
+    }
+
+    /// Whether a Level-2 SPF reached a router of another area. Ours alone does not
+    /// make us attached: the routers of our area have no use for a default route to
+    /// a backbone that leads nowhere else.
+    fn reaches_other_area(&self, level2: &spf::SpfResult) -> bool {
+        level2.nodes.keys().any(|node| {
+            let id = LspId::new(system_of(node), node[6], 0);
+            self.dbs[lidx(IsLevel::L2)].get(&id).is_some_and(|lsp| {
+                let areas = area_addresses(&lsp.tlvs);
+                !areas.is_empty() && !areas.contains(&self.cfg.area)
+            })
+        })
+    }
+
+    /// Our Up adjacencies at `level`, as the first hops of the SPF.
+    fn first_hops(&self, level: IsLevel) -> Vec<spf::FirstHop> {
+        let li = lidx(level);
+        let mut out = Vec::new();
+        for iface in &self.ifaces {
+            let lans: Vec<_> = match iface.iface_type {
+                IfaceType::PointToPoint => vec![None],
+                // Without a LAN in our LSP there is no path over it.
+                IfaceType::Broadcast => iface
+                    .lans(li)
+                    .map(|(sys, pn)| Some(node_id(sys, pn)))
+                    .collect(),
+            };
+            let mut up: Vec<_> = iface.neighbors.iter().filter(|(_, n)| n.up(li)).collect();
+            up.sort_by_key(|(sys, _)| sys.0);
+            for lan in lans {
+                out.extend(up.iter().map(|(sys, n)| spf::FirstHop {
+                    neighbor: **sys,
+                    lan,
+                    iface: iface.name.clone(),
+                    v4: n.addrs.v4,
+                    v4_onlink: n.addrs.v4_onlink,
+                    v6: n.addrs.v6,
+                }));
+            }
+        }
+        out
     }
 
     // --- frame dispatch ----------------------------------------------------
@@ -827,7 +1041,7 @@ impl Isis {
         };
 
         let holding = h.holding_time;
-        let bfd_addr = neighbor_bfd_addr(&h.tlvs, self.ifaces[idx].ifindex);
+        let addrs = self.ifaces[idx].neighbor_addrs(&h.tlvs);
         let (up_changed, dis_input_changed) = {
             let iface = &mut self.ifaces[idx];
             // Bound the neighbour table: refuse a brand-new neighbour once it is
@@ -847,10 +1061,10 @@ impl Isis {
             nbr.priority = h.priority;
             nbr.last_seen = now;
             nbr.holding = holding;
-            if bfd_addr.is_some() {
-                nbr.bfd_addr = bfd_addr;
-            }
-            nbr.lan_id[li] = Some((h.lan_id.0, h.lan_id.1));
+            nbr.set_addrs(addrs, h.source_id, &iface.name);
+            let old_lan_id = nbr.lan_id[li].replace((h.lan_id.0, h.lan_id.1));
+            // It waits to be listed in our Hello.
+            iface.hello_changed[li] |= nbr.adj[li].is_none();
             let adj = nbr.adj[li].get_or_insert_with(|| Adjacency::new(h.source_id, level));
             let was_up = adj.is_up();
             adj.handle(event);
@@ -858,25 +1072,24 @@ impl Isis {
             // The DIS election (ISO 10589 §8.4.5) ranks up neighbours by advertised
             // priority. A priority change on a neighbour that is up — and therefore a
             // candidate — can move the DIS even though the adjacency stayed up, so it
-            // must trigger a re-election too, not only up/down transitions.
-            let dis_input_changed = dis_election_input_changed(up_now, old_priority, h.priority);
+            // must trigger a re-election too, not only up/down transitions. So must
+            // a new LAN ID: the DIS names the LAN after we have seen it come up.
+            let dis_input_changed = dis_election_input_changed(up_now, old_priority, h.priority)
+                || (up_now && old_lan_id != nbr.lan_id[li]);
             (was_up != up_now, dis_input_changed)
         };
 
-        // A priority change re-runs the election but not LSP re-origination: our own
-        // LSP's neighbour list is unchanged, and run_dis re-originates the pseudonode
-        // LSP itself if the DIS identity moved.
-        if up_changed || dis_input_changed {
-            self.run_dis(idx, level).await;
-        }
-        if up_changed {
+        // Our own LSP lists the LAN by its DIS, so it follows the election as well as
+        // the adjacencies.
+        let dis_changed = (up_changed || dis_input_changed) && self.run_dis(idx, level).await;
+        if up_changed || dis_changed {
             self.reoriginate(level).await;
         }
     }
 
     async fn process_p2p_hello(&mut self, idx: usize, h: P2pHello, src: [u8; 6], now: u64) {
         let holding = h.holding_time;
-        let bfd_addr = neighbor_bfd_addr(&h.tlvs, self.ifaces[idx].ifindex);
+        let addrs = self.ifaces[idx].neighbor_addrs(&h.tlvs);
         // RFC 5303 three-way handshake: the link is bidirectional only once the
         // neighbour's three-way TLV echoes OUR System ID + Extended Local Circuit
         // ID (proving it has heard us); until then it is one-way. A neighbour that
@@ -914,9 +1127,7 @@ impl Isis {
             nbr.snpa = src;
             nbr.last_seen = now;
             nbr.holding = holding;
-            if bfd_addr.is_some() {
-                nbr.bfd_addr = bfd_addr;
-            }
+            nbr.set_addrs(addrs, h.source_id, &iface.name);
             // Cache the neighbour's Extended Local Circuit ID so our next Hello can
             // echo it back and let it reach two-way.
             if let Some((their_ext, _)) = three_way {
@@ -960,7 +1171,8 @@ impl Isis {
             } else if let Some(lan) = self
                 .ifaces
                 .iter()
-                .position(|i| i.local_circuit_id == pn && i.is_dis[li])
+                .position(|i| i.local_circuit_id == pn)
+                .filter(|lan| self.originates_pseudonode(*lan, li))
             {
                 if outrun(self.ifaces[lan].pn_seq[li]) {
                     self.ifaces[lan].pn_seq[li] = lsp.sequence_number;
@@ -1022,54 +1234,131 @@ impl Isis {
 
     // --- DIS election ------------------------------------------------------
 
-    /// Run the LAN DIS election for `(idx, level)` and re-originate the pseudonode
-    /// LSP if our role changed (point-to-point interfaces have no DIS).
-    async fn run_dis(&mut self, idx: usize, level: IsLevel) {
+    /// Run the LAN DIS election for `(idx, level)` and re-originate or flush our
+    /// pseudonode LSP accordingly (point-to-point interfaces have no DIS). Returns
+    /// whether the LANs our own LSP must point at changed.
+    async fn run_dis(&mut self, idx: usize, level: IsLevel) -> bool {
         if self.ifaces[idx].iface_type != IfaceType::Broadcast {
-            return;
+            return false;
         }
         let li = lidx(level);
-        let mut cands = vec![DisCandidate::new(
-            self.cfg.system_id,
-            self.ifaces[idx].snpa,
-            self.cfg.priority,
-        )];
-        let mut any_up = false;
-        for (sys, nbr) in &self.ifaces[idx].neighbors {
-            if nbr.up(li) {
-                any_up = true;
-                cands.push(DisCandidate::new(*sys, nbr.snpa, nbr.priority));
+        let now = Instant::now();
+        let until = now + Duration::from_secs(self.holding_time(false).into());
+        let elected = self.elect_lan(idx, li);
+        let iface = &mut self.ifaces[idx];
+        let before: Vec<LanId> = iface.lans(li).collect();
+        let ends = iface.lan_ends[li].take();
+        iface.lan_pending[li] = false;
+        match elected {
+            Election::Alone => {
+                iface.old_lan[li] = None;
+                self.set_lan(idx, li, None);
             }
+            // Its Hellos name the LAN only once it has elected itself. Until then
+            // there is no new pseudonode to point at, and the old one goes on: if it
+            // is ours, we stay the DIS. That of a router that is gone has an end.
+            Election::Unnamed => {
+                let gone = |(sys, _): &LanId| {
+                    *sys != self.cfg.system_id
+                        && !iface.neighbors.get(sys).is_some_and(|n| n.up(li))
+                };
+                if iface.dis[li].as_ref().is_some_and(gone) {
+                    let ends = ends.unwrap_or(until);
+                    if ends <= now {
+                        self.set_lan(idx, li, None);
+                    } else {
+                        iface.lan_ends[li] = Some(ends);
+                    }
+                }
+            }
+            Election::Lan(id) if iface.dis[li] != Some(id) => {
+                if now < iface.lan_settled[li] {
+                    iface.lan_ends[li] = ends;
+                    iface.lan_pending[li] = true;
+                } else {
+                    if iface.dis[li].is_some() {
+                        iface.lan_settled[li] = now + MIN_CHANGE_INTERVAL;
+                    }
+                    let until = ends.unwrap_or(until);
+                    iface.old_lan[li] = iface.dis[li].map(|id| OldLan { id, until });
+                    self.set_lan(idx, li, Some(id));
+                }
+            }
+            Election::Lan(_) => {}
         }
-        let winner = if any_up { elect_dis(&cands) } else { None };
-        let is_dis = winner
-            .as_ref()
-            .is_some_and(|w| w.system_id == self.cfg.system_id);
-        let lan_id = match &winner {
-            None => None,
-            Some(w) if w.system_id == self.cfg.system_id => {
-                Some((self.cfg.system_id, self.ifaces[idx].local_circuit_id))
-            }
-            Some(w) => self.ifaces[idx]
-                .neighbors
-                .get(&w.system_id)
-                .and_then(|n| n.lan_id[li])
-                .or(Some((w.system_id, 0))),
-        };
-
-        let dis_changed =
-            self.ifaces[idx].dis[li] != lan_id || self.ifaces[idx].is_dis[li] != is_dis;
-        self.ifaces[idx].dis[li] = lan_id;
-        self.ifaces[idx].is_dis[li] = is_dis;
-        // Re-originate the pseudonode LSP when the DIS identity changed *or* we are
-        // the DIS: run_dis runs on every adjacency up/down, and the pseudonode LSP
-        // lists our up neighbours, so if we stay DIS while the neighbour set shifts
-        // a stale list would misrepresent the LAN in every SPF until the next
-        // refresh. (A no-op flood-wise when nothing actually changed is acceptable;
-        // adjacency transitions are rare.)
-        if dis_changed || self.ifaces[idx].is_dis[li] {
+        self.drop_old_lan(idx, li);
+        // Our pseudonode LSP lists our up neighbours, and run_dis runs on every
+        // adjacency up/down: a stale list would misrepresent the LAN in every SPF
+        // until the next refresh.
+        if self.pseudonode_outdated(idx, li) {
             self.reoriginate_pseudonode(idx, level).await;
         }
+        before != self.ifaces[idx].lans(li).collect::<Vec<_>>()
+    }
+
+    /// Elect the DIS among us and our up neighbours.
+    fn elect_lan(&self, idx: usize, li: usize) -> Election {
+        let iface = &self.ifaces[idx];
+        let mut cands: Vec<DisCandidate> = iface
+            .neighbors
+            .iter()
+            .filter(|(_, n)| n.up(li))
+            .map(|(sys, n)| DisCandidate::new(*sys, n.snpa, n.priority))
+            .collect();
+        if cands.is_empty() {
+            return Election::Alone;
+        }
+        let ours = self.cfg.system_id;
+        cands.push(DisCandidate::new(ours, iface.snpa, self.cfg.priority));
+        let named = elect_dis(&cands).and_then(|winner| {
+            if winner.system_id == ours {
+                return Some((ours, iface.local_circuit_id));
+            }
+            iface.neighbors[&winner.system_id].lan_id[li]
+                .filter(|(sys, pn)| *sys == winner.system_id && *pn != 0)
+        });
+        named.map_or(Election::Unnamed, Election::Lan)
+    }
+
+    /// Make `lan` the LAN ID of an interface, and tell the neighbours at once.
+    fn set_lan(&mut self, idx: usize, li: usize, lan: Option<LanId>) {
+        let is_dis = lan.is_some_and(|(sys, _)| sys == self.cfg.system_id);
+        let iface = &mut self.ifaces[idx];
+        iface.hello_changed[li] |= iface.dis[li] != lan;
+        if iface.is_dis[li] != is_dis {
+            iface.next_hello[li] = Instant::now(); // from now on at another interval
+        }
+        iface.dis[li] = lan;
+        iface.is_dis[li] = is_dis;
+    }
+
+    /// Forget the old LAN ID once all neighbours name the new one, or its time is up.
+    fn drop_old_lan(&mut self, idx: usize, li: usize) {
+        let iface = &mut self.ifaces[idx];
+        let moved = |n: &Nbr| !n.up(li) || n.lan_id[li] == iface.dis[li];
+        if iface.old_lan[li].is_some_and(|old| old.until <= Instant::now())
+            || iface.neighbors.values().all(moved)
+        {
+            iface.old_lan[li] = None;
+        }
+    }
+
+    /// The LANs with a LAN ID whose time is up, or a change of it that had to wait.
+    fn due_lans(&self) -> Vec<(usize, IsLevel)> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (idx, iface) in self.ifaces.iter().enumerate() {
+            for level in self.active_levels() {
+                let li = lidx(level);
+                if iface.old_lan[li].is_some_and(|old| old.until <= now)
+                    || iface.lan_ends[li].is_some_and(|ends| ends <= now)
+                    || (iface.lan_pending[li] && iface.lan_settled[li] <= now)
+                {
+                    out.push((idx, level));
+                }
+            }
+        }
+        out
     }
 
     // --- redistribution ---------------------------------------------------
@@ -1118,27 +1407,14 @@ impl Isis {
         self.store_and_flood(level, lsp).await;
     }
 
-    /// As the DIS, re-originate the pseudonode LSP for `(idx, level)`; if we are no
-    /// longer the DIS, flush any pseudonode LSP we had originated.
+    /// Re-originate our pseudonode LSP for `(idx, level)` if we are the DIS, or were it
+    /// and have neighbours that still use it; otherwise flush the one we had.
     async fn reoriginate_pseudonode(&mut self, idx: usize, level: IsLevel) {
         let li = lidx(level);
         let pn = self.ifaces[idx].local_circuit_id;
         let pn_id = LspId::new(self.cfg.system_id, pn, 0);
-        if self.ifaces[idx].is_dis[li] {
-            let mut reach = vec![ExtIsReach {
-                neighbor_id: node_id(self.cfg.system_id, 0),
-                metric: 0,
-                sub_tlvs: vec![],
-            }];
-            for (sys, nbr) in &self.ifaces[idx].neighbors {
-                if nbr.up(li) {
-                    reach.push(ExtIsReach {
-                        neighbor_id: node_id(*sys, 0),
-                        metric: 0,
-                        sub_tlvs: vec![],
-                    });
-                }
-            }
+        if self.originates_pseudonode(idx, li) {
+            let reach = self.lan_members(idx, li);
             self.ifaces[idx].pn_seq[li] += 1;
             let lsp = Lsp {
                 level,
@@ -1158,8 +1434,47 @@ impl Isis {
             };
             self.store_and_flood(level, lsp).await;
         } else if self.dbs[li].contains(&pn_id) {
+            // The purge takes a sequence number that the next instance has to beat.
+            self.ifaces[idx].pn_seq[li] += 1;
             self.flush_lsp(level, pn_id).await;
         }
+    }
+
+    /// The routers on a LAN, as its pseudonode LSP lists them.
+    fn lan_members(&self, idx: usize, li: usize) -> Vec<ExtIsReach> {
+        let up = self.ifaces[idx].neighbors.iter().filter(|(_, n)| n.up(li));
+        let mut members: Vec<SystemId> = up.map(|(sys, _)| *sys).collect();
+        members.sort_by_key(|sys| sys.0);
+        members.insert(0, self.cfg.system_id);
+        let entry = |sys: SystemId| ExtIsReach {
+            neighbor_id: node_id(sys, 0),
+            metric: 0,
+            sub_tlvs: vec![],
+        };
+        members.into_iter().map(entry).collect()
+    }
+
+    /// Whether our pseudonode LSP is missing, superfluous or lists other routers than
+    /// are there.
+    fn pseudonode_outdated(&self, idx: usize, li: usize) -> bool {
+        let pn_id = LspId::new(self.cfg.system_id, self.ifaces[idx].local_circuit_id, 0);
+        let listed = self.dbs[li].get(&pn_id).map(|lsp| {
+            lsp.tlvs.iter().find_map(|t| match t {
+                Tlv::ExtendedIsReachability(reach) => Some(reach),
+                _ => None,
+            })
+        });
+        match listed {
+            None => self.originates_pseudonode(idx, li),
+            Some(listed) => {
+                !self.originates_pseudonode(idx, li) || listed != Some(&self.lan_members(idx, li))
+            }
+        }
+    }
+
+    fn originates_pseudonode(&self, idx: usize, li: usize) -> bool {
+        let iface = &self.ifaces[idx];
+        iface.is_dis[li] || iface.lans(li).any(|(sys, _)| sys == self.cfg.system_id)
     }
 
     /// Build this router's own LSP for `level` with sequence number `seq`.
@@ -1171,7 +1486,12 @@ impl Isis {
         ];
 
         let v4: Vec<Ipv4Addr> = self.ifaces.iter().flat_map(|f| f.v4.clone()).collect();
-        let v6: Vec<Ipv6Addr> = self.ifaces.iter().flat_map(|f| f.v6.clone()).collect();
+        // Link-local addresses are for Hellos only (RFC 5308 §3).
+        let v6: Vec<Ipv6Addr> = self
+            .ifaces
+            .iter()
+            .flat_map(|f| f.v6.iter().copied().filter(|a| !is_link_local(a)))
+            .collect();
         if !v4.is_empty() {
             tlvs.push(Tlv::Ipv4InterfaceAddresses(v4));
         }
@@ -1184,13 +1504,11 @@ impl Isis {
         for iface in &self.ifaces {
             match iface.iface_type {
                 IfaceType::Broadcast => {
-                    if let Some((dis_sys, dis_pn)) = iface.dis[li] {
-                        reach.push(ExtIsReach {
-                            neighbor_id: node_id(dis_sys, dis_pn),
-                            metric: self.cfg.metric,
-                            sub_tlvs: vec![],
-                        });
-                    }
+                    reach.extend(iface.lans(li).map(|(sys, pn)| ExtIsReach {
+                        neighbor_id: node_id(sys, pn),
+                        metric: self.cfg.metric,
+                        sub_tlvs: vec![],
+                    }));
                 }
                 IfaceType::PointToPoint => {
                     for (sys, nbr) in &iface.neighbors {
@@ -1288,12 +1606,7 @@ impl Isis {
         }
 
         // An L1L2 router with backbone reach sets the attached bit in its L1 LSP.
-        let attached =
-            if level == IsLevel::L1 && self.cfg.level.has_l2() && self.have_l2_adjacency() {
-                0b0001
-            } else {
-                0
-            };
+        let attached = u8::from(level == IsLevel::L1 && self.attached);
 
         Lsp {
             level,
@@ -1377,90 +1690,140 @@ impl Isis {
 
     // --- Hellos & sequence-number PDUs ------------------------------------
 
-    async fn send_hellos(&mut self) {
-        // HoldingTime = hello_interval × multiplier, carried in a 16-bit field.
-        // Compute in u64 and clamp: the old `(hello_interval as u16) * multiplier`
-        // truncated a large interval and could overflow the product (e.g. 30 s × a
-        // 3000 multiplier = 90000), wrapping to a tiny holding time that tears the
-        // adjacency down almost immediately.
-        let holding = self
-            .cfg
-            .hello_interval
-            .saturating_mul(self.cfg.holding_multiplier as u64)
-            .min(u16::MAX as u64) as u16;
-        // Build then send, so we don't hold a borrow across the await.
-        let mut to_send: Vec<(usize, [u8; 6], Vec<u8>)> = Vec::new();
-        for (idx, iface) in self.ifaces.iter().enumerate() {
-            match iface.iface_type {
-                IfaceType::Broadcast => {
-                    for level in self.active_levels() {
-                        let li = lidx(level);
-                        let mut tlvs = self.hello_tlvs(iface);
-                        let snpas: Vec<[u8; 6]> = iface
-                            .neighbors
-                            .values()
-                            .filter(|n| n.adj[li].is_some())
-                            .map(|n| n.snpa)
-                            .collect();
-                        if !snpas.is_empty() {
-                            tlvs.push(Tlv::LanNeighbors(snpas));
-                        }
-                        let lan_id = iface.dis[li].unwrap_or((SystemId::ZERO, 0));
-                        let pdu = Pdu {
-                            max_area_addresses: 0,
-                            body: PduBody::LanHello(LanHello {
-                                level,
-                                circuit_type: self.cfg.level,
-                                source_id: self.cfg.system_id,
-                                holding_time: holding,
-                                priority: self.cfg.priority,
-                                lan_id,
-                                tlvs,
-                            }),
-                        };
-                        to_send.push((idx, level_mac(level), self.encode_pdu(pdu)));
-                    }
+    /// The interval of our Hellos in seconds, as the DIS of a LAN or not.
+    fn hello_interval(&self, is_dis: bool) -> u64 {
+        if is_dis {
+            (self.cfg.hello_interval / DIS_HELLO_FACTOR).max(1)
+        } else {
+            self.cfg.hello_interval.max(1)
+        }
+    }
+
+    /// The holding time in our Hellos: interval × multiplier, in a 16-bit field.
+    fn holding_time(&self, is_dis: bool) -> u16 {
+        // Compute in u64 and clamp: the product can exceed the field, and wrapping to a
+        // tiny holding time would tear the adjacency down almost immediately.
+        self.hello_interval(is_dis)
+            .saturating_mul(self.cfg.holding_multiplier.into())
+            .min(u16::MAX.into()) as u16
+    }
+
+    /// The levels an interface sends Hellos of its own for: all on a LAN, and only the
+    /// first on a point-to-point link, whose Hello is for every level.
+    fn hello_levels(&self, iface: &Iface) -> Vec<IsLevel> {
+        let mut levels = self.active_levels();
+        if iface.iface_type == IfaceType::PointToPoint {
+            levels.truncate(1);
+        }
+        levels
+    }
+
+    /// When the next Hello of any interface is due.
+    fn next_hello(&self) -> Instant {
+        self.ifaces
+            .iter()
+            .flat_map(|f| {
+                self.hello_levels(f).into_iter().map(|l| {
+                    let li = lidx(l);
+                    let changed = f.hello_changed[li].then_some(f.hello_settled[li]);
+                    changed.map_or(f.next_hello[li], |at| at.min(f.next_hello[li]))
+                })
+            })
+            .min()
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(self.hello_interval(false)))
+    }
+
+    /// Send the Hellos whose time has come at `now` or whose contents have changed. The
+    /// latter do not move the next regular one (ISO 10589 §8.4.3), and are at least
+    /// [`MIN_CHANGE_INTERVAL`] apart; the last of them has the final contents.
+    async fn send_due_hellos(&mut self, now: Instant) {
+        for idx in 0..self.ifaces.len() {
+            for level in self.hello_levels(&self.ifaces[idx]) {
+                let li = lidx(level);
+                let iface = &self.ifaces[idx];
+                let due = iface.next_hello[li] <= now;
+                let changed = iface.hello_changed[li];
+                if !due && !(changed && iface.hello_settled[li] <= now) {
+                    continue;
                 }
-                IfaceType::PointToPoint => {
-                    let mut tlvs = self.hello_tlvs(iface);
-                    // RFC 5303 three-way handshake: advertise our adjacency state on
-                    // this circuit and, once we have heard the neighbour, echo its
-                    // System ID + Extended Local Circuit ID so it can confirm the
-                    // link is bidirectional. A p2p circuit has at most one neighbour.
-                    let nbr = iface.neighbors.iter().next();
-                    let adj_state = match nbr {
-                        Some((_, n)) if n.up(0) || n.up(1) => 0, // Up
-                        Some(_) => 1,                            // Initializing
-                        None => 2,                               // Down
-                    };
-                    let neighbor =
-                        nbr.and_then(|(sysid, n)| n.p2p_neighbor_ext_id.map(|ext| (sysid.0, ext)));
-                    tlvs.push(Tlv::P2pThreeWay {
-                        adj_state,
-                        ext_local_circuit_id: iface.local_circuit_id as u32,
-                        neighbor,
-                    });
-                    let pdu = Pdu {
-                        max_area_addresses: 0,
-                        body: PduBody::P2pHello(P2pHello {
-                            circuit_type: self.cfg.level,
-                            source_id: self.cfg.system_id,
-                            holding_time: holding,
-                            local_circuit_id: iface.local_circuit_id,
-                            tlvs,
-                        }),
-                    };
-                    to_send.push((idx, ALL_L1_ISS, self.encode_pdu(pdu)));
+                let (mac, bytes) = match iface.iface_type {
+                    IfaceType::Broadcast => (level_mac(level), self.lan_hello(iface, level)),
+                    IfaceType::PointToPoint => (ALL_L1_ISS, self.p2p_hello(iface)),
+                };
+                let interval = Duration::from_secs(self.hello_interval(iface.is_dis[li]));
+                let iface = &mut self.ifaces[idx];
+                if changed {
+                    iface.hello_changed[li] = false;
+                    iface.hello_settled[li] = now + MIN_CHANGE_INTERVAL;
+                }
+                if due {
+                    iface.next_hello[li] = now + interval;
+                }
+                let (sock, ifindex) = (iface.sock.clone(), iface.ifindex);
+                if let Err(e) = sock.send(&bytes, mac, ifindex).await {
+                    warn!(interface = %self.ifaces[idx].name, error = %e, "sending IS-IS Hello");
                 }
             }
         }
-        for (idx, mac, bytes) in to_send {
-            let sock = self.ifaces[idx].sock.clone();
-            let ifindex = self.ifaces[idx].ifindex;
-            if let Err(e) = sock.send(&bytes, mac, ifindex).await {
-                warn!(interface = %self.ifaces[idx].name, error = %e, "sending IS-IS Hello");
-            }
+    }
+
+    fn lan_hello(&self, iface: &Iface, level: IsLevel) -> Vec<u8> {
+        let li = lidx(level);
+        let mut tlvs = self.hello_tlvs(iface);
+        let snpas: Vec<[u8; 6]> = iface
+            .neighbors
+            .values()
+            .filter(|n| n.adj[li].is_some())
+            .map(|n| n.snpa)
+            .collect();
+        if !snpas.is_empty() {
+            tlvs.push(Tlv::LanNeighbors(snpas));
         }
+        self.encode_pdu(Pdu {
+            max_area_addresses: 0,
+            body: PduBody::LanHello(LanHello {
+                level,
+                circuit_type: self.cfg.level,
+                source_id: self.cfg.system_id,
+                holding_time: self.holding_time(iface.is_dis[li]),
+                priority: self.cfg.priority,
+                // Before the election, the LAN that would be ours. Wren up to 0.6 takes
+                // the LAN ID only from the Hello that brings the adjacency up, and would
+                // keep an empty one.
+                lan_id: iface.dis[li].unwrap_or((self.cfg.system_id, iface.local_circuit_id)),
+                tlvs,
+            }),
+        })
+    }
+
+    fn p2p_hello(&self, iface: &Iface) -> Vec<u8> {
+        let mut tlvs = self.hello_tlvs(iface);
+        // RFC 5303 three-way handshake: advertise our adjacency state on this circuit
+        // and, once we have heard the neighbour, echo its System ID + Extended Local
+        // Circuit ID so it can confirm the link is bidirectional. A p2p circuit has at
+        // most one neighbour.
+        let nbr = iface.neighbors.iter().next();
+        let adj_state = match nbr {
+            Some((_, n)) if n.up(0) || n.up(1) => 0, // Up
+            Some(_) => 1,                            // Initializing
+            None => 2,                               // Down
+        };
+        let neighbor = nbr.and_then(|(sysid, n)| n.p2p_neighbor_ext_id.map(|ext| (sysid.0, ext)));
+        tlvs.push(Tlv::P2pThreeWay {
+            adj_state,
+            ext_local_circuit_id: iface.local_circuit_id as u32,
+            neighbor,
+        });
+        self.encode_pdu(Pdu {
+            max_area_addresses: 0,
+            body: PduBody::P2pHello(P2pHello {
+                circuit_type: self.cfg.level,
+                source_id: self.cfg.system_id,
+                holding_time: self.holding_time(false),
+                local_circuit_id: iface.local_circuit_id,
+                tlvs,
+            }),
+        })
     }
 
     /// The common TLVs every Hello carries (area, protocols, interface addresses).
@@ -1472,8 +1835,11 @@ impl Isis {
         if !iface.v4.is_empty() {
             tlvs.push(Tlv::Ipv4InterfaceAddresses(iface.v4.clone()));
         }
-        if !iface.v6.is_empty() {
-            tlvs.push(Tlv::Ipv6InterfaceAddresses(iface.v6.clone()));
+        // Only link-local ones here (RFC 5308 §3): FRR takes the first of the list for
+        // its next hop, and installs no route over any other kind.
+        let v6: Vec<Ipv6Addr> = iface.v6.iter().copied().filter(is_link_local).collect();
+        if !v6.is_empty() {
+            tlvs.push(Tlv::Ipv6InterfaceAddresses(v6));
         }
         self.push_auth(&mut tlvs);
         tlvs
@@ -1567,6 +1933,7 @@ impl Isis {
                 .collect();
             for sys in dead {
                 if let Some(nbr) = self.ifaces[idx].neighbors.remove(&sys) {
+                    self.ifaces[idx].hello_changed = [true, true];
                     for level in self.active_levels() {
                         if nbr.up(lidx(level)) {
                             if !dead_levels.contains(&level) {
@@ -1581,6 +1948,11 @@ impl Isis {
         }
         for (idx, level) in redo_dis {
             self.run_dis(idx, level).await;
+        }
+        for (idx, level) in self.due_lans() {
+            if self.run_dis(idx, level).await && !dead_levels.contains(&level) {
+                dead_levels.push(level);
+            }
         }
         for level in dead_levels {
             self.reoriginate(level).await;
@@ -1639,7 +2011,7 @@ impl Isis {
         for iface in &self.ifaces {
             for n in iface.neighbors.values() {
                 if n.up_any() {
-                    if let Some(addr) = n.bfd_addr {
+                    if let Some(addr) = n.addrs.bfd(iface.ifindex) {
                         want.insert(addr);
                     }
                 }
@@ -1682,16 +2054,19 @@ impl Isis {
         let mut dead_levels: Vec<IsLevel> = Vec::new();
         let mut redo_dis: Vec<(usize, IsLevel)> = Vec::new();
         for idx in 0..self.ifaces.len() {
-            let sys = self.ifaces[idx]
+            let iface = &self.ifaces[idx];
+            let is_down = |n: &Nbr| {
+                let addr = n.addrs.bfd(iface.ifindex);
+                addr.is_some_and(|(peer, scope)| down.is_neighbour(peer, scope))
+            };
+            let sys = iface
                 .neighbors
                 .iter()
-                .find(|(_, n)| {
-                    let addr = n.bfd_addr;
-                    addr.is_some_and(|(peer, scope)| down.is_neighbour(peer, scope))
-                })
+                .find(|(_, n)| is_down(n))
                 .map(|(s, _)| *s);
             let Some(sys) = sys else { continue };
             if let Some(nbr) = self.ifaces[idx].neighbors.remove(&sys) {
+                self.ifaces[idx].hello_changed = [true, true];
                 for level in self.active_levels() {
                     if nbr.up(lidx(level)) {
                         if !dead_levels.contains(&level) {
@@ -1718,39 +2093,21 @@ impl Isis {
     // --- SPF → RIB ---------------------------------------------------------
 
     async fn run_spf_and_announce(&mut self) {
-        let mut chosen: BTreeMap<Prefix, Route> = BTreeMap::new();
-        // Keep each level's SPF route set so the inter-level leaking stage can
-        // re-advertise one level's learned prefixes into the other (RFC 5302).
-        let mut per_level: [Vec<spf::SpfRoute>; 2] = [Vec::new(), Vec::new()];
-        for level in self.active_levels() {
-            let li = lidx(level);
-            let result = spf::compute(&self.dbs[li], self.cfg.system_id, level);
-            for sr in &result.routes {
-                let r = sr.to_route();
-                // Our own connected prefixes are announced as Connected already.
-                if self.v4_reach.contains(&r.prefix) || self.v6_reach.contains(&r.prefix) {
-                    continue;
-                }
-                // An on-link route with no resolvable interface can't be installed.
-                if r.nexthops
-                    .iter()
-                    .all(|nh| nh.gateway.is_none() && nh.iface.is_none())
-                {
-                    continue;
-                }
-                match chosen.get(&r.prefix) {
-                    Some(existing) if existing.metric <= r.metric => {}
-                    _ => {
-                        chosen.insert(r.prefix, r);
-                    }
-                }
+        // What we leak into a level is in our own LSP there, and can hide the path of
+        // another router to the prefix. So once that changes, look again. (It settles:
+        // what goes up depends on nothing that we leak, and what goes down only on what
+        // goes up.)
+        let best = loop {
+            let best = self.best_routes().await;
+            if !self.update_leaks(&best).await {
+                break best;
             }
-            per_level[li] = result.routes;
-        }
-
-        // Recompute the leaked prefix sets and re-originate any changed LSP before
-        // reconciling the RIB, so the LSDB and the announced routes stay in step.
-        self.update_leaks(&per_level).await;
+        };
+        let chosen: BTreeMap<Prefix, Route> = best
+            .into_values()
+            .filter_map(|b| b.route.to_route())
+            .map(|r| (r.prefix, r))
+            .collect();
 
         let current: HashSet<Prefix> = chosen.keys().copied().collect();
         let vrf_table = self.cfg.vrf_table;
@@ -1780,51 +2137,119 @@ impl Isis {
         self.announced = current;
     }
 
-    /// Recompute the inter-level (L1↔L2) leaked prefix sets from the per-level SPF
-    /// results and re-originate any LSP whose leaked prefixes changed (RFC 5302).
-    /// Only an L1L2 router leaks: L1 intra-area prefixes go up into L2 by default,
-    /// and — when `leak_l2_to_l1` is set — L2 backbone prefixes go down into L1 with
-    /// the up/down bit set. `per_level` is indexed by [`lidx`] ([L1, L2]).
-    async fn update_leaks(&mut self, per_level: &[Vec<spf::SpfRoute>; 2]) {
-        if self.cfg.level != IsLevel::L1L2 {
-            return;
+    /// Run the SPF of each level and choose the route to every prefix that others
+    /// advertise. It can be one without a usable next hop: the others count on us to
+    /// take that path, and a router on a worse one could send the packets back to us.
+    /// Keeps the attached bit up to date.
+    async fn best_routes(&mut self) -> BTreeMap<Prefix, BestRoute> {
+        let mut best: BTreeMap<Prefix, BestRoute> = BTreeMap::new();
+        // The default routes to the attached routers of our area, for want of a better.
+        let mut attached_defaults = Vec::new();
+        let mut attached = false;
+        for level in self.active_levels() {
+            let li = lidx(level);
+            let hops = self.first_hops(level);
+            let result = spf::compute(&self.dbs[li], self.cfg.system_id, level, &hops);
+            if level == IsLevel::L2 {
+                attached = self.cfg.level.has_l1() && self.reaches_other_area(&result);
+            }
+            attached_defaults.extend(result.attached_defaults);
+            for route in result.routes {
+                // Our own connected prefixes are announced as Connected already.
+                let connected =
+                    self.v4_reach.contains(&route.prefix) || self.v6_reach.contains(&route.prefix);
+                if connected || (route.own && route.nexthops.is_empty()) {
+                    continue;
+                }
+                let new = BestRoute { level, route };
+                match best.get(&new.route.prefix) {
+                    Some(known) if known.rank() <= new.rank() => {}
+                    _ => {
+                        best.insert(new.route.prefix, new);
+                    }
+                }
+            }
         }
-        // L1 → L2 (always on): the area's internal prefixes, so other areas reach them.
-        let into_l2 = self.leak_candidates(&per_level[lidx(IsLevel::L1)]);
-        if into_l2 != self.leaked_into_l2 {
-            self.leaked_into_l2 = into_l2;
-            self.reoriginate(IsLevel::L2).await;
+        // Only a router that has no working Level 2 follows the attached bit (ISO
+        // 10589 §7.2.9): two that have one would send each other what neither knows.
+        // An adjacency is enough here, since other implementations set the bit for
+        // that alone, also where all routers are in one area.
+        if !self.have_l2_adjacency() {
+            for route in attached_defaults {
+                best.entry(route.prefix).or_insert(BestRoute {
+                    level: IsLevel::L1,
+                    route,
+                });
+            }
         }
-        // L2 → L1 (opt-in): backbone prefixes pushed down into the area.
-        let into_l1 = if self.cfg.leak_l2_to_l1 {
-            self.leak_candidates(&per_level[lidx(IsLevel::L2)])
-        } else {
-            BTreeMap::new()
-        };
-        if into_l1 != self.leaked_into_l1 {
-            self.leaked_into_l1 = into_l1;
+        if attached != self.attached {
+            info!(attached, "IS-IS attachment to other areas changed");
+            self.attached = attached;
             self.reoriginate(IsLevel::L1).await;
         }
+        best
     }
 
-    /// The prefixes eligible to leak from one level's SPF routes: the lowest metric
-    /// per prefix, excluding any we already originate natively (connected or
-    /// redistributed — those are in both LSPs already and must not be double-counted).
-    fn leak_candidates(&self, routes: &[spf::SpfRoute]) -> BTreeMap<Prefix, u32> {
-        let mut out: BTreeMap<Prefix, u32> = BTreeMap::new();
-        for sr in routes {
-            if self.v4_reach.contains(&sr.prefix)
-                || self.v6_reach.contains(&sr.prefix)
-                || self.ext_v4.contains_key(&sr.prefix)
-                || self.ext_v6.contains_key(&sr.prefix)
-            {
-                continue;
-            }
-            out.entry(sr.prefix)
-                .and_modify(|m| *m = (*m).min(sr.cost))
-                .or_insert(sr.cost);
+    /// Recompute the inter-level (L1↔L2) leaked prefix sets from the routes in use and
+    /// re-originate any LSP whose leaked prefixes changed (RFC 5302). Only an L1L2
+    /// router leaks: L1 prefixes go up into L2, but none that came down from there, and
+    /// — when `leak_l2_to_l1` is set — L2 prefixes go down into L1 with the up/down bit
+    /// set. Returns whether anything changed.
+    async fn update_leaks(&mut self, best: &BTreeMap<Prefix, BestRoute>) -> bool {
+        if self.cfg.level != IsLevel::L1L2 {
+            return false;
         }
-        out
+        let into_l2 = self.leaked_from(best, |b| b.level == IsLevel::L1 && !b.route.down);
+        let down = self.cfg.leak_l2_to_l1;
+        let into_l1 = self.leaked_from(best, |b| down && b.level == IsLevel::L2);
+        let (l2_changed, l1_changed) = (
+            into_l2 != self.leaked_into_l2,
+            into_l1 != self.leaked_into_l1,
+        );
+        self.leaked_into_l2 = into_l2;
+        self.leaked_into_l1 = into_l1;
+        if l2_changed {
+            self.reoriginate(IsLevel::L2).await;
+        }
+        if l1_changed {
+            self.reoriginate(IsLevel::L1).await;
+        }
+        l2_changed || l1_changed
+    }
+
+    /// The prefixes and metrics of the `wanted` routes that lead somewhere, without any
+    /// prefix that we redistribute: those are in both LSPs already.
+    fn leaked_from(
+        &self,
+        best: &BTreeMap<Prefix, BestRoute>,
+        wanted: impl Fn(&BestRoute) -> bool,
+    ) -> BTreeMap<Prefix, u32> {
+        best.values()
+            .filter(|b| wanted(b) && !b.route.nexthops.is_empty())
+            .map(|b| (b.route.prefix, b.route.cost))
+            .filter(|(p, _)| !self.ext_v4.contains_key(p) && !self.ext_v6.contains_key(p))
+            .collect()
+    }
+}
+
+/// The route in use for a prefix, and the level it was found at.
+struct BestRoute {
+    level: IsLevel,
+    route: spf::SpfRoute,
+}
+
+impl BestRoute {
+    /// The order of preference, the lowest first (RFC 5302 §3.2, RFC 5308 §5): the
+    /// level and the up/down bit come before the metric. A level-1 path stays inside
+    /// the area; a prefix that came down is preferably reached over level 2 itself.
+    fn rank(&self) -> (u8, u32) {
+        let order = match (self.level, self.route.down) {
+            (IsLevel::L1, false) => 1,
+            (_, false) => 2,
+            (IsLevel::L1, true) => 4,
+            (_, true) => 3,
+        };
+        (order, self.route.cost)
     }
 }
 
@@ -1888,28 +2313,19 @@ fn p2p_three_way(tlvs: &[Tlv]) -> Option<P2pThreeWayFields> {
     })
 }
 
-/// The neighbour's IP address for a BFD session, from the IP Interface Address TLVs
-/// of its Hello: prefer an IPv4 address (TLV 132, unscoped); otherwise an IPv6 one
-/// (TLV 232) — a link-local needs the interface scope, a global is unscoped. IS-IS
-/// runs over SNPA/MAC, so these TLVs are the only place a neighbour IP appears.
-fn neighbor_bfd_addr(tlvs: &[Tlv], ifindex: u32) -> Option<(IpAddr, u32)> {
-    for t in tlvs {
-        if let Tlv::Ipv4InterfaceAddresses(addrs) = t {
-            if let Some(a) = addrs.first() {
-                return Some((IpAddr::V4(*a), 0));
-            }
-        }
-    }
-    for t in tlvs {
-        if let Tlv::Ipv6InterfaceAddresses(addrs) = t {
-            if let Some(a) = addrs.first() {
-                let o = a.octets();
-                let link_local = o[0] == 0xfe && (o[1] & 0xc0) == 0x80;
-                return Some((IpAddr::V6(*a), if link_local { ifindex } else { 0 }));
-            }
-        }
-    }
-    None
+/// Whether an address in a Hello can be a next hop at all.
+fn usable_v4(a: &Ipv4Addr) -> bool {
+    !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+}
+
+/// As [`usable_v4`], for IPv6.
+fn usable_v6(a: &Ipv6Addr) -> bool {
+    !(a.is_unspecified() || a.is_loopback() || a.is_multicast())
+}
+
+/// Whether an address is an IPv6 link-local one (`fe80::/10`).
+fn is_link_local(a: &Ipv6Addr) -> bool {
+    (a.segments()[0] & 0xffc0) == 0xfe80
 }
 
 fn lsp_entries(tlvs: &[Tlv]) -> Vec<LspEntry> {
@@ -2279,8 +2695,8 @@ pub(crate) fn mac_str(mac: &[u8; 6]) -> String {
         .join(":")
 }
 
-/// Read an interface's IPv4 and IPv6 addresses, used as IS-IS interface addresses.
-/// IPv6 link-locals are kept.
+/// Read an interface's IPv4 and IPv6 addresses, used as IS-IS interface addresses in
+/// our Hellos and LSPs. IPv6 link-locals are kept.
 fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
@@ -2291,6 +2707,20 @@ fn iface_ips(ifname: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
         }
     }
     (v4, v6)
+}
+
+/// The IPv4 address of the router itself rather than of a network: the first host
+/// address on one of its IS-IS interfaces, normally a loopback or dummy.
+fn router_address(interfaces: &[IsisIfaceCfg]) -> Option<Ipv4Addr> {
+    let addrs = interfaces
+        .iter()
+        .flat_map(|ic| connected::addresses(&ic.name));
+    addrs
+        .filter(|a| a.network().is_some_and(|n| n.len() == 32))
+        .find_map(|a| match a.addr {
+            IpAddr::V4(addr) => Some(addr),
+            IpAddr::V6(_) => None,
+        })
 }
 
 /// Strip the IS-IS 802.2 LLC header (DSAP = SSAP = `0xFE`, control = `0x03`),
@@ -2359,10 +2789,19 @@ mod tests {
             sock: Arc::new(PacketSock::for_tests()),
             v4: vec![],
             v6: vec![],
+            networks: vec![],
+            peers: vec![],
             neighbors: HashMap::new(),
             dis: [None, None],
             is_dis: [false, true],
+            old_lan: [None, None],
+            lan_ends: [None, None],
+            lan_settled: [Instant::now(); 2],
+            lan_pending: [false, false],
             pn_seq: [0, 0],
+            next_hello: [Instant::now() + Duration::from_secs(3600); 2],
+            hello_changed: [false, false],
+            hello_settled: [Instant::now(); 2],
         };
         Isis {
             cfg,
@@ -2375,6 +2814,7 @@ mod tests {
             ext_v6: BTreeMap::new(),
             leaked_into_l2: BTreeMap::new(),
             leaked_into_l1: BTreeMap::new(),
+            attached: false,
             announced: HashSet::new(),
             updates: mpsc::channel(1).0,
             bfd_register: mpsc::channel(1).0,
@@ -2387,7 +2827,7 @@ mod tests {
     /// address is the same neighbour on both.
     #[tokio::test]
     async fn bfd_takes_down_the_neighbour_on_its_own_interface_only() {
-        for (peer, scoped) in [("fe80::2", true), ("2001:db8::2", false)] {
+        for (peer, scoped) in [("fe80::2", true), ("10.0.0.2", false)] {
             let peer: IpAddr = peer.parse().unwrap();
             let mut isis = dis_instance();
             let second = dis_instance().ifaces.remove(0);
@@ -2395,7 +2835,10 @@ mod tests {
             for (iface, ifindex) in isis.ifaces.iter_mut().zip(1..) {
                 iface.ifindex = ifindex;
                 let mut nbr = Nbr::new([2, 0, 0, 0, 0, 2], 30);
-                nbr.bfd_addr = Some((peer, if scoped { ifindex } else { 0 }));
+                match peer {
+                    IpAddr::V4(addr) => nbr.addrs.v4 = Some(addr),
+                    IpAddr::V6(addr) => nbr.addrs.v6 = Some(addr),
+                }
                 let sys = SystemId::new([2, 0, 0, 0, 0, 2]);
                 iface.neighbors.insert(sys, nbr);
             }
@@ -2407,6 +2850,699 @@ mod tests {
             .await;
             let lost = isis.ifaces.iter().map(|i| i.neighbors.is_empty());
             assert_eq!(lost.collect::<Vec<_>>(), [!scoped, true], "{peer}");
+        }
+    }
+
+    /// An LSP of router `n` in `area`, linked to these routers.
+    fn router_lsp(level: IsLevel, n: u8, area: u8, attached: bool, links: &[u8]) -> Lsp {
+        let reach = links
+            .iter()
+            .map(|l| ExtIsReach {
+                neighbor_id: node_id(SystemId::new([2, 0, 0, 0, 0, *l]), 0),
+                metric: 10,
+                sub_tlvs: vec![],
+            })
+            .collect();
+        Lsp {
+            level,
+            remaining_lifetime: LSP_LIFETIME,
+            lsp_id: LspId::new(SystemId::new([2, 0, 0, 0, 0, n]), 0, 0),
+            sequence_number: 1,
+            checksum: 0,
+            partition: false,
+            attached: u8::from(attached),
+            overload: false,
+            is_type: IsLevel::L1L2,
+            tlvs: vec![
+                Tlv::AreaAddresses(vec![AreaAddress(vec![area])]),
+                Tlv::ProtocolsSupported(vec![NLPID_IPV4, NLPID_IPV6]),
+                Tlv::ExtendedIsReachability(reach),
+                Tlv::ExtendedIpReachability(vec![ExtIpReach {
+                    metric: 10,
+                    up_down: false,
+                    prefix_len: 24,
+                    prefix: Ipv4Addr::new(192, 168, n, 0),
+                    sub_tlvs: None,
+                }]),
+                // Of the whole router, not of the link to us.
+                Tlv::Ipv4InterfaceAddresses(vec![Ipv4Addr::new(10, 255, 0, n)]),
+            ],
+        }
+    }
+
+    /// A router (number 1, area 0x49) at `level` with a point-to-point link to
+    /// router 2, Up at every level it runs, and the routes it announces.
+    fn linked_instance(level: IsLevel) -> (Isis, mpsc::Receiver<RouteUpdate>) {
+        let mut isis = dis_instance();
+        let (tx, rx) = mpsc::channel(16);
+        isis.updates = tx;
+        isis.cfg.level = level;
+        let iface = &mut isis.ifaces[0];
+        iface.iface_type = IfaceType::PointToPoint;
+        iface.is_dis = [false, false];
+        iface.v4 = vec![Ipv4Addr::new(10, 0, 0, 1)];
+        iface.networks = vec!["10.0.0.0/24".parse().unwrap()];
+        let two = SystemId::new([2, 0, 0, 0, 0, 2]);
+        let mut nbr = Nbr::new([2, 0, 0, 0, 0, 2], 30);
+        nbr.addrs = iface.neighbor_addrs(&[
+            Tlv::Ipv4InterfaceAddresses(vec![Ipv4Addr::new(10, 0, 0, 2)]),
+            Tlv::Ipv6InterfaceAddresses(vec!["fe80::2".parse().unwrap()]),
+        ]);
+        for l in [IsLevel::L1, IsLevel::L2] {
+            if level.level_active(l) {
+                let mut adj = Adjacency::new(two, l);
+                adj.handle(AdjEvent::HelloTwoWay);
+                assert!(adj.is_up());
+                nbr.adj[lidx(l)] = Some(adj);
+            }
+        }
+        iface.neighbors.insert(two, nbr);
+        (isis, rx)
+    }
+
+    async fn announced_by(isis: &mut Isis, rx: &mut mpsc::Receiver<RouteUpdate>) -> Vec<Route> {
+        for level in isis.active_levels() {
+            isis.reoriginate(level).await;
+        }
+        isis.run_spf_and_announce().await;
+        let mut out = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            if let RouteUpdate::Announce(r) = update {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    fn route<'a>(routes: &'a [Route], prefix: &str) -> Option<&'a Route> {
+        routes.iter().find(|r| r.prefix.to_string() == prefix)
+    }
+
+    fn attached_in_own_l1_lsp(isis: &Isis) -> bool {
+        let id = LspId::new(isis.cfg.system_id, 0, 0);
+        isis.dbs[0].get(&id).unwrap().attached != 0
+    }
+
+    #[tokio::test]
+    async fn routes_leave_by_the_interface_and_address_of_the_adjacency() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L2);
+        isis.dbs[1].install(router_lsp(IsLevel::L2, 2, 0x50, false, &[1]));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        let far = route(&routes, "192.168.2.0/24").unwrap();
+        assert_eq!(
+            far.nexthops,
+            vec![NextHop {
+                gateway: Some("10.0.0.2".parse().unwrap()),
+                iface: Some("isist-absent0".into()),
+                weight: 1,
+                onlink: false,
+            }]
+        );
+    }
+
+    /// The LSP of router 2, our neighbour, with only this prefix.
+    fn lsp_with(level: IsLevel, prefix: &str, metric: u32, up_down: bool) -> Lsp {
+        let mut lsp = router_lsp(level, 2, 0x49, false, &[1]);
+        let prefix: Prefix = prefix.parse().unwrap();
+        lsp.tlvs
+            .retain(|t| !matches!(t, Tlv::ExtendedIpReachability(_)));
+        lsp.tlvs.push(Tlv::ExtendedIpReachability(vec![ExtIpReach {
+            metric,
+            up_down,
+            prefix_len: prefix.len(),
+            prefix: as_v4(prefix.addr()),
+            sub_tlvs: None,
+        }]));
+        lsp
+    }
+
+    /// The metric and the up/down bit of a prefix in our own LSP.
+    fn advertised(isis: &Isis, level: IsLevel, prefix: &str) -> Option<(u32, bool)> {
+        let prefix: Prefix = prefix.parse().unwrap();
+        let id = LspId::new(isis.cfg.system_id, 0, 0);
+        let lsp = isis.dbs[lidx(level)].get(&id)?;
+        lsp.tlvs.iter().find_map(|t| match t {
+            Tlv::ExtendedIpReachability(r) => r
+                .iter()
+                .find(|r| r.prefix_len == prefix.len() && r.prefix == as_v4(prefix.addr()))
+                .map(|r| (r.metric, r.up_down)),
+            _ => None,
+        })
+    }
+
+    const FAR: &str = "192.168.7.0/24";
+
+    /// We run both levels and leak both ways; router 2 has `FAR` at one of them.
+    #[tokio::test]
+    async fn a_leaked_prefix_goes_when_its_router_is_gone() {
+        for (from, into) in [(IsLevel::L1, IsLevel::L2), (IsLevel::L2, IsLevel::L1)] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.cfg.leak_l2_to_l1 = true;
+            isis.dbs[lidx(from)].install(lsp_with(from, FAR, 10, false));
+            for _ in 0..3 {
+                announced_by(&mut isis, &mut rx).await;
+                assert_eq!(
+                    advertised(&isis, into, FAR),
+                    Some((20, into == IsLevel::L1))
+                );
+                assert_eq!(advertised(&isis, from, FAR), None, "back where it is from");
+            }
+            isis.dbs[lidx(from)].remove(&LspId::new(lan_router(2), 0, 0));
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert_eq!(route(&routes, FAR), None);
+            assert_eq!(advertised(&isis, into, FAR), None);
+            assert_eq!(advertised(&isis, from, FAR), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_that_came_down_does_not_go_up_again() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+        isis.cfg.leak_l2_to_l1 = true;
+        isis.dbs[0].install(lsp_with(IsLevel::L1, FAR, 10, true));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        assert_eq!(route(&routes, FAR).unwrap().metric, 20, "used all the same");
+        assert_eq!(advertised(&isis, IsLevel::L2, FAR), None);
+        assert_eq!(advertised(&isis, IsLevel::L1, FAR), None);
+    }
+
+    /// Level 1, then level 2, then what another router leaked down; the metric only
+    /// counts between equals.
+    #[tokio::test]
+    async fn the_level_of_a_route_comes_before_its_metric() {
+        for (l1, l2, want) in [
+            ((500, false), Some(1), 510),
+            ((1, true), Some(500), 510),
+            ((1, true), None, 11),
+        ] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.dbs[0].install(lsp_with(IsLevel::L1, FAR, l1.0, l1.1));
+            if let Some(metric) = l2 {
+                isis.dbs[1].install(lsp_with(IsLevel::L2, FAR, metric, false));
+            }
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert_eq!(route(&routes, FAR).unwrap().metric, want);
+        }
+    }
+
+    /// The best path is over router 2, which has no usable address. What router 3
+    /// leaked is no way out: its path can lead through us.
+    #[tokio::test]
+    async fn a_path_without_a_next_hop_is_not_replaced_by_a_worse_one() {
+        for (level, worse) in [(IsLevel::L2, IsLevel::L1), (IsLevel::L1, IsLevel::L2)] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.cfg.leak_l2_to_l1 = true;
+            let mut iface = linked_instance(IsLevel::L1L2).0.ifaces.remove(0);
+            let nbr = iface.neighbors.drain().next().unwrap().1;
+            iface.neighbors.insert(lan_router(3), nbr);
+            iface.name = "isist-absent1".into();
+            isis.ifaces.push(iface);
+            isis.dbs[lidx(level)].install(lsp_with(level, FAR, 10, false));
+            let mut leaked = lsp_with(worse, FAR, 1, worse == IsLevel::L1);
+            leaked.lsp_id = LspId::new(lan_router(3), 0, 0);
+            isis.dbs[lidx(worse)].install(leaked);
+            let routes = announced_by(&mut isis, &mut rx).await;
+            let used = &route(&routes, FAR).unwrap().nexthops[0];
+            assert_eq!(used.iface.as_deref(), Some("isist-absent0"));
+
+            let two = isis.ifaces[0].neighbors.get_mut(&lan_router(2)).unwrap();
+            two.addrs.v4 = None;
+            assert_eq!(route(&announced_by(&mut isis, &mut rx).await, FAR), None);
+            assert_eq!(advertised(&isis, worse, FAR), None, "nor do we leak it");
+
+            // Without router 2 the other path is the best.
+            isis.dbs[lidx(level)].remove(&LspId::new(lan_router(2), 0, 0));
+            let routes = announced_by(&mut isis, &mut rx).await;
+            let used = &route(&routes, FAR).unwrap().nexthops[0];
+            assert_eq!(used.iface.as_deref(), Some("isist-absent1"));
+        }
+    }
+
+    /// Our own leaked copy must not hide the path that takes over.
+    #[tokio::test]
+    async fn the_other_level_takes_over_at_once() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+        isis.dbs[0].install(lsp_with(IsLevel::L1, FAR, 10, false));
+        isis.dbs[1].install(lsp_with(IsLevel::L2, FAR, 300, false));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        assert_eq!(route(&routes, FAR).unwrap().metric, 20);
+        isis.dbs[0].remove(&LspId::new(lan_router(2), 0, 0));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        assert_eq!(route(&routes, FAR).unwrap().metric, 310);
+    }
+
+    #[tokio::test]
+    async fn a_level_1_router_follows_the_attached_bit() {
+        let (mut isis, mut rx) = linked_instance(IsLevel::L1);
+        isis.dbs[0].install(router_lsp(IsLevel::L1, 2, 0x49, true, &[1]));
+        let routes = announced_by(&mut isis, &mut rx).await;
+        for (default, gateway) in [("0.0.0.0/0", "10.0.0.2"), ("::/0", "fe80::2")] {
+            let r = route(&routes, default).unwrap();
+            assert_eq!(r.nexthops[0].gateway, Some(gateway.parse().unwrap()));
+            assert_eq!(r.nexthops[0].iface.as_deref(), Some("isist-absent0"));
+        }
+        assert!(!attached_in_own_l1_lsp(&isis));
+    }
+
+    #[tokio::test]
+    async fn a_router_with_a_working_level_2_does_not_follow_the_attached_bit() {
+        // Router 2 sets the bit in both cases; we do if level 2 leads to another area.
+        for (area, attached) in [(0x50, true), (0x49, false)] {
+            let (mut isis, mut rx) = linked_instance(IsLevel::L1L2);
+            isis.dbs[0].install(router_lsp(IsLevel::L1, 2, 0x49, true, &[1]));
+            isis.dbs[1].install(router_lsp(IsLevel::L2, 2, 0x49, false, &[1, 3]));
+            isis.dbs[1].install(router_lsp(IsLevel::L2, 3, area, false, &[2]));
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert!(routes.iter().all(|r| r.prefix.len() != 0));
+            assert!(route(&routes, "192.168.3.0/24").is_some());
+            assert_eq!(attached_in_own_l1_lsp(&isis), attached);
+
+            // Level 2 is gone: now the bit counts, and ours is taken back. The
+            // default route is not passed on as if it were a prefix of our area.
+            for nbr in isis.ifaces[0].neighbors.values_mut() {
+                nbr.adj[1] = None;
+            }
+            let routes = announced_by(&mut isis, &mut rx).await;
+            assert!(route(&routes, "0.0.0.0/0").is_some());
+            assert!(!attached_in_own_l1_lsp(&isis));
+            assert!(isis.leaked_into_l2.keys().all(|p| p.len() != 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_hop_is_the_hello_address_on_our_network() {
+        let v4 = |list: &[&str]| {
+            Tlv::Ipv4InterfaceAddresses(list.iter().map(|a| a.parse().unwrap()).collect())
+        };
+        let v6 = |list: &[&str]| {
+            Tlv::Ipv6InterfaceAddresses(list.iter().map(|a| a.parse().unwrap()).collect())
+        };
+        let mut iface = dis_instance().ifaces.remove(0);
+        iface.v4 = vec![Ipv4Addr::new(10, 0, 0, 1)];
+        iface.networks = vec![
+            "10.0.0.0/24".parse().unwrap(),
+            "2001:db8::/64".parse().unwrap(),
+        ];
+        let got = |iface: &Iface, tlvs: &[Tlv]| {
+            let a = iface.neighbor_addrs(tlvs);
+            (
+                a.v4.map(|a| a.to_string()).unwrap_or_default(),
+                a.v6.map(|a| a.to_string()).unwrap_or_default(),
+            )
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        // Several addresses: ours is no next hop, one of another network neither.
+        let hello = [
+            v4(&["172.16.0.2", "10.0.0.1", "10.0.0.2", "10.0.0.3"]),
+            v6(&["2001:db8::2", "fe80::2"]),
+        ];
+        assert_eq!(got(&iface, &hello), pair("10.0.0.2", "fe80::2"));
+        // A global IPv6 address is no next hop, on our network neither.
+        let hello = [v6(&["2001:db8::2"])];
+        assert_eq!(got(&iface, &hello), pair("", ""));
+        assert_eq!(iface.neighbor_addrs(&hello).off_link, Some("IPv6"));
+        // Nothing on our network: no next hop on a LAN. A point-to-point link is an
+        // unnumbered one then.
+        for (iface_type, via, off_link) in [
+            (IfaceType::Broadcast, "", Some("IPv4")),
+            (IfaceType::PointToPoint, "172.16.0.2", None),
+        ] {
+            iface.iface_type = iface_type;
+            let hello = [v4(&["127.0.0.1", "172.16.0.2"]), v6(&["fe80::2"])];
+            assert_eq!(got(&iface, &hello), pair(via, "fe80::2"));
+            assert_eq!(iface.neighbor_addrs(&hello).off_link, off_link);
+            assert_eq!(iface.neighbor_addrs(&hello).v4_onlink, off_link.is_none());
+            let both = [v4(&["172.16.0.2", "10.0.0.2"])];
+            assert_eq!(got(&iface, &both), pair("10.0.0.2", ""));
+            assert!(!iface.neighbor_addrs(&both).v4_onlink);
+            // A family that the neighbour does not have is nothing to warn about.
+            assert_eq!(got(&iface, &[]), pair("", ""));
+            assert_eq!(iface.neighbor_addrs(&[]).off_link, None);
+            assert_eq!(iface.neighbor_addrs(&hello[1..]).off_link, None);
+        }
+        // An address with the neighbour's as its peer is a link to it.
+        iface.peers = vec!["172.16.0.2".parse().unwrap()];
+        assert_eq!(got(&iface, &[v4(&["172.16.0.2"])]), pair("172.16.0.2", ""));
+        assert!(!iface.neighbor_addrs(&[v4(&["172.16.0.2"])]).v4_onlink);
+    }
+
+    /// RFC 5308 §3: link-local addresses in Hellos, the others in the LSP.
+    #[tokio::test]
+    async fn ipv6_addresses_go_where_they_belong() {
+        let listed = |tlvs: &[Tlv]| -> Option<Vec<String>> {
+            tlvs.iter().find_map(|t| match t {
+                Tlv::Ipv6InterfaceAddresses(a) => Some(a.iter().map(|a| a.to_string()).collect()),
+                _ => None,
+            })
+        };
+        let mut isis = dis_instance();
+        for (have, hello, lsp) in [
+            (
+                &["2001:db8::1", "fe80::1", "fd00::1"][..],
+                Some(vec!["fe80::1".to_string()]),
+                Some(vec!["2001:db8::1".to_string(), "fd00::1".to_string()]),
+            ),
+            (&["fe80::1"], Some(vec!["fe80::1".to_string()]), None),
+            (
+                &["2001:db8::1"],
+                None,
+                Some(vec!["2001:db8::1".to_string()]),
+            ),
+            (&[], None, None),
+        ] {
+            isis.ifaces[0].v6 = have.iter().map(|a| a.parse().unwrap()).collect();
+            assert_eq!(listed(&isis.hello_tlvs(&isis.ifaces[0])), hello);
+            assert_eq!(listed(&isis.build_our_lsp(IsLevel::L2, 1).tlvs), lsp);
+        }
+    }
+
+    #[test]
+    fn bfd_peers_at_the_next_hop_address() {
+        let v6: Ipv6Addr = "fe80::2".parse().unwrap();
+        let both = NbrAddrs {
+            off_link: None,
+            v4: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            v4_onlink: false,
+            v6: Some(v6),
+        };
+        assert_eq!(both.bfd(7), Some(("10.0.0.2".parse().unwrap(), 0)));
+        let only_v6 = NbrAddrs { v4: None, ..both };
+        assert_eq!(only_v6.bfd(7), Some((IpAddr::V6(v6), 7)));
+        assert_eq!(NbrAddrs::default().bfd(7), None);
+        // Unnumbered: IPv4 only if there is nothing else.
+        let unnumbered = NbrAddrs {
+            v4_onlink: true,
+            ..both
+        };
+        assert_eq!(unnumbered.bfd(7), Some((IpAddr::V6(v6), 7)));
+        let only_v4 = NbrAddrs {
+            v6: None,
+            ..unnumbered
+        };
+        assert_eq!(only_v4.bfd(7), Some(("10.0.0.2".parse().unwrap(), 0)));
+    }
+
+    /// Two unnumbered links to one router, which has the same IPv4 address on both, and
+    /// here the same link-local one too: each link has its own session.
+    #[tokio::test]
+    async fn bfd_tells_parallel_unnumbered_links_apart() {
+        let mut isis = linked_instance(IsLevel::L2).0;
+        isis.ifaces
+            .push(linked_instance(IsLevel::L2).0.ifaces.remove(0));
+        let mut sessions = Vec::new();
+        for (iface, ifindex) in isis.ifaces.iter_mut().zip(1..) {
+            iface.ifindex = ifindex;
+            let nbr = iface.neighbors.get_mut(&lan_router(2)).unwrap();
+            nbr.addrs.v4_onlink = true;
+            sessions.push(nbr.addrs.bfd(ifindex).unwrap());
+        }
+        assert_ne!(sessions[0], sessions[1]);
+        let (peer, scope) = sessions[1];
+        isis.force_neighbor_down(crate::bfd_net::Target {
+            peer,
+            scope,
+            table: wren_core::RT_TABLE_MAIN,
+        })
+        .await;
+        let lost = isis.ifaces.iter().map(|i| i.neighbors.is_empty());
+        assert_eq!(lost.collect::<Vec<_>>(), [false, true]);
+    }
+
+    /// Router `n` of a LAN, with the MAC address that ends in `n`.
+    fn lan_router(n: u8) -> SystemId {
+        SystemId::new([2, 0, 0, 0, 0, n])
+    }
+
+    /// [`hears_now`], long after the last change.
+    async fn hears(isis: &mut Isis, level: IsLevel, n: u8, priority: u8, lan: Option<(u8, u8)>) {
+        isis.ifaces[0].lan_settled = [Instant::now(); 2];
+        isis.ifaces[0].hello_settled = [Instant::now(); 2];
+        hears_now(isis, level, n, priority, lan).await;
+    }
+
+    /// Router `n` says Hello to router 1, at `level`, and names the LAN of `lan`.
+    async fn hears_now(
+        isis: &mut Isis,
+        level: IsLevel,
+        n: u8,
+        priority: u8,
+        lan: Option<(u8, u8)>,
+    ) {
+        let hello = LanHello {
+            level,
+            circuit_type: level,
+            source_id: lan_router(n),
+            holding_time: 30,
+            priority,
+            lan_id: lan.map_or((SystemId::ZERO, 0), |(n, pn)| (lan_router(n), pn)),
+            tlvs: vec![
+                Tlv::AreaAddresses(vec![isis.cfg.area.clone()]),
+                Tlv::LanNeighbors(vec![isis.ifaces[0].snpa]),
+            ],
+        };
+        isis.process_lan_hello(0, hello, lan_router(n).0, 1).await;
+    }
+
+    /// The LANs in the LSP of router 1, as (router, pseudonode).
+    fn lans_in_our_lsp(isis: &Isis, level: IsLevel) -> Vec<(u8, u8)> {
+        let id = LspId::new(isis.cfg.system_id, 0, 0);
+        let Some(lsp) = isis.dbs[lidx(level)].get(&id) else {
+            return Vec::new();
+        };
+        let reach = lsp.tlvs.iter().filter_map(|t| match t {
+            Tlv::ExtendedIsReachability(r) => Some(r),
+            _ => None,
+        });
+        reach
+            .flatten()
+            .map(|r| (r.neighbor_id[5], r.neighbor_id[6]))
+            .collect()
+    }
+
+    fn has_our_pseudonode(isis: &Isis, level: IsLevel) -> bool {
+        let id = LspId::new(isis.cfg.system_id, isis.ifaces[0].local_circuit_id, 0);
+        isis.dbs[lidx(level)].contains(&id)
+    }
+
+    /// Router 1 of a LAN on which nobody has spoken yet.
+    fn lan_instance(level: IsLevel) -> Isis {
+        let mut isis = dis_instance();
+        isis.cfg.level = level;
+        isis.ifaces[0].is_dis = [false, false];
+        isis
+    }
+
+    /// The holding time of router `n` runs out.
+    async fn dies(isis: &mut Isis, n: u8) {
+        let nbr = isis.ifaces[0].neighbors.get_mut(&lan_router(n)).unwrap();
+        nbr.holding = 0;
+        isis.housekeeping(1).await;
+    }
+
+    #[tokio::test]
+    async fn our_lsp_follows_the_lan_id_the_dis_announces() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        // Up, but not elected in its own eyes yet: no LAN to point at.
+        hears(&mut isis, level, 2, 64, None).await;
+        assert!(isis.ifaces[0].neighbors[&lan_router(2)].up(1));
+        assert_eq!(lans_in_our_lsp(&isis, level), []);
+        // It names the LAN, and names it anew after a restart.
+        for pn in [5, 6] {
+            hears(&mut isis, level, 2, 64, Some((2, pn))).await;
+            assert_eq!(lans_in_our_lsp(&isis, level), [(2, pn)]);
+        }
+        // It lowers its priority: we are the DIS and our LSP says so. The old LAN goes
+        // when it names ours.
+        hears(&mut isis, level, 2, 1, Some((2, 6))).await;
+        assert!(isis.ifaces[0].is_dis[1]);
+        assert_eq!(lans_in_our_lsp(&isis, level), [(1, 1), (2, 6)]);
+        hears(&mut isis, level, 2, 1, Some((1, 1))).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(1, 1)]);
+    }
+
+    /// Three routers; 3 is the DIS and dies. 2 follows it, or we do.
+    #[tokio::test]
+    async fn the_lan_stays_in_our_lsp_when_the_dis_dies() {
+        for level in [IsLevel::L1, IsLevel::L2] {
+            let mut isis = lan_instance(level);
+            hears(&mut isis, level, 3, 100, Some((3, 7))).await;
+            hears(&mut isis, level, 2, 90, Some((3, 7))).await;
+            dies(&mut isis, 3).await;
+            assert_eq!(lans_in_our_lsp(&isis, level), [(3, 7)], "2 has no LAN yet");
+            hears(&mut isis, level, 2, 90, Some((2, 4))).await;
+            assert_eq!(
+                lans_in_our_lsp(&isis, level),
+                [(2, 4)],
+                "2 has moved before us"
+            );
+
+            let mut isis = lan_instance(level);
+            hears(&mut isis, level, 3, 100, Some((3, 7))).await;
+            hears(&mut isis, level, 2, 10, Some((3, 7))).await;
+            dies(&mut isis, 3).await;
+            assert!(has_our_pseudonode(&isis, level));
+            assert_eq!(lans_in_our_lsp(&isis, level), [(1, 1), (3, 7)]);
+            hears(&mut isis, level, 2, 10, Some((1, 1))).await;
+            assert_eq!(lans_in_our_lsp(&isis, level), [(1, 1)]);
+        }
+    }
+
+    /// We are the DIS and a better one comes: ours serves until all have moved.
+    #[tokio::test]
+    async fn our_pseudonode_stays_until_no_neighbour_uses_it() {
+        for level in [IsLevel::L1, IsLevel::L2] {
+            let li = lidx(level);
+            let mut isis = lan_instance(level);
+            hears(&mut isis, level, 2, 10, Some((1, 1))).await;
+            assert!(isis.ifaces[0].is_dis[li]);
+            hears(&mut isis, level, 3, 100, None).await;
+            assert!(isis.ifaces[0].is_dis[li], "3 has no LAN yet");
+            hears(&mut isis, level, 3, 100, Some((3, 7))).await;
+            assert!(!isis.ifaces[0].is_dis[li]);
+            assert_eq!(lans_in_our_lsp(&isis, level), [(3, 7), (1, 1)]);
+            assert!(has_our_pseudonode(&isis, level), "2 still uses it");
+            let seq = isis.ifaces[0].pn_seq[li];
+            hears(&mut isis, level, 2, 10, Some((3, 7))).await;
+            assert_eq!(lans_in_our_lsp(&isis, level), [(3, 7)]);
+            assert!(!has_our_pseudonode(&isis, level));
+            assert_eq!(isis.ifaces[0].pn_seq[li], seq + 1, "the purge took one");
+        }
+    }
+
+    /// One Hello and one LSP a second at most, however often a neighbour changes its
+    /// mind, and the last word counts.
+    #[tokio::test]
+    async fn a_neighbour_that_keeps_changing_the_lan_id_is_not_followed_at_once() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        isis.cfg.hello_interval = 10;
+        hears(&mut isis, level, 3, 100, Some((3, 1))).await;
+        hears(&mut isis, level, 3, 100, Some((3, 2))).await;
+        isis.send_due_hellos(Instant::now()).await;
+        let seq = isis.own_seq[1];
+        for pn in 3..=99 {
+            hears_now(&mut isis, level, 3, 100, Some((3, pn))).await;
+            isis.send_due_hellos(Instant::now()).await;
+        }
+        assert_eq!(isis.own_seq[1], seq);
+        assert!(!isis.ifaces[0].lans(1).any(|(_, pn)| pn == 99));
+        isis.housekeeping(1).await;
+        assert_eq!(isis.own_seq[1], seq, "not yet");
+        isis.ifaces[0].lan_settled[1] = Instant::now();
+        isis.housekeeping(1).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(3, 99)]);
+        // The Hello with it waits for its time too, and is not forgotten.
+        assert!(isis.ifaces[0].hello_changed[1]);
+        let at = isis.ifaces[0].hello_settled[1];
+        assert!(at > Instant::now() && isis.next_hello() <= at);
+        isis.send_due_hellos(at).await;
+        assert!(!isis.ifaces[0].hello_changed[1]);
+        assert!(isis.ifaces[0].hello_settled[1] > at);
+
+        // We are the DIS, and one that is not changes the LAN ID.
+        let mut isis = lan_instance(level);
+        hears(&mut isis, level, 2, 10, Some((1, 1))).await;
+        let seq = isis.ifaces[0].pn_seq[1];
+        for pn in 1..=99 {
+            hears_now(&mut isis, level, 2, 10, Some((2, pn))).await;
+        }
+        assert_eq!(isis.ifaces[0].pn_seq[1], seq);
+    }
+
+    /// The Hello that lists a neighbour for the first time names the LAN already.
+    #[tokio::test]
+    async fn hellos_name_our_lan_before_the_election() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        let named = |isis: &Isis| {
+            let hello = isis.lan_hello(&isis.ifaces[0], level);
+            let Ok(Pdu {
+                body: PduBody::LanHello(hello),
+                ..
+            }) = Pdu::decode(&hello)
+            else {
+                panic!("no LAN Hello");
+            };
+            hello.lan_id
+        };
+        assert_eq!(isis.ifaces[0].dis[1], None);
+        let ours = (lan_router(1), isis.ifaces[0].local_circuit_id);
+        assert_ne!(ours.1, 0);
+        assert_eq!(named(&isis), ours);
+        hears(&mut isis, level, 2, 200, Some((2, 4))).await;
+        assert_eq!(named(&isis), (lan_router(2), 4));
+    }
+
+    /// The DIS dies, and the next one never names the LAN.
+    #[tokio::test]
+    async fn the_lan_of_a_dead_dis_ends_without_a_successor() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        hears(&mut isis, level, 2, 200, Some((2, 4))).await;
+        hears(&mut isis, level, 3, 100, None).await;
+        assert!(isis.ifaces[0].lan_ends[1].is_none());
+        dies(&mut isis, 2).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(2, 4)]);
+        let ends = isis.ifaces[0].lan_ends[1].unwrap();
+        // Its Hellos do not put that off.
+        hears(&mut isis, level, 3, 101, None).await;
+        assert_eq!(isis.ifaces[0].lan_ends[1], Some(ends));
+        isis.ifaces[0].lan_ends[1] = Some(Instant::now());
+        isis.housekeeping(1).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), []);
+        hears(&mut isis, level, 3, 101, Some((3, 7))).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(3, 7)]);
+
+        // If the LAN is ours, it goes on: we are still there.
+        let mut isis = lan_instance(level);
+        hears(&mut isis, level, 2, 10, Some((1, 1))).await;
+        hears(&mut isis, level, 3, 100, None).await;
+        assert!(isis.ifaces[0].is_dis[1] && isis.ifaces[0].lan_ends[1].is_none());
+    }
+
+    /// A neighbour that never names the new LAN does not keep the old one for ever.
+    #[tokio::test]
+    async fn an_old_lan_has_an_end() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        hears(&mut isis, level, 2, 10, Some((1, 1))).await;
+        hears(&mut isis, level, 3, 100, Some((3, 7))).await;
+        isis.ifaces[0].old_lan[1].as_mut().unwrap().until = Instant::now();
+        isis.housekeeping(1).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), [(3, 7)]);
+        assert!(!has_our_pseudonode(&isis, level));
+        // Without any neighbour there is no LAN.
+        dies(&mut isis, 2).await;
+        dies(&mut isis, 3).await;
+        assert_eq!(lans_in_our_lsp(&isis, level), []);
+    }
+
+    #[tokio::test]
+    async fn hellos_go_out_on_time_and_after_a_change() {
+        let level = IsLevel::L2;
+        let mut isis = lan_instance(level);
+        isis.cfg.hello_interval = 10;
+        assert!(!isis.ifaces[0].hello_changed[1]);
+        // A new neighbour waits to be listed; the next regular Hello stays where it is.
+        hears(&mut isis, level, 3, 100, None).await;
+        assert!(isis.ifaces[0].hello_changed[1]);
+        let regular = isis.ifaces[0].next_hello[1];
+        isis.send_due_hellos(Instant::now()).await;
+        assert!(!isis.ifaces[0].hello_changed[1]);
+        assert_eq!(isis.ifaces[0].next_hello[1], regular);
+        // The same Hello again changes nothing.
+        hears(&mut isis, level, 3, 100, None).await;
+        assert!(!isis.ifaces[0].hello_changed[1]);
+        // The next interval is that of a DIS as soon as we are one, and back.
+        for (priority, secs, holding) in [(1, 3, 9), (100, 10, 30)] {
+            hears(&mut isis, level, 3, priority, Some((3, 7))).await;
+            let now = Instant::now();
+            assert!(isis.next_hello() <= now);
+            isis.send_due_hellos(now).await;
+            assert_eq!(isis.next_hello(), now + Duration::from_secs(secs));
+            assert_eq!(isis.holding_time(isis.ifaces[0].is_dis[1]), holding);
         }
     }
 

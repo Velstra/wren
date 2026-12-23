@@ -95,6 +95,7 @@ parallel_failover() {  # <phase> <wren|peer|silent> <seconds>
   if [[ "$2" != silent ]]; then
     check_within 5 "$1-adj" "$what: Wren drops the neighbour on it, without waiting for the hold time" \
       not out_has "dev wren$used .*state (Full|Up)" wren_cli show "$IGP" neighbors
+    wren_cli show "$IGP" neighbors >"$CASE_DIR/$1-neighbors.txt"
   fi
   check_within "$3" "$1" "$what: both sides use the other one only" parallel_uses "$other"
   sleep 1

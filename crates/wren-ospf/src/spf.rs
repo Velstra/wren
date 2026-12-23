@@ -78,6 +78,7 @@ impl SpfRoute {
                 gateway: None,
                 iface: None,
                 weight: 1,
+                onlink: false,
             }]
         } else {
             self.gateways
@@ -1007,7 +1008,8 @@ mod tests {
             vec![NextHop {
                 gateway: None,
                 iface: None,
-                weight: 1
+                weight: 1,
+                onlink: false,
             }]
         );
     }

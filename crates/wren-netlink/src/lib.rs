@@ -87,6 +87,9 @@ const RTA_VIA: u16 = 18;
 /// attribute (`rtnh_len` u16 + `rtnh_flags` u8 + `rtnh_hops` u8 + `rtnh_ifindex`
 /// i32), before its own nested attributes.
 const RTNH_HDR_LEN: usize = 8;
+/// `RTNH_F_ONLINK`, in `rtnh_flags` and `rtm_flags`: the gateway is on the link although
+/// no route says so.
+const RTNH_F_ONLINK: u8 = 4;
 
 // Standard Linux route-origin protocol ids (`/usr/include/linux/rtnetlink.h`).
 /// The "unspecified" origin (0): a wildcard on a delete request — it matches a
@@ -311,6 +314,15 @@ fn address_op(
     sock.request(&buf)
 }
 
+/// The flags of a next hop. The kernel takes `onlink` only with a gateway and a device.
+fn onlink_flag(nh: &NextHop) -> u8 {
+    if nh.onlink && nh.gateway.is_some() && nh.iface.is_some() {
+        RTNH_F_ONLINK
+    } else {
+        0
+    }
+}
+
 /// Build the payload of an `RTA_MULTIPATH` attribute: one `struct rtnexthop` per
 /// next-hop, each carrying its weight (`rtnh_hops` = weight − 1) and out-interface,
 /// followed by a nested `RTA_GATEWAY` when it has a gateway. Each entry is padded
@@ -324,7 +336,7 @@ fn build_multipath(
     for nh in nexthops {
         let start = payload.len();
         payload.extend_from_slice(&0u16.to_ne_bytes()); // rtnh_len — patched below
-        payload.push(0); // rtnh_flags
+        payload.push(onlink_flag(nh)); // rtnh_flags
         payload.push(nh.weight.saturating_sub(1).min(u8::MAX as u16) as u8); // rtnh_hops
         let ifindex = interfaces.index(nh.iface.as_deref())?.unwrap_or(0) as i32;
         payload.extend_from_slice(&ifindex.to_ne_bytes()); // rtnh_ifindex
@@ -473,7 +485,10 @@ fn encode_route_msg(
         Some(r) if r.nexthops.is_empty() => RTN_BLACKHOLE,
         _ => RTN_UNICAST,
     }; // rtm_type
-       // 24..28 rtm_flags = 0
+       // rtm_flags; several next hops carry their own instead.
+    if let Some([nh]) = route.map(|r| r.nexthops.as_slice()) {
+        buf[24..28].copy_from_slice(&u32::from(onlink_flag(nh)).to_ne_bytes());
+    }
 
     // --- attributes ---
     // Destination (omitted for the default route, where dst_len == 0).
@@ -560,6 +575,7 @@ pub fn same_kernel_route(expected: &Route, observed: &Route) -> bool {
                         .iface
                         .as_ref()
                         .is_none_or(|iface| Some(iface) == have.iface.as_ref())
+                    && want.onlink == have.onlink
                     && (expected.nexthops.len() == 1 || want.weight.clamp(1, 256) == have.weight)
             })
 }
@@ -850,9 +866,9 @@ fn checked_multipath(
             return Err(invalid("invalid owned route nexthop length"));
         }
         let index = i32::from_ne_bytes(bytes[4..8].try_into().unwrap());
-        // DEAD/OFFLOAD/LINKDOWN/TRAP report kernel state. ONLINK/PERVASIVE and
-        // unknown flags change forwarding semantics which Route cannot retain.
-        if bytes[2] & !(0x01 | 0x08 | 0x10 | 0x40) != 0 {
+        // DEAD/OFFLOAD/LINKDOWN/TRAP report kernel state. PERVASIVE and unknown flags
+        // change forwarding semantics which Route cannot retain.
+        if bytes[2] & !(0x01 | RTNH_F_ONLINK | 0x08 | 0x10 | 0x40) != 0 {
             return Err(invalid("unsupported owned route nexthop flags"));
         }
         let iface = if index != 0 {
@@ -872,10 +888,15 @@ fn checked_multipath(
         if index == 0 && gateway.is_none() {
             return Err(invalid("owned route nexthop has no destination"));
         }
+        let onlink = bytes[2] & RTNH_F_ONLINK != 0;
+        if onlink && (index == 0 || gateway.is_none()) {
+            return Err(invalid("owned onlink nexthop without gateway or interface"));
+        }
         hops.push(NextHop {
             gateway,
             iface,
             weight: bytes[3] as u16 + 1,
+            onlink,
         });
         bytes = &bytes[align4(length)..];
     }
@@ -909,10 +930,11 @@ fn parse_owned_route_with(
     }
     // Only informational hardware-offload/trap state and the state of the link
     // (DEAD, LINKDOWN: a route stays installed when its link loses the carrier) may
-    // be discarded. In particular, do not treat an ONLINK route as an ordinary
-    // gateway route.
+    // be discarded. ONLINK is part of the next hop.
     let flags = u32::from_ne_bytes(message[24..28].try_into().unwrap());
-    if flags & !(0x01 | 0x10 | 0x4000 | 0x8000 | 0x2000_0000) != 0 {
+    let onlink = flags & u32::from(RTNH_F_ONLINK) != 0;
+    let known = 0x01 | u32::from(RTNH_F_ONLINK) | 0x10 | 0x4000 | 0x8000 | 0x2000_0000;
+    if flags & !known != 0 {
         return Err(invalid("unsupported owned route flags"));
     }
     let mut destination = None;
@@ -983,7 +1005,8 @@ fn parse_owned_route_with(
         interface = None;
     }
     let has_single = gateway.is_some() || interface.is_some();
-    if (message[17] != 0 && destination.is_none())
+    if (onlink && (gateway.is_none() || interface.is_none()))
+        || (message[17] != 0 && destination.is_none())
         || (multipath.is_some() && has_single)
         || (message[23] == RTN_BLACKHOLE && (multipath.is_some() || has_single))
         || (message[23] == RTN_UNICAST && multipath.is_none() && !has_single)
@@ -999,6 +1022,7 @@ fn parse_owned_route_with(
                 gateway,
                 iface: interface,
                 weight: 1,
+                onlink,
             }]
         } else {
             Vec::new()
@@ -1512,6 +1536,7 @@ mod tests {
                 gateway,
                 iface: Some("no-such-wren-interface".into()),
                 weight: 1,
+                onlink: false,
             }],
             vec![
                 NextHop::dev("lo"),
@@ -1519,6 +1544,7 @@ mod tests {
                     gateway,
                     iface: Some("no-such-wren-interface".into()),
                     weight: 1,
+                    onlink: false,
                 },
             ],
             vec![NextHop::dev("")],
@@ -1527,6 +1553,7 @@ mod tests {
                 gateway: None,
                 iface: None,
                 weight: 1,
+                onlink: false,
             }],
         ] {
             let route = Route::new(p("198.18.1.0/24"), Protocol::Static, hops, 0);
@@ -1933,7 +1960,7 @@ mod tests {
                 unsupported[22] = scope;
                 assert!(parse_owned_route(&unsupported).is_err());
             }
-            for flags in [4u32, 0x200, u32::MAX] {
+            for flags in [2u32, 0x200, u32::MAX] {
                 let mut unsupported = good.clone();
                 unsupported[24..28].copy_from_slice(&flags.to_ne_bytes());
                 assert!(parse_owned_route(&unsupported).is_err());
@@ -1953,8 +1980,42 @@ mod tests {
             libc::AF_INET as u8,
             &[NextHop::via("192.0.2.1".parse().unwrap())],
         );
-        hop[2] = 4; // ONLINK cannot be round-tripped by Route.
+        hop[2] = 2; // PERVASIVE cannot be round-tripped by Route.
         assert!(checked_multipath(libc::AF_INET as u8, &hop, &mut if_name).is_err());
+        hop[2] = 4; // ONLINK needs a device.
+        assert!(checked_multipath(libc::AF_INET as u8, &hop, &mut if_name).is_err());
+    }
+
+    #[test]
+    fn a_gateway_on_an_unnumbered_link_is_written_and_read_as_such() {
+        let gateway = "192.0.2.1".parse().unwrap();
+        let plain = NextHop::via_dev(gateway, "lo");
+        let onlink = plain.clone().on_link();
+        for hops in [
+            vec![onlink.clone()],
+            vec![
+                onlink.clone(),
+                NextHop::via_dev("192.0.2.2".parse().unwrap(), "lo"),
+            ],
+        ] {
+            let route = Route::new(p("203.0.113.0/24"), Protocol::Isis, hops, 20);
+            let msg = build_route_msg(RTM_NEWROUTE, 0, 1, &route.prefix, route.table, Some(&route));
+            let read = parse_owned_route(&msg).unwrap().unwrap();
+            assert_eq!(read, route);
+            assert!(same_kernel_route(&route, &read));
+            let mut other = route.clone();
+            other.nexthops[0] = plain.clone();
+            assert!(!same_kernel_route(&other, &read), "not the same route");
+        }
+        // Without a device it is an ordinary gateway; the kernel would refuse the flag.
+        let route = Route::new(
+            p("203.0.113.0/24"),
+            Protocol::Isis,
+            vec![NextHop::via(gateway).on_link()],
+            20,
+        );
+        let msg = build_route_msg(RTM_NEWROUTE, 0, 1, &route.prefix, route.table, Some(&route));
+        assert_eq!(msg[24..28], [0; 4]);
     }
 
     #[test]
@@ -2065,6 +2126,7 @@ mod tests {
             gateway: None,
             iface: Some("d0".into()),
             weight: 1,
+            onlink: false,
         };
         for prefix in ["198.18.10.0/24", "2001:db8:10::/64"] {
             let route = Route::new(p(prefix), Protocol::Static, vec![interface.clone()], 10)
