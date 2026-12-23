@@ -111,6 +111,11 @@ impl EvpnRib {
         self.best.get(&nlri.key()).map(|(_, path)| path)
     }
 
+    /// The best version of the route `key`, if any: its NLRI and its path.
+    pub fn best_route(&self, key: &EvpnKey) -> Option<(&EvpnNlri, &Path)> {
+        self.best.get(key).map(|(nlri, path)| (nlri, path))
+    }
+
     /// Iterate the best version of every route, in key order (`show bgp evpn`).
     pub fn iter_best(&self) -> impl Iterator<Item = (&EvpnNlri, &Path)> {
         self.best.values().map(|(nlri, path)| (nlri, path))

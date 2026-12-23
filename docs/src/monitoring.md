@@ -14,7 +14,11 @@ For a nondefault control socket, specify its path before the subcommand, for exa
 
 ## Add or remove a BGP peer on reload {#configuration-hot-reload--sighup}
 
-Wren compares the new neighbor set with the running one. Use this procedure for **adding or removing** peers. A change to an existing peer’s policy, timers, or other settings requires separate validation.
+Wren compares the new neighbor set with the running one. Use this procedure for **adding or removing** peers. Wren does **not** take over a change to an existing peer (its filters, timers, or other settings, except its [BFD keys](protocols/bfd.md#reload)) or to the rest of `[bgp]`: the old settings stay in force, for new sessions too, until Wren is restarted. The log names what is waiting:
+
+```text
+WARN BGP keeps its old settings: the change takes effect when wren is restarted changed="neighbor 10.0.0.2"
+```
 
 ```mermaid
 sequenceDiagram

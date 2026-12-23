@@ -50,7 +50,7 @@ set -euo pipefail
 source "$(dirname "$0")/interop/lib.sh"
 
 ALL_CASES=(
-  dual-stack unnumbered filters max-prefix bfd bfd-multihop bfd-multihop-reroute evpn withdraw restart bgp-bfd-flap tcp-ao
+  dual-stack unnumbered filters max-prefix bfd bfd-multihop bfd-multihop-reroute evpn withdraw restart bgp-bfd-flap tcp-ao large-table
   ospf-p2p ospf-broadcast ospf-mtu9000 ospf-rid-order ospf-auth-text ospf-auth-md5
   ospf-stub ospf-nssa ospf-nssa-address ospf-forward-addr ospf-loopback ospf-bfd
   ospf-lan ospf-parallel ospf-quick-restart ospf-restart-changed ospf-same-address

@@ -8,22 +8,21 @@
 //! turns into RIB announcements/withdrawals and (after export policy) into the
 //! Adj-RIB-Out it re-advertises.
 //!
+//! Paths are shared ([`Arc`]): the prefixes of one UPDATE, the Adj-RIB-In, the Loc-RIB
+//! and whoever re-advertises a route all refer to the same attributes.
+//!
 //! This is the pure data structure: peers and paths are plain values, so the
 //! whole select-and-diff cycle is unit-testable without sockets.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use wren_core::{NextHop, Prefix};
 
 use crate::decision::{is_better, multipath_eligible, Path};
 
 /// What changed in the Loc-RIB when a path was offered or withdrawn.
-///
-/// `Best` is much larger than `Withdrawn` (it carries the whole winning [`Path`]),
-/// but a `RibEvent` is a transient by-value notification consumed immediately by the
-/// runner — never stored in bulk — so the size disparity does not matter here.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RibEvent {
     /// `prefix`'s best path appeared or changed — install/replace it.
@@ -31,7 +30,7 @@ pub enum RibEvent {
         /// The destination.
         prefix: Prefix,
         /// Its new best path (the winner whose attributes are re-advertised).
-        path: Path,
+        path: Arc<Path>,
         /// The equal-cost forwarding next hops to install for it. With multipath
         /// disabled this is just the winner's own next hop; with multipath enabled
         /// it also holds every equal-cost path's next hop (RFC 4271 §9.1.2.2 tie),
@@ -49,9 +48,9 @@ pub struct BgpRib {
     /// Without ADD-PATH a peer offers one path per destination (`path_id` 0); with
     /// ADD-PATH (RFC 7911) it can offer several, each under a distinct received Path
     /// Identifier, and all of them coexist here as candidates for selection.
-    entries: BTreeMap<Prefix, BTreeMap<(IpAddr, u32), Path>>,
+    entries: BTreeMap<Prefix, BTreeMap<(IpAddr, u32), Arc<Path>>>,
     /// Loc-RIB: the selected best path per destination (for change detection).
-    best: BTreeMap<Prefix, Path>,
+    best: BTreeMap<Prefix, Arc<Path>>,
     /// The equal-cost next-hop set last emitted per destination — tracked so a
     /// change in the multipath set (a second equal path appearing/leaving) is
     /// detected even when the winning best path itself is unchanged.
@@ -89,7 +88,12 @@ impl BgpRib {
 
     /// Record (or replace) the path `peer` offers for `prefix` (with no ADD-PATH
     /// Path Identifier), re-select the best, and return the resulting change.
-    pub fn update(&mut self, peer: IpAddr, prefix: Prefix, path: Path) -> Option<RibEvent> {
+    pub fn update(
+        &mut self,
+        peer: IpAddr,
+        prefix: Prefix,
+        path: impl Into<Arc<Path>>,
+    ) -> Option<RibEvent> {
         self.update_with_id(peer, 0, prefix, path)
     }
 
@@ -102,12 +106,12 @@ impl BgpRib {
         peer: IpAddr,
         path_id: u32,
         prefix: Prefix,
-        path: Path,
+        path: impl Into<Arc<Path>>,
     ) -> Option<RibEvent> {
         self.entries
             .entry(prefix)
             .or_default()
-            .insert((peer, path_id), path);
+            .insert((peer, path_id), path.into());
         self.reselect(prefix)
     }
 
@@ -179,7 +183,7 @@ impl BgpRib {
     /// selected best), in deterministic `(peer, path_id)` order. The ADD-PATH send
     /// side advertises all of these — each under a Path Identifier it assigns — so a
     /// peer learns more than the single best path (RFC 7911).
-    pub fn paths(&self, prefix: &Prefix) -> Vec<((IpAddr, u32), &Path)> {
+    pub fn paths(&self, prefix: &Prefix) -> Vec<((IpAddr, u32), &Arc<Path>)> {
         self.entries
             .get(prefix)
             .map(|peers| peers.iter().map(|(k, v)| (*k, v)).collect())
@@ -187,7 +191,7 @@ impl BgpRib {
     }
 
     /// The current best path for `prefix`, if any.
-    pub fn best(&self, prefix: &Prefix) -> Option<&Path> {
+    pub fn best(&self, prefix: &Prefix) -> Option<&Arc<Path>> {
         self.best.get(prefix)
     }
 
@@ -195,7 +199,7 @@ impl BgpRib {
     /// `(prefix, peer, received-path-id, path)`, in `(prefix, peer, path-id)` order.
     /// With ADD-PATH (RFC 7911) a destination can have several — used by
     /// `show bgp paths` to list them.
-    pub fn iter_paths(&self) -> impl Iterator<Item = (&Prefix, IpAddr, u32, &Path)> {
+    pub fn iter_paths(&self) -> impl Iterator<Item = (&Prefix, IpAddr, u32, &Arc<Path>)> {
         self.entries.iter().flat_map(|(pfx, peers)| {
             peers
                 .iter()
@@ -204,7 +208,7 @@ impl BgpRib {
     }
 
     /// Iterate every prefix's best path, in prefix order.
-    pub fn iter_best(&self) -> impl Iterator<Item = (&Prefix, &Path)> {
+    pub fn iter_best(&self) -> impl Iterator<Item = (&Prefix, &Arc<Path>)> {
         self.best.iter()
     }
 
@@ -229,7 +233,7 @@ impl BgpRib {
             let mut hops = vec![best.next_hop_entry()];
             if self.max_paths > 1 {
                 for p in peers.values() {
-                    if std::ptr::eq(p, best) || !multipath_eligible(best, p) {
+                    if Arc::ptr_eq(p, best) || !multipath_eligible(best, p) {
                         continue;
                     }
                     let hop = p.next_hop_entry();
@@ -241,14 +245,14 @@ impl BgpRib {
                     }
                 }
             }
-            Some((best.clone(), hops))
+            Some((Arc::clone(best), hops))
         });
         match selection {
             Some((path, hops)) => {
                 if self.best.get(&prefix) == Some(&path) && self.hops.get(&prefix) == Some(&hops) {
                     None // best path and its multipath set both unchanged
                 } else {
-                    self.best.insert(prefix, path.clone());
+                    self.best.insert(prefix, Arc::clone(&path));
                     self.hops.insert(prefix, hops.clone());
                     Some(RibEvent::Best { prefix, path, hops })
                 }
@@ -264,7 +268,7 @@ impl BgpRib {
 }
 
 /// The best path among `paths` per the decision order, or `None` if empty.
-fn select_best<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<&'a Path> {
+fn select_best<'a>(paths: impl Iterator<Item = &'a Arc<Path>>) -> Option<&'a Arc<Path>> {
     // Deterministic MED. `is_better` only compares MED between paths from the same
     // neighbouring AS (RFC 4271 §9.1.2.2), which makes the relation non-transitive:
     // a plain single-pass reduction then depends on iteration order, so two routers
@@ -274,7 +278,7 @@ fn select_best<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<&'a Path> {
     // neighbour-AS group (MED meaningful there), then reduce across the group
     // winners (different ASes, so `is_better` skips the MED step). Each level is a
     // total order, so the outcome is independent of the input order.
-    let mut best_per_as: BTreeMap<u32, &Path> = BTreeMap::new();
+    let mut best_per_as: BTreeMap<u32, &Arc<Path>> = BTreeMap::new();
     for p in paths {
         best_per_as
             .entry(p.peer_as)
@@ -285,7 +289,7 @@ fn select_best<'a>(paths: impl Iterator<Item = &'a Path>) -> Option<&'a Path> {
             })
             .or_insert(p);
     }
-    let mut best: Option<&Path> = None;
+    let mut best: Option<&Arc<Path>> = None;
     for (_, p) in best_per_as {
         match best {
             Some(b) if !is_better(p, b) => {}
@@ -341,6 +345,23 @@ mod tests {
     }
 
     #[test]
+    fn the_prefixes_of_one_update_share_one_path() {
+        // A full table has far fewer attribute sets than prefixes, so neither the RIB
+        // nor the change it reports may copy the path.
+        let mut rib = BgpRib::new();
+        let shared = Arc::new(path(DEFAULT_LOCAL_PREF, [10, 0, 0, 1]));
+        let peer = ip([10, 0, 0, 1]);
+        for prefix in ["10.1.0.0/16", "10.2.0.0/16"].map(|p| p.parse().unwrap()) {
+            match rib.update(peer, prefix, Arc::clone(&shared)) {
+                Some(RibEvent::Best { path, .. }) => assert!(Arc::ptr_eq(&path, &shared)),
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(Arc::ptr_eq(rib.best(&prefix).unwrap(), &shared));
+            assert!(Arc::ptr_eq(rib.paths(&prefix)[0].1, &shared));
+        }
+    }
+
+    #[test]
     fn select_best_is_deterministic_under_intransitive_med() {
         // MED is compared only within the same neighbour AS, so is_better is
         // non-transitive: within AS100, C(med10) beats A(med20); across ASes the
@@ -353,7 +374,7 @@ mod tests {
             p.med = med;
             p.peer_id = id([0, 0, 0, o]);
             p.peer_addr = ip([10, 0, 0, o]);
-            p
+            Arc::new(p)
         };
         let a = mk(100, 20, 1);
         let b = mk(200, 0, 2);

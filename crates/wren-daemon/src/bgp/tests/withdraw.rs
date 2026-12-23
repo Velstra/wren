@@ -2,6 +2,7 @@
 //! stops being exportable, in every address family, has to end in a withdrawal.
 
 use super::*;
+use wren_bgp::evpn::EvpnKey;
 
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// Another peer, which the learned routes come from.
@@ -43,8 +44,9 @@ type Change = fn(&mut Path);
 struct Rig {
     rd: PeerReader,
     rx: mpsc::Receiver<PeerMsg>,
-    cmd_tx: mpsc::Sender<SessionCmd>,
-    add_path: bool,
+    session: SessionHandle,
+    /// The End-of-RIB marker that comes last.
+    last: (u16, u8),
     /// The unicast routes the peer holds, as `(prefix, Path Identifier)`.
     routes: BTreeSet<(Prefix, u32)>,
     evpn: BTreeSet<EvpnKey>,
@@ -53,38 +55,47 @@ struct Rig {
 
 impl Rig {
     async fn new(local: Local, peer: PeerInfo, caps: Vec<Capability>) -> Self {
-        let add_path = peer.add_path;
-        let (rd, rx, cmd_tx, _, _) =
+        let last = match (peer.vpnv4, peer.evpn) {
+            (true, _) => (AFI_IPV4, SAFI_MPLS_VPN),
+            (_, true) => (AFI_L2VPN, SAFI_EVPN),
+            _ => (AFI_IPV6, SAFI_UNICAST),
+        };
+        let (rd, rx, session, _, _) =
             established_session_with(local, peer, test_peer_open(caps)).await;
         Self {
             rd,
             rx,
-            cmd_tx,
-            add_path,
+            session,
+            last,
             routes: BTreeSet::new(),
             evpn: BTreeSet::new(),
             vpn: BTreeSet::new(),
         }
     }
 
-    /// Hand the session `cmd` and apply every UPDATE it sends for it to what the peer
-    /// holds. Returns how many routes were withdrawn; withdrawing one the peer does not
-    /// hold fails the test.
-    async fn run(&mut self, cmd: SessionCmd) -> usize {
-        self.cmd_tx.try_send(cmd).unwrap();
-        // The IPv6 End-of-RIB comes after everything the command caused.
-        self.cmd_tx.try_send(SessionCmd::SendEndOfRib).unwrap();
+    /// Make `changes` for the session and apply every UPDATE it sends for them to what
+    /// the peer holds. Returns how many routes were withdrawn; withdrawing one the peer
+    /// does not hold fails the test.
+    async fn run(&mut self, changes: impl FnOnce(&mut Lanes)) -> usize {
+        // The End-of-RIB comes after everything the changes caused.
+        change(&self.session, |lanes| {
+            changes(lanes);
+            end_of_rib(lanes);
+        });
         let mut withdrawn = 0;
         loop {
-            let read = self.rd.next(true, AddPath::ipv4(self.add_path));
+            let read = self.rd.next(true, AddPath::ipv4(self.session.add_path));
             let msg = timeout(Duration::from_secs(5), read).await;
             let u = match msg.expect("a message arrives").unwrap() {
                 Message::Keepalive => continue,
                 Message::Update(u) => u,
                 other => panic!("unexpected {other:?}"),
             };
-            if u.end_of_rib() == Some((AFI_IPV6, SAFI_UNICAST)) {
-                return withdrawn;
+            if let Some(marker) = u.end_of_rib() {
+                if marker == self.last {
+                    return withdrawn;
+                }
+                continue;
             }
             withdrawn += self.apply(&u);
         }
@@ -123,6 +134,20 @@ impl Rig {
             self.vpn.extend(nlri.iter().map(|n| n.key()));
         }
         withdrawn
+    }
+
+    /// The best path of `prefix` is now `path`.
+    async fn learn(&mut self, prefix: Prefix, path: Option<Path>) -> usize {
+        let route = path.map(|path| UnicastRoute::Learned(Arc::new(path)));
+        self.run(|lanes| {
+            let nlri = UnicastNlri::from(prefix);
+            lanes.unicast(&nlri).put(nlri, route);
+        })
+        .await
+    }
+
+    async fn originate(&mut self, routes: Vec<OriginRoute>) -> usize {
+        self.run(|lanes| originate(lanes, routes)).await
     }
 }
 
@@ -202,16 +227,19 @@ async fn a_learned_route_that_stops_being_exportable_is_withdrawn() {
     for (why, peer, local, change) in cases {
         let mut rig = Rig::new(local, peer, vec![]).await;
         for prefix in [pfx("10.1.0.0/16"), pfx("2001:db8:1::/48")] {
-            let announce = |path: Path| SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
             let mut refused = exportable(&prefix);
             change(&mut refused);
             for round in 0..2 {
-                assert_eq!(rig.run(announce(exportable(&prefix))).await, 0, "{why}");
+                assert_eq!(
+                    rig.learn(prefix, Some(exportable(&prefix))).await,
+                    0,
+                    "{why}"
+                );
                 assert!(rig.routes.contains(&(prefix, 0)), "{why}: {prefix} held");
-                let withdrawn = rig.run(announce(refused.clone())).await;
+                let withdrawn = rig.learn(prefix, Some(refused.clone())).await;
                 assert_eq!(withdrawn, 1, "{why}: {prefix}, round {round}");
                 // Said once: another change to an unexportable path is not news.
-                assert_eq!(rig.run(announce(refused.clone())).await, 0, "{why}");
+                assert_eq!(rig.learn(prefix, Some(refused.clone())).await, 0, "{why}");
             }
         }
         assert!(rig.routes.is_empty(), "{why}");
@@ -229,9 +257,8 @@ async fn a_reflector_withdraws_from_a_non_client_but_not_from_a_client() {
         };
         let mut rig = Rig::new(test_local(), peer, vec![]).await;
         let prefix = pfx("10.1.0.0/16");
-        let announce = |path| SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
-        rig.run(announce(learned_path(true, TEACHER))).await;
-        let withdrawn = rig.run(announce(learned_path(false, TEACHER))).await;
+        rig.learn(prefix, Some(learned_path(true, TEACHER))).await;
+        let withdrawn = rig.learn(prefix, Some(learned_path(false, TEACHER))).await;
         assert_eq!(withdrawn, withdrawals);
         assert_eq!(rig.routes.contains(&(prefix, 0)), rr_client);
     }
@@ -253,12 +280,12 @@ async fn an_originated_route_that_stops_being_exportable_is_withdrawn() {
     let mut rig = Rig::new(dual_stack_local(), ebgp_peer(), vec![]).await;
     for prefix in ["10.2.0.0/16", "2001:db8:2::/48"] {
         for tag in [NO_EXPORT, NO_ADVERTISE] {
-            let plain = SessionCmd::Advertise(vec![origin(prefix, vec![])]);
-            let tagged = SessionCmd::Advertise(vec![origin(prefix, vec![tag])]);
-            assert_eq!(rig.run(plain).await, 0);
+            assert_eq!(rig.originate(vec![origin(prefix, vec![])]).await, 0);
             assert!(rig.routes.contains(&(pfx(prefix), 0)));
-            assert_eq!(rig.run(tagged.clone()).await, 1, "{prefix} tag {tag:#x}");
-            assert_eq!(rig.run(tagged).await, 0);
+            let tagged = vec![origin(prefix, vec![tag])];
+            let withdrawn = rig.originate(tagged.clone()).await;
+            assert_eq!(withdrawn, 1, "{prefix} tag {tag:#x}");
+            assert_eq!(rig.originate(tagged).await, 0);
         }
     }
     assert!(rig.routes.is_empty());
@@ -291,18 +318,21 @@ async fn no_export_set_by_the_export_filter_is_for_the_peer() {
         (vec![], vec![NO_EXPORT], true),
         (vec![NO_EXPORT], vec![TAG], false),
     ] {
-        let own = SessionCmd::Advertise(vec![origin("10.5.0.0/16", has.clone())]);
-        let path = Path {
-            communities: has.clone(),
-            ..learned_path(true, TEACHER)
-        };
-        let learned = SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
-        for (what, cmd) in [("our own", own), ("learned", learned)] {
+        for ours in [true, false] {
             let local = with_export(test_local(), tag_with(sets.clone()));
             let mut rig = Rig::new(local, ebgp_peer(), vec![]).await;
-            rig.run(cmd).await;
+            if ours {
+                let route = origin("10.5.0.0/16", has.clone());
+                rig.originate(vec![route]).await;
+            } else {
+                let path = Path {
+                    communities: has.clone(),
+                    ..learned_path(true, TEACHER)
+                };
+                rig.learn(prefix, Some(path)).await;
+            }
             let held = rig.routes.contains(&(prefix, 0));
-            assert_eq!(held, announced, "{what}, has {has:x?}, sets {sets:x?}");
+            assert_eq!(held, announced, "ours {ours}, has {has:x?}, sets {sets:x?}");
         }
     }
 }
@@ -313,10 +343,8 @@ async fn a_summary_only_aggregate_withdraws_its_contributors() {
     // brings the aggregate, and the last one that goes takes it away.
     let mut rig = Rig::new(test_local(), test_peer(PEER), vec![]).await;
     let mut originated = BTreeMap::new();
-    let mut advertised = BTreeMap::new();
-    let (tx, mut rx) = mpsc::channel(16);
-    let sessions = HashMap::from([(PEER, tx)]);
-    let teardown = PendingTeardown::default();
+    let mut advertised = Advertised::new();
+    let sessions = Sessions::from([(PEER, idle_session().0)]);
     let aggregate = Aggregate {
         prefix: pfx("10.3.0.0/16"),
         summary_only: true,
@@ -332,33 +360,71 @@ async fn a_summary_only_aggregate_withdraws_its_contributors() {
             &mut originated,
             aggregates,
             &mut advertised,
+            &BgpRib::new(),
             &sessions,
-            &teardown,
-        )
+        );
+        let changes = waiting(&sessions[&PEER]);
+        rig.run(|lanes| {
+            for (nlri, route) in changes {
+                lanes.ipv4.put(nlri, route);
+            }
+        })
         .await;
-        while let Ok(cmd) = rx.try_recv() {
-            rig.run(cmd).await;
-        }
         let held: BTreeSet<_> = held.into_iter().map(|p| (pfx(p), 0)).collect();
         assert_eq!(rig.routes, held);
     }
 }
 
 #[tokio::test]
-async fn a_learned_route_that_goes_leaves_the_originated_one_announced() {
-    // The same prefix is learned and originated here. The peer holds the version
-    // announced last, so only the end of that one is a withdrawal.
+async fn a_route_of_our_own_goes_before_a_learned_one() {
+    // The same prefix is learned and originated here. The peer gets ours as long as
+    // there is one, then the learned one, and a withdrawal only when both are gone.
     let mut rig = Rig::new(test_local(), test_peer(PEER), vec![]).await;
     let prefix = pfx("10.4.0.0/16");
-    let path = learned_path(true, TEACHER);
-    rig.run(SessionCmd::Propagate(vec![PropRoute { prefix, path }]))
-        .await;
-    rig.run(SessionCmd::Advertise(vec![origin("10.4.0.0/16", vec![])]))
-        .await;
-    let learned_gone = SessionCmd::WithdrawPropagated(vec![prefix]);
-    assert_eq!(rig.run(learned_gone).await, 0);
-    assert!(rig.routes.contains(&(prefix, 0)));
-    assert_eq!(rig.run(SessionCmd::Withdraw(vec![prefix])).await, 1);
+    let sessions = Sessions::from([(PEER, idle_session().0)]);
+    let mut rib = BgpRib::new();
+    let (mut originated, mut advertised) = (BTreeMap::new(), Advertised::new());
+    let ours = |route: &UnicastRoute| matches!(route, UnicastRoute::Originated(_));
+    macro_rules! told {
+        () => {{
+            let changes = waiting(&sessions[&PEER]);
+            let kinds: Vec<_> = changes.iter().map(|(_, r)| r.as_ref().map(ours)).collect();
+            let withdrawn = rig
+                .run(|lanes| {
+                    for (nlri, route) in changes {
+                        lanes.ipv4.put(nlri, route);
+                    }
+                })
+                .await;
+            (kinds, withdrawn)
+        }};
+    }
+    macro_rules! redistribute {
+        ($r:expr) => {
+            apply_redistribution($r, &mut originated, &[], &mut advertised, &rib, &sessions)
+        };
+    }
+
+    let learned = rib.update(ip(TEACHER), prefix, learned_path(true, TEACHER));
+    propagate(&learned.unwrap(), &sessions, &advertised);
+    assert_eq!(told!(), (vec![Some(false)], 0), "the learned route");
+    redistribute!(Redistribution::Announce(static_route("10.4.0.0/16")));
+    assert_eq!(told!(), (vec![Some(true)], 0), "ours");
+    let better = Path {
+        local_pref: 500,
+        ..learned_path(true, TEACHER)
+    };
+    let learned = rib.update(ip(TEACHER), prefix, better);
+    propagate(&learned.unwrap(), &sessions, &advertised);
+    assert_eq!(told!(), (vec![], 0), "still ours");
+    redistribute!(Redistribution::Withdraw(prefix));
+    assert_eq!(told!(), (vec![Some(false)], 0), "the learned one again");
+    propagate(
+        &rib.withdraw(ip(TEACHER), prefix).unwrap(),
+        &sessions,
+        &advertised,
+    );
+    assert_eq!(told!(), (vec![None], 1), "gone");
 }
 
 #[tokio::test]
@@ -369,9 +435,14 @@ async fn a_large_withdrawal_is_split_to_the_message_size() {
     let v6 = (0..3000u32).map(|k| format!("2001:db8:{k:x}::/48"));
     let routes: Vec<OriginRoute> = v4.chain(v6).map(|p| origin(&p, vec![])).collect();
     let prefixes: Vec<Prefix> = routes.iter().map(|r| r.prefix).collect();
-    rig.run(SessionCmd::Advertise(routes)).await;
+    rig.originate(routes).await;
     assert_eq!(rig.routes.len(), 6000);
-    assert_eq!(rig.run(SessionCmd::Withdraw(prefixes)).await, 6000);
+    let withdraw = |lanes: &mut Lanes| {
+        for nlri in prefixes.into_iter().map(UnicastNlri::from) {
+            lanes.unicast(&nlri).put(nlri, None);
+        }
+    };
+    assert_eq!(rig.run(withdraw).await, 6000);
 }
 
 fn mac_route(last: u8) -> EvpnNlri {
@@ -401,11 +472,13 @@ async fn an_evpn_route_that_stops_being_exportable_is_withdrawn() {
     };
     let mut rig = Rig::new(test_local(), peer, vec![EVPN_CAP]).await;
     let nlri = mac_route(1);
-    let announce = |path| {
-        SessionCmd::PropagateEvpn(vec![EvpnPropRoute {
-            nlri: mac_route(1),
-            path,
-        }])
+    let offer =
+        |route: Option<EvpnRoute>| |lanes: &mut Lanes| lanes.evpn.put(mac_route(1).key(), route);
+    let learned = |path: &Path| {
+        offer(Some(EvpnRoute::Learned(
+            mac_route(1),
+            Arc::new(path.clone()),
+        )))
     };
     let good = learned_path(true, TEACHER);
     let own = Path {
@@ -418,24 +491,14 @@ async fn an_evpn_route_that_stops_being_exportable_is_withdrawn() {
         ..good.clone()
     };
     for refused in [own, ibgp, no_advertise] {
-        assert_eq!(rig.run(announce(good.clone())).await, 0);
+        assert_eq!(rig.run(learned(&good)).await, 0);
         assert!(rig.evpn.contains(&nlri.key()));
-        assert_eq!(rig.run(announce(refused.clone())).await, 1);
-        assert_eq!(rig.run(announce(refused)).await, 0);
+        assert_eq!(rig.run(learned(&refused)).await, 1);
+        assert_eq!(rig.run(learned(&refused)).await, 0);
     }
-    // A MAC that is also local: the end of the learned route is not the end of ours.
-    rig.run(announce(good)).await;
-    rig.run(SessionCmd::AdvertiseEvpn(vec![EvpnOriginRoute {
-        nlri: nlri.clone(),
-        ext_communities: vec![],
-        next_hop: vec![192, 0, 2, 1],
-        srv6: None,
-        pmsi_vni: None,
-    }]))
-    .await;
-    let gone = |source| SessionCmd::WithdrawEvpn(source, vec![mac_route(1)]);
-    assert_eq!(rig.run(gone(RouteSource::Learned)).await, 0);
-    assert_eq!(rig.run(gone(RouteSource::Originated)).await, 1);
+    rig.run(learned(&good)).await;
+    assert_eq!(rig.run(offer(None)).await, 1);
+    assert_eq!(rig.run(offer(None)).await, 0);
 }
 
 #[tokio::test]
@@ -451,110 +514,83 @@ async fn a_vpn_route_that_stops_being_exportable_is_withdrawn() {
         ..vpn_advert()
     };
     let nlri = plain.nlri;
-    assert_eq!(rig.run(SessionCmd::AdvertiseVpn(vec![plain])).await, 0);
+    let offer = |route: Option<VpnAdvert>| {
+        move |lanes: &mut Lanes| lanes.vpnv4.put(nlri.key(), route.map(Arc::new))
+    };
+    assert_eq!(rig.run(offer(Some(plain))).await, 0);
     assert!(rig.vpn.contains(&nlri.key()));
-    let refuse = SessionCmd::AdvertiseVpn(vec![tagged]);
-    assert_eq!(rig.run(refuse.clone()).await, 1);
-    assert_eq!(rig.run(refuse).await, 0);
-    assert_eq!(rig.run(SessionCmd::WithdrawVpn(vec![nlri])).await, 0);
+    assert_eq!(rig.run(offer(Some(tagged.clone()))).await, 1);
+    assert_eq!(rig.run(offer(Some(tagged))).await, 0);
+    assert_eq!(rig.run(offer(None)).await, 0);
 }
 
 #[tokio::test]
 async fn an_evpn_best_route_that_moves_between_peers_reaches_both() {
-    // Peers A and B both offer the MAC. Each time the best one changes hands, the peer
-    // that now teaches it is told (its session turns that into a withdrawal), and the
-    // other one gets the new route with the right next hop.
-    let (a, b, c) = ([10, 0, 0, 1], [10, 0, 0, 2], [10, 0, 0, 3]);
-    let props = PeerProps {
+    // Peers A and B both offer the MAC, and peer A is under test. Each time the best
+    // route changes hands, A is told: the end of its own route here is a withdrawal, and
+    // B's route comes with B's next hop.
+    let (a, b) = ([127, 0, 0, 1], [10, 0, 0, 2]);
+    let peer = PeerInfo {
         evpn: true,
-        ..evpn_props()
+        rr_client: true,
+        ..test_peer(PEER)
     };
-    let local = Local {
-        peers: HashMap::from([a, b, c].map(|p| (ip(p), props))),
-        ..test_local()
-    };
-    let mut sessions = HashMap::new();
-    let mut queues = BTreeMap::new();
-    for peer in [a, b, c] {
-        let (tx, rx) = mpsc::channel(16);
-        sessions.insert(ip(peer), tx);
-        queues.insert(ip(peer), rx);
-    }
-    let mut from = BTreeMap::new();
+    let mut rig = Rig::new(test_local(), peer, vec![EVPN_CAP]).await;
+    let sessions = Sessions::from([(PEER, idle_session().0)]);
+    let mut originated = EvpnOriginated::new();
     let mut rib = EvpnRib::new();
     let mut mh = MhTable::new(Ipv4Addr::new(192, 0, 2, 1).into(), vec![], vec![]);
-    let teardown = PendingTeardown::default();
-    // What each peer is told after a RIB change: the next hop, or None for "withdrawn".
-    let mut told = async |ev: Option<EvpnRibEvent>| {
-        handle_evpn_event(
-            ev.expect("the best route changes"),
-            &mut [],
-            &mut [],
-            &mut mh,
-            &mut from,
-            &mut vec![],
-            &local,
-            &sessions,
-            &teardown,
-        )
-        .await;
-        let mut out: BTreeMap<IpAddr, Option<IpAddr>> = BTreeMap::new();
-        for (peer, rx) in &mut queues {
-            while let Ok(cmd) = rx.try_recv() {
-                let seen = match cmd {
-                    SessionCmd::PropagateEvpn(r) => Some(r[0].path.next_hop),
-                    SessionCmd::WithdrawEvpn(RouteSource::Learned, _) => None,
-                    _ => panic!("unexpected command"),
-                };
-                assert!(out.insert(*peer, seen).is_none(), "told once");
-            }
-        }
-        out
-    };
+    macro_rules! tell {
+        ($ev:expr) => {{
+            handle_evpn_event(
+                $ev.expect("the best route changes"),
+                &mut [],
+                &mut [],
+                &mut mh,
+                &mut vec![],
+                &originated,
+                &sessions,
+            );
+            tell!()
+        }};
+        () => {{
+            let changes = sessions[&PEER].routes.take(|lanes| lanes.evpn.take(10).0);
+            rig.run(|lanes| changes.into_iter().for_each(|(n, r)| lanes.evpn.put(n, r)))
+                .await
+        }};
+    }
     let better = Path {
         local_pref: 200,
         ..learned_path(false, b)
     };
+    let held = BTreeSet::from([mac_route(1).key()]);
+    assert_eq!(
+        tell!(rib.update(ip(a), mac_route(1), learned_path(false, a))),
+        0
+    );
+    assert!(rig.evpn.is_empty(), "its own route");
+    assert_eq!(tell!(rib.update(ip(b), mac_route(1), better)), 0);
+    assert_eq!(rig.evpn, held, "B's route");
+    assert_eq!(tell!(rib.withdraw(ip(b), mac_route(1))), 1);
+    assert_eq!(tell!(rib.withdraw(ip(a), mac_route(1))), 0);
 
-    let ev = rib.update(ip(a), mac_route(1), learned_path(false, a));
-    let only_a = BTreeMap::from([(ip(b), Some(ip(a))), (ip(c), Some(ip(a)))]);
-    assert_eq!(told(ev).await, only_a, "nothing to tell the teacher");
-
-    let ev = rib.update(ip(b), mac_route(1), better);
-    let all_b = BTreeMap::from([a, b, c].map(|p| (ip(p), Some(ip(b)))));
-    assert_eq!(told(ev).await, all_b, "B holds A's route until now");
-
-    let ev = rib.withdraw(ip(b), mac_route(1));
-    let all_a = BTreeMap::from([a, b, c].map(|p| (ip(p), Some(ip(a)))));
-    assert_eq!(told(ev).await, all_a, "back to A, with A's next hop");
-
-    let ev = rib.withdraw(ip(a), mac_route(1));
-    let gone = BTreeMap::from([(ip(b), None), (ip(c), None)]);
-    assert_eq!(told(ev).await, gone);
-}
-
-/// An iBGP neighbour as the central task sees it.
-fn evpn_props() -> PeerProps {
-    PeerProps {
-        remote_as: 65001,
-        rr_client: false,
-        peer_type: PeerType::Ibgp,
-        ttl_security: None,
-        max_prefix: None,
-        require_policy: false,
-        add_path: false,
-        ext_nexthop: false,
-        evpn: false,
-        flowspec: false,
-        srpolicy: false,
-        link_state: false,
-        vpnv4: false,
-        role: None,
-        local_as: None,
-        ebgp_multihop: None,
-        hold_time: None,
-        shutdown: false,
-    }
+    // A MAC that is also local: ours goes first, and leaves the learned one behind.
+    let ours = Arc::new(EvpnOriginRoute {
+        nlri: mac_route(1),
+        ext_communities: vec![],
+        next_hop: vec![192, 0, 2, 1],
+        srv6: None,
+        pmsi_vni: None,
+    });
+    let offered = EvpnRoute::Originated(Arc::clone(&ours));
+    offer_evpn_route(sessions.values(), &mac_route(1).key(), Some(offered));
+    originated.insert(mac_route(1).key(), ours);
+    assert_eq!(tell!(), 0);
+    assert_eq!(rig.evpn, held, "ours");
+    let learned = rib.update(ip(b), mac_route(1), learned_path(false, b));
+    assert_eq!(tell!(learned), 0);
+    assert_eq!(tell!(rib.withdraw(ip(b), mac_route(1))), 0);
+    assert_eq!(rig.evpn, held, "still ours");
 }
 
 const ADD_PATH_CAP: fn() -> Capability =
@@ -572,6 +608,9 @@ async fn an_add_path_that_stops_being_exportable_is_withdrawn_under_its_id() {
         ("an IPv6 next hop toward iBGP", test_peer(PEER), |p| {
             p.next_hop = "2001:db8::7".parse().unwrap()
         }),
+        ("the path is the peer's own", ebgp_peer(), |p| {
+            p.peer_addr = PEER
+        }),
     ];
     for (why, peer, change) in cases {
         let peer = PeerInfo {
@@ -580,19 +619,21 @@ async fn an_add_path_that_stops_being_exportable_is_withdrawn_under_its_id() {
         };
         let mut rig = Rig::new(test_local(), peer, vec![ADD_PATH_CAP()]).await;
         let prefix = pfx("10.5.0.0/16");
-        let route = |path_id, path| AddPathRoute {
-            prefix,
-            path_id,
-            path,
-        };
         let good = learned_path(true, TEACHER);
         let mut refused = good.clone();
         change(&mut refused);
-        let both = vec![route(1, good.clone()), route(2, good)];
-        rig.run(SessionCmd::AdvertiseAddPath(both)).await;
+        let offer = |lanes: &mut Lanes, path_id, path: &Path| {
+            let route = UnicastRoute::Learned(Arc::new(path.clone()));
+            lanes.ipv4.put(UnicastNlri { prefix, path_id }, Some(route));
+        };
+        let both = |lanes: &mut Lanes| {
+            offer(lanes, 1, &good);
+            offer(lanes, 2, &good);
+        };
+        assert_eq!(rig.run(both).await, 0, "{why}");
         assert_eq!(rig.routes.len(), 2, "{why}");
-        let change = SessionCmd::AdvertiseAddPath(vec![route(2, refused)]);
-        assert_eq!(rig.run(change).await, 1, "{why}");
+        let withdrawn = rig.run(|lanes| offer(lanes, 2, &refused)).await;
+        assert_eq!(withdrawn, 1, "{why}");
         assert_eq!(rig.routes, BTreeSet::from([(prefix, 1)]), "{why}");
     }
 }
@@ -608,43 +649,32 @@ async fn an_add_path_peer_hears_of_every_path_that_leaves_the_rib() {
     rib.update_with_id(a, 1, prefix, learned_path(true, [10, 0, 0, 1]));
     rib.update_with_id(a, 2, prefix, learned_path(true, [10, 0, 0, 1]));
     rib.update(b, prefix, learned_path(true, [10, 0, 0, 2]));
-    let local = Local {
-        peers: HashMap::from([(out, evpn_props())]),
-        ..test_local()
+    let session = SessionHandle {
+        add_path: true,
+        ..idle_session().0
     };
-    let (tx, mut rx) = mpsc::channel(16);
-    let sessions = HashMap::from([(out, tx)]);
-    let teardown = PendingTeardown::default();
-    let (mut state, send) = (AddPathState::default(), HashSet::from([out]));
+    let sessions = Sessions::from([(out, session)]);
+    let mut state = AddPathState::default();
     let (updates, _router) = mpsc::channel(16);
-    macro_rules! tell {
-        () => {
-            propagate_addpath_all(
-                [prefix],
-                &rib,
-                &local,
-                &mut state,
-                &send,
-                &sessions,
-                &teardown,
-            )
-            .await
-        };
-    }
-    tell!();
-    let Ok(SessionCmd::AdvertiseAddPath(routes)) = rx.try_recv() else {
-        panic!("expected the three paths");
-    };
-    assert_eq!(routes.len(), 3);
+    propagate_paths([prefix], &rib, &mut state, &sessions);
+    let offered = waiting(&sessions[&out]);
+    assert_eq!(offered.len(), 3);
+    assert!(offered.iter().all(|(n, r)| n.path_id > 0 && r.is_some()));
 
-    flush_stale(a, [prefix], &mut rib, 0, &updates, &sessions, &teardown).await;
+    let advertised = Advertised::new();
+    flush_stale(a, [prefix], &mut rib, 0, &updates, &sessions, &advertised).await;
     assert_eq!(rib.paths(&prefix).len(), 1, "both of A's paths are gone");
-    while rx.try_recv().is_ok() {} // the best-path command, which ADD-PATH ignores
-    tell!();
-    let Ok(SessionCmd::WithdrawAddPath(p, ids)) = rx.try_recv() else {
-        panic!("expected a withdrawal");
+    propagate_paths([prefix], &rib, &mut state, &sessions);
+    let told = waiting(&sessions[&out]);
+    let ids = |gone: bool| -> BTreeSet<u32> {
+        let of = told
+            .iter()
+            .filter(|(n, r)| n.path_id > 0 && r.is_none() == gone);
+        of.map(|(n, _)| n.path_id).collect()
     };
-    assert_eq!((p, ids.len()), (prefix, 2));
+    assert_eq!((ids(true).len(), ids(false).len()), (2, 1));
+    // The best path moved as well. It has no identifier of its own for this peer.
+    assert!(told.iter().all(|(n, r)| n.path_id > 0 || r.is_none()));
 }
 
 #[test]
@@ -670,7 +700,10 @@ fn rpki_revalidation_covers_every_path_not_only_the_best() {
 async fn a_peer_over_its_prefix_limit_reports_down() {
     // The central task drops the peer's routes of every address family on Down.
     let mut rig = Rig::new(test_local(), test_peer(PEER), vec![]).await;
-    rig.cmd_tx.try_send(SessionCmd::CeaseOverLimit).unwrap();
+    rig.session
+        .cmd
+        .try_send(SessionCmd::CeaseOverLimit)
+        .unwrap();
     let msg = timeout(Duration::from_secs(2), rig.rx.recv()).await;
     assert!(matches!(msg, Ok(Some(PeerMsg::Down { .. }))));
 }

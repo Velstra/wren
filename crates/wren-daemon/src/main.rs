@@ -22,6 +22,7 @@ mod bfd_path;
 mod bfd_rx;
 mod bfd_vrf;
 mod bgp;
+mod bgp_reload;
 mod bgp_vpn;
 mod bmp;
 mod bmp_feed;
@@ -1508,22 +1509,12 @@ async fn main() -> Result<()> {
         reload_tx,
         reload_status.clone(),
     );
-    // Only diff BGP neighbours when BGP is running: the engine is spawned only when it was
-    // enabled at startup, so an added neighbour has an engine to bring it up.
-    let bgp_reconfig_enabled = bgp_enabled;
-    // The neighbour set the running BGP engine holds, by transport address — the baseline
-    // the next reload diffs against. Seeded from the startup config.
-    let mut known_bgp_peers: std::collections::HashSet<std::net::IpAddr> = cfg
-        .bgp
-        .as_ref()
-        .filter(|b| b.enabled)
-        .map(|b| {
-            b.neighbor
-                .iter()
-                .filter_map(|n| parse_neighbor_addr(&n.address).ok().map(|(addr, _)| addr))
-                .collect()
-        })
-        .unwrap_or_default();
+    // What the BGP engine works with: the baseline the next reload compares with. The
+    // engine is spawned only if BGP is enabled at startup.
+    let bgp_started = cfg.bgp.as_ref().filter(|b| b.enabled);
+    let bgp_peers = bgp_started.and_then(|b| build_bgp_config(&cfg, b, &by_name).ok());
+    let mut bgp_running =
+        bgp_reload::Running::new(&cfg, &bgp_peers.map(|b| b.peers).unwrap_or_default());
     // SIGTERM is what an init system (systemd `stop`, a container runtime) sends to
     // ask for shutdown — Ctrl-C only delivers SIGINT. Without this, a `systemctl
     // stop wren` hard-kills the process and NONE of the graceful-shutdown work runs
@@ -1594,8 +1585,7 @@ async fn main() -> Result<()> {
                         let start = || bfd_launcher.ensure_running(|| bfd_engine_config(bfd));
                         sessions.reload(&reloaded.cfg, start).await;
                     }
-                    apply_protocol_reload(reloaded, &bgp_reload_tx, bgp_reconfig_enabled,
-                        &mut known_bgp_peers, &mut supervisor);
+                    apply_protocol_reload(reloaded, &bgp_reload_tx, &mut bgp_running, &mut supervisor);
                 }
             }
             _ = received(&mut hup) => reloads.on_hangup(),
@@ -2547,39 +2537,30 @@ fn begin_reload(
 fn apply_protocol_reload(
     reloaded: ReloadedConfig,
     bgp_reload_tx: &mpsc::Sender<bgp::BgpReconfig>,
-    bgp_reconfig_enabled: bool,
-    known_bgp_peers: &mut std::collections::HashSet<std::net::IpAddr>,
+    bgp_running: &mut bgp_reload::Running,
     supervisor: &mut reload::Supervisor,
 ) {
-    // BGP neighbour hot-reload: diff the re-read neighbour set against the running one
-    // and send the add/remove delta to the BGP engine.
-    if bgp_reconfig_enabled {
-        if let Some(new_peers) = reloaded.bgp_peers {
-            let new_set: std::collections::HashSet<std::net::IpAddr> =
-                new_peers.iter().map(|p| p.addr).collect();
-            let add: Vec<bgp::BgpPeerCfg> = new_peers
-                .into_iter()
-                .filter(|p| !known_bgp_peers.contains(&p.addr))
-                .collect();
-            let remove: Vec<std::net::IpAddr> = known_bgp_peers
-                .iter()
-                .copied()
-                .filter(|a| !new_set.contains(a))
-                .collect();
-            if add.is_empty() && remove.is_empty() {
-                *known_bgp_peers = new_set;
-            } else {
-                let (added, removed) = (add.len(), remove.len());
-                if bgp_reload_tx
-                    .try_send(bgp::BgpReconfig { add, remove })
-                    .is_err()
-                {
-                    warn!("BGP engine gone; neighbour hot-reload skipped");
-                } else {
-                    info!(added, removed, "BGP neighbours hot-reloaded");
-                    *known_bgp_peers = new_set;
-                }
-            }
+    // BGP: hand the neighbours that come and go to the engine, and name every other
+    // change, which the engine does not take over.
+    let peers = reloaded.bgp_peers.unwrap_or_default();
+    let changes = bgp_running.changes(&reloaded.cfg, &peers);
+    if !changes.needs_restart.is_empty() {
+        warn!(
+            changed = changes.needs_restart.join(", "),
+            "BGP keeps its old settings: the change takes effect when wren is restarted"
+        );
+    }
+    let bgp::BgpReconfig { add, remove } = &changes.neighbors;
+    if !add.is_empty() || !remove.is_empty() {
+        if bgp_reload_tx.try_send(changes.neighbors.clone()).is_err() {
+            warn!("BGP engine gone; neighbour hot-reload skipped");
+        } else {
+            info!(
+                added = add.len(),
+                removed = remove.len(),
+                "BGP neighbours hot-reloaded"
+            );
+            bgp_running.follow(changes);
         }
     }
     // Dynamic protocol engines (OSPF/OSPFv3, RIP/RIPng, Babel, IS-IS, VRRP): start,

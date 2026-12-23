@@ -235,9 +235,14 @@ A manual stop or a received NOTIFICATION returns any state to Idle. An UPDATE in
 
 ### Operate sessions
 
+A session keeps the routes it has yet to announce in a table with one entry per route. A route that changes again replaces its waiting entry, so a peer that is slow to read delays nobody else. A peer that takes no data for the hold time is reset.
+
+Plan about 100–160 bytes of memory per route and peer for what each peer holds, so about 100 MB per peer with 1,000,000 routes. A peer that has fallen behind needs about 110 bytes more for each waiting route. The path attributes are stored once for all routes of an UPDATE and are shared between the peers. Measured on x86-64 with 200,000 and 1,000,000 IPv4 routes.
+
 | Capability | What to verify | Lab |
 | --- | --- | --- |
 | <a id="connection-collision-detection-rfc-4271-68"></a>Connection collisions | Check which session remains when both neighbors initiate. | [bgp-collision](https://github.com/Velstra/wren/blob/main/scripts/bgp-collision-smoke.sh) |
+| <a id="large-tables"></a>Large tables | Load 50,000 routes, changes included, past a peer that stops reading. Pass another number of routes to the script to test that. | [bgp-load](https://github.com/Velstra/wren/blob/main/scripts/bgp-load-smoke.sh) |
 | <a id="ttl-security-gtsm-rfc-5082"></a>TTL security | Set the expected hop distance consistently on both peers. | [bgp-ttl-security](https://github.com/Velstra/wren/blob/main/scripts/bgp-ttl-security-smoke.sh) |
 | <a id="tcp-md5-authentication-passwords-rfc-2385"></a>TCP-MD5 | Configure matching peer authentication on a supported Linux kernel. | [bgp-password-v6](https://github.com/Velstra/wren/blob/main/scripts/bgp-password-v6-smoke.sh) |
 | <a id="tcp-ao-authentication-rfc-5925"></a>TCP-AO | Negotiate a session on a kernel with TCP-AO support. | [bgp-tcp-ao](https://github.com/Velstra/wren/blob/main/scripts/bgp-tcp-ao-smoke.sh) |
