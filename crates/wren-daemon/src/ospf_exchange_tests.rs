@@ -1243,6 +1243,7 @@ async fn an_asbr_is_announced_into_the_other_areas() {
         lsa.stamp();
         area_1.install(lsa);
     }
+    meet_in(first, AREA_1, HIGH);
     first.originate_summaries().await;
     assert_eq!(asbrs_announced_into(first, AREA_1), []);
     assert_eq!(asbrs_announced_into(first, BACKBONE), []);
@@ -1378,4 +1379,40 @@ async fn an_update_that_ends_in_a_bad_request_is_not_forgotten() {
     assert!(speaker.spf_due.is_some());
     let kinds: Vec<u8> = sent().iter().map(|p| kind(p)).collect();
     assert!(kinds.contains(&UPDATE) && kinds.contains(&ACK), "{kinds:?}");
+}
+
+/// Each of two links to the same router is a next hop of its own, as long as the neighbour
+/// there is Full. The other end still has both in its LSA.
+#[tokio::test]
+async fn a_link_is_a_next_hop_while_its_neighbour_is_full() {
+    use NeighborState::{Down, ExStart, Full, Loading};
+    let mut speaker = two_links().await;
+    let (network, external) = external_route_of(HIGH);
+    speaker.external_lsdb.install(external);
+    for (states, expected) in [
+        ([Full, Full], vec![far_end(8), far_end(9)]),
+        ([Down, Full], vec![far_end(9)]),
+        ([Full, Full], vec![far_end(8), far_end(9)]),
+        ([Full, ExStart], vec![far_end(8)]),
+        ([Loading, Down], vec![]),
+    ] {
+        for (iface, state) in speaker.ifaces.iter_mut().zip(states) {
+            iface.neighbors.get_mut(&HIGH).unwrap().fsm.state = state;
+        }
+        speaker.reoriginate_and_flood().await;
+        let (tx, mut rx) = mpsc::channel(100);
+        speaker.updates = tx;
+        speaker.run_spf_and_announce().await;
+        let mut gateways = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            match update {
+                RouteUpdate::Announce(route) if route.prefix == network => {
+                    gateways = route.nexthops.iter().filter_map(|n| n.gateway).collect();
+                }
+                _ => {}
+            }
+        }
+        gateways.sort();
+        assert_eq!(gateways, expected, "{states:?}");
+    }
 }

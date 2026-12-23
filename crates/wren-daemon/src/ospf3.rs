@@ -3731,6 +3731,56 @@ mod tests {
         speaker.ifaces[0].link_lsdb.install(lsa);
     }
 
+    /// The neighbour's end of the link `n` below.
+    pub(super) fn far_end(n: u8) -> IpAddr {
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n.into()).into()
+    }
+
+    /// A speaker with the interfaces 8 and 9 to the same router, `HIGH`.
+    pub(super) async fn two_links() -> Ospf {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let mut lsa = router_lsa([0; 4], HIGH.octets(), 1);
+        let LsaBody::Router(body) = &mut lsa.body else {
+            unreachable!()
+        };
+        for n in [8, 9] {
+            attach(&mut speaker, BACKBONE, n);
+            let interface_id = u32::from(n);
+            let iface = speaker.ifaces.last_mut().unwrap();
+            let IpAddr::V6(link_local_address) = far_end(n) else {
+                unreachable!()
+            };
+            let mut link_lsa = router_lsa([0, 0, 0, n], HIGH.octets(), 1);
+            link_lsa.header.ls_type = LsType::Link;
+            link_lsa.body = LsaBody::Link(LinkLsa {
+                router_priority: 1,
+                options: SELF_OPTIONS,
+                link_local_address,
+                prefixes: Vec::new(),
+            });
+            iface.link_lsdb.install(link_lsa);
+            let mut neighbor = Ospf3Neighbor::new(HIGH, link_local_address, 0);
+            neighbor.fsm.interface_id = interface_id;
+            iface.neighbors.insert(HIGH, neighbor);
+            // In the opposite order.
+            body.links.insert(
+                0,
+                RouterLink {
+                    link_type: RouterLinkType::PointToPoint,
+                    metric: 10,
+                    interface_id,
+                    neighbor_interface_id: iface.interface_id,
+                    neighbor_router_id: LOW,
+                },
+            );
+        }
+        speaker.ifaces.remove(0);
+        speaker.areas.get_mut(&BACKBONE).unwrap().lsdb.install(lsa);
+        speaker
+    }
+
+    pub(super) fn meet_in(_: &mut Ospf, _: Ipv4Addr, _: Ipv4Addr) {}
+
     pub(super) fn add_neighbor(speaker: &mut Ospf, id: Ipv4Addr, state: NeighborState) {
         let mut neighbor = Ospf3Neighbor::new(id, Ipv6Addr::UNSPECIFIED, 0);
         neighbor.fsm.state = state;

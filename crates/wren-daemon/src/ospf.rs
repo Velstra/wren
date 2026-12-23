@@ -54,7 +54,7 @@ use wren_ospf::packet::{
     max_body_len, Auth, Body, DatabaseDescription, Header, Hello, LinkStateAck, LinkStateRequest,
     LinkStateUpdate, LsRequest, Packet, DD_FLAG_INIT, DD_FLAG_MASTER, DD_FLAG_MORE,
 };
-use wren_ospf::spf::{self, AsbrPath, ForwardingPaths, SpfRoute};
+use wren_ospf::spf::{self, AsbrPath, ForwardingPaths, P2pNeighbor, SpfResult, SpfRoute};
 use wren_ospf::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
     LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_NP,
@@ -2556,13 +2556,8 @@ impl Ospf {
             return;
         }
         let areas: Vec<Ipv4Addr> = self.areas.keys().copied().collect();
-        let intra: BTreeMap<Ipv4Addr, spf::SpfResult> = areas
-            .iter()
-            .map(|a| {
-                let result = spf::compute(&self.areas[a].lsdb, self.cfg.router_id);
-                (*a, result)
-            })
-            .collect();
+        let intra: BTreeMap<Ipv4Addr, spf::SpfResult> =
+            areas.iter().map(|a| (*a, self.intra_area(*a))).collect();
 
         // What other border routers announce into the backbone, and is not inside an area of
         // ours.
@@ -2980,6 +2975,23 @@ impl Ospf {
         self.last_spf = Some(tokio::time::Instant::now());
     }
 
+    /// The SPF of one area.
+    fn intra_area(&self, area: Ipv4Addr) -> SpfResult {
+        let ifaces = self.ifaces.iter().filter(|i| i.area == area);
+        let neighbors: Vec<P2pNeighbor> = ifaces
+            .flat_map(|i| {
+                let all = i.neighbors.values();
+                let full = all.filter(|n| n.fsm.state == NeighborState::Full);
+                full.map(|n| P2pNeighbor {
+                    router_id: n.fsm.router_id,
+                    local: i.addr,
+                    addr: n.addr,
+                })
+            })
+            .collect();
+        spf::compute(&self.areas[&area].lsdb, self.cfg.router_id, &neighbors)
+    }
+
     /// Run an SPF per area, fold in the inter-area routes (§16.2) and reconcile
     /// the announced routes with the router. Intra-area routes win over inter-area
     /// (§16): a prefix reachable intra-area is never overridden by a summary.
@@ -3001,7 +3013,7 @@ impl Ospf {
 
         // Intra-area routes (best by cost across areas).
         for area in &areas {
-            let res = spf::compute(&self.areas[area].lsdb, self.cfg.router_id);
+            let res = self.intra_area(*area);
             if self.is_nssa(*area) {
                 nssas.push((*area, res.clone()));
             }
@@ -3043,7 +3055,7 @@ impl Ospf {
             areas.clone()
         };
         for area in sources {
-            let res = spf::compute(&self.areas[&area].lsdb, self.cfg.router_id);
+            let res = self.intra_area(area);
             for (id, path) in
                 spf::inter_area_asbrs(&self.areas[&area].lsdb, &res, self.cfg.router_id)
             {
@@ -4316,6 +4328,50 @@ mod tests {
     /// OSPFv2 finds the next hop in the Router-LSA.
     pub(super) fn learn_link_lsa(_: &mut Ospf, _: Ipv4Addr) {}
 
+    /// The neighbour's end of the link `n` below.
+    pub(super) fn far_end(n: u8) -> IpAddr {
+        Ipv4Addr::new(10, 0, n, 2).into()
+    }
+
+    /// A speaker with the interfaces 8 and 9 to the same router, `HIGH`.
+    pub(super) async fn two_links() -> Ospf {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let mut lsa = router_lsa(HIGH.octets(), HIGH.octets(), 1);
+        let LsaBody::Router(body) = &mut lsa.body else {
+            unreachable!()
+        };
+        // In the opposite order.
+        for n in [9, 8] {
+            body.links.push(RouterLink {
+                link_id: LOW,
+                link_data: Ipv4Addr::new(10, 0, n, 2),
+                link_type: RouterLinkType::PointToPoint,
+                metric: 10,
+            });
+        }
+        for n in [8, 9] {
+            attach(&mut speaker, BACKBONE, n);
+            let neighbor = OspfNeighbor::new(HIGH, Ipv4Addr::new(10, 0, n, 2), 0);
+            let iface = speaker.ifaces.last_mut().unwrap();
+            iface.neighbors.insert(HIGH, neighbor);
+        }
+        speaker.ifaces.remove(0);
+        speaker.areas.get_mut(&BACKBONE).unwrap().lsdb.install(lsa);
+        speaker
+    }
+
+    /// `id` is a Full neighbour in `area` as well, over an interface with the address that
+    /// the links in the Router-LSAs have.
+    pub(super) fn meet_in(speaker: &mut Ospf, area: Ipv4Addr, id: Ipv4Addr) {
+        let addr = speaker.ifaces[0].addr;
+        let mut others = speaker.ifaces.iter_mut().skip(1);
+        let iface = others.find(|i| i.area == area).unwrap();
+        iface.addr = addr;
+        let mut neighbor = OspfNeighbor::new(id, ip("10.9.9.9"), 0);
+        neighbor.fsm.state = NeighborState::Full;
+        iface.neighbors.insert(id, neighbor);
+    }
+
     pub(super) fn add_neighbor(speaker: &mut Ospf, id: Ipv4Addr, state: NeighborState) {
         let mut neighbor = OspfNeighbor::new(id, Ipv4Addr::UNSPECIFIED, 0);
         neighbor.fsm.state = state;
@@ -4606,12 +4662,9 @@ mod tests {
         speaker.ifaces[0].addr = ip("10.1.0.1");
         speaker.ifaces[0].area = area;
         speaker.local = LocalAddrs::fixed(&["10.1.0.1"], &["test0"]);
-        speaker.ifaces[0]
-            .neighbors
-            .get_mut(&HIGH)
-            .unwrap()
-            .fsm
-            .state = NeighborState::Full;
+        let neighbor = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        neighbor.fsm.state = NeighborState::Full;
+        neighbor.addr = ip("10.1.0.2");
         let mut db = Area::new();
         for (id, peer, addr, network) in [
             (LOW, HIGH, "10.1.0.1", "10.1.0.0"),
@@ -4745,6 +4798,7 @@ mod tests {
             area.lsdb.install(lsa);
         }
         speaker.areas.insert(BACKBONE, area);
+        meet_in(&mut speaker, BACKBONE, abr);
         let announced = |speaker: &Ospf, area| -> Vec<_> {
             let own = |l: &&Lsa| l.header.advertising_router == LOW && l.header.ls_age < MAX_AGE;
             let lsdb = &speaker.areas[&area].lsdb;

@@ -846,6 +846,10 @@ follows [Semantic Versioning](https://semver.org/).
   address of a type-7 LSA. Without one the border router does not translate the LSA, and
   the route was missing in all other areas. Now another address on a network of the
   interface is used.
+- **OSPFv2 and OSPFv3 use parallel links to the same router.** Of several point-to-point
+  links with the same cost only the first one was used. With OSPFv2, a route could also
+  have the neighbor's address on another link than the one it was calculated for.
+  Traffic is now spread over all of them, because `cost` applies to every interface.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it
   receives.** Wren called itself a border router then and ignored them, so it had no route
   to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,
