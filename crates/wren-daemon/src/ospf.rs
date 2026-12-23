@@ -4886,6 +4886,7 @@ mod tests {
             let on_eth0 = connected::IfaceAddr {
                 addr: addr.into(),
                 len,
+                other_end: None,
                 loopback: false,
             };
             (addr, on_eth0)

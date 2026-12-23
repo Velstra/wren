@@ -53,6 +53,11 @@ pub struct IfaceAddr {
     pub addr: IpAddr,
     /// The prefix length it is configured with.
     pub len: u8,
+    /// The address at the other end, if it is configured with one: `10.0.0.1 peer
+    /// 10.0.0.2/32`, as usual on a tunnel. The kernel has a route to it, while the network of
+    /// the own address is only the address itself.
+    #[cfg_attr(not(feature = "isis"), allow(dead_code))]
+    pub other_end: Option<IpAddr>,
     /// Whether the interface is a loopback.
     pub loopback: bool,
 }
@@ -146,11 +151,27 @@ impl IfaceAddrs {
             let addr = IfaceAddr {
                 addr: a.addr,
                 len: a.len,
+                other_end: a.other_end,
                 loopback,
             };
             all.entry(a.interface).or_default().push(addr);
         }
         Ok(Self(all))
+    }
+
+    /// These addresses, given as interface, address and length.
+    #[cfg(all(test, feature = "isis"))]
+    pub fn for_tests(addrs: &[(&str, &str, u8)]) -> Self {
+        let mut all: HashMap<String, Vec<IfaceAddr>> = HashMap::new();
+        for (ifname, addr, len) in addrs {
+            all.entry(ifname.to_string()).or_default().push(IfaceAddr {
+                addr: addr.parse().unwrap(),
+                len: *len,
+                other_end: None,
+                loopback: *ifname == "lo",
+            });
+        }
+        Self(all)
     }
 
     /// The IPv4 and IPv6 addresses of `ifname`, in the kernel's order (the primary
@@ -163,7 +184,7 @@ impl IfaceAddrs {
 }
 
 /// The addresses of the one interface `ifname`, as [`IfaceAddrs::of`] has them.
-#[cfg(any(feature = "isis", all(test, feature = "_ifaddr")))]
+#[cfg(all(test, feature = "_ifaddr"))]
 pub fn addresses(ifname: &str) -> io::Result<Vec<IfaceAddr>> {
     Ok(IfaceAddrs::read()?.of(ifname).to_vec())
 }
@@ -199,25 +220,29 @@ pub struct ConnectedNet {
 /// Discover the IPv4/IPv6 networks directly attached to `ifnames`, each once.
 /// Interfaces not in the list, non-contiguous netmasks, IPv6 link-local prefixes and
 /// the host-only addresses [`IfaceAddrs::of`] leaves out are skipped.
-#[cfg(feature = "_connected")]
+#[cfg(any(feature = "rip", feature = "babel"))]
 pub fn discover(ifnames: &[String]) -> io::Result<Vec<ConnectedNet>> {
-    let addrs = IfaceAddrs::read()?;
-    let mut out: Vec<ConnectedNet> = Vec::new();
-    let mut seen = HashSet::new();
-    for ifname in ifnames {
-        if !seen.insert(ifname) {
-            continue; // listed twice
+    Ok(IfaceAddrs::read()?.attached(ifnames))
+}
+
+#[cfg(feature = "_connected")]
+impl IfaceAddrs {
+    /// [`discover`] in this reading.
+    pub fn attached<'a>(&self, ifnames: impl IntoIterator<Item = &'a String>) -> Vec<ConnectedNet> {
+        let mut out: Vec<ConnectedNet> = Vec::new();
+        let mut seen = HashSet::new();
+        for ifname in ifnames {
+            if !seen.insert(ifname) {
+                continue; // listed twice
+            }
+            let networks = networks(self.of(ifname)).into_iter();
+            out.extend(networks.map(|prefix| ConnectedNet {
+                ifname: ifname.clone(),
+                prefix,
+            }));
         }
-        out.extend(
-            networks(addrs.of(ifname))
-                .into_iter()
-                .map(|prefix| ConnectedNet {
-                    ifname: ifname.clone(),
-                    prefix,
-                }),
-        );
+        out
     }
-    Ok(out)
 }
 
 /// Resolve the local interface facing a BGP transport whose local IPv4 address is
@@ -242,18 +267,6 @@ fn link_local_beside(addrs: &[InterfaceAddress], local: IpAddr) -> Option<(Strin
     Some((ifname.clone(), addrs.iter().find_map(link_local)?))
 }
 
-/// The addresses at the other end of `ifname`, for its addresses that are configured
-/// with one: `10.0.0.1 peer 10.0.0.2/32`, as usual on a tunnel. The kernel has a route
-/// to them, while the network of the own address is only the address itself.
-#[cfg(feature = "isis")]
-pub fn peer_addresses(ifname: &str) -> Vec<IpAddr> {
-    let addrs = all().unwrap_or_default().into_iter();
-    addrs
-        .filter(|a| a.interface == ifname)
-        .filter_map(|a| a.other_end)
-        .collect()
-}
-
 /// Resolve the local interface facing a BGP transport whose local IPv6 address is
 /// `local_v6` (an unnumbered / RFC 5549 session): its name and that interface's IPv6
 /// link-local (`fe80::/10`), if any. `local_v6` may itself be the link-local.
@@ -273,6 +286,7 @@ mod tests {
         IfaceAddr {
             addr: addr.parse().unwrap(),
             len,
+            other_end: None,
             loopback: ifname == "lo",
         }
     }

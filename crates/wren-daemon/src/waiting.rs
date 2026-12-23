@@ -14,7 +14,7 @@
 //!    exists and the engine's `open` succeeded. `open` also decides whether the addresses
 //!    the engine needs are there; an error keeps the interface waiting.
 //! 3. Read the addresses of the open interfaces and compare them with those in use
-//!    (`connected::addresses`). A failure to read them is an error, never an empty list,
+//!    (`connected::IfaceAddrs`, one reading for all). A failure to read them is an error, never an empty list,
 //!    so an engine keeps what it has.
 //!
 //! These are states, not events: a change is seen one tick later at most, and none is
@@ -76,7 +76,7 @@ impl<T> Waiting<T> {
     }
 
     /// What is still waited for.
-    #[cfg(feature = "vrrp")]
+    #[cfg(any(feature = "vrrp", test))]
     pub(crate) fn items(&self) -> impl Iterator<Item = &T> {
         self.entries.iter().map(|entry| &entry.item)
     }
@@ -351,7 +351,7 @@ fn of<'a>(
 }
 
 /// The sections whose protocol stops if one of its interfaces does not exist at startup.
-const NEEDED_AT_START: [&str; 2] = ["isis", "babel"];
+const NEEDED_AT_START: [&str; 1] = ["babel"];
 
 /// What `wren check` says about the interfaces of enabled protocols that do not exist
 /// here, one line per protocol and interface. The file is valid all the same.

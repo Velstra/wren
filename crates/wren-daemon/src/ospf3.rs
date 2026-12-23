@@ -3473,6 +3473,7 @@ mod tests {
         let on = |addr: &str| connected::IfaceAddr {
             addr: addr.parse().unwrap(),
             len: 64,
+            other_end: None,
             loopback: false,
         };
         let mut speaker = speaker(HIGH, LOW, 1500, 0).await;
