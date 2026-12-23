@@ -232,7 +232,50 @@ pub enum EvpnNlri {
     Unknown { route_type: u8, body: Vec<u8> },
 }
 
+/// What identifies an EVPN route: its NLRI without the fields that are treated as
+/// attributes of the route, which are the labels, the ESI of a type-2 and a type-5 route,
+/// and the gateway address (RFC 7432 §7.1 and §7.2, RFC 9136 §3.1). An announcement
+/// replaces an earlier one with the same key, and a withdrawal may name other values.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct EvpnKey(EvpnNlri);
+
 impl EvpnNlri {
+    /// What identifies this route.
+    pub fn key(&self) -> EvpnKey {
+        let mut key = self.clone();
+        match &mut key {
+            EvpnNlri::EthernetAd { label, .. } => *label = 0,
+            EvpnNlri::MacIp {
+                esi,
+                label1,
+                label2,
+                ..
+            } => {
+                *esi = Esi::ZERO;
+                *label1 = 0;
+                *label2 = None;
+            }
+            EvpnNlri::IpPrefix {
+                esi,
+                prefix,
+                gw,
+                label,
+                ..
+            } => {
+                *esi = Esi::ZERO;
+                *gw = if prefix.is_ipv4() {
+                    Ipv4Addr::UNSPECIFIED.into()
+                } else {
+                    Ipv6Addr::UNSPECIFIED.into()
+                };
+                *label = 0;
+            }
+            EvpnNlri::Imet { .. } | EvpnNlri::EthernetSegment { .. } | EvpnNlri::Unknown { .. } => {
+            }
+        }
+        EvpnKey(key)
+    }
+
     /// The wire route type of this NLRI.
     pub fn route_type(&self) -> u8 {
         match self {

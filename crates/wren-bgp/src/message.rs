@@ -12,11 +12,11 @@ use std::net::Ipv4Addr;
 
 use wren_core::Prefix;
 
-use crate::attr::{AttrOutcome, PathAttribute};
+use crate::attr::{decode_mp_prefixes, encode_mp_prefixes, AttrOutcome, PathAttribute};
 use crate::capability::{encode_optional_parameters, parse_optional_parameters, Capability};
+use crate::fsm::CODE_UPDATE_MESSAGE;
 use crate::{
-    as_trans_fit, decode_prefix, encode_prefix, MessageType, AFI_IPV4, HEADER_LEN, MARKER,
-    MAX_MESSAGE_LEN, SAFI_UNICAST, VERSION,
+    as_trans_fit, MessageType, AFI_IPV4, HEADER_LEN, MARKER, MAX_MESSAGE_LEN, SAFI_UNICAST, VERSION,
 };
 
 /// An OPEN message body (§4.2): the parameters two speakers agree on to start a
@@ -223,8 +223,9 @@ impl Open {
 /// must be supplied from the negotiated session state, which is why the codec takes
 /// this alongside `four_octet`.
 ///
-/// Only IPv4 unicast (base NLRI) is modelled here; ADD-PATH for MP families (IPv6)
-/// is a future extension and is simply never negotiated, so it stays off-wire.
+/// Only IPv4 unicast is modelled here, wherever its routes are: in the base fields or,
+/// with an IPv6 next hop (RFC 8950), in MP_REACH_NLRI and MP_UNREACH_NLRI. ADD-PATH for
+/// the other families is a future extension and is simply never negotiated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct AddPath {
     /// ADD-PATH is in effect for IPv4 unicast in this direction.
@@ -240,6 +241,11 @@ impl AddPath {
     /// ADD-PATH for IPv4 unicast only.
     pub const fn ipv4(on: bool) -> AddPath {
         AddPath { ipv4_unicast: on }
+    }
+
+    /// Whether the routes of this family carry Path Identifiers.
+    pub(crate) fn covers(self, afi: u16, safi: u8) -> bool {
+        self.ipv4_unicast && afi == AFI_IPV4 && safi == SAFI_UNICAST
     }
 }
 
@@ -261,6 +267,9 @@ pub struct Update {
     /// RFC 7911 ADD-PATH Path Identifiers parallel to [`Update::withdrawn`] — same
     /// alignment rule as [`Update::nlri_path_ids`].
     pub withdrawn_path_ids: Vec<u32>,
+    /// Set by the decoder when it left out a part of the message (RFC 7606), with what
+    /// was wrong: the UPDATE as sent held more than this value shows. Never encoded.
+    pub malformed: Option<String>,
 }
 
 impl Update {
@@ -279,6 +288,7 @@ impl Update {
                     afi,
                     safi,
                     withdrawn: vec![],
+                    path_ids: vec![],
                 }],
                 nlri: vec![],
                 ..Default::default()
@@ -288,9 +298,10 @@ impl Update {
 
     /// Whether this UPDATE is an End-of-RIB marker (RFC 4724 §2), and for which
     /// `(AFI, SAFI)`: a completely empty UPDATE marks IPv4 unicast; an UPDATE whose
-    /// sole attribute is an empty MP_UNREACH_NLRI marks that attribute's family.
+    /// sole attribute is an empty MP_UNREACH_NLRI marks that attribute's family. What is
+    /// left of a malformed UPDATE never is a marker, however little that may be.
     pub fn end_of_rib(&self) -> Option<(u16, u8)> {
-        if !self.withdrawn.is_empty() || !self.nlri.is_empty() {
+        if self.malformed.is_some() || !self.withdrawn.is_empty() || !self.nlri.is_empty() {
             return None;
         }
         match self.attributes.as_slice() {
@@ -299,6 +310,7 @@ impl Update {
                 afi,
                 safi,
                 withdrawn,
+                ..
             }] if withdrawn.is_empty() => Some((*afi, *safi)),
             // An empty EVPN MP_UNREACH decodes into the EVPN-specific variant.
             [PathAttribute::MpUnreachEvpn { withdrawn }] if withdrawn.is_empty() => {
@@ -364,6 +376,44 @@ pub enum DecodeError {
     BadVersion(u8),
     /// A body field was malformed (bad prefix, attribute, or length).
     Malformed,
+    /// An UPDATE that cannot be treated as a withdrawal, because the routes in it cannot
+    /// be read, so the session has to end (RFC 7606 §3).
+    Update {
+        /// The error subcode for the NOTIFICATION (RFC 4271 §6.3).
+        subcode: u8,
+        /// The data for the NOTIFICATION: the attribute at fault, if it is one.
+        data: Vec<u8>,
+        /// What is wrong, for the log.
+        reason: String,
+    },
+}
+
+/// UPDATE Message Error subcodes (RFC 4271 §6.3).
+const MALFORMED_ATTRIBUTE_LIST: u8 = 1;
+const OPTIONAL_ATTRIBUTE_ERROR: u8 = 9;
+const INVALID_NETWORK_FIELD: u8 = 10;
+
+impl DecodeError {
+    fn update(subcode: u8, reason: impl Into<String>) -> DecodeError {
+        DecodeError::Update {
+            subcode,
+            data: Vec::new(),
+            reason: reason.into(),
+        }
+    }
+
+    /// The NOTIFICATION that tells the peer about this error before the session ends, if
+    /// there is one for it.
+    pub fn notification(&self) -> Option<Notification> {
+        match self {
+            DecodeError::Update { subcode, data, .. } => Some(Notification {
+                code: CODE_UPDATE_MESSAGE,
+                subcode: *subcode,
+                data: data.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for DecodeError {
@@ -377,6 +427,7 @@ impl std::fmt::Display for DecodeError {
             DecodeError::BadType(t) => write!(f, "unknown message type {t}"),
             DecodeError::BadVersion(v) => write!(f, "unsupported BGP version {v}"),
             DecodeError::Malformed => write!(f, "malformed message body"),
+            DecodeError::Update { reason, .. } => write!(f, "unreadable UPDATE: {reason}"),
         }
     }
 }
@@ -543,94 +594,79 @@ fn encode_update(u: &Update, out: &mut Vec<u8>, four_octet: bool, add_path: AddP
     // Withdrawn Routes, length-prefixed. With ADD-PATH each route is preceded by
     // its 4-octet Path Identifier (RFC 7911 §3).
     let mut withdrawn = Vec::new();
-    for (i, p) in u.withdrawn.iter().enumerate() {
-        if ap {
-            let id = u.withdrawn_path_ids.get(i).copied().unwrap_or(0);
-            withdrawn.extend_from_slice(&id.to_be_bytes());
-        }
-        encode_prefix(&mut withdrawn, p);
-    }
+    encode_mp_prefixes(&mut withdrawn, &u.withdrawn, &u.withdrawn_path_ids, ap);
     out.extend_from_slice(&(withdrawn.len() as u16).to_be_bytes());
     out.extend_from_slice(&withdrawn);
 
     // Path attributes, length-prefixed.
     let mut attrs = Vec::new();
     for a in &u.attributes {
-        a.encode(&mut attrs, four_octet);
+        a.encode_for(&mut attrs, four_octet, add_path);
     }
     out.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
     out.extend_from_slice(&attrs);
 
     // NLRI fills the rest (no length prefix), each preceded by its Path Identifier
     // under ADD-PATH.
-    for (i, p) in u.nlri.iter().enumerate() {
-        if ap {
-            let id = u.nlri_path_ids.get(i).copied().unwrap_or(0);
-            out.extend_from_slice(&id.to_be_bytes());
-        }
-        encode_prefix(out, p);
-    }
+    encode_mp_prefixes(out, &u.nlri, &u.nlri_path_ids, ap);
 }
 
 fn decode_update(body: &[u8], four_octet: bool, add_path: AddPath) -> Result<Update, DecodeError> {
     if body.len() < 4 {
         return Err(DecodeError::TooShort);
     }
-    let ap = add_path.ipv4_unicast;
-    let wlen = u16::from_be_bytes([body[0], body[1]]) as usize;
-    let mut off = 2;
-    // A Withdrawn-Routes-Length that overruns the message is a framing error that
-    // leaves the NLRI boundary undeterminable — RFC 7606 §4 keeps this session-fatal.
-    if body.len() < off + wlen {
-        return Err(DecodeError::Malformed);
-    }
-    let (mut withdrawn, mut withdrawn_path_ids) = decode_prefixes(&body[off..off + wlen], ap)?;
-    off += wlen;
-
-    if body.len() < off + 2 {
-        return Err(DecodeError::TooShort);
-    }
-    let alen = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
-    off += 2;
-    // Likewise, a Total-Path-Attribute-Length that overruns the message is framing-
-    // fatal (RFC 7606 §4): without it we cannot find where the NLRI begins.
-    if body.len() < off + alen {
-        return Err(DecodeError::Malformed);
-    }
-    let attr_bytes = &body[off..off + alen];
-    off += alen;
-    // The NLRI boundary is fixed by `alen` regardless of any error *inside* the
-    // attribute block, so the NLRI is always decodable here. A malformed NLRI field
-    // itself, however, is framing-fatal (we cannot tell what to withdraw).
-    let (nlri, nlri_path_ids) = decode_prefixes(&body[off..], ap)?;
-
-    // RFC 7606 "treat-as-withdraw": rather than reset the session, a semantically
-    // broken UPDATE has its advertised NLRI withdrawn. This applies when a path
-    // attribute fails to decode (a single malformed optional attribute must not tear
-    // the session down) or when a mandatory well-known attribute is missing from an
-    // UPDATE that carries NLRI (RFC 4271 §5 mandates ORIGIN, AS_PATH and NEXT_HOP).
-    let attributes = match decode_attributes(attr_bytes, four_octet) {
-        Ok(attrs) if mandatory_attributes_present(&attrs, !nlri.is_empty()) => attrs,
-        _ => {
-            // Fold the NLRI into the withdrawn set and drop the attributes.
-            withdrawn.extend(nlri);
-            withdrawn_path_ids.extend(nlri_path_ids);
-            return Ok(Update {
-                withdrawn,
-                attributes: Vec::new(),
-                nlri: Vec::new(),
-                nlri_path_ids: Vec::new(),
-                withdrawn_path_ids,
-            });
-        }
+    // Where a length overruns the message, nothing after it can be located (RFC 7606
+    // §3 b), and a prefix that does not parse hides the ones behind it (§5.3).
+    let too_long = |what| DecodeError::update(MALFORMED_ATTRIBUTE_LIST, what);
+    let prefixes = |field: &[u8], what| {
+        decode_mp_prefixes(field, AFI_IPV4, add_path.ipv4_unicast)
+            .ok_or_else(|| DecodeError::update(INVALID_NETWORK_FIELD, what))
     };
+    let wlen = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let (field, rest) = body[2..]
+        .split_at_checked(wlen)
+        .ok_or_else(|| too_long("the withdrawn routes overrun the message"))?;
+    let (mut withdrawn, mut withdrawn_path_ids) = prefixes(field, "a withdrawn route")?;
+    let (alen, rest) = rest.split_first_chunk().ok_or(DecodeError::TooShort)?;
+    let (attributes, field) = rest
+        .split_at_checked(usize::from(u16::from_be_bytes(*alen)))
+        .ok_or_else(|| too_long("the path attributes overrun the message"))?;
+    let (nlri, nlri_path_ids) = prefixes(field, "an announced route")?;
 
+    let DecodedAttributes {
+        attributes,
+        fault,
+        ignored,
+    } = decode_attributes(attributes, four_octet, add_path)?;
+    let fault = fault.or_else(|| missing_attribute(&attributes, !nlri.is_empty()));
+    let Some(fault) = fault else {
+        return Ok(Update {
+            withdrawn,
+            attributes,
+            nlri,
+            nlri_path_ids,
+            withdrawn_path_ids,
+            malformed: ignored.map(|what| format!("{what}: ignored")),
+        });
+    };
+    // RFC 7606 §2 "treat-as-withdraw": a fault in an attribute costs the routes it is
+    // about and not the session. Without any, they may be lost behind the fault, and the
+    // ones announced before would stay (§5.2).
+    if nlri.is_empty() && attributes.iter().all(|a| a.announced() == 0) {
+        let reason = format!("{fault}, and no route it is about");
+        return Err(DecodeError::update(MALFORMED_ATTRIBUTE_LIST, reason));
+    }
+    withdrawn.extend(nlri);
+    withdrawn_path_ids.extend(nlri_path_ids);
+    let routes = attributes
+        .into_iter()
+        .filter(|a| PathAttribute::is_multiprotocol(a.type_code()));
     Ok(Update {
         withdrawn,
-        attributes,
-        nlri,
-        nlri_path_ids,
+        attributes: routes.map(PathAttribute::into_withdrawal).collect(),
         withdrawn_path_ids,
+        malformed: Some(format!("{fault}: routes withdrawn")),
+        ..Default::default()
     })
 }
 
@@ -645,12 +681,13 @@ fn advertises_multiprotocol(attrs: &[PathAttribute]) -> bool {
                 | PathAttribute::MpReachFlowSpec { .. }
                 | PathAttribute::MpReachSrPolicy { .. }
                 | PathAttribute::MpReachLinkState { .. }
+                | PathAttribute::MpReachVpn { .. }
         )
     })
 }
 
-/// Whether the well-known mandatory attributes this UPDATE needs are present.
-/// Their absence triggers RFC 7606 treat-as-withdraw rather than a session reset.
+/// Which of the well-known mandatory attributes this UPDATE needs is absent, for the log.
+/// That triggers RFC 7606 treat-as-withdraw rather than a session reset.
 ///
 /// Two advertising shapes, and they require different sets:
 ///
@@ -669,75 +706,100 @@ fn advertises_multiprotocol(attrs: &[PathAttribute]) -> bool {
 /// LOCAL_PREF is deliberately not checked here even though §3 requires it on an
 /// IBGP MP UPDATE: whether a session is internal is not something the wire
 /// format knows, and this function has only the bytes.
-fn mandatory_attributes_present(attrs: &[PathAttribute], has_ipv4_nlri: bool) -> bool {
-    let mp = advertises_multiprotocol(attrs);
-    if !has_ipv4_nlri && !mp {
+fn missing_attribute(attrs: &[PathAttribute], has_ipv4_nlri: bool) -> Option<String> {
+    if !has_ipv4_nlri && !advertises_multiprotocol(attrs) {
         // Advertises nothing: a pure withdraw, or an End-of-RIB marker. There is
         // no route for an attribute to describe.
-        return true;
+        return None;
     }
-    let mut origin = false;
-    let mut as_path = false;
-    let mut next_hop = false;
-    for a in attrs {
-        match a {
-            PathAttribute::Origin(_) => origin = true,
-            PathAttribute::AsPath(_) => as_path = true,
-            PathAttribute::NextHop(_) => next_hop = true,
-            _ => {}
-        }
-    }
-    origin && as_path && (!has_ipv4_nlri || next_hop)
+    let has = |wanted: fn(&PathAttribute) -> bool| attrs.iter().any(wanted);
+    let name = if !has(|a| matches!(a, PathAttribute::Origin(_))) {
+        "ORIGIN"
+    } else if !has(|a| matches!(a, PathAttribute::AsPath(_))) {
+        "AS_PATH"
+    } else if has_ipv4_nlri && !has(|a| matches!(a, PathAttribute::NextHop(_))) {
+        "NEXT_HOP"
+    } else {
+        return None;
+    };
+    Some(format!("no {name}"))
 }
 
-/// Decode a run of NLRI prefixes (IPv4 base NLRI). With `add_path`, each prefix is
-/// preceded by a 4-octet Path Identifier (RFC 7911 §3); the returned id vector is
-/// then aligned 1:1 with the prefixes (and empty otherwise).
-fn decode_prefixes(mut buf: &[u8], add_path: bool) -> Result<(Vec<Prefix>, Vec<u32>), DecodeError> {
-    let mut out = Vec::new();
-    let mut ids = Vec::new();
-    while !buf.is_empty() {
-        if add_path {
-            if buf.len() < 4 {
-                return Err(DecodeError::Malformed);
-            }
-            ids.push(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]));
-            buf = &buf[4..];
-        }
-        let (p, used) = decode_prefix(buf).ok_or(DecodeError::Malformed)?;
-        out.push(p);
-        buf = &buf[used..];
-    }
-    Ok((out, ids))
+/// The path attributes of an UPDATE that can be used.
+#[derive(Default)]
+struct DecodedAttributes {
+    attributes: Vec<PathAttribute>,
+    /// The first error for which RFC 7606 asks to treat the UPDATE as a withdrawal.
+    fault: Option<String>,
+    /// The first attribute that was left out without harm to the others.
+    ignored: Option<String>,
 }
 
-fn decode_attributes(mut buf: &[u8], four_octet: bool) -> Result<Vec<PathAttribute>, DecodeError> {
-    let mut out = Vec::new();
-    // RFC 7606 §3(g): a path attribute (any type) that appears more than once in
-    // one UPDATE makes the UPDATE malformed — reject it rather than silently
-    // keeping the first or last copy.
+/// Read the path attributes in `block`. It goes on after an error, since a later one may
+/// be worse and the strongest reaction counts (RFC 7606 §3 h).
+fn decode_attributes(
+    block: &[u8],
+    four_octet: bool,
+    add_path: AddPath,
+) -> Result<DecodedAttributes, DecodeError> {
+    let mut decoded = DecodedAttributes::default();
+    let ignore = |decoded: &mut DecodedAttributes, what| {
+        decoded.ignored.get_or_insert(what);
+    };
     let mut seen = [false; 256];
-    while !buf.is_empty() {
-        let (outcome, used) =
-            PathAttribute::decode(buf, four_octet).ok_or(DecodeError::Malformed)?;
-        // §3(g) counts an attribute that *appeared*, so a discarded one still
-        // occupies its type code.
-        let tc = match &outcome {
-            AttrOutcome::Keep(a) => a.type_code(),
-            AttrOutcome::Discard { type_code } => *type_code,
-        } as usize;
-        if seen[tc] {
-            return Err(DecodeError::Malformed);
+    let mut rest = block;
+    while !rest.is_empty() {
+        let Some((type_code, value, used)) = PathAttribute::split_first(rest) else {
+            // The NLRI field is found by the total length all the same (§4).
+            let what = "an attribute overruns the path attributes".to_owned();
+            decoded.fault.get_or_insert(what);
+            break;
+        };
+        let (attribute, behind) = rest.split_at(used);
+        rest = behind;
+        let is_repeated = std::mem::replace(&mut seen[usize::from(type_code)], true);
+        if PathAttribute::is_multiprotocol(type_code) {
+            if is_repeated {
+                let reason = format!("attribute {type_code} twice"); // §3 g
+                return Err(DecodeError::update(MALFORMED_ATTRIBUTE_LIST, reason));
+            }
+            let flags = attribute[0];
+            match PathAttribute::decode_multiprotocol(flags, type_code, value, add_path) {
+                Ok(Some(a)) => {
+                    // Not the End-of-RIB marker, although nothing is left of it.
+                    if a.is_empty_withdrawal() && value.len() > 3 {
+                        ignore(&mut decoded, "routes of an unknown type".into());
+                    }
+                    decoded.attributes.push(a);
+                }
+                Ok(None) => ignore(&mut decoded, "routes of an unknown address family".into()),
+                Err(reason) => {
+                    return Err(DecodeError::Update {
+                        subcode: OPTIONAL_ATTRIBUTE_ERROR,
+                        data: attribute.to_vec(),
+                        reason: format!("attribute {type_code}: {reason}"),
+                    })
+                }
+            }
+            continue;
         }
-        seen[tc] = true;
-        // RFC 7606 §2 "attribute discard": drop this attribute alone and keep
-        // processing — the UPDATE's routes are unaffected.
-        if let AttrOutcome::Keep(a) = outcome {
-            out.push(a);
+        if is_repeated {
+            // The first one counts, whatever the others say (§3 g).
+            ignore(&mut decoded, format!("attribute {type_code} twice"));
+            continue;
         }
-        buf = &buf[used..];
+        match PathAttribute::decode_for(attribute, four_octet, add_path) {
+            Some((AttrOutcome::Keep(a), _)) => decoded.attributes.push(a),
+            Some((AttrOutcome::Discard, _)) => {
+                ignore(&mut decoded, format!("malformed attribute {type_code}"));
+            }
+            None => {
+                let what = format!("malformed attribute {type_code}");
+                decoded.fault.get_or_insert(what);
+            }
+        }
     }
-    Ok(out)
+    Ok(decoded)
 }
 
 // --- NOTIFICATION ----------------------------------------------------------
@@ -763,14 +825,27 @@ fn decode_notification(body: &[u8]) -> Result<Notification, DecodeError> {
 mod tests {
     use super::*;
     use crate::attr::{AsPathSegment, Origin, PathAttribute};
-    use crate::DEFAULT_HOLD_TIME;
+    use crate::evpn::{EvpnNlri, Rd};
+    use crate::link_state::{AFI_LINK_STATE, SAFI_LINK_STATE};
+    use crate::sr_policy::SAFI_SR_POLICY;
+    use crate::vpn::VpnNlri;
+    use crate::vpn::SAFI_MPLS_VPN;
+    use crate::{AFI_IPV6, DEFAULT_HOLD_TIME};
+    use crate::{AFI_L2VPN, SAFI_EVPN};
 
     #[test]
-    fn duplicate_attribute_is_rejected_rfc7606() {
-        // A single ORIGIN decodes; two ORIGINs in one attribute list make the
-        // UPDATE malformed (RFC 7606 §3(g)) rather than silently first/last-wins.
-        assert!(decode_attributes(&[0x40, 1, 1, 0], false).is_ok());
-        assert!(decode_attributes(&[0x40, 1, 1, 0, 0x40, 1, 1, 0], false).is_err());
+    fn of_a_repeated_attribute_the_first_one_counts_rfc7606() {
+        // RFC 7606 §3 g: "all the occurrences of the attribute other than the first one
+        // SHALL be discarded", also when the first is discarded for an error of its own.
+        let decode = |attrs: &[u8]| decode_attributes(attrs, false, AddPath::NONE).unwrap();
+        let once = decode(&[0x40, 1, 1, 0]);
+        assert_eq!(once.ignored, None);
+        let twice = decode(&[0x40, 1, 1, 0, 0x40, 1, 1, 2]);
+        assert_eq!(twice.attributes, vec![PathAttribute::Origin(Origin::Igp)]);
+        assert_eq!(twice.fault, None);
+        assert_eq!(twice.ignored.as_deref(), Some("attribute 1 twice"));
+        let discarded = decode(&[0x40, 6, 1, 0, 0x40, 6, 0]);
+        assert_eq!(discarded.attributes, vec![]);
     }
 
     fn ip(o: [u8; 4]) -> Ipv4Addr {
@@ -915,10 +990,15 @@ mod tests {
         let Message::Update(u) = decoded else {
             panic!("expected UPDATE")
         };
-        assert!(
-            u.attributes.is_empty(),
-            "an MP_REACH with no ORIGIN or AS_PATH was accepted: {:?}",
-            u.attributes
+        assert_eq!(
+            u.attributes,
+            [PathAttribute::MpUnreachNlri {
+                afi: AFI_IPV6,
+                safi: SAFI_UNICAST,
+                withdrawn: vec![p("2001:db8::/64")],
+                path_ids: vec![],
+            }],
+            "an MP_REACH with no ORIGIN or AS_PATH withdraws its routes"
         );
 
         // And with them present it is accepted, so the check is about the
@@ -1087,72 +1167,309 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_discarded_attribute_still_counts_as_a_duplicate_rfc7606() {
-        // RFC 7606 §3(g) is about an attribute *appearing* twice, so discarding the
-        // second copy must not hide the duplicate. Two malformed ATOMIC_AGGREGATEs
-        // make the UPDATE malformed even though neither would be kept.
-        assert!(decode_attributes(&[0x40, 6, 1, 0], false).is_ok());
-        assert!(decode_attributes(&[0x40, 6, 1, 0, 0x40, 6, 1, 0], false).is_err());
+    /// MED with three octets instead of four: malformed, and not a duplicate.
+    const BAD_MED: [u8; 6] = [0x80, 4, 3, 0, 0, 0];
+
+    fn decode_mp_only(attrs: &[u8]) -> Update {
+        let msg = frame_update(&mp_only_body(attrs));
+        match Message::decode(&msg, true, AddPath::NONE).expect("decodes, not a reset") {
+            Message::Update(u) => u,
+            other => panic!("expected UPDATE, got {other:?}"),
+        }
+    }
+
+    fn encoded(attrs: &[PathAttribute]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for a in attrs {
+            a.encode(&mut out, true);
+        }
+        out
     }
 
     #[test]
-    fn malformed_mp_attributes_are_treated_as_withdraw() {
-        // RFC 7606 §7.12 hands MP_UNREACH_NLRI (type 15) to the general rules of
-        // §3/§4, so a malformed one is treat-as-withdraw and must never reset the
-        // session.
-        //
-        // MP_REACH_NLRI (type 14) is a DELIBERATE DEVIATION: because the Next Hop
-        // precedes the NLRI, §7.11 requires "session reset" or "AFI/SAFI disable".
-        // wren is intentionally more lenient and withdraws instead, so a peer emitting
-        // a broken MP_REACH cannot tear the session down; AFI/SAFI disable would be
-        // the conforming replacement. This test pins that choice so it stays explicit.
-        //
-        // Both attributes are truncated below their fixed preamble (MP_REACH needs
-        // AFI/SAFI/NextHop-Length plus the Reserved octet, MP_UNREACH needs AFI/SAFI),
-        // so it is the length that makes them malformed and not their flags, which are
-        // the canonical 0x80.
-        let mut base = Vec::new();
-        PathAttribute::Origin(Origin::Igp).encode(&mut base, true);
-        PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65001])]).encode(&mut base, true);
-        PathAttribute::NextHop(ip([10, 0, 0, 1])).encode(&mut base, true);
-
-        for type_code in [14u8, 15] {
-            let broken = [0x80, type_code, 2, 0, 2];
-
-            // (a) An MP-only UPDATE carries nothing outside the broken attribute, so
-            // the requirement is simply that decoding succeeds and drops it.
-            let mut body = vec![0, 0]; // Withdrawn Routes Length = 0
-            body.extend_from_slice(&(broken.len() as u16).to_be_bytes());
-            body.extend_from_slice(&broken);
-            let msg = frame_update(&body);
-            let decoded = Message::decode(&msg, true, AddPath::NONE).expect("decodes, not a reset");
-            let Message::Update(u) = decoded else {
-                panic!("expected UPDATE")
-            };
-            assert!(
-                u.attributes.is_empty(),
-                "the malformed MP attribute is dropped"
-            );
-            assert!(u.nlri.is_empty());
-            assert!(u.withdrawn.is_empty());
-
-            // (b) The same attribute beside a well-formed IPv4 path: that NLRI is
-            // withdrawn rather than advertised, and the session still survives.
-            let mut attrs = base.clone();
-            attrs.extend_from_slice(&broken);
-            let msg = frame_update(&update_body(&attrs));
-            let decoded = Message::decode(&msg, true, AddPath::NONE).expect("decodes, not a reset");
-            let Message::Update(u) = decoded else {
-                panic!("expected UPDATE")
-            };
-            assert_eq!(
-                u.withdrawn,
-                vec![p("10.0.0.0/24")],
-                "NLRI must be withdrawn"
-            );
-            assert!(u.nlri.is_empty());
+    fn treat_as_withdraw_covers_the_routes_of_mp_reach_rfc7606() {
+        // RFC 7606 §2: treat-as-withdraw is for every route of the UPDATE, "just as if
+        // the routes had been listed in the WITHDRAWN ROUTES field (or in the
+        // MP_UNREACH_NLRI attribute if appropriate)".
+        let evpn = EvpnNlri::Imet {
+            rd: Rd([0, 1, 10, 0, 0, 1, 0, 1]),
+            eth_tag: 0,
+            orig_ip: "10.0.0.1".parse().unwrap(),
+        };
+        let vpn = VpnNlri {
+            rd: Rd([0, 1, 10, 0, 0, 1, 0, 1]),
+            prefix: p("10.9.0.0/16"),
+            label: 100,
+        };
+        let v6 = p("2001:db8:1::/48");
+        let v6_next_hop = vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let unicast = |afi, prefix| {
+            (
+                PathAttribute::MpReachNlri {
+                    afi,
+                    safi: SAFI_UNICAST,
+                    next_hop: v6_next_hop.clone(),
+                    nlri: vec![prefix],
+                    path_ids: vec![],
+                },
+                PathAttribute::MpUnreachNlri {
+                    afi,
+                    safi: SAFI_UNICAST,
+                    withdrawn: vec![prefix],
+                    path_ids: vec![],
+                },
+            )
+        };
+        let mut vpn_next_hop = vec![0; 8];
+        vpn_next_hop.extend_from_slice(&[10, 0, 0, 1]);
+        let cases = [
+            unicast(AFI_IPV6, v6),
+            // IPv4 with an IPv6 next hop (RFC 8950).
+            unicast(AFI_IPV4, p("10.1.0.0/16")),
+            (
+                PathAttribute::MpReachEvpn {
+                    next_hop: vec![10, 0, 0, 1],
+                    nlri: vec![evpn.clone()],
+                },
+                PathAttribute::MpUnreachEvpn {
+                    withdrawn: vec![evpn],
+                },
+            ),
+            (
+                PathAttribute::MpReachVpn {
+                    next_hop: vpn_next_hop,
+                    nlri: vec![vpn],
+                },
+                PathAttribute::MpUnreachVpn {
+                    withdrawn: vec![vpn],
+                },
+            ),
+        ];
+        let path = encoded(&[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65001])]),
+        ]);
+        for (reach, unreach) in cases {
+            let reach = encoded(&[reach]);
+            let before = [reach.as_slice(), &path, &BAD_MED].concat();
+            let after = [BAD_MED.as_slice(), &path, &reach].concat();
+            let no_path = reach.clone();
+            for (what, attrs) in [
+                ("malformed attribute after MP_REACH", before),
+                ("malformed attribute before MP_REACH", after),
+                ("mandatory attributes missing", no_path),
+            ] {
+                let u = decode_mp_only(&attrs);
+                assert_eq!(u.attributes, vec![unreach.clone()], "{what}");
+                assert_eq!(u.end_of_rib(), None, "{what}");
+            }
         }
+    }
+
+    /// With ADD-PATH for IPv4 unicast, its routes carry Path Identifiers in MP_REACH_NLRI
+    /// and MP_UNREACH_NLRI too (RFC 7911 §3, RFC 8950). Taken for routes, those octets
+    /// are `0.0.0.0/0` and worse.
+    #[test]
+    fn multiprotocol_ipv4_routes_carry_path_identifiers_with_add_path() {
+        let path = encoded(&[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65001])]),
+        ]);
+        for next_hop in [vec![10, 0, 0, 1], vec![0x20; 16]] {
+            let mut reach = vec![0, 1, 1, next_hop.len() as u8];
+            reach.extend_from_slice(&next_hop);
+            reach.push(0); // Reserved
+            reach.extend_from_slice(&[0, 0, 0, 1, 24, 10, 1, 2]);
+            reach.extend_from_slice(&[0, 0, 0, 2, 24, 10, 1, 2]);
+            let unreach = [0, 1, 1, 0, 0, 0, 7, 24, 10, 1, 3];
+            let mut attrs = vec![0x80, 14, reach.len() as u8];
+            attrs.extend_from_slice(&reach);
+            attrs.extend_from_slice(&[0x80, 15, unreach.len() as u8]);
+            attrs.extend_from_slice(&unreach);
+            attrs.extend_from_slice(&path);
+            let wire = frame_update(&mp_only_body(&attrs));
+            let ap = AddPath::ipv4(true);
+            let Message::Update(u) = Message::decode(&wire, true, ap).unwrap() else {
+                panic!("expected UPDATE")
+            };
+            let reach = PathAttribute::MpReachNlri {
+                afi: AFI_IPV4,
+                safi: SAFI_UNICAST,
+                next_hop,
+                nlri: vec![p("10.1.2.0/24"), p("10.1.2.0/24")],
+                path_ids: vec![1, 2],
+            };
+            let unreach = PathAttribute::MpUnreachNlri {
+                afi: AFI_IPV4,
+                safi: SAFI_UNICAST,
+                withdrawn: vec![p("10.1.3.0/24")],
+                path_ids: vec![7],
+            };
+            assert_eq!(u.attributes[..2], [reach, unreach]);
+            assert_eq!(Message::Update(u).encode(true, ap), wire);
+        }
+        // IPv6 has no ADD-PATH on such a session.
+        let v6 = PathAttribute::MpUnreachNlri {
+            afi: AFI_IPV6,
+            safi: SAFI_UNICAST,
+            withdrawn: vec![p("2001:db8:1::/48")],
+            path_ids: vec![],
+        };
+        let update = Message::Update(Update {
+            attributes: vec![v6],
+            ..Default::default()
+        });
+        let wire = update.encode(true, AddPath::ipv4(true));
+        assert_eq!(wire, update.encode(true, AddPath::NONE));
+        assert_eq!(
+            Message::decode(&wire, true, AddPath::ipv4(true)),
+            Ok(update)
+        );
+    }
+
+    /// The NOTIFICATION with which an UPDATE of these attributes and 10.0.0.0/24, or of
+    /// the attributes alone, ends the session.
+    fn reset_by(attrs: &[u8], with_nlri: bool) -> Notification {
+        let body = if with_nlri {
+            update_body(attrs)
+        } else {
+            mp_only_body(attrs)
+        };
+        let error = Message::decode(&frame_update(&body), true, AddPath::NONE)
+            .expect_err(&format!("{attrs:02x?} does not end the session"));
+        error.notification().expect("a NOTIFICATION for the peer")
+    }
+
+    #[test]
+    fn treat_as_withdraw_keeps_the_withdrawals_of_mp_unreach() {
+        let unreach = PathAttribute::MpUnreachNlri {
+            afi: AFI_IPV6,
+            safi: SAFI_UNICAST,
+            withdrawn: vec![p("2001:db8:2::/48")],
+            path_ids: vec![],
+        };
+        let attrs = [encoded(std::slice::from_ref(&unreach)), BAD_MED.to_vec()].concat();
+        let msg = frame_update(&update_body(&attrs));
+        let Ok(Message::Update(u)) = Message::decode(&msg, true, AddPath::NONE) else {
+            panic!("expected UPDATE")
+        };
+        assert_eq!(u.attributes, vec![unreach]);
+        assert_eq!(u.withdrawn, vec![p("10.0.0.0/24")]);
+        // RFC 7606 §5.2: an attribute that is not about the withdrawn routes, and no
+        // route that it could be about.
+        assert_eq!(reset_by(&attrs, false).subcode, MALFORMED_ATTRIBUTE_LIST);
+    }
+
+    #[test]
+    fn routes_that_cannot_be_read_end_the_session_rfc7606() {
+        // Treating them as withdrawn needs to know them (§3 j). Ignored, the routes
+        // announced before would stay in use.
+        let path = encoded(&[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65001])]),
+            PathAttribute::NextHop(ip([10, 0, 0, 1])),
+        ]);
+        let good = mp_reach_ipv6(&[0x20; 16]);
+        let mut cut_off = good.clone();
+        cut_off.pop();
+        cut_off[2] -= 1;
+        let mut wrong_flags = good.clone();
+        wrong_flags[0] = 0x40;
+        let bad = [
+            ("a prefix behind the end", cut_off),
+            ("§7.11: a next hop length", mp_reach_ipv6(&[10, 0, 0, 1])),
+            ("§5.3: the flags", wrong_flags),
+            ("§5.3: MP_REACH below 5 octets", vec![0x80, 14, 3, 0, 2, 1]),
+            ("§5.3: MP_UNREACH below 3 octets", vec![0x80, 15, 2, 0, 2]),
+            ("§5.3: an IPv6 /129", vec![0x80, 15, 4, 0, 2, 1, 129]),
+        ];
+        for (what, attribute) in bad {
+            // Also behind a fault that would only withdraw (§3 h).
+            let behind_a_fault = [BAD_MED.as_slice(), &path, &attribute].concat();
+            for (attrs, with_nlri) in [(&attribute, false), (&behind_a_fault, true)] {
+                let sent = reset_by(attrs, with_nlri);
+                assert_eq!(sent.code, 3, "{what}");
+                assert_eq!(sent.subcode, OPTIONAL_ATTRIBUTE_ERROR, "{what}");
+                assert_eq!(sent.data, attribute, "{what}");
+            }
+        }
+        // The next hop length of every family, right before an NLRI field without routes.
+        let families = [
+            (AFI_IPV4, SAFI_UNICAST, &[4, 16, 32][..]),
+            (AFI_IPV6, SAFI_UNICAST, &[16, 32]),
+            (AFI_L2VPN, SAFI_EVPN, &[4, 16, 32]),
+            (AFI_IPV4, SAFI_SR_POLICY, &[0, 4, 16, 32]),
+            (AFI_LINK_STATE, SAFI_LINK_STATE, &[4, 16, 32]),
+            (AFI_IPV4, SAFI_MPLS_VPN, &[12, 24, 48]),
+        ];
+        for (afi, safi, lengths) in families {
+            for len in 0..=50 {
+                let mut value = afi.to_be_bytes().to_vec();
+                value.extend([safi, len]);
+                value.resize(5 + usize::from(len), 0);
+                let attribute = [&[0x80, 14, value.len() as u8], &value[..]].concat();
+                let msg = frame_update(&mp_only_body(&[path.clone(), attribute].concat()));
+                let read = Message::decode(&msg, true, AddPath::NONE);
+                assert_eq!(read.is_ok(), lengths.contains(&len), "{afi}/{safi}: {len}");
+            }
+        }
+        // §3 g: either attribute twice.
+        let unreach = [0x80, 15, 3, 0, 2, 1];
+        for twice in [good.repeat(2), unreach.repeat(2)] {
+            let sent = reset_by(&[path.clone(), twice].concat(), true);
+            assert_eq!(sent.subcode, MALFORMED_ATTRIBUTE_LIST);
+        }
+        // §5.2: MP_REACH lost behind an attribute that overruns.
+        let overrun = [&[0x40, 1, 200, 0], good.as_slice()].concat();
+        let sent = reset_by(&overrun, false);
+        assert_eq!(sent.subcode, MALFORMED_ATTRIBUTE_LIST);
+        // The base fields: a /33, and lengths behind the end of the message.
+        let bodies: [(&[u8], u8); 4] = [
+            (&[0, 0, 0, 0, 33, 10, 0, 0, 0, 0], INVALID_NETWORK_FIELD),
+            (&[0, 2, 24, 10, 0, 0], INVALID_NETWORK_FIELD),
+            (&[0, 9, 0, 0], MALFORMED_ATTRIBUTE_LIST),
+            (&[0, 0, 0, 9], MALFORMED_ATTRIBUTE_LIST),
+        ];
+        for (body, subcode) in bodies {
+            let error = Message::decode(&frame_update(body), true, AddPath::NONE).unwrap_err();
+            let sent = error.notification().unwrap();
+            assert_eq!(sent.subcode, subcode, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn routes_wren_does_not_know_do_not_end_the_session() {
+        let path = encoded(&[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65001])]),
+        ]);
+        let known = [3, 3, 0x81, 6]; // FlowSpec: protocol = TCP
+        let flow_label = [3, 13, 0x81, 6]; // RFC 8956 §3.7
+        let flowspec = [&[0, 2, 133, 0, 0], &flow_label[..], &known].concat();
+        // BGP-LS: an NLRI of type 6 (RFC 9514 §6) with two octets.
+        let link_state = [0x40, 0x04, 71, 4, 10, 0, 0, 1, 0, 0, 6, 0, 2, 1, 2];
+        let family = [0, 99, 77, 4, 10, 0, 0, 1, 0, 200];
+        for (value, routes) in [(&flowspec[..], 1), (&link_state, 0), (&family, 0)] {
+            let attribute = [&[0x80, 14, value.len() as u8], value].concat();
+            let u = decode_mp_only(&[path.clone(), attribute].concat());
+            let read: usize = u.attributes.iter().map(PathAttribute::announced).sum();
+            assert_eq!(read, routes, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn an_update_that_lost_something_is_not_an_end_of_rib_marker() {
+        // Nothing usable is left of these UPDATEs, but only an UPDATE that was sent
+        // empty is the marker (RFC 4724 §2). Taking one for it would flush the routes
+        // retained for a restarting peer too early.
+        let discarded = [0x40, 6, 1, 0]; // ATOMIC_AGGREGATE with a value
+        let unknown_family = [0x80, 15, 3, 0, 99, 77];
+        let unknown_rule = [0x80, 15, 7, 0, 2, 133, 3, 13, 0x81, 6];
+        for attrs in [&discarded[..], &unknown_family, &unknown_rule] {
+            assert_eq!(decode_mp_only(attrs).end_of_rib(), None, "{attrs:?}");
+        }
+        let marker = decode_mp_only(&[]);
+        assert_eq!(marker.end_of_rib(), Some((AFI_IPV4, SAFI_UNICAST)));
     }
 
     #[test]
@@ -1344,6 +1661,7 @@ mod tests {
             ],
             nlri: vec![p("10.0.0.0/8"), p("10.0.0.0/8")],
             nlri_path_ids: vec![1, 2],
+            ..Default::default()
         };
         let bytes = Message::Update(update.clone()).encode(false, ap);
         let Message::Update(decoded) = Message::decode(&bytes, false, ap).unwrap() else {
@@ -1541,6 +1859,7 @@ mod tests {
             nlri: vec![p("10.0.0.0/24")],
             nlri_path_ids: vec![],
             withdrawn_path_ids: vec![],
+            ..Default::default()
         });
         let b = msg.encode(true, AddPath::NONE);
         assert_eq!(b[18], 2, "an UPDATE is Type 2");
@@ -1581,6 +1900,7 @@ mod tests {
             nlri: vec![],
             nlri_path_ids: vec![],
             withdrawn_path_ids: vec![],
+            ..Default::default()
         })
         .encode(true, AddPath::NONE);
         assert_eq!(eor.len(), 23);

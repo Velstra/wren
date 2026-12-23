@@ -268,14 +268,17 @@ impl LinkStateNlri {
     }
 }
 
-/// Decode a run of Link-State NLRI (used by MP_REACH/UNREACH).
-pub fn decode_nlris(buf: &[u8]) -> Option<Vec<LinkStateNlri>> {
+/// Decode a run of Link-State NLRI (used by MP_REACH/UNREACH). One of an unknown type
+/// (RFC 7606 §5.4), or with contents that do not parse, is left out; `None` if one is cut
+/// off.
+pub fn decode_nlris(mut buf: &[u8]) -> Option<Vec<LinkStateNlri>> {
     let mut out = Vec::new();
-    let mut off = 0;
-    while off < buf.len() {
-        let (nlri, used) = LinkStateNlri::decode(&buf[off..])?;
-        out.push(nlri);
-        off += used;
+    while !buf.is_empty() {
+        // Type(2) · Length(2) · contents.
+        let len = u16::from_be_bytes([*buf.get(2)?, *buf.get(3)?]);
+        let (nlri, rest) = buf.split_at_checked(4 + usize::from(len))?;
+        out.extend(LinkStateNlri::decode(nlri).map(|(nlri, _)| nlri));
+        buf = rest;
     }
     Some(out)
 }

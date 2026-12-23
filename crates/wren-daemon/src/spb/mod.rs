@@ -76,6 +76,7 @@ use wren_spb::digest::{AgreementDigest, Convention, TopologyDigest};
 use wren_spb::ForwardingState;
 
 use crate::isis::RxFrame;
+use crate::loglimit::LogLimit;
 use crate::monitor::{Feed, Subscriber};
 use compute::{ComputeInput, ComputeOutput};
 use feed::{FeedState, LocalInfo};
@@ -219,34 +220,6 @@ fn isis_auth(auth: &SpbAuth) -> IsisAuth {
             key: key.clone(),
             key_id: *key_id,
         },
-    }
-}
-
-/// A log line allowed at most once per interval, counting the ones left out.
-#[derive(Default)]
-struct LogLimit {
-    last: Option<u64>,
-    suppressed: u64,
-}
-
-impl LogLimit {
-    /// Whether to log now, at most once per `every` seconds; counts the rest.
-    fn allow(&mut self, now: u64, every: u64) -> bool {
-        match self.last {
-            Some(t) if now.saturating_sub(t) < every => {
-                self.suppressed += 1;
-                false
-            }
-            _ => {
-                self.last = Some(now);
-                true
-            }
-        }
-    }
-
-    /// The count left out since the last allowed line, reset.
-    fn take_suppressed(&mut self) -> u64 {
-        std::mem::take(&mut self.suppressed)
     }
 }
 

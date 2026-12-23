@@ -47,7 +47,7 @@ struct Rig {
     add_path: bool,
     /// The unicast routes the peer holds, as `(prefix, Path Identifier)`.
     routes: BTreeSet<(Prefix, u32)>,
-    evpn: BTreeSet<EvpnNlri>,
+    evpn: BTreeSet<EvpnKey>,
     vpn: BTreeSet<VpnKey>,
 }
 
@@ -98,12 +98,12 @@ impl Rig {
             assert!(self.routes.remove(&key), "{key:?} was not held");
             withdrawn += 1;
         }
-        for p in mp_unreach_unicast(u) {
-            assert!(self.routes.remove(&(*p, 0)), "{p} was not held");
+        for (id, p) in mp_unreach_unicast(u) {
+            assert!(self.routes.remove(&(*p, id)), "{p} {id} was not held");
             withdrawn += 1;
         }
         for n in mp_unreach_evpn(u) {
-            assert!(self.evpn.remove(n), "{n:?} was not held");
+            assert!(self.evpn.remove(&n.key()), "{n:?} was not held");
             withdrawn += 1;
         }
         for n in mp_unreach_vpn(u) {
@@ -113,11 +113,11 @@ impl Rig {
         for (i, p) in u.nlri.iter().enumerate() {
             self.routes.insert((*p, id(&u.nlri_path_ids, i)));
         }
-        if let Some((_, nlri, _)) = mp_reach_v6(u) {
-            self.routes.extend(nlri.iter().map(|p| (*p, 0)));
+        for (_, nlri, _) in mp_reach_unicast(u) {
+            self.routes.extend(nlri.map(|(id, p)| (*p, id)));
         }
         if let Some((_, nlri)) = mp_reach_evpn(u) {
-            self.evpn.extend(nlri.iter().cloned());
+            self.evpn.extend(nlri.iter().map(|n| n.key()));
         }
         if let Some((_, nlri)) = mp_reach_vpn(u) {
             self.vpn.extend(nlri.iter().map(|n| n.key()));
@@ -264,6 +264,49 @@ async fn an_originated_route_that_stops_being_exportable_is_withdrawn() {
     assert!(rig.routes.is_empty());
 }
 
+/// An export filter that replaces the communities of every route.
+fn tag_with(communities: Vec<u32>) -> Filter {
+    use wren_filter::{Action, Match, Modify, Rule};
+    Filter {
+        rules: vec![Rule {
+            matcher: Match::any(),
+            modify: Modify {
+                set_communities: Some(communities),
+                ..Modify::default()
+            },
+            action: Action::Accept,
+        }],
+        default: Action::Accept,
+    }
+}
+
+#[tokio::test]
+async fn no_export_set_by_the_export_filter_is_for_the_peer() {
+    // The community holds back a route that has it. One that the export filter adds is
+    // sent along: it asks the peer to keep the route in its AS. Removing it there does
+    // not release the route either. The same for our own routes and learned ones.
+    const TAG: u32 = 65001 << 16 | 1;
+    let prefix = pfx("10.5.0.0/16");
+    for (has, sets, announced) in [
+        (vec![], vec![NO_EXPORT], true),
+        (vec![NO_EXPORT], vec![TAG], false),
+    ] {
+        let own = SessionCmd::Advertise(vec![origin("10.5.0.0/16", has.clone())]);
+        let path = Path {
+            communities: has.clone(),
+            ..learned_path(true, TEACHER)
+        };
+        let learned = SessionCmd::Propagate(vec![PropRoute { prefix, path }]);
+        for (what, cmd) in [("our own", own), ("learned", learned)] {
+            let local = with_export(test_local(), tag_with(sets.clone()));
+            let mut rig = Rig::new(local, ebgp_peer(), vec![]).await;
+            rig.run(cmd).await;
+            let held = rig.routes.contains(&(prefix, 0));
+            assert_eq!(held, announced, "{what}, has {has:x?}, sets {sets:x?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_summary_only_aggregate_withdraws_its_contributors() {
     // 10.3.0.0/16 aggregates with summary-only: the first contributor that appears
@@ -376,7 +419,7 @@ async fn an_evpn_route_that_stops_being_exportable_is_withdrawn() {
     };
     for refused in [own, ibgp, no_advertise] {
         assert_eq!(rig.run(announce(good.clone())).await, 0);
-        assert!(rig.evpn.contains(&nlri));
+        assert!(rig.evpn.contains(&nlri.key()));
         assert_eq!(rig.run(announce(refused.clone())).await, 1);
         assert_eq!(rig.run(announce(refused)).await, 0);
     }
@@ -643,12 +686,14 @@ fn update_of_every_family(as_path: Vec<u32>, otc: Option<u32>) -> Update {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             withdrawn: vec![pfx("2001:db8:aa::/48")],
+            path_ids: vec![],
         },
         PathAttribute::MpReachNlri {
             afi: AFI_IPV6,
             safi: SAFI_UNICAST,
             next_hop: "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
             nlri: vec![pfx("2001:db8:1::/48")],
+            path_ids: vec![],
         },
         PathAttribute::MpReachEvpn {
             next_hop: vec![10, 0, 0, 7],
@@ -666,6 +711,7 @@ fn update_of_every_family(as_path: Vec<u32>, otc: Option<u32>) -> Update {
         nlri: vec![pfx("10.1.0.0/16"), pfx("10.2.0.0/16")],
         nlri_path_ids: vec![4, 5],
         withdrawn_path_ids: vec![3],
+        malformed: None,
     }
 }
 
@@ -682,7 +728,7 @@ fn a_route_replaced_by_one_we_may_not_use_is_gone() {
         (u.withdrawn.as_slice(), &u.withdrawn_path_ids[..]),
         (&v4[..], &[3, 4, 5][..])
     );
-    let v6: Vec<Prefix> = mp_unreach_unicast(&u).copied().collect();
+    let v6: Vec<Prefix> = mp_unreach_unicast(&u).map(|(_, p)| *p).collect();
     assert_eq!(v6, ["2001:db8:aa::/48", "2001:db8:1::/48"].map(pfx));
     assert_eq!(mp_unreach_evpn(&u).collect::<Vec<_>>(), [&mac_route(1)]);
     assert_eq!(mp_unreach_vpn(&u), [vpn_advert().nlri]);
@@ -712,7 +758,7 @@ fn a_usable_update_is_left_alone() {
 #[test]
 fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() {
     // RFC 8950 §4: an IPv4 route announced in MP_REACH_NLRI (AFI 1) is withdrawn in
-    // MP_UNREACH_NLRI (AFI 1).
+    // MP_UNREACH_NLRI (AFI 1), with its Path Identifier where ADD-PATH is in effect.
     let prefix = pfx("10.8.0.0/16");
     let announce = Update {
         attributes: vec![
@@ -723,6 +769,7 @@ fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() 
                 safi: SAFI_UNICAST,
                 next_hop: "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets().to_vec(),
                 nlri: vec![prefix],
+                path_ids: vec![7],
             },
         ],
         ..Default::default()
@@ -732,7 +779,48 @@ fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() 
             afi: AFI_IPV4,
             safi: SAFI_UNICAST,
             withdrawn: vec![prefix],
+            path_ids: vec![7],
         }],
+        ..Default::default()
+    };
+    for (add_path, id) in [(false, 0), (true, 7)] {
+        let received = |u: &Update| {
+            let add_path = AddPath::ipv4(add_path);
+            let wire = Message::Update(u.clone()).encode(true, add_path);
+            match Message::decode(&wire, true, add_path) {
+                Ok(Message::Update(u)) => u,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let announce = received(&announce);
+        let announced: Vec<_> = mp_reach_unicast(&announce)
+            .flat_map(|(_, routes, _)| routes)
+            .collect();
+        assert_eq!(announced, [(id, &prefix)]);
+        assert_eq!(reachable_unicast(&announce).collect::<Vec<_>>(), [&prefix]);
+        let withdraw = received(&withdraw);
+        let withdrawn: Vec<_> = mp_unreach_unicast(&withdraw).collect();
+        assert_eq!(withdrawn, [(id, &prefix)]);
+    }
+}
+
+#[test]
+fn ipv4_in_mp_reach_may_have_an_ipv4_next_hop() {
+    // RFC 4760 §3 lets a speaker announce IPv4 unicast in MP_REACH_NLRI with the next
+    // hop of that family. The routes replace the ones announced before in any case.
+    let prefix = pfx("10.8.0.0/16");
+    let announce = |next_hop: Vec<u8>| Update {
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(vec![]),
+            PathAttribute::MpReachNlri {
+                afi: AFI_IPV4,
+                safi: SAFI_UNICAST,
+                next_hop,
+                nlri: vec![prefix],
+                path_ids: vec![],
+            },
+        ],
         ..Default::default()
     };
     let received = |u: Update| {
@@ -742,8 +830,11 @@ fn ipv4_with_an_ipv6_next_hop_is_announced_and_withdrawn_in_the_mp_attributes() 
             other => panic!("unexpected {other:?}"),
         }
     };
-    let announce = received(announce);
-    assert_eq!(reachable_unicast(&announce).collect::<Vec<_>>(), [&prefix]);
-    let withdraw = received(withdraw);
-    assert_eq!(mp_unreach_unicast(&withdraw).collect::<Vec<_>>(), [&prefix]);
+    let u = received(announce(vec![192, 0, 2, 7]));
+    let next_hop = "192.0.2.7".parse().unwrap();
+    let hops: Vec<_> = mp_reach_unicast(&u)
+        .map(|(hop, _, is_link_local)| (hop, is_link_local))
+        .collect();
+    assert_eq!(hops, [(next_hop, false)]);
+    assert_eq!(reachable_unicast(&u).collect::<Vec<_>>(), [&prefix]);
 }

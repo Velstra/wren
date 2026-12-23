@@ -34,6 +34,7 @@ mod igmp;
 mod isis;
 #[cfg(any(feature = "ospf", feature = "ospf3"))]
 mod local_addrs;
+mod loglimit;
 mod logwriter;
 mod metrics;
 #[cfg(feature = "igmp")]

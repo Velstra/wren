@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use crate::decision::Path;
-use crate::evpn::{EvpnNlri, ETH_TAG_MAX};
+use crate::evpn::{EvpnKey, EvpnNlri, ETH_TAG_MAX};
 use crate::evpn_es::{parse_es_import, DfElection, Esi, EsiLabel};
 use crate::evpn_rib::EvpnRibEvent;
 use crate::srv6::Srv6Sid;
@@ -176,9 +176,9 @@ pub struct MhTable {
     local_ip: IpAddr,
     segments: BTreeMap<Esi, LocalSegment>,
     evis: Vec<MhEvi>,
-    members: BTreeMap<EvpnNlri, EsMember>,
-    per_es: BTreeMap<EvpnNlri, PerEs>,
-    per_evi: BTreeMap<EvpnNlri, PerEvi>,
+    members: BTreeMap<EvpnKey, EsMember>,
+    per_es: BTreeMap<EvpnKey, PerEs>,
+    per_evi: BTreeMap<EvpnKey, PerEvi>,
     /// `(segment, PE)` pairs whose per-ES routes were all withdrawn. A MAC whose
     /// advertiser is listed here is no longer forwarded to that advertiser.
     withdrawn: BTreeSet<(Esi, IpAddr)>,
@@ -277,10 +277,10 @@ impl MhTable {
                 let member = path.and_then(|p| self.import_member(*esi, *orig_ip, p));
                 match member {
                     Some(m) => {
-                        self.members.insert(nlri.clone(), m);
+                        self.members.insert(nlri.key(), m);
                     }
                     None => {
-                        self.members.remove(nlri);
+                        self.members.remove(&nlri.key());
                     }
                 }
                 self.group_changed(*esi, &mut out);
@@ -289,10 +289,10 @@ impl MhTable {
                 let entry = path.and_then(|p| self.import_per_es(*esi, p));
                 match entry {
                     Some(e) => {
-                        self.per_es.insert(nlri.clone(), e);
+                        self.per_es.insert(nlri.key(), e);
                     }
                     None => {
-                        self.per_es.remove(nlri);
+                        self.per_es.remove(&nlri.key());
                     }
                 }
                 self.ad_changed(*esi, &mut out);
@@ -301,10 +301,10 @@ impl MhTable {
                 let entry = path.and_then(|p| self.import_per_evi(*esi, p));
                 match entry {
                     Some(e) => {
-                        self.per_evi.insert(nlri.clone(), e);
+                        self.per_evi.insert(nlri.key(), e);
                     }
                     None => {
-                        self.per_evi.remove(nlri);
+                        self.per_evi.remove(&nlri.key());
                     }
                 }
                 self.aliases_changed(*esi, &mut out);

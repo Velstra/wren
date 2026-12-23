@@ -20,6 +20,8 @@ pub(super) struct MessageReader<R> {
     /// Received bytes; those before `consumed` belong to messages already returned.
     buf: Vec<u8>,
     consumed: usize,
+    /// Where the message returned last begins in `buf`.
+    last: usize,
 }
 
 impl<R: AsyncRead + Unpin> MessageReader<R> {
@@ -28,7 +30,13 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
             rd,
             buf: Vec::with_capacity(READ_BUFFER),
             consumed: 0,
+            last: 0,
         }
+    }
+
+    /// The octets of the message that [`Self::next`] returned last, or could not decode.
+    pub(super) fn last_message(&self) -> &[u8] {
+        &self.buf[self.last..self.consumed]
     }
 
     /// The next message. `four_octet` is the session's negotiated AS_PATH width for
@@ -39,13 +47,14 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
             let pending = &self.buf[self.consumed..];
             if let Some(len) = message_len(pending)? {
                 let msg = Message::decode(&pending[..len], four_octet, add_path)
-                    .map_err(|e| anyhow::anyhow!("decoding BGP message: {e}"));
+                    .context("decoding BGP message");
+                self.last = self.consumed;
                 self.consumed += len;
                 return msg;
             }
             // Only the start of a message is left, if anything: make room behind it.
             self.buf.drain(..self.consumed);
-            self.consumed = 0;
+            (self.last, self.consumed) = (0, 0);
             let n = self
                 .rd
                 .read_buf(&mut self.buf)
@@ -130,6 +139,7 @@ mod tests {
         for k in 0..count {
             let msg = reader.next(true, NO_ADD_PATH()).await.unwrap();
             assert_eq!(msg, withdraw(&prefix(k)));
+            assert_eq!(reader.last_message(), msg.encode(true, NO_ADD_PATH()));
         }
         assert!(
             reader.next(true, NO_ADD_PATH()).await.is_err(),

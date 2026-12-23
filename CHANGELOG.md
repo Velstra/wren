@@ -194,6 +194,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **BGP: an export filter that adds `no-export` or `no-advertise` no longer holds the
+  route back. Check your export filters.** For a route wren originates, such a filter
+  used to keep it from the neighbor. The route is now sent with the community, also to
+  eBGP peers, as learned routes always were, so that the neighbor keeps it in its AS.
+  If the filter is there to hold a route back, let it reject the route instead. Only a
+  community the route has before the export filter runs holds it back, also if the
+  filter removes it.
 - **Upgrade both ends of an OSPF link together if its MTU is not 1500.** Wren 0.6
   and older names an MTU of 1500 on every link and rejects a neighbour that names
   more; this release names the real one (see *Fixed*). With only one end upgraded
@@ -400,7 +407,8 @@ follows [Semantic Versioning](https://semver.org/).
   - A peer that exceeds `max-prefix` loses its EVPN, FlowSpec, SR Policy and BGP-LS
     routes as well.
   - The end of a learned route no longer withdraws a route wren originates for the
-    same prefix.
+    same prefix, provided that ours was announced last. If the learned one was, the
+    peer is sent a withdrawal, and ours only when it changes or the session starts anew.
   - Withdrawals of many prefixes are split to the 4096-octet message size.
 - **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
   UPDATE replaces what the peer announced for the same prefix. When the new version
@@ -408,6 +416,42 @@ follows [Semantic Versioning](https://semver.org/).
   a route leak by RFC 9234, wren ignored it and kept forwarding along the old one,
   which the peer no longer offered. The same went for an EVPN or VPN-IPv4 route
   whose new next hop cannot be used.
+- **BGP: a malformed UPDATE withdraws all routes it names, not only the IPv4 ones.**
+  When an attribute was malformed or a mandatory one was missing, wren withdrew the
+  routes in the IPv4 NLRI field and forgot those in MP_REACH_NLRI and
+  MP_UNREACH_NLRI: IPv6, IPv4 with an IPv6 next hop, EVPN, VPN-IPv4, FlowSpec,
+  SR Policy and BGP-LS routes stayed in use (RFC 7606 §2). What was left of such an
+  UPDATE could also pass for the IPv4 End-of-RIB marker and end a graceful restart
+  early. A VPN-IPv4 UPDATE without ORIGIN or AS_PATH was accepted; it is now a
+  withdrawal, as for the other families.
+- **BGP: an UPDATE whose routes cannot be read resets the session.** Without knowing
+  the routes, wren cannot withdraw them, and the ones announced before stayed in use.
+  RFC 7606 asks for a reset where MP_REACH_NLRI or MP_UNREACH_NLRI is repeated, cut off,
+  or has wrong flags, a next hop of a wrong length or a route that does not parse, and
+  where an UPDATE with an error names no route at all. The next hop length is now also
+  checked for EVPN, SR Policy and BGP-LS; wren itself announced SR policies without one
+  and now sends its address. The peer gets the NOTIFICATION for it, which
+  it did not before when the IPv4 fields were unreadable, the log shows the message, and
+  a graceful-restart helper keeps none of the peer's routes.
+- **BGP: fewer errors withdraw routes or end the session.** Of a repeated attribute,
+  the first one counts and the others are dropped (RFC 7606 §3 g). A BGP-LS NLRI of an
+  unknown type (§5.4), or a FlowSpec rule with an unknown component, no longer spoils
+  the others in the same UPDATE.
+- **BGP: a malformed UPDATE is logged.** Wren withdrew routes for it without a word. It
+  now logs the error, the routes withdrawn and the message (RFC 7606 §6), at most once a
+  minute for each session, with the number of those it left out.
+- **BGP: an EVPN route is identified without its labels, ESI and gateway.** RFC 7432
+  §7.1 and §7.2 and RFC 9136 §3.1 treat these fields as attributes of the route. wren
+  took them for a part of its key, so a route announced again with another label or, for
+  a MAC or a prefix, another ESI stood beside the old one, and a withdrawal that did
+  not repeat them left the route in place.
+- **BGP: `add-path` works together with `extended-nexthop`.** IPv4 routes in
+  MP_REACH_NLRI and MP_UNREACH_NLRI carry a path identifier each when ADD-PATH is
+  negotiated (RFC 7911 §3). Wren took the identifiers for prefixes and installed routes
+  the peer never announced, among them a default route. It sent none itself, which FRR
+  answers by ending the session, again and again.
+- **BGP: IPv4 routes in MP_REACH_NLRI with an IPv4 next hop are used.** RFC 4760 §3
+  allows them; wren ignored them silently and kept an older route to the same prefix.
 - **BGP: IPv4 routes with an IPv6 next hop (RFC 8950) can be withdrawn in
   MP_UNREACH_NLRI.** wren ignored such a withdrawal and kept the route. After a
   graceful restart it also flushed these routes at End-of-RIB although the peer had

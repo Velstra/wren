@@ -31,7 +31,7 @@ use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use wren_bgp::attr::PathAttribute;
-use wren_bgp::evpn::EvpnNlri;
+use wren_bgp::evpn::EvpnKey;
 use wren_bgp::flowspec_rib::FlowSpecNlri;
 use wren_bgp::link_state::LinkStateNlri;
 use wren_bgp::message::{AddPath, Message, Update};
@@ -136,7 +136,7 @@ enum NlriKey {
         safi: u8,
         prefix: Prefix,
     },
-    Evpn(EvpnNlri),
+    Evpn(EvpnKey),
     FlowSpec(FlowSpecNlri),
     SrPolicy {
         afi: u16,
@@ -164,16 +164,17 @@ fn nlri_of(update: &Update) -> (Vec<NlriKey>, Vec<NlriKey>) {
                 afi,
                 safi,
                 withdrawn: w,
+                ..
             } => withdrawn.extend(w.iter().map(|p| NlriKey::Mp {
                 afi: *afi,
                 safi: *safi,
                 prefix: *p,
             })),
             PathAttribute::MpReachEvpn { nlri, .. } => {
-                announced.extend(nlri.iter().cloned().map(NlriKey::Evpn))
+                announced.extend(nlri.iter().map(|n| NlriKey::Evpn(n.key())))
             }
             PathAttribute::MpUnreachEvpn { withdrawn: w } => {
-                withdrawn.extend(w.iter().cloned().map(NlriKey::Evpn))
+                withdrawn.extend(w.iter().map(|n| NlriKey::Evpn(n.key())))
             }
             PathAttribute::MpReachFlowSpec { afi, nlri, .. } => {
                 announced.extend(nlri.iter().map(|spec| flowspec_key(*afi, spec)))
@@ -244,6 +245,7 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
                 safi,
                 next_hop,
                 mut nlri,
+                ..
             } => {
                 nlri.retain(|p| {
                     take(NlriKey::Mp {
@@ -257,10 +259,11 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
                     safi,
                     next_hop,
                     nlri,
+                    path_ids: vec![],
                 })
             }
             PathAttribute::MpReachEvpn { next_hop, mut nlri } => {
-                nlri.retain(|n| take(NlriKey::Evpn(n.clone())));
+                nlri.retain(|n| take(NlriKey::Evpn(n.key())));
                 (!nlri.is_empty()).then_some(PathAttribute::MpReachEvpn { next_hop, nlri })
             }
             PathAttribute::MpReachFlowSpec {
@@ -306,11 +309,9 @@ fn restrict(update: &Update, keep: &mut BTreeSet<NlriKey>) -> Option<Update> {
         }
     }
     announces.then_some(Update {
-        withdrawn: Vec::new(),
         attributes,
         nlri,
-        nlri_path_ids: Vec::new(),
-        withdrawn_path_ids: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -518,6 +519,7 @@ mod tests {
                     safi: SAFI_UNICAST,
                     next_hop: vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
                     nlri: prefixes(v6),
+                    path_ids: vec![],
                 },
             ],
             nlri: prefixes(v4),
@@ -616,6 +618,7 @@ mod tests {
                 afi: AFI_IPV6,
                 safi: SAFI_UNICAST,
                 withdrawn: prefixes(&["2001:db8:1::/48"]),
+                path_ids: vec![],
             }],
             ..Update::default()
         });
@@ -637,6 +640,7 @@ mod tests {
                 afi: AFI_IPV6,
                 safi: SAFI_UNICAST,
                 withdrawn: prefixes(&["2001:db8:2::/48"]),
+                path_ids: vec![],
             }],
             ..Update::default()
         });
