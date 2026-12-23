@@ -55,6 +55,10 @@ The fixture waits for BFD `Up` and BGP `Established`, then checks that loss of B
 
 A neighbor that takes BFD **administratively** down (`shutdown` on its BFD session) says nothing about the path. Wren shows the session `Down` with the reason `neighbor-down`, keeps the routing adjacency, and leaves failure detection to the protocol's own timers until BFD is back (RFC 5882 §4.2).
 
+Wren tells its peer the same when it removes a session that is up while the protocol keeps running, for example because no RIP route uses the gateway any more. It sends three packets with the state `AdminDown`. When Wren itself stops, it sends nothing, and the peer detects a failure.
+
+That silence is on purpose. With `AdminDown` at a stop, a peer with OSPFv2 graceful restart would keep the routes until its dead interval ends: if Wren did not come back, traffic was lost for about 37 seconds in our tests with FRR, and for less than one second without it. BGP and RIP tell the neighbor themselves within milliseconds, so they gain nothing.
+
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/bgp-bfd-smoke.sh).
 
 ## Packets from beyond the link {#single-hop}
@@ -88,5 +92,7 @@ The [VRF test](https://github.com/Velstra/wren/blob/main/scripts/bfd-vrf-smoke.s
 <a id="echo-rfc-5880-64"></a>
 
 ## Authentication and echo {#authentication-rfc-5880-67}
+
+Set `auth-type` and `auth-key` in `[bfd]` for all sessions, or `bfd-auth-type` and `bfd-auth-key` on a BGP neighbor for its own. The types are `simple`, `keyed-md5`, `meticulous-md5`, `keyed-sha1` and `meticulous-sha1`. Wren refuses a configuration with an unknown type, an empty or missing key, or a key without a type; it does not run without authentication instead.
 
 The [per-session authentication test](https://github.com/Velstra/wren/blob/main/scripts/bfd-auth-per-session-smoke.sh) configures peers independently. To check packet return on the data path, start with the [IPv4 echo](https://github.com/Velstra/wren/blob/main/scripts/bfd-echo-smoke.sh) or [IPv6 echo](https://github.com/Velstra/wren/blob/main/scripts/bfd-echo-v6-smoke.sh) example.

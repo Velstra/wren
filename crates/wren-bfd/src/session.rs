@@ -241,6 +241,14 @@ impl Session {
         }
     }
 
+    /// Take the session down administratively (RFC 5880 §6.8.16). The packets built from now
+    /// on tell the neighbour that this says nothing about the path.
+    pub fn disable(&mut self) {
+        self.state = State::AdminDown;
+        self.local_diag = Diag::AdministrativelyDown;
+        self.polling = false;
+    }
+
     /// This session's current local diagnostic (the reason for the last state change).
     pub fn local_diag(&self) -> Diag {
         self.local_diag
@@ -296,8 +304,17 @@ impl Session {
     /// receive interval (the greater of our Required Min RX and the neighbour's
     /// Desired Min TX).
     pub fn detection_time_us(&self) -> u64 {
-        let interval = (self.cfg.required_min_rx_us as u64).max(self.remote_desired_tx_us as u64);
-        self.remote_detect_mult as u64 * interval
+        self.remote_detect_mult as u64 * self.receive_interval_us()
+    }
+
+    /// The longest time between two packets of the neighbour, in microseconds, as negotiated.
+    pub fn receive_interval_us(&self) -> u64 {
+        (self.cfg.required_min_rx_us as u64).max(self.remote_desired_tx_us as u64)
+    }
+
+    /// Our Detect Mult: after how many missing packets the neighbour declares us gone.
+    pub fn detect_mult(&self) -> u8 {
+        self.cfg.detect_mult
     }
 }
 
@@ -325,6 +342,21 @@ mod tests {
             a.on_packet(&pb);
         }
         (a, b)
+    }
+
+    #[test]
+    fn a_disabled_session_says_so_and_stays_disabled() {
+        let (mut a, mut b) = exchange(3);
+        assert_eq!((a.state(), b.state()), (State::Up, State::Up));
+        a.disable();
+        let pkt = a.build_control();
+        assert_eq!(pkt.state, State::AdminDown);
+        assert_eq!(pkt.diag, Diag::AdministrativelyDown);
+        assert_eq!(pkt.your_discr, b.local_discr());
+        b.on_packet(&pkt);
+        assert_eq!(b.state(), State::Down);
+        a.on_packet(&b.build_control());
+        assert_eq!(a.state(), State::AdminDown);
     }
 
     #[test]

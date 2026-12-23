@@ -7,7 +7,7 @@
 //! them, so neither a VRF nor a route has to exist before that.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -23,7 +23,7 @@ use tokio::net::UdpSocket;
 use tracing::{info, warn};
 use wren_core::RT_TABLE_MAIN;
 
-use crate::bfd_rx::{self, Kernel, Links, Received};
+use crate::bfd_rx::{self, Kernel, LinkSource, Links, Received};
 use crate::bfd_vrf;
 use crate::sockopt::setsockopt_int;
 
@@ -128,14 +128,17 @@ impl Net {
     /// The table of the sockets that serve `to`: a link-local peer is wherever its
     /// interface is.
     fn socket_table(&mut self, to: Target) -> u32 {
+        self.known_table(to, &Kernel)
+            .unwrap_or(self.table(RT_TABLE_MAIN))
+    }
+
+    /// The same, or `None` if the interfaces could never be read.
+    fn known_table(&mut self, to: Target, source: &impl LinkSource) -> Option<u32> {
         if to.scope == 0 {
-            return to.table;
+            return Some(to.table);
         }
-        let table = self
-            .links
-            .interfaces(&Kernel)
-            .and_then(|i| i.vrfs.table_of(to.scope));
-        self.table(table.unwrap_or(RT_TABLE_MAIN))
+        let table = self.links.interfaces(source)?.vrfs.table_of(to.scope);
+        Some(self.table(table.unwrap_or(RT_TABLE_MAIN)))
     }
 
     /// Open a transmit socket for `to`, and the receive socket its answers arrive on if
@@ -160,6 +163,39 @@ impl Net {
             self.listeners.insert((table, v6), listener);
         }
         transmit(to, device, port)
+    }
+
+    /// Close the receive sockets that serve none of `targets`.
+    pub fn close_unused(&mut self, targets: impl Iterator<Item = Target>) {
+        self.close_unused_by(targets, &Kernel);
+    }
+
+    /// Closes nothing while it is unknown which sockets a session uses: one that is Up would
+    /// not open its receive socket again before it has failed.
+    fn close_unused_by(
+        &mut self,
+        mut targets: impl Iterator<Item = Target>,
+        source: &impl LinkSource,
+    ) {
+        let mut table_of = |to: Target| Some((self.known_table(to, source)?, to.peer.is_ipv6()));
+        let Some(used) = targets.try_fold(HashSet::new(), |mut used, to| {
+            used.insert(table_of(to)?);
+            Some(used)
+        }) else {
+            return;
+        };
+        self.listeners.retain(|key, l| {
+            let keep = used.contains(key);
+            if !keep {
+                info!(
+                    port = CONTROL_PORT,
+                    ipv6 = key.1,
+                    table = l.table,
+                    "BFD no longer listening"
+                );
+            }
+            keep
+        });
     }
 
     /// Open a receive socket next to the ones there are. To the kernel, a socket bound to a
@@ -411,6 +447,63 @@ mod tests {
         assert!(e.to_string().contains("no VRF device"), "{e:#}");
         assert!(net.listeners.is_empty());
         assert!(!net.in_vrf(to("127.0.0.1", 0x7fff_fff0), 1));
+    }
+
+    #[tokio::test]
+    async fn the_receive_socket_goes_with_the_last_session_it_serves() {
+        let mut net = net(None);
+        for key in [(100, false), (100, true), (200, false)] {
+            let sock = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let listener = Listener {
+                table: key.0,
+                device: 0,
+                sock: UdpSocket::from_std(sock).unwrap(),
+            };
+            net.listeners.insert(key, listener);
+        }
+        for (left, open) in [
+            (vec![to("10.0.0.2", 100), to("10.0.0.2", 200)], 2),
+            (vec![to("10.0.0.3", 200)], 1),
+            (vec![], 0),
+        ] {
+            net.close_unused(left.iter().copied());
+            assert_eq!(net.listeners.len(), open);
+            assert!(left
+                .iter()
+                .all(|to| net.listeners.contains_key(&(to.table, false))));
+        }
+    }
+
+    /// A link-local peer is wherever its interface is, which can be unknown.
+    #[tokio::test]
+    async fn no_receive_socket_is_closed_while_its_sessions_are_unknown() {
+        struct Unreadable;
+        impl LinkSource for Unreadable {
+            fn interfaces(&self) -> io::Result<bfd_rx::Interfaces> {
+                Err(io::ErrorKind::Other.into())
+            }
+            fn egress(&self, _peer: IpAddr) -> Option<u32> {
+                None
+            }
+        }
+        let mut net = net(None);
+        let sock = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let listener = Listener {
+            table: 100,
+            device: 0,
+            sock: UdpSocket::from_std(sock).unwrap(),
+        };
+        net.listeners.insert((100, true), listener);
+        let peer = Target {
+            scope: 7,
+            ..to("fe80::2", RT_TABLE_MAIN)
+        };
+        net.close_unused_by([peer].into_iter(), &Unreadable);
+        assert_eq!(net.listeners.len(), 1);
+        net.close_unused_by([].into_iter(), &Unreadable);
+        assert!(net.listeners.is_empty(), "no session is left");
     }
 
     #[test]

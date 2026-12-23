@@ -317,6 +317,12 @@ follows [Semantic Versioning](https://semver.org/).
   when it can no longer send, so that a new route, source address or VRF device is
   used. The first packet no longer waits for a
   second, and the source port is one of those RFC 5881 §4 reserves (49152 and up).
+- **Removing a BFD session no longer looks like a failure to the peer.** Wren stopped
+  sending without a word, so the peer ran into its detection time and took down
+  whatever used the session. It now gets the state `AdminDown` (RFC 5880 §6.8.16).
+- **BFD opens fewer sockets.** A session that is not up opened a new one for every
+  packet, which a peer could cause at any rate; now at most every 700 ms. The receive
+  sockets of a VRF are closed after its last session.
 - **A BFD failure takes down the neighbour on its own link only.** Two links can have
   a neighbour with the same link-local address. OSPFv3, IS-IS and Babel were told the
   address only and dropped the neighbour on both links when one failed.
@@ -326,6 +332,17 @@ follows [Semantic Versioning](https://semver.org/).
   (3 × `detect-mult` packets) was refused until wren restarted. The number is now
   forgotten after twice the detection time (RFC 5880 §6.8.1). wren's own numbers start
   at a random value instead of 1, so packets from before a restart do not fit again.
+- **An unusable BFD key refuses the configuration.** With an unknown `auth-type`, or
+  without a key, `[bfd]` ran without authentication and a BGP neighbour with the key of
+  `[bfd]`; an error or a warning in the log was all. Now wren does not start with it, a
+  reload keeps the running configuration, and `wren check` reports it.
+  **Upgrading:** run `wren check` with the new version first. It also refuses
+  - a neighbour with only `bfd-auth-key-id`, or with `bfd-auth-key` but no
+    `bfd-auth-type`. The rest was never taken from `[bfd]`: the neighbour used the key of
+    `[bfd]` as a whole, and that is what removing the lines keeps.
+  - such options on a neighbour with `bfd = false`, or while `[bgp]` is disabled.
+- **The log says why a reload was refused.** It had only "invalid configuration". For a
+  TOML error it has the position, as the line itself may hold a key; `wren check` shows it.
 - **BFD used a whole CPU when Echo was configured but not possible.** Without
   `CAP_NET_RAW` the Echo sockets cannot be opened; the engine then spun as soon as
   a session was Up. Such sessions now run without Echo, and `show bfd` says so.

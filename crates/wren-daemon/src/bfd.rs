@@ -63,6 +63,15 @@ const ECHO_WINDOW: u64 = 1024;
 /// them), long enough that a subscriber which stays behind does not spin the runner.
 const DOWN_RETRY: Duration = Duration::from_millis(10);
 
+/// How long a session that is not Up keeps its transmit socket. A little less than the
+/// shortest interval at which it sends of its own accord, so that this opens it again, and
+/// a peer that makes us answer more often does not.
+const REOPEN_AFTER: Duration = Duration::from_millis(700);
+
+/// How many packets tell a peer that a session was removed. One is enough, and a peer that
+/// gets none of them runs into its detection time, as if nothing had been sent.
+const GOODBYES: u8 = 3;
+
 /// How a session is keyed and demultiplexed: a peer's address means one neighbour only
 /// within a VRF, and a link-local one only on an interface.
 type PeerKey = Target;
@@ -200,6 +209,8 @@ struct PeerSession {
     /// Its source port, kept for the life of the session (RFC 5881 §4); `0` before the
     /// first one.
     tx_port: u16,
+    /// When it was opened, or that was tried, last.
+    tx_opened: Option<Instant>,
     /// Whether the last attempt to open it failed.
     tx_failed: bool,
     /// When to transmit the next Control packet.
@@ -221,6 +232,14 @@ struct PeerSession {
     /// The Echo function state (RFC 5880 §6.4), `None` unless Echo is enabled and the
     /// peer is IPv4 with a resolvable egress interface.
     echo: Option<EchoState>,
+}
+
+/// A session nobody subscribes to any more, until its peer has been told.
+struct Leaving {
+    s: PeerSession,
+    /// How many packets are still to be sent, and how far apart.
+    left: u8,
+    interval: Duration,
 }
 
 /// What is opened for a session before it can send.
@@ -345,6 +364,7 @@ pub async fn run(
     // counter: unique on this system, which is all the single-hop demultiplexing needs.
     let mut sessions: HashMap<PeerKey, PeerSession> = HashMap::new();
     let mut next_discr: u32 = 1;
+    let mut leaving: HashMap<PeerKey, Leaving> = HashMap::new();
     let mut discards = Discards::default();
     let mut net = Net::new();
 
@@ -380,8 +400,10 @@ pub async fn run(
 
     let mut buf = [0u8; 128];
     loop {
+        let before = sessions.len();
         // Wake at the nearest of every session's transmit and detection deadlines.
-        let wake = next_wakeup(&sessions);
+        let goodbyes = leaving.values().map(|l| l.s.next_tx);
+        let wake = goodbyes.chain(next_wakeup(&sessions)).min();
         let timer = async move {
             match wake {
                 Some(w) => sleep_until(w).await,
@@ -416,7 +438,8 @@ pub async fn run(
             }
             () = &mut timer => {}
             Some(cmd) = register.recv() => {
-                handle_command(&mut sessions, &mut next_discr, &cfg, |table| net.table(table), cmd);
+                let removed = handle_command(&mut sessions, &mut next_discr, &cfg, |table| net.table(table), cmd);
+                leaving.extend(removed.and_then(|(key, s)| Some((key, leave(s)?))));
             }
             Some(req) = queries.recv() => {
                 let resp = match req.query {
@@ -431,6 +454,9 @@ pub async fn run(
         // Forget the subscriptions of engine generations that have ended, then service
         // every session: fire detection timeouts, then due transmits.
         retire_gone_subscribers(&mut sessions);
+        if sessions.len() < before {
+            net.close_unused(sessions.keys().copied());
+        }
         service(&mut sessions, &mut |to, port| {
             let tx = net.open(to, port)?;
             // Without a socket to send them on, Echoes would be due for ever.
@@ -439,6 +465,7 @@ pub async fn run(
                 .and_then(|params| echo_state(params, to, &mut net));
             Ok(Opened { tx, echo })
         });
+        say_goodbye(&mut leaving, &sessions);
         // Then the Echo function: transmit due Echo packets and fail any session whose
         // looped-back Echo stopped returning.
         service_echo(&mut sessions, &echo_sock, &echo_sock6).await;
@@ -579,14 +606,15 @@ fn key_of(table: u32, rx: &Received) -> PeerKey {
 }
 
 /// Apply a registration command: create or extend a session on Register, shrink or
-/// remove it on Deregister. `table_of` gives the table that stands for a configured one.
+/// remove it on Deregister, which returns it if nobody else subscribes to it. `table_of`
+/// gives the table that stands for a configured one.
 fn handle_command(
     sessions: &mut HashMap<PeerKey, PeerSession>,
     next_discr: &mut u32,
     cfg: &BfdConfig,
     table_of: impl Fn(u32) -> u32,
     cmd: BfdCommand,
-) {
+) -> Option<(PeerKey, PeerSession)> {
     match cmd {
         BfdCommand::Register {
             peer,
@@ -600,7 +628,7 @@ fn handle_command(
             if let Some(s) = sessions.get_mut(&key) {
                 s.subscribers.insert(consumer, notify);
                 debug!(%peer, ?consumer, "BFD subscription added to existing session");
-                return;
+                return None;
             }
             // A per-session key wins over the global `[bfd]` default.
             let auth = auth.or_else(|| cfg.auth.clone());
@@ -616,6 +644,7 @@ fn handle_command(
                     auth_seq_until: None,
                     tx: None,
                     tx_port: 0,
+                    tx_opened: None,
                     tx_failed: false,
                     next_tx: Instant::now(), // begin the handshake immediately
                     last_tx: None,
@@ -637,12 +666,58 @@ fn handle_command(
                 s.subscribers.remove(&consumer);
                 s.pending_down.remove(&consumer);
                 if s.subscribers.is_empty() {
-                    sessions.remove(&key);
                     info!(%peer, "BFD session torn down (no subscribers)");
+                    return sessions.remove_entry(&key);
                 }
             }
         }
     }
+    None
+}
+
+/// What is left to do for a session that was removed while its protocol goes on: tell the
+/// peer (RFC 5880 §6.8.16), which would find out by its detection time otherwise and take it
+/// for a failure of the path. Only if the session was Up and the peer not overdue, so that a
+/// failure is not taken back which the protocol has noticed first and the peer not yet.
+fn leave(mut s: PeerSession) -> Option<Leaving> {
+    if s.sess.state() != State::Up || is_overdue(&s) {
+        return None;
+    }
+    // Before it is disabled, as that slows it down.
+    let interval = Duration::from_micros(s.sess.transmit_interval_us());
+    s.sess.disable();
+    s.next_tx = Instant::now();
+    Some(Leaving {
+        // As many as the peer has to miss to take us for gone.
+        left: GOODBYES.max(s.sess.detect_mult()),
+        s,
+        interval,
+    })
+}
+
+/// Whether nothing came from the peer for two of its intervals.
+fn is_overdue(s: &PeerSession) -> bool {
+    let detection_time = Duration::from_micros(s.sess.detection_time_us());
+    let allowed = 2 * Duration::from_micros(s.sess.receive_interval_us());
+    s.detect_deadline
+        .is_none_or(|end| Instant::now() + detection_time > end + allowed)
+}
+
+/// Send the packets that are due to the peers of removed sessions, and forget those that got
+/// all of them. If a session with such a peer has started meanwhile, that one does the talking.
+fn say_goodbye(leaving: &mut HashMap<PeerKey, Leaving>, sessions: &HashMap<PeerKey, PeerSession>) {
+    let now = Instant::now();
+    leaving.retain(|key, l| {
+        if sessions.contains_key(key) {
+            return false;
+        }
+        if now >= l.s.next_tx {
+            send(&mut l.s);
+            l.s.next_tx = now + l.interval;
+            l.left -= 1;
+        }
+        l.left > 0
+    });
 }
 
 /// The authentication state of a new session. Its sequence numbers start at a random one, or
@@ -948,7 +1023,7 @@ fn service(
 }
 
 /// Send a Control packet, opening the transmit socket first if there is none. Until the
-/// session is Up that is done for every packet: the socket keeps the source address the
+/// session is Up that is done again every [`REOPEN_AFTER`]: the socket keeps the source address the
 /// routes gave it when it was opened, and it may be one the peer does not know us by.
 fn transmit(
     key: PeerKey,
@@ -958,7 +1033,14 @@ fn transmit(
     let peer = s.peer;
     let up = s.sess.state() == State::Up;
     if !up {
-        s.tx = None;
+        let now = Instant::now();
+        let recent = |t| now.duration_since(t) < REOPEN_AFTER;
+        if !s.tx_opened.is_some_and(recent) {
+            s.tx = None;
+            s.tx_opened = Some(now);
+        } else if s.tx.is_none() {
+            return;
+        }
     }
     if s.tx.is_none() {
         match open(key, s.tx_port) {
@@ -981,6 +1063,11 @@ fn transmit(
             }
         }
     }
+    send(s);
+}
+
+/// Send a Control packet on the transmit socket, if there is one.
+fn send(s: &mut PeerSession) {
     let Some(tx) = &s.tx else { return };
     let mand = s.sess.build_control().encode();
     // Append the Authentication Section (and set the A bit) when configured; otherwise the
@@ -990,7 +1077,7 @@ fn transmit(
         None => tx.send(&mand),
     };
     if let Err(e) = sent {
-        debug!(%peer, error = %e, "BFD packet not sent");
+        debug!(peer = %s.peer, error = %e, "BFD packet not sent");
         if !is_passing(&e) {
             s.tx = None;
         }
@@ -1114,6 +1201,7 @@ fn diag_label(d: Diag) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV6};
+    use std::os::fd::AsRawFd;
 
     use anyhow::bail;
 
@@ -1248,6 +1336,7 @@ mod tests {
         let mut ports = Vec::new();
         let heard = [None, Some(State::Down), Some(State::Down), Some(State::Up)];
         for state in heard.into_iter().chain([Some(State::Up); 2]) {
+            tokio::time::advance(REOPEN_AFTER).await;
             if let Some(state) = state {
                 let discr = u32::from(state == State::Up);
                 on_receive(&mut sessions, &peer_packet(state, false, discr, 300), key);
@@ -1265,6 +1354,44 @@ mod tests {
             ports[1..].iter().all(|p| *p != 0),
             "the port in use is asked for"
         );
+    }
+
+    /// A peer can ask for an answer at any rate, and each is sent at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_polls_does_not_have_the_socket_opened_for_each_answer() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = at(peer);
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Path {
+            Works,
+            NoSocket,
+            SendFails,
+        }
+        for path in [Path::Works, Path::NoSocket, Path::SendFails] {
+            let (notify, _rx) = mpsc::channel(1);
+            let mut sessions = HashMap::from([(key, session_for(peer, 1, notify).await)]);
+            let far = receiver();
+            let mut opened = 0;
+            for _ in 0..200 {
+                on_receive(&mut sessions, &peer_packet(State::Down, true, 0, 300), key);
+                service(&mut sessions, &mut |_, _| {
+                    opened += 1;
+                    if path == Path::NoSocket {
+                        bail!("no route");
+                    }
+                    let opened = connected(&far)?;
+                    if path == Path::SendFails {
+                        // SAFETY: the descriptor is open.
+                        unsafe { libc::shutdown(opened.tx.as_raw_fd(), libc::SHUT_WR) };
+                    }
+                    Ok(opened)
+                });
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            assert_eq!(opened, 3, "in two seconds, {path:?}");
+            let answers = std::iter::from_fn(|| far.recv(&mut [0; 64]).ok()).count();
+            assert_eq!(answers, if path == Path::Works { 200 } else { 0 });
+        }
     }
 
     #[test]
@@ -1299,6 +1426,7 @@ mod tests {
             auth_seq_until: None,
             tx: None,
             tx_port: 0,
+            tx_opened: None,
             tx_failed: false,
             next_tx: Instant::now() + Duration::from_secs(3600),
             last_tx: None,
@@ -2179,5 +2307,88 @@ mod tests {
         };
         let first = || auth_state(&auth, 3).append(&[0; 24])[28..32].to_vec();
         assert_ne!(first(), first());
+    }
+
+    /// A peer that is not told takes the end of a session for a failure of the path.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_is_told_that_its_session_was_removed() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = at(peer);
+        let cfg = BfdConfig {
+            session: SessionConfig {
+                desired_min_tx_us: 300_000,
+                required_min_rx_us: 300_000,
+                detect_mult: 3,
+            },
+            auth: None,
+            echo: None,
+        };
+        let deregister = || BfdCommand::Deregister {
+            peer,
+            scope_id: 0,
+            table: RT_TABLE_MAIN,
+            consumer: BfdConsumer::Bgp,
+        };
+        for (state, again, silent_ms, detect_mult, expected) in [
+            (State::Up, false, 0, 3, 3),
+            (State::Up, false, 590, 3, 3),
+            // As many as the peer has to miss.
+            (State::Up, false, 0, 5, 5),
+            // It has failed, which the peer may not know yet.
+            (State::Down, false, 0, 3, 0),
+            // It seems to fail right now, with an interval of 300 ms.
+            (State::Up, false, 610, 3, 0),
+            // A new session with the peer began after the first packet.
+            (State::Up, true, 0, 3, 1),
+        ] {
+            let far = receiver();
+            let (notify, _rx) = mpsc::channel(1);
+            let mut session = session_for(peer, 1, notify.clone()).await;
+            let timing = SessionConfig {
+                detect_mult,
+                ..cfg.session
+            };
+            session.sess = Session::new(1, timing);
+            session.next_tx = Instant::now();
+            let mut sessions = HashMap::from([(key, session)]);
+            bring_up(&mut sessions, key);
+            service(&mut sessions, &mut |_, _| connected(&far));
+            if state == State::Down {
+                on_receive(&mut sessions, &peer_packet(State::Down, false, 1, 300), key);
+            }
+            while far.recv(&mut [0; 64]).is_ok() {}
+            tokio::time::advance(Duration::from_millis(silent_ms)).await;
+
+            let removed = handle_command(&mut sessions, &mut 2, &cfg, |t| t, deregister());
+            assert!(sessions.is_empty());
+            let mut leaving: HashMap<_, _> = removed
+                .and_then(|(key, s)| Some((key, leave(s)?)))
+                .into_iter()
+                .collect();
+            let start = Instant::now();
+            say_goodbye(&mut leaving, &sessions);
+            if again {
+                sessions.insert(key, session_for(peer, 2, notify).await);
+            }
+            while let Some(next) = leaving.values().map(|l| l.s.next_tx).min() {
+                tokio::time::advance(next - Instant::now()).await;
+                say_goodbye(&mut leaving, &sessions);
+            }
+            let most = Duration::from_millis(300) * (detect_mult - 1).into();
+            assert!(start.elapsed() < most, "{state:?}");
+            let mut buf = [0; 64];
+            let mut count = 0;
+            while let Ok(len) = far.recv(&mut buf) {
+                let pkt = ControlPacket::decode(&buf[..len]).unwrap();
+                assert_eq!(pkt.state, State::AdminDown);
+                assert_eq!(pkt.diag, Diag::AdministrativelyDown);
+                assert_ne!(pkt.your_discr, 0, "or the peer discards it");
+                count += 1;
+            }
+            assert_eq!(
+                count, expected,
+                "{state:?} {again} {silent_ms} {detect_mult}"
+            );
+        }
     }
 }
