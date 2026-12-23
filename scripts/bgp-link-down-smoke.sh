@@ -117,7 +117,8 @@ stop
 sleep 1
 
 blip() { in_b ip link set ba down; sleep 0.2; in_b ip link set ba up; in_b ip route replace 10.1.2.1/32 dev ba metric 10; }
-again() { (($(established) == before + 1)) && route; }
+# Two new ones if both connect at the same time, as at the start.
+again() { (($(established) > before)) && route; }
 
 start near
 t0=$(smoke_now_ms)
