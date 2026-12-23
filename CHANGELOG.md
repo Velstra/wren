@@ -21,7 +21,8 @@ follows [Semantic Versioning](https://semver.org/).
 - **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the
   kernel's table back was limited to 8 MiB, and routes of other programs and tables
   count as well. Beyond that wren changed no route in the kernel any more, although its
-  neighbours still got every change, and only a repeated warning in the log said so. The
+  neighbours still got every change, and only a repeated warning in the log said so. With
+  such a table in the kernel, for example after a crash, wren did not start either. The
   limit is now 256 MiB.
 - **A link without carrier no longer stops all route changes.** When a cable is
   pulled, Linux keeps the routes of that link and marks them `linkdown`. Wren
