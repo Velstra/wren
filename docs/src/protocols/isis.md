@@ -55,7 +55,7 @@ If a prefix is known in several ways, the router takes the first of these, and c
 2. a level-2 path;
 3. a prefix that another router leaked down into the area.
 
-This also holds if the better path has no usable next hop, for example because the neighbour announces no address of that family. The prefix is then unreachable from this router. A worse path in its place could lead back through it.
+This also holds if the better path has no usable next hop, for example because the neighbour announces no address of that family. This router then has no route to the prefix, because a worse path could lead back through it. If a summary or default route covers the prefix, the packets follow that one, which can lead back as well; without one the prefix is unreachable.
 
 **With FRR in the same area:** FRR (tested with 10.7.1) swaps the last two, and takes the leaked prefix although it has a level-2 path. If an FRR level-1-2 router lies on the level-2 path of a Wren router that leaks, the two send the packets back and forth, and the prefix is unreachable. So leave `l2-to-l1-leaking` off in an area with an FRR level-1-2 router, or turn it on only on Wren routers whose level-2 path does not go through one. FRR itself cannot leak prefixes.
 
