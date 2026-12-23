@@ -83,7 +83,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `link-down-ospf`, `link-down-ospf3`, `link-down-rip`, `link-down-ripng`, `link-down-babel`, `link-down-bgp` | The link in use fails, and there is a second path over another router. The interface goes down at Wren, or loses its carrier while the router keeps it. Traffic has to move within a second. | XFAIL | XFAIL |
 | `link-down-isis` | The same for IS-IS. | XFAIL | N/A |
 | `link-down-ospf3-bfd` | The same for OSPFv3 with BFD at 200 ms × 3. | PASS | PASS |
-| `reinstall` | After the link was down for 3 s, the routes are back in the kernel within 3 s. | PASS | PASS |
+| `reinstall` | After the link was down for 3 s, a static route over it is back in the kernel within 3 s. No routing protocol runs, so nothing but the kernel's change brings it back. | PASS | PASS |
 
 `N/A` means the case does not apply to that peer by design. The EVPN case is defined against FRR only. Neither peer has Shortest Path Bridging, so there is no case for it.
 
