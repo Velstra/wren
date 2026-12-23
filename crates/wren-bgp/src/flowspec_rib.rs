@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 
 use crate::decision::{is_better, Path};
@@ -49,6 +50,12 @@ impl FlowSpecNlri {
         let mut b = Vec::new();
         self.spec.encode(&mut b);
         (self.afi, b)
+    }
+}
+
+impl Hash for FlowSpecNlri {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.sort_key().hash(state);
     }
 }
 

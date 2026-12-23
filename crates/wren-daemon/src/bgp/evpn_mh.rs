@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use anyhow::{bail, Context, Result};
-use wren_bgp::evpn::{encap_ext_community, Esi, EvpnNlri, Rd, ETH_TAG_MAX, TUNNEL_TYPE_VXLAN};
+use wren_bgp::evpn::{encap_ext_community, Esi, EvpnNlri, ETH_TAG_MAX, TUNNEL_TYPE_VXLAN};
 use wren_bgp::evpn_es::{es_import_route_target, DfElection, EsiLabel};
 use wren_bgp::evpn_mh::{LocalSegment, MacTarget, MhChange, MhEvi, MhTable};
 use wren_bgp::evpn_rib::{EviChange, EviTable};
@@ -275,13 +275,6 @@ pub(super) fn runtime_mac_nlri(
         label1: inst.vni,
         label2: None,
     }
-}
-
-/// Whether `route` is a type-2 origination of `mac`/`ip` in `rd`, under any ESI —
-/// so a MAC that moved onto (or off) a segment replaces its old route, and a
-/// withdrawal finds it without being told the interface.
-pub(super) fn same_mac_route(route: &EvpnNlri, rd: Rd, mac: [u8; 6], ip: Option<IpAddr>) -> bool {
-    matches!(route, EvpnNlri::MacIp { rd: r, mac: m, ip: i, .. } if *r == rd && *m == mac && *i == ip)
 }
 
 /// The `monitor evpn` events for one per-EVI change, with multihoming applied: a

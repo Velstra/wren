@@ -220,6 +220,10 @@ follows [Semantic Versioning](https://semver.org/).
   If the filter is there to hold a route back, let it reject the route instead. Only a
   community the route has before the export filter runs holds it back, also if the
   filter removes it.
+- **`wren-bgp`: the RIB shares a path between the prefixes that carry it.** The
+  prefixes of one UPDATE have the same attributes, but every table kept a copy per
+  prefix. `BgpRib` stores `Arc<Path>`: `RibEvent::Best` and the accessors hand it out,
+  and the `update` methods take a `Path` or an `Arc<Path>`.
 - **Upgrade both ends of an OSPF link together if its MTU is not 1500.** Wren 0.6
   and older names an MTU of 1500 on every link and rejects a neighbour that names
   more; this release names the real one (see *Fixed*). With only one end upgraded
@@ -329,6 +333,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A reload says which BGP changes it does not take over.** A reload adds and removes
+  neighbors. Every other change to BGP takes a restart of wren, and the log says so at
+  each reload: a change to a neighbor that stays, with its filters, to the rest of
+  `[bgp]`, the router ID, the VPNv4 settings of a `[[vrf]]` or the filter of
+  `[export] bgp`.
 - **Changing or removing many IPv4 routes took minutes and cut the traffic
   meanwhile.** Before it removed a route with metric 0, wren read all routes back
   from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,
@@ -420,6 +429,32 @@ follows [Semantic Versioning](https://semver.org/).
   `show bfd` counts the discarded packets and the log mentions them at most once a
   minute. `bfd = true` on a BGP neighbour behind another router worked by accident;
   it now takes a multihop session, see above.
+- **BGP: sessions stay up with large tables.** Each session has a table of the routes it
+  has yet to announce, where it had a queue of 256 commands that a peer announcing some
+  thousand routes filled. A route that changes again replaces its waiting entry, so a
+  slow peer costs at most one entry per route and delays neither the other peers nor
+  the central BGP task. It is reset only when it takes no data for the hold time, and a
+  peer that reads slowly but steadily keeps its session. Further effects:
+  - Routes with the same path attributes share an UPDATE, for learned routes too. EVPN,
+    FlowSpec, SR Policy and BGP-LS routes are split to the message size.
+  - End-of-RIB (RFC 4724) follows exactly the initial table, however much changes
+    meanwhile, and for an ADD-PATH peer it follows all paths, not only the best.
+  - A ROUTE-REFRESH (RFC 2918) is answered for the address family it names, in every
+    family wren speaks, and with every path for an ADD-PATH peer.
+  - A prefix that is both originated and learned is always announced as originated. When
+    the originated one goes, the learned one is announced.
+  - A route whose path attributes leave no room for it in a message is not announced
+    (RFC 4271 §9.2), with a warning, instead of being sent in an oversized message.
+- **BGP: wren dials a peer only while it has no session with it,** also when the central
+  BGP task is busy with a large table. A second connection next to a working one can end
+  both: a peer with graceful restart (RFC 4724) takes it for a restart and closes the
+  first, and wren closes the second as a collision. Also, a new connection replaces one
+  that has already ended, and an UPDATE that a replaced connection left behind is
+  ignored.
+- **BGP: a session reads, writes and keeps its timers independently.** A KEEPALIVE goes
+  out on time while the central BGP task is busy, and waits for the message being
+  written and for no other. A peer that does not read is still heard, and the Hold Timer
+  of a peer stands still while it is wren that is not reading.
 - **BGP: a session no longer resets itself with "bad BGP marker" under load.** The
   session waits for the next message beside its timers and its command queue. When
   one of those was ready first, the part of a message already read was thrown away,
@@ -443,10 +478,10 @@ follows [Semantic Versioning](https://semver.org/).
   - A graceful restart that ran out, and an RPKI change, removed only the paths
     received without an ADD-PATH Path Identifier.
   - A peer that exceeds `max-prefix` loses its EVPN, FlowSpec, SR Policy and BGP-LS
-    routes as well.
+    routes as well, and an ADD-PATH peer also hears of the routes that the UPDATE over
+    the limit withdraws.
   - The end of a learned route no longer withdraws a route wren originates for the
-    same prefix, provided that ours was announced last. If the learned one was, the
-    peer is sent a withdrawal, and ours only when it changes or the session starts anew.
+    same prefix.
   - Withdrawals of many prefixes are split to the 4096-octet message size.
 - **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
   UPDATE replaces what the peer announced for the same prefix. When the new version

@@ -733,7 +733,7 @@ pub struct Ospf3 {
 }
 
 /// BGP-4 protocol configuration (`[bgp]`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Bgp {
     /// Whether BGP is enabled.
@@ -1171,7 +1171,7 @@ pub struct BgpAggregate {
 }
 
 /// One BGP peer (`[[bgp.neighbor]]`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BgpNeighbor {
     /// The peer's IP address.
