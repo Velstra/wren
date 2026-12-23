@@ -68,6 +68,7 @@ use wren_pim::{
 };
 
 use crate::igmp::MembershipUpdate;
+use crate::links::Housekeeping;
 use crate::mroute::{self, MrouteSocket, Upcall, IGMPMSG_NOCACHE, IGMPMSG_WRONGVIF};
 use crate::query::QueryRequest;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -209,6 +210,7 @@ pub async fn run(
     jp_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut housekeep = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut housekeep = Housekeeping::new(housekeep);
 
     loop {
         tokio::select! {

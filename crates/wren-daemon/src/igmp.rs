@@ -46,6 +46,7 @@ use wren_igmp::proxy::{ForwardingEntry, IgmpProxy, ProxyAction};
 use wren_igmp::wire::{encode_float, GroupRecord, Message, Query, RecordType};
 use wren_igmp::{is_link_local_control, ALL_HOSTS, IGMPV3_ALL_ROUTERS, IGMP_PROTO};
 
+use crate::links::Housekeeping;
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
 use crate::waiting::{index_or, is_up, Receiver, Waiting};
 
@@ -205,6 +206,7 @@ pub async fn run(cfg: QuerierConfig, mut shutdown: watch::Receiver<bool>) -> Res
     query_tick.reset(); // the immediate first tick is the startup query above
     let mut housekeep = tokio::time::interval(Duration::from_secs(HOUSEKEEPING_SECS));
     housekeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut housekeep = Housekeeping::new(housekeep);
 
     loop {
         tokio::select! {
