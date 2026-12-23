@@ -96,6 +96,8 @@ bfd-auth-key-id   = 1
 bfd-auth-key      = "a long shared secret"
 ```
 
+Set a key on both ends, as here. Without one, whoever can send packets with the neighbor's address can take the session down, and BGP with it. BFD is made that way: a packet that says `Down` need not name the session (RFC 5880 §6.8.6). `bfd-min-ttl` only keeps out senders that are too far away. Wren logs a warning, once per neighbor, for a multihop session without a key.
+
 Multihop packets go to UDP port 4784 instead of 3784, so firewalls on the way must let that port through.
 
 ### Which kind a neighbor gets {#multihop-kind}
@@ -119,7 +121,7 @@ Both ends must run the same kind of session, or neither comes up. BGP does not w
 
 While a session is Up it keeps its kind, whatever happens to routes and addresses. Once it is not, Wren looks again with every packet it sends. Without a route or a local address for a multihop session it tries again after one, two, and then every four seconds.
 
-`show bfd` has the kind in the column `hops`, and the local address in `local`. The columns `auth` and `min-ttl` tell what protects the session: `no` and `1` on a multihop session means nothing does.
+`show bfd` has the kind in the column `hops`, and the local address in `local`. `auth` tells whether a key protects the session, and `min-ttl` how low the TTL of its packets may be: `1` on a multihop session is no limit.
 
 ### What a multihop session accepts {#multihop-checks}
 
@@ -127,7 +129,7 @@ A multihop packet can come from anywhere, so the interface says nothing about it
 
 - It came from the neighbor's address, in the neighbor's VRF.
 - It was sent to the local address of the session. That is `update-source`, or without it the address the BGP session uses. Several neighbors can have the same address if their sessions use different local ones.
-- Its TTL or Hop Limit is at least `bfd-min-ttl`. A neighbor sends with 255, and every router lowers that by one: 256 − N allows N hops, which is N − 1 routers in between. The default is what `ttl-security` allows, or 1 without it, which is no limit.
+- Its TTL or Hop Limit is at least `bfd-min-ttl`. A neighbor sends with 255, and every router lowers that by one: 256 − N allows N hops, which is N − 1 routers in between. The default is what `ttl-security` allows, or 1 without it, which is no limit. A single-hop session does not use it, as it always requires 255; Wren logs a warning if it is set for one.
 
 The limit works only with a neighbor that sends with 255, as Wren and FRR do. BIRD uses the system's default, usually 64: leave the limit out for it.
 
@@ -137,7 +139,7 @@ The limit works only with a neighbor that sends with 255, as Wren and FRR do. BI
 discarded multihop packets: 20 below the minimum TTL, 0 to another local address
 ```
 
-Neither the addresses nor the TTL prove who sent a packet. RFC 5883 therefore recommends authentication for multihop sessions (§6) and strongly encourages it as the distance grows (§8); see [below](#authentication-rfc-5880-67). Wren logs a warning, once per neighbor, for a multihop session without authentication to an eBGP neighbor, and for one to an iBGP neighbor that has no `bfd-min-ttl` either.
+Neither the addresses nor the TTL prove who sent a packet. RFC 5883 therefore recommends authentication for multihop sessions (§6) and strongly encourages it as the distance grows (§8); see [below](#authentication-rfc-5880-67).
 
 Echo is not used on multihop sessions (RFC 5883 §3).
 

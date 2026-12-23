@@ -199,8 +199,9 @@ follows [Semantic Versioning](https://semver.org/).
   overrides that, for peers that decide differently. `bfd-min-ttl` limits the
   distance packets may come from; it defaults to what `ttl-security` allows.
   `[bfd.multihop]` has `min-tx`, `min-rx` (1000 ms) and `detect-mult` (3) of its own.
-  A multihop session that neither authentication nor a TTL limit protects, or any
-  unauthenticated one to another AS, is worth a warning in the log.
+  Set a key as well (`bfd-auth-type`, `bfd-auth-key`). Without one, whoever can send
+  with the neighbour's address can take the session down; `bfd-min-ttl` only keeps out
+  senders that are too far away. The log warns about a session without a key.
   Checked against FRR and BIRD (`scripts/interop/bfd-multihop.sh`).
 - **BFD in `show metrics`:** `wren_bfd_session_up` for every session and
   `wren_bfd_discarded_packets_total` by reason. `show bfd` has new last columns with

@@ -456,6 +456,7 @@ pub async fn run(
     let mut buf = [0u8; 128];
     loop {
         let before = sessions.len();
+        let mut has_ended = false;
         // Wake at the nearest of every session's transmit and detection deadlines.
         let goodbyes = leaving.values().map(|l| l.s.next_tx);
         let wake = goodbyes.chain(next_wakeup(&sessions)).min();
@@ -494,6 +495,7 @@ pub async fn run(
             () = &mut timer => {}
             Some(cmd) = register.recv() => {
                 let ended = handle_command(&mut sessions, &mut peers, &cfg, &mut net, cmd);
+                has_ended = ended.is_some();
                 leaving.extend(ended.and_then(|(key, s)| Some((key, leave(s)?))));
             }
             Some(req) = queries.recv() => {
@@ -510,10 +512,11 @@ pub async fn run(
         // Forget the subscriptions of engine generations that have ended, then service
         // every session: fire detection timeouts, then due transmits.
         retire_gone_subscribers(&mut sessions);
-        if sessions.len() < before {
+        has_ended |= sessions.len() < before;
+        has_ended |= place_again(&mut sessions, &mut peers, &cfg, &mut net);
+        if has_ended {
             net.close_unused(sessions.keys().copied());
         }
-        place_again(&mut sessions, &mut peers, &cfg, &mut net);
         service(&mut sessions, &mut |key, from| {
             let tx = net.open(key, from)?;
             if key.hops == Hops::Multi {
@@ -689,8 +692,9 @@ fn session_of(
     }
 }
 
-/// A discriminator no other session uses. It is random, so that somebody who does not see
-/// the packets cannot send one that is taken for the peer's (RFC 5880 §6.3, §9).
+/// A discriminator no other session uses. It is random (RFC 5880 §6.3, §9), so that packets
+/// meant for an earlier session do not name it. That does not keep a forged Down out: one
+/// that names nobody is accepted in any state (§6.8.6). Only authentication does.
 fn new_discriminator(sessions: &HashMap<SessionKey, PeerSession>) -> u32 {
     loop {
         let discr = random_u32();
@@ -703,8 +707,8 @@ fn new_discriminator(sessions: &HashMap<SessionKey, PeerSession>) -> u32 {
 
 /// Forget the sequence number of the neighbour of `key` once it no longer counts at `now`. A
 /// recording of its packets is accepted from then on. So that it cannot bring the session Up,
-/// the session gets another discriminator, which those packets do not name. Not when it fails
-/// already: BIRD hears of the failure only from the discriminator it knows.
+/// the session gets another discriminator, which those packets do not name. It keeps the old
+/// one until then: while its own session is Up, BIRD takes a Down only from the one it knows.
 fn forget_sequence(sessions: &mut HashMap<SessionKey, PeerSession>, key: SessionKey, now: Instant) {
     let is_over = |s: &PeerSession| s.auth_seq_until.is_some_and(|until| now >= until);
     if !sessions.get(&key).is_some_and(is_over) {
@@ -737,8 +741,8 @@ fn random_u32() -> u32 {
 struct Peers {
     /// The local address of the BGP session, see [`BfdCommand::LocalAddress`].
     local: HashMap<Target, IpAddr>,
-    /// Those the log has a warning about already.
-    warned: HashSet<Target>,
+    /// What the log has a [warning](warn_of_weakness) about already.
+    warned: HashSet<(Target, Hops, BfdConsumer)>,
 }
 
 /// What the placement of sessions has to know about the network.
@@ -805,6 +809,10 @@ fn handle_command(
         } => {
             let to = Target::new(peer, scope_id, net.table(table));
             let key = find_subscription(sessions, to, consumer, local)?;
+            // Added again, the neighbour is worth another warning.
+            let of_it = |hops| (to, hops, consumer);
+            peers.warned.remove(&of_it(Hops::Single));
+            peers.warned.remove(&of_it(Hops::Multi));
             unsubscribe(sessions, key, consumer)?.ended
         }
         BfdCommand::LocalAddress { peer, table, local } => {
@@ -852,6 +860,7 @@ fn subscribe(
     new: Subscriber,
 ) -> Option<(SessionKey, PeerSession)> {
     let peer = key.to.peer;
+    warn_of_weakness(&mut peers.warned, key, consumer, &new);
     let mut subscribers = HashMap::new();
     let mut pending_down = HashSet::new();
     if let Some(s) = sessions.get_mut(&key) {
@@ -864,9 +873,6 @@ fn subscribe(
         info!(%peer, "BFD authentication changed; starting the session over");
         subscribers = mem::take(&mut s.subscribers);
         pending_down = mem::take(&mut s.pending_down);
-    }
-    if key.hops == Hops::Multi && is_exposed(&new) && peers.warned.insert(key.to) {
-        warn!(%peer, min_ttl = new.path.min_ttl, "multihop BFD without authentication: anybody who can guess its packets can take the session down; see bfd-auth-type and bfd-min-ttl");
     }
     info!(%peer, table = key.to.table, hops = ?key.hops, ?consumer, auth = new.auth.is_some(), "BFD session started");
     let timing = match key.hops {
@@ -899,10 +905,31 @@ fn subscribe(
     replaced.map(|s| (key, s))
 }
 
-/// Whether an unauthenticated multihop session deserves a warning: always to another AS (RFC
-/// 5883 §6), and within ours if not even the distance of the sender is limited.
-fn is_exposed(new: &Subscriber) -> bool {
-    new.auth.is_none() && (new.path.external || new.path.min_ttl <= 1)
+/// Warn, once per neighbour, of a session that is less protected than it may seem.
+fn warn_of_weakness(
+    warned: &mut HashSet<(Target, Hops, BfdConsumer)>,
+    key: SessionKey,
+    consumer: BfdConsumer,
+    new: &Subscriber,
+) {
+    let (peer, min_ttl) = (key.to.peer, new.path.min_ttl);
+    let is_weak = match key.hops {
+        Hops::Multi => new.auth.is_none(),
+        Hops::Single => new.path.limited,
+    };
+    let topic = (key.to, key.hops, consumer);
+    if !is_weak {
+        warned.remove(&topic);
+    } else if warned.insert(topic) {
+        match key.hops {
+            Hops::Multi => {
+                warn!(%peer, min_ttl, "multihop BFD without authentication: whoever can send with the peer's address can take the session down; set bfd-auth-type and bfd-auth-key, as bfd-min-ttl only keeps out senders that are too far away")
+            }
+            Hops::Single => {
+                warn!(%peer, min_ttl, "bfd-min-ttl is not used: the BFD session is single-hop, which always requires 255")
+            }
+        }
+    }
 }
 
 /// A subscription that was ended.
@@ -940,13 +967,13 @@ fn unsubscribe(
 /// Decide again which kind of session the peers get where that was left open: the address
 /// that connects one may have come only now, or be gone. A session that is Up is left alone,
 /// so no change of routes or addresses turns it into another one, and the others are looked
-/// at when they are about to send.
+/// at when they are about to send. Returns whether there was a change.
 fn place_again(
     sessions: &mut HashMap<SessionKey, PeerSession>,
     peers: &mut Peers,
     cfg: &BfdConfig,
     net: &mut impl Network,
-) {
+) -> bool {
     let now = Instant::now();
     let mut moves = Vec::new();
     for (key, s) in sessions.iter() {
@@ -960,6 +987,7 @@ fn place_again(
             }
         }
     }
+    let has_moves = !moves.is_empty();
     for (from, consumer, key) in moves {
         let learned = sessions.get(&from).and_then(|s| s.learned);
         // A session that is not Up ends without a word, see `leave`.
@@ -977,6 +1005,7 @@ fn place_again(
             }
         }
     }
+    has_moves
 }
 
 /// End a session that was removed or replaced while its protocol goes on: tell the
@@ -2917,7 +2946,7 @@ mod tests {
             reach: Reach::Auto,
             local: local.map(|l| l.parse().unwrap()),
             min_ttl: 1,
-            external: false,
+            limited: false,
         }
     }
 
@@ -3257,32 +3286,62 @@ mod tests {
         }
     }
 
+    /// Whatever its TTL limit, a multihop session without a key can be taken down by a forged
+    /// packet. On a single-hop one it is the limit that does nothing.
     #[tokio::test]
-    async fn an_exposed_multihop_peer_is_warned_about_once() {
+    async fn a_weak_session_is_warned_about_once() {
         let key = Some(AuthConfig {
             auth_type: wren_bfd::AuthType::KeyedSha1,
             key_id: 1,
             secret: b"secret".to_vec(),
         });
-        for (connected, external, min_ttl, auth, expected) in [
-            (false, false, 1, None, 1),
-            (false, false, 254, None, 0),
-            (false, true, 254, None, 1),
-            (false, true, 1, key, 0),
-            (true, false, 1, None, 0),
+        for (connected, limit, auth, expected) in [
+            (false, None, None, true),
+            (false, Some(2), None, true),
+            (false, Some(254), None, true),
+            (false, None, key.clone(), false),
+            (false, Some(254), key.clone(), false),
+            (true, None, None, false),
+            (true, Some(254), None, true),
+            (true, Some(254), key.clone(), true),
         ] {
             let mut e = Engine::new(connected);
             let path = PathOptions {
-                min_ttl,
-                external,
+                min_ttl: limit.unwrap_or(1),
+                limited: limit.is_some(),
                 ..auto(None)
             };
             for _ in 0..2 {
                 e.register(FAR4, path, auth.clone());
-                assert_eq!(e.peers.warned.len(), expected);
-                e.sessions.clear();
+                assert_eq!(e.peers.warned.len(), usize::from(expected), "{limit:?}");
             }
+            // A neighbour that is removed and added again is a new one.
+            e.command(BfdCommand::Deregister {
+                peer: FAR4.parse().unwrap(),
+                scope_id: 0,
+                table: RT_TABLE_MAIN,
+                local: None,
+                consumer: BfdConsumer::Bgp,
+            });
+            assert!(e.sessions.is_empty() && e.peers.warned.is_empty());
         }
+    }
+
+    /// The options can come with a reload, to a session that goes on.
+    #[tokio::test]
+    async fn a_limit_that_is_added_to_a_single_hop_session_is_warned_about() {
+        let mut e = Engine::new(true);
+        e.register(FAR4, auto(None), None);
+        assert!(e.peers.warned.is_empty());
+        let path = PathOptions {
+            min_ttl: 254,
+            limited: true,
+            ..auto(None)
+        };
+        assert!(e.register(FAR4, path, None).is_none(), "the session stays");
+        assert_eq!(e.peers.warned.len(), 1);
+        e.register(FAR4, auto(None), None);
+        assert!(e.peers.warned.is_empty(), "taken out of the configuration");
     }
 
     /// RFC 5880 §6.3, §9: unique, not zero, and nothing to count up from.

@@ -105,9 +105,9 @@ pub struct PathOptions {
     pub local: Option<IpAddr>,
     /// The lowest TTL / Hop Limit a packet of a multihop session may arrive with.
     pub min_ttl: u8,
-    /// Whether the peer is in another AS, so that an unauthenticated multihop session
-    /// deserves a warning (RFC 5883 §6).
-    pub external: bool,
+    /// Whether that limit is configured (`bfd-min-ttl`), so that a single-hop session, which
+    /// has no use for it, deserves a warning.
+    pub limited: bool,
 }
 
 impl PathOptions {
@@ -126,7 +126,7 @@ impl PathOptions {
         reach: Reach::Fixed(Hops::Single),
         local: None,
         min_ttl: 1,
-        external: false,
+        limited: false,
     };
 
     /// The session that serves these options now. `connected` tells whether the peer is on
@@ -165,7 +165,7 @@ mod tests {
             reach: Reach::Auto,
             local: local.map(|l| l.parse().unwrap()),
             min_ttl: 1,
-            external: false,
+            limited: false,
         }
     }
 

@@ -246,7 +246,7 @@ has() { grep -qx "$1" "$WORK/result.txt"; }
 check "three multihop sessions and their BGP sessions Up"   "has up=33"
 check "each uses its update-source"                         "[[ \$(grep -cE ' multi +no +[0-9]+ +(10.255.0.1|10.255.1.1|2001:db8::1)\$' '$WORK/up.out') == 3 ]]"
 check "show bfd has the limits"                             "[[ \$(grep -cE ' multi +no +254 +(10.255.1.1|2001:db8::1)\$' '$WORK/up.out') == 2 ]]"
-check "the log warns about the two that are exposed"        "[[ \$(cat '$WORK/warnings.txt') == 2 ]]"
+check "a warning for each, two for the one added again"     "[[ \$(cat '$WORK/warnings.txt') == 4 ]]"
 check "the metrics have them"                               "[[ \$(grep -cE '^wren_bfd_session_up.*hops=\"multi\"} 1\$' '$WORK/metrics.out') == 3 ]]"
 check "too low a TTL leaves the IPv4 session alone"         "has ttl4=0"
 check "too low a Hop Limit leaves the IPv6 session alone"   "has ttl6=0"

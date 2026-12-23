@@ -66,7 +66,7 @@ pub fn path_options(bgp: &Bgp, n: &BgpNeighbor, addr: IpAddr) -> Result<PathOpti
         reach,
         local,
         min_ttl,
-        external,
+        limited: n.bfd_min_ttl.is_some(),
     })
 }
 

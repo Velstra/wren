@@ -356,7 +356,7 @@ async fn main() -> Result<()> {
     let cfg = wren_config::Config::load(&args.config)
         .with_context(|| format!("loading {}", args.config.display()))
         .map_err(for_stderr)?;
-    validate_bfd_auth(&cfg).with_context(|| format!("loading {}", args.config.display()))?;
+    validate_bfd(&cfg).with_context(|| format!("loading {}", args.config.display()))?;
     info!(router_id = ?cfg.router_id, "configuration loaded");
 
     // Pick the forwarding plane. `--dry-run` forces the in-memory backend.
@@ -1959,7 +1959,7 @@ fn parse_bgp_role(s: &str) -> Result<wren_bgp::capability::BgpRole> {
 }
 
 /// Resolve the `[bfd]` section into the BFD engine's configuration (logged as the
-/// engine starts), which [`validate_bfd_auth`] has admitted.
+/// engine starts), which [`validate_bfd`] has admitted.
 fn bfd_engine_config(bfd: Option<&wren_config::Bfd>) -> bfd::BfdConfig {
     let session = bfd_session_config(bfd);
     let auth = bfd_auth_config(bfd).expect("an admitted BFD key");
@@ -2366,7 +2366,7 @@ fn validate_protocol_sections(
         build_redist_target(protocol, sources, export.map(String::as_str), by_name, tx).map(|_| ())
     };
     let export = cfg.export.clone().unwrap_or_default();
-    validate_bfd_auth(cfg)?;
+    validate_bfd(cfg)?;
     #[cfg(feature = "ospf")]
     if let Some(o) = cfg.ospf.as_ref().filter(|o| o.enabled) {
         build_ospf_config(cfg, o)?;
@@ -2655,8 +2655,19 @@ fn bfd_auth_config(bfd: Option<&wren_config::Bfd>) -> Result<Option<wren_bfd::Au
 }
 
 /// Refuse a BFD key that is not usable as configured, in `[bfd]` or on a neighbour: the
-/// sessions would run without authentication, or with another key.
-fn validate_bfd_auth(cfg: &wren_config::Config) -> Result<()> {
+/// sessions would run without authentication, or with another key. A multihop timing of zero
+/// is none either.
+fn validate_bfd(cfg: &wren_config::Config) -> Result<()> {
+    if let Some(timing) = cfg.bfd.as_ref().map(|b| &b.multihop) {
+        let detect_mult = timing.detect_mult.map(u32::from);
+        for (name, value) in [
+            ("min-tx", timing.min_tx),
+            ("min-rx", timing.min_rx),
+            ("detect-mult", detect_mult),
+        ] {
+            anyhow::ensure!(value != Some(0), "[bfd.multihop] {name} must be at least 1");
+        }
+    }
     bfd_auth_config(cfg.bfd.as_ref()).context("resolving [bfd]")?;
     for n in cfg.bgp.iter().flat_map(|b| &b.neighbor) {
         neighbor_bfd_auth(n)?;
@@ -4790,7 +4801,7 @@ default = "reject"
                 "[bfd]\n{bfd}\n[bgp]\nenabled = true\nlocal-as = 65001\n[[bgp.neighbor]]\naddress = \"192.0.2.2\"\nremote-as = 65002\nbfd = true\n{neighbor}\n"
             ))
             .expect("valid toml");
-            let error = validate_bfd_auth(&cfg).err().map(|e| format!("{e:#}"));
+            let error = validate_bfd(&cfg).err().map(|e| format!("{e:#}"));
             let reload = validate_protocol_sections(&cfg, &std::collections::HashMap::new());
             assert_eq!(reload.err().map(|e| format!("{e:#}")), error);
             error
@@ -4816,6 +4827,23 @@ default = "reject"
             let error = check("", &own);
             assert_eq!(error.is_none(), admitted, "neighbor {own}");
             assert!(error.is_none_or(|e| !e.replace("bfd-auth-", "").contains("auth-")));
+        }
+    }
+
+    #[test]
+    fn a_multihop_bfd_timing_of_zero_is_refused() {
+        let check = |timing: &str| {
+            let toml = format!("[bfd.multihop]\n{timing}\n");
+            let cfg = wren_config::Config::from_toml(&toml).expect("valid toml");
+            validate_bfd(&cfg).map_err(|e| e.to_string())
+        };
+        for name in ["min-tx", "min-rx", "detect-mult"] {
+            assert_eq!(check(&format!("{name} = 1")), Ok(()));
+            let error = check(&format!("{name} = 0")).unwrap_err();
+            assert!(
+                error.contains(&format!("[bfd.multihop] {name} ")),
+                "{error}"
+            );
         }
     }
 
