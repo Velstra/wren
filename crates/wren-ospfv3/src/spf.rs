@@ -428,11 +428,12 @@ impl Spf<'_> {
                 }
             }
 
-            // Settle the nearest candidate (ties broken by vertex order, so the
-            // result is deterministic).
+            // Settle the nearest candidate, at equal distance networks before routers (RFC
+            // 2328 §16.1): a router behind several of them gets a next hop over each only
+            // until it is settled. The vertex order makes the result deterministic.
             let next = cand
                 .iter()
-                .min_by(|a, b| a.1.dist.cmp(&b.1.dist).then_with(|| a.0.cmp(b.0)))
+                .min_by_key(|(v, info)| (info.dist, matches!(v, Vertex::Router(_)), **v))
                 .map(|(v, _)| *v);
             let Some(w) = next else { break };
             let info = cand.remove(&w).expect("just selected");
@@ -1181,6 +1182,32 @@ mod tests {
                 let res = compute(&area, &links_of_r2(addrs), rid(r1));
                 assert_eq!(find(&res, "2001:db8:2::/64").gateways, expected);
             }
+        }
+    }
+
+    /// The same for LANs, alone or beside a point-to-point link: R2 is reached over all of
+    /// them before it is taken into the tree.
+    #[test]
+    fn parallel_lans_give_a_next_hop_each() {
+        let r1 = [1, 1, 1, 1];
+        let r2 = [2, 2, 2, 2];
+        let lan = |n: u32| {
+            (
+                transit(r2, 20 + n, 10 + n, 10),
+                transit(r2, 20 + n, 20 + n, 10),
+            )
+        };
+        let direct = (p2p(r2, 11, 21, 10), p2p(r1, 21, 11, 10));
+        for first in [lan(1), direct] {
+            let second = lan(2);
+            let mut area = two_routers(vec![first.0, second.0], vec![first.1, second.1]);
+            for interface in [21, 22] {
+                area.install(network_lsa(r2, interface, vec![r1, r2]));
+            }
+            let res = compute(&area, &links_of_r2([ll(1), ll(2)]), rid(r1));
+            let mut hops = find(&res, "2001:db8:2::/64").gateways.clone();
+            hops.sort();
+            assert_eq!(hops, vec![hop(ll(1), 11), hop(ll(2), 12)]);
         }
     }
 

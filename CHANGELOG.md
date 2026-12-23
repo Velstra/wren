@@ -850,6 +850,8 @@ follows [Semantic Versioning](https://semver.org/).
   links with the same cost only the first one was used. With OSPFv2, a route could also
   have the neighbor's address on another link than the one it was calculated for.
   Traffic is now spread over all of them, because `cost` applies to every interface.
+- **OSPFv3 uses parallel LANs to the same router.** Of two paths of the same cost over
+  different LANs, or over a LAN and a point-to-point link, one could be missing.
 - **A router in several OSPF areas, none of them the backbone, uses the summaries it
   receives.** Wren called itself a border router then and ignored them, so it had no route
   to other areas. Without the backbone it is an ordinary router now (RFC 3509). As before,
