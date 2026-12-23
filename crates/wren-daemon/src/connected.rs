@@ -24,12 +24,8 @@
 use std::collections::HashMap;
 #[cfg(feature = "_connected")]
 use std::collections::HashSet;
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-use std::ptr;
 #[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
 use std::sync::RwLock;
 use wren_core::Prefix;
@@ -75,40 +71,6 @@ impl IfaceAddr {
     pub fn is_link_local(&self) -> bool {
         matches!(self.addr, IpAddr::V6(a) if (a.segments()[0] & 0xffc0) == 0xfe80)
     }
-}
-
-/// Call `f` with the name and the entry of every interface address, and once more
-/// for each interface itself (family `AF_PACKET`).
-///
-/// Can take minutes while other programs create and delete links: `getifaddrs` starts
-/// again whenever something changed.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-pub fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) -> io::Result<()> {
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`; we check its result
-    // and free the list below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        f(without_label(&name), ifa);
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-    Ok(())
-}
-
-/// The interface of an address that getifaddrs names by its label, such as `lo:1`.
-/// The kernel allows no colon in the name of an interface.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-fn without_label(name: &str) -> &str {
-    name.split(':').next().unwrap_or(name)
 }
 
 /// The addresses of all interfaces, without waiting for anything if somebody listens to the
@@ -308,38 +270,6 @@ pub fn resolve_link6(local_v6: Ipv6Addr) -> Option<(String, Ipv6Addr)> {
     link_local_beside(&all().ok()?, local_v6.into())
 }
 
-/// The IP address in a socket address of `getifaddrs`, if there is one.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-pub fn ip_of(addr: *const libc::sockaddr) -> Option<IpAddr> {
-    if addr.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null `addr` points to a sockaddr, whose family says which one it is.
-    match i32::from(unsafe { (*addr).sa_family }) {
-        libc::AF_INET => Some(read_sin_addr(addr).into()),
-        libc::AF_INET6 => Some(read_sin6_addr(addr).into()),
-        _ => None,
-    }
-}
-
-/// Read the 4-byte IPv4 address out of a `sockaddr` known to be `AF_INET`.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-fn read_sin_addr(sa: *const libc::sockaddr) -> Ipv4Addr {
-    // SAFETY: the caller only passes pointers whose family is AF_INET, so the
-    // sockaddr is really a sockaddr_in. `s_addr` is in network byte order.
-    let sin = unsafe { &*(sa as *const libc::sockaddr_in) };
-    Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))
-}
-
-/// Read the 16-byte IPv6 address out of a `sockaddr` known to be `AF_INET6`.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-fn read_sin6_addr(sa: *const libc::sockaddr) -> Ipv6Addr {
-    // SAFETY: the caller only passes pointers whose family is AF_INET6, so the
-    // sockaddr is really a sockaddr_in6. `s6_addr` is already in byte order.
-    let sin6 = unsafe { &*(sa as *const libc::sockaddr_in6) };
-    Ipv6Addr::from(sin6.sin6_addr.s6_addr)
-}
-
 #[cfg(all(test, feature = "_ifaddr"))]
 mod tests {
     use super::*;
@@ -414,13 +344,6 @@ mod tests {
                 "2001:db8:2::100/128",
             ]
         );
-    }
-
-    #[test]
-    #[cfg(any(feature = "ospf", feature = "ospf3"))]
-    fn a_labelled_address_belongs_to_its_interface() {
-        assert_eq!(without_label("lo:1"), "lo");
-        assert_eq!(without_label("eth0.100"), "eth0.100");
     }
 
     /// Read from the real `lo`, which has `127.0.0.1/8` wherever the tests run.

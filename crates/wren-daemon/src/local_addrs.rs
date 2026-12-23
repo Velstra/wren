@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 
 use tracing::warn;
 
-use crate::connected;
+use crate::{connected, links, waiting};
 
 /// How many devices may be stacked on each other when looking for the VRF.
 const MAX_STACK: usize = 8;
@@ -41,8 +41,8 @@ pub(crate) struct State {
 
 impl LocalAddrs {
     /// The addresses in the VRF of the OSPF interfaces `ifaces`, or outside any VRF if they
-    /// are in none. Each interface comes with its own addresses: as long as nothing can be
-    /// read, they are the local ones.
+    /// are in none. These are all that are configured: some may appear later. Each comes
+    /// with its own addresses: as long as nothing can be read, they are the local ones.
     pub(crate) fn read(ifaces: impl IntoIterator<Item = (String, Vec<IpAddr>)>) -> Self {
         let mut local = Self::before_reading(ifaces);
         local.refresh();
@@ -80,10 +80,10 @@ impl LocalAddrs {
             return;
         }
         let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0));
-        let reading = probe.and_then(|probe| Ok((entries()?, probe)));
+        let reading = probe.and_then(|probe| Ok((Reading::new(&self.ifaces)?, probe)));
         let failed = reading.is_err();
         match reading {
-            Ok((entries, probe)) => self.update(&entries, |ifname| vrf_of(&probe, ifname)),
+            Ok((reading, probe)) => self.update(&reading, |ifname| vrf_of(&probe, ifname)),
             Err(error) if !self.failed => {
                 warn!(%error, "cannot read the local addresses; keeping the last known ones");
             }
@@ -93,10 +93,10 @@ impl LocalAddrs {
     }
 
     /// Take over a reading; `vrf_of` tells the VRF of an interface.
-    fn update(&mut self, entries: &[Entry], vrf_of: impl Fn(&str) -> Option<String>) {
-        let vrfs: BTreeMap<&str, Option<String>> = entries
-            .iter()
-            .map(|e| e.ifname.as_str())
+    fn update(&mut self, reading: &Reading, vrf_of: impl Fn(&str) -> Option<String>) {
+        let with_address = reading.addrs.iter().map(|(ifname, _)| ifname.as_str());
+        let vrfs: BTreeMap<&str, Option<String>> = with_address
+            .chain(reading.up.keys().map(String::as_str))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|ifname| (ifname, vrf_of(ifname)))
@@ -109,17 +109,12 @@ impl LocalAddrs {
                 self.vrf = first.clone();
             }
         }
+        let ours = |ifname: &str| vrfs[ifname] == self.vrf;
+        let addrs = reading.addrs.iter().filter(|(ifname, _)| ours(ifname));
+        let up = reading.up.iter().filter(|(_, up)| **up);
         let state = State {
-            addrs: entries
-                .iter()
-                .filter(|e| vrfs[e.ifname.as_str()] == self.vrf)
-                .filter_map(|e| e.addr)
-                .collect(),
-            up: entries
-                .iter()
-                .filter(|e| e.up && self.ifaces.contains(&e.ifname))
-                .map(|e| e.ifname.clone())
-                .collect(),
+            addrs: addrs.map(|(_, addr)| *addr).collect(),
+            up: up.map(|(ifname, _)| ifname.clone()).collect(),
         };
         self.changed |= state != self.state;
         self.state = state;
@@ -155,24 +150,42 @@ impl LocalAddrs {
     }
 }
 
-/// One entry of `getifaddrs`: every interface has one without an address, too.
-struct Entry {
-    ifname: String,
-    up: bool,
-    addr: Option<IpAddr>,
+/// What the kernel has now.
+#[derive(Default)]
+struct Reading {
+    /// The OSPF interfaces that exist, and whether each is up and has a carrier.
+    up: BTreeMap<String, bool>,
+    /// The addresses of all interfaces.
+    addrs: Vec<(String, IpAddr)>,
 }
 
-fn entries() -> io::Result<Vec<Entry>> {
-    const UP: u32 = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
-    let mut out = Vec::new();
-    connected::for_each_ifaddr(|ifname, ifa| {
-        out.push(Entry {
-            ifname: ifname.to_string(),
-            up: ifa.ifa_flags & UP == UP,
-            addr: connected::ip_of(ifa.ifa_addr),
+impl Reading {
+    fn new(ifaces: &[String]) -> io::Result<Self> {
+        let mut up = BTreeMap::new();
+        for ifname in ifaces {
+            match is_up(ifname) {
+                Ok(is_up) => {
+                    up.insert(ifname.clone(), is_up);
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let addrs = connected::all()?.into_iter();
+        Ok(Reading {
+            up,
+            addrs: addrs.map(|a| (a.interface, a.addr)).collect(),
         })
-    })?;
-    Ok(out)
+    }
+}
+
+/// Whether the interface `ifname` is up and has a carrier; `ENODEV` if there is none.
+fn is_up(ifname: &str) -> io::Result<bool> {
+    if let Some(up) = links::is_up(ifname) {
+        return Ok(up);
+    }
+    let has = |flag| waiting::has_flag(ifname, flag);
+    Ok(has(libc::IFF_UP)? && has(libc::IFF_RUNNING)?)
 }
 
 /// The VRF device `ifname` is or belongs to, also through a bridge or a bond.
@@ -248,27 +261,26 @@ mod tests {
         assert!(!local.take_change());
     }
 
-    fn entry(ifname: &str, addr: &str) -> Entry {
-        Entry {
-            ifname: ifname.into(),
-            up: true,
-            addr: Some(addr.parse().unwrap()),
-        }
+    fn on(ifname: &str, addr: &str) -> (String, IpAddr) {
+        (ifname.into(), addr.parse().unwrap())
     }
 
     /// `vlan1` and `vlan2` with OSPF are in the VRF `blue`, `veth0` is outside.
-    fn in_blue() -> (LocalAddrs, Vec<Entry>) {
+    fn in_blue() -> (LocalAddrs, Reading) {
         let local = LocalAddrs {
             ifaces: vec!["vlan1".into(), "vlan2".into()],
             ..LocalAddrs::default()
         };
-        let entries = vec![
-            entry("vlan1", "10.0.1.1"),
-            entry("vlan2", "10.0.2.1"),
-            entry("lan", "10.0.3.1"),
-            entry("veth0", "172.17.0.1"),
-        ];
-        (local, entries)
+        let reading = Reading {
+            up: BTreeMap::from([("vlan1".into(), true), ("vlan2".into(), true)]),
+            addrs: vec![
+                on("vlan1", "10.0.1.1"),
+                on("vlan2", "10.0.2.1"),
+                on("lan", "10.0.3.1"),
+                on("veth0", "172.17.0.1"),
+            ],
+        };
+        (local, reading)
     }
 
     fn blue(ifname: &str) -> Option<String> {
@@ -281,41 +293,49 @@ mod tests {
 
     #[test]
     fn the_vrf_stays_known_when_its_interfaces_go() {
-        let (mut local, mut entries) = in_blue();
-        local.update(&entries, blue);
+        let (mut local, mut now) = in_blue();
+        local.update(&now, blue);
         assert_eq!(addrs(&local), ["10.0.1.1", "10.0.2.1", "10.0.3.1"]);
         // The first interface is deleted, a virtual address arrives on another one.
-        entries.remove(0);
-        entries.push(entry("lan", "10.0.3.9"));
-        local.update(&entries, blue);
+        now.up.remove("vlan1");
+        now.addrs.remove(0);
+        now.addrs.push(on("lan", "10.0.3.9"));
+        local.update(&now, blue);
         assert_eq!(addrs(&local), ["10.0.2.1", "10.0.3.1", "10.0.3.9"]);
         // It is created again and not in the VRF yet.
-        entries.push(entry("vlan1", "10.0.1.1"));
+        now.up.insert("vlan1".into(), true);
+        now.addrs.push(on("vlan1", "10.0.1.1"));
         let not_yet = |ifname: &str| blue(ifname).filter(|_| ifname != "vlan1");
-        local.update(&entries, not_yet);
+        local.update(&now, not_yet);
         assert_eq!(addrs(&local), ["10.0.2.1", "10.0.3.1", "10.0.3.9"]);
         // No OSPF interface is left.
-        entries.retain(|e| !e.ifname.starts_with("vlan"));
-        local.update(&entries, blue);
+        now.up.clear();
+        now.addrs.retain(|(ifname, _)| !ifname.starts_with("vlan"));
+        local.update(&now, blue);
         assert_eq!(addrs(&local), ["10.0.3.1", "10.0.3.9"]);
         // They come back, all of them outside the VRF.
-        entries.push(entry("vlan2", "10.0.2.1"));
-        local.update(&entries, |ifname| blue(ifname).filter(|_| ifname == "lan"));
+        now.up.insert("vlan2".into(), true);
+        now.addrs.push(on("vlan2", "10.0.2.1"));
+        local.update(&now, |ifname| blue(ifname).filter(|_| ifname == "lan"));
         assert_eq!(addrs(&local), ["10.0.2.1", "172.17.0.1"]);
     }
 
+    /// As at a start before the interfaces exist: what is known changes when they come.
     #[test]
-    fn only_the_ospf_interfaces_count_when_a_link_flaps() {
-        let (mut local, mut entries) = in_blue();
-        local.update(&entries, blue);
-        assert!(local.take_change());
-        for (ifname, matters) in [("veth0", false), ("lan", false), ("vlan2", true)] {
-            let flapping = entries.iter_mut().find(|e| e.ifname == ifname).unwrap();
-            flapping.up = false;
-            local.update(&entries, blue);
-            assert_eq!(local.take_change(), matters, "{ifname}");
-        }
-        assert!(local.is_up("vlan1") && !local.is_up("vlan2"));
+    fn an_interface_without_an_address_tells_the_vrf() {
+        let (mut local, mut now) = in_blue();
+        now.up.clear();
+        now.addrs.drain(..2);
+        local.update(&now, blue);
+        assert_eq!(addrs(&local), ["172.17.0.1"]);
+        now.up.insert("vlan1".into(), false);
+        local.take_change();
+        local.update(&now, blue);
+        assert_eq!(addrs(&local), ["10.0.3.1"]);
+        assert!(local.take_change() && !local.is_up("vlan1"));
+        now.up.insert("vlan1".into(), true);
+        local.update(&now, blue);
+        assert!(local.take_change() && local.is_up("vlan1"));
     }
 
     /// Before the first successful reading the addresses of the interfaces are known.
@@ -329,7 +349,10 @@ mod tests {
         // A virtual address that was there at the start and has moved is not kept.
         let mut local = known;
         local.update(
-            &[entry("vlan1", "10.0.1.1"), entry("vlan2", "10.0.2.2")],
+            &Reading {
+                addrs: vec![on("vlan1", "10.0.1.1"), on("vlan2", "10.0.2.2")],
+                ..Reading::default()
+            },
             |_| None,
         );
         assert_eq!(addrs(&local), ["10.0.1.1", "10.0.2.2"]);
