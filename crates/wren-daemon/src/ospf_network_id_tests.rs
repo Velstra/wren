@@ -131,19 +131,18 @@ async fn each_redistributed_network_has_its_own_lsa() {
     }
 }
 
-/// The static routes of both address families are in one list.
+/// The router hands over the static routes of both address families.
 #[tokio::test]
 async fn an_ipv6_static_route_is_left_out() {
-    let route = |prefix| RedistRoute {
-        prefix: net(prefix),
-        metric: 20,
-        next_hop: None,
+    let route = |prefix| {
+        let hop = wren_core::NextHop::via("10.0.0.9".parse().unwrap());
+        let route = wren_core::Route::new(net(prefix), wren_core::Protocol::Static, vec![hop], 0);
+        Redistribution::Announce(route)
     };
     let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
-    speaker.externals = static_externals(&[route("2001:db8::/48")]);
+    speaker.apply_redistribution(route("2001:db8::/48")).await;
     assert!(!speaker.is_asbr());
-    speaker.externals = static_externals(&[route("2001:db8::/48"), route(WIDE)]);
-    speaker.originate_externals().await;
+    speaker.apply_redistribution(route(WIDE)).await;
     let own = networks(&speaker.external_lsdb, LsType::AsExternal, LOW);
     assert_eq!(own, nets(&[WIDE]));
 }

@@ -119,10 +119,9 @@ pub struct Ospf3Config {
     /// Interfaces OSPFv3 runs on, each with the area it belongs to.
     pub interfaces: Vec<Ospf3IfaceCfg>,
     /// External destinations to redistribute as AS-external LSAs. A non-empty list
-    /// makes this router an AS boundary router (ASBR). The configured static routes
-    /// at start; kept current by the central router's redistribution feed
-    /// ([`apply_redistribution`](Ospf::apply_redistribution)) as a reload adds or
-    /// removes them.
+    /// makes this router an AS boundary router (ASBR). The central router hands the
+    /// static routes over as they are installed or lost
+    /// ([`apply_redistribution`](Ospf::apply_redistribution)).
     pub redistribute: Vec<RedistRoute>,
     /// The type-2 metric a route the redistribution feed announces is advertised
     /// at (`[ospf3] redistribute_metric`, default 20).

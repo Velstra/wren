@@ -794,16 +794,11 @@ async fn main() -> Result<()> {
                 }
                 // Wire redistribution: the router pushes best-path routes of the
                 // configured source protocols (through the optional `[export] ospf`
-                // filter) for OSPF to originate as AS-external (type-5) LSAs.
+                // filter) for OSPF to originate as AS-external (type-5) LSAs, and with
+                // `redistribute-static` the static ones, as the kernel has them.
                 let ospf_export = cfg.export.as_ref().and_then(|e| e.ospf.as_deref());
                 let (redist_rx, mut parked) = open_redist(&redist_registry, "ospf", |tx| {
-                    build_redist_target(
-                        Protocol::Ospf,
-                        &ospfcfg.redistribute,
-                        ospf_export,
-                        &by_name,
-                        tx,
-                    )
+                    ospf_redist_target(ospfcfg, ospf_export, &by_name, tx)
                 });
                 let tx = updates_tx.clone();
                 let (qrx, qroute) = query::open(&ospf_query_route, QUERY_QUEUE);
@@ -1209,7 +1204,7 @@ async fn main() -> Result<()> {
                 let by_name = reload_filters(cfg, "ospf")?;
                 let export = cfg.export.as_ref().and_then(|e| e.ospf.as_deref());
                 let (redist_rx, mut parked) = open_redist(&registry, "ospf", |tx| {
-                    build_redist_target(Protocol::Ospf, &ospfcfg.redistribute, export, &by_name, tx)
+                    ospf_redist_target(ospfcfg, export, &by_name, tx)
                 });
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 parked.push(qroute);
@@ -1675,21 +1670,6 @@ fn build_ospf_config(
             area,
         });
     }
-    // Redistribute the configured static routes as AS-external destinations.
-    let redistribute = if ospf.redistribute_static {
-        let metric = ospf.redistribute_metric.unwrap_or(20);
-        cfg.static_routes()
-            .context("resolving static routes for OSPF redistribution")?
-            .into_iter()
-            .map(|r| ospf::RedistRoute {
-                prefix: r.prefix,
-                metric,
-                next_hop: ospf::next_hop(&r),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     // Parse a list of area ids (dotted quads) into a set.
     let parse_areas = |list: &[String],
                        what: &str|
@@ -1744,7 +1724,6 @@ fn build_ospf_config(
             .unwrap_or(wren_ospf::DEFAULT_DEAD_INTERVAL),
         interfaces,
         passive_interfaces: ospf.passive_interfaces.iter().cloned().collect(),
-        redistribute,
         redistribute_metric: ospf.redistribute_metric.unwrap_or(20),
         stub_areas,
         stub_default_cost: ospf.stub_default_cost.unwrap_or(1),
@@ -1853,21 +1832,7 @@ fn build_ospf3_config(
             area,
         });
     }
-    // Redistribute the configured static routes; the runner keeps only the IPv6.
     let redistribute_metric = ospf3.redistribute_metric.unwrap_or(20);
-    let redistribute = if ospf3.redistribute_static {
-        let metric = redistribute_metric;
-        cfg.static_routes()
-            .context("resolving static routes for OSPFv3 redistribution")?
-            .into_iter()
-            .map(|r| ospf3::RedistRoute {
-                prefix: r.prefix,
-                metric,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     Ok(ospf3::Ospf3Config {
         router_id,
         iface_type,
@@ -1877,7 +1842,7 @@ fn build_ospf3_config(
         dead_interval: wren_ospfv3::DEFAULT_DEAD_INTERVAL,
         instance_id: ospf3.instance_id.unwrap_or(0),
         interfaces,
-        redistribute,
+        redistribute: Vec::new(),
         redistribute_metric,
         bfd: ospf3.bfd,
         auth: build_ospf3_auth(ospf3)?,
@@ -2103,8 +2068,6 @@ struct SharedInputs<'a> {
     vrf: Option<&'a str>,
     /// The `[export]` filter guarding what the router redistributes into the engine.
     export: Option<&'a str>,
-    /// The engine bakes the configured static prefixes into its own state.
-    statics: bool,
     /// Keys the section holds: its `Debug` hides them, so they are added on
     /// their own and a new key restarts the engine.
     keys: Vec<Option<&'a str>>,
@@ -2134,10 +2097,6 @@ fn engine_sig<T: std::fmt::Debug>(
     if let Some(name) = shared.export {
         let def = cfg.filters.iter().find(|f| f.name == name);
         settings.push(format!("export={name:?}:{def:?}"));
-    }
-    if shared.statics {
-        let prefixes: Vec<&str> = cfg.statics.iter().map(|s| s.prefix.as_str()).collect();
-        settings.push(format!("statics={prefixes:?}"));
     }
     if !shared.keys.is_empty() {
         settings.push(format!("keys={:?}", shared.keys));
@@ -2175,7 +2134,6 @@ fn ospf_sig(cfg: &wren_config::Config) -> reload::Sig {
         router_id: true,
         vrf: o.vrf.as_deref(),
         export: export_name(cfg, |e| e.ospf.as_ref()),
-        statics: o.redistribute_static,
         ..SharedInputs::default()
     };
     engine_sig(cfg, o.enabled, o, shared)
@@ -2186,8 +2144,6 @@ fn ospf3_sig(cfg: &wren_config::Config) -> reload::Sig {
     let Some(o) = cfg.ospf3.as_ref() else {
         return absent_sig();
     };
-    // `redistribute-static` is not a baked-in input here: OSPFv3 follows the router's
-    // static routes live through its redistribution target, without a restart.
     let shared = SharedInputs {
         router_id: true,
         ..SharedInputs::default()
@@ -2244,7 +2200,6 @@ fn isis_sig(cfg: &wren_config::Config) -> reload::Sig {
         vrf: i.vrf.as_deref(),
         export: export_name(cfg, |e| e.isis.as_ref()),
         keys: vec![i.password.as_deref(), i.auth_key.as_deref()],
-        ..SharedInputs::default()
     };
     engine_sig(cfg, i.enabled, i, shared)
 }
@@ -3693,6 +3648,45 @@ fn open_redist(
     (rx, parked)
 }
 
+/// OSPFv2's redistribution target: `redistribute`, through the export filter, and
+/// `redistribute-static`, which takes every static route.
+#[cfg(feature = "ospf")]
+fn ospf_redist_target(
+    ospf: &wren_config::Ospf,
+    export_filter: Option<&str>,
+    by_name: &std::collections::HashMap<String, Filter>,
+    tx: mpsc::Sender<router::Redistribution>,
+) -> Result<Option<router::RedistTarget>> {
+    let redistribute = &ospf.redistribute;
+    let target = build_redist_target(
+        Protocol::Ospf,
+        redistribute,
+        export_filter,
+        by_name,
+        tx.clone(),
+    )?;
+    if !ospf.redistribute_static {
+        return Ok(target);
+    }
+    let mut target = target.unwrap_or(router::RedistTarget {
+        protocol: Protocol::Ospf,
+        sources: HashSet::new(),
+        filter: None,
+        table: None,
+        tx,
+    });
+    target.sources.insert(Protocol::Static);
+    if let Some(filter) = &mut target.filter {
+        let every_static = Rule {
+            matcher: Match::protocol(Protocol::Static),
+            modify: Modify::default(),
+            action: Action::Accept,
+        };
+        filter.rules.insert(0, every_static);
+    }
+    Ok(Some(target))
+}
+
 /// OSPFv3's redistribution target: `redistribute-static` makes it follow the router's
 /// best static routes, so a reload that adds or removes one is advertised or withdrawn
 /// without restarting the engine.
@@ -4702,8 +4696,8 @@ default = "reject"
             (
                 "ospf",
                 Box::new(ospf_sig),
-                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nrouter-priority = 1\n".into(),
-                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\ninterfaces = [\"veth0\"]\nrouter-priority = 7\n".into(),
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\nredistribute-static = true\ninterfaces = [\"veth0\"]\nrouter-priority = 1\n".into(),
+                "router-id = \"192.0.2.1\"\n[ospf]\nenabled = true\nredistribute-static = true\ninterfaces = [\"veth0\"]\nrouter-priority = 7\n".into(),
             ),
             (
                 "ospf3",
@@ -4755,6 +4749,32 @@ default = "reject"
                 "{name}: an edit the engine does not read must not bounce it"
             );
         }
+    }
+
+    /// `redistribute-static` takes every static route, whatever the export filter does
+    /// with the protocols in `redistribute`.
+    #[cfg(feature = "ospf")]
+    #[test]
+    fn ospf_follows_the_static_routes_past_its_export_filter() {
+        let target = |lines: &str| {
+            let toml = format!("[ospf]\nenabled = true\n{lines}\n[export]\nospf = \"none\"\n[[filter]]\nname = \"none\"\ndefault = \"reject\"\n");
+            let cfg = wren_config::Config::from_toml(&toml).expect("valid toml");
+            let by_name = compile_named_filters(&cfg).unwrap();
+            let (tx, _) = mpsc::channel(1);
+            ospf_redist_target(cfg.ospf.as_ref().unwrap(), Some("none"), &by_name, tx).unwrap()
+        };
+        let accepts = |target: &router::RedistTarget, protocol| {
+            let route = wren_core::Route::new("10.9.0.0/16".parse().unwrap(), protocol, vec![], 0);
+            let accept = |f: &Filter| matches!(f.apply(&route), Decision::Accept(_));
+            target.sources.contains(&protocol) && target.filter.as_ref().is_none_or(accept)
+        };
+        assert!(target("").is_none());
+        let only = target("redistribute-static = true").unwrap();
+        assert!(accepts(&only, Protocol::Static) && !accepts(&only, Protocol::Bgp));
+        let both = target("redistribute-static = true\nredistribute = [\"bgp\"]").unwrap();
+        assert!(accepts(&both, Protocol::Static) && !accepts(&both, Protocol::Bgp));
+        let filtered = target("redistribute = [\"static\"]").unwrap();
+        assert!(!accepts(&filtered, Protocol::Static));
     }
 
     /// Issue #36: a protocol setting that cannot take effect rejects the reload at

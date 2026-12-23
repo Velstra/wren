@@ -119,11 +119,7 @@ pub struct OspfConfig {
     /// stub link in this router's Router-LSA, but no Hellos are sent or processed on
     /// them, so no adjacency forms (a subset of the names in [`Self::interfaces`]).
     pub passive_interfaces: HashSet<String>,
-    /// External destinations to redistribute into OSPF as AS-external (type-5)
-    /// LSAs at startup (from `redistribute-static`). RIB-based redistribution
-    /// (`[ospf] redistribute`) adds to this set dynamically over the run.
-    pub redistribute: Vec<RedistRoute>,
-    /// The external (type-2) metric advertised for RIB-redistributed routes.
+    /// The external (type-2) metric advertised for redistributed routes.
     pub redistribute_metric: u32,
     /// Areas configured as stubs (RFC 2328 §3.6): they receive no AS-external
     /// (type-5) LSAs, and an area border router injects a default route into them.
@@ -189,19 +185,9 @@ pub struct OspfIfaceCfg {
     pub area: Ipv4Addr,
 }
 
-/// An external destination this ASBR redistributes into OSPF (type-2 metric).
-pub struct RedistRoute {
-    /// The external network.
-    pub prefix: Prefix,
-    /// The advertised (type-2) external metric.
-    pub metric: u32,
-    /// The gateway of the route, see [`next_hop`].
-    pub next_hop: Option<Ipv4Addr>,
-}
-
 /// The gateway of a route to redistribute, if there is exactly one: an external LSA can
 /// name it as the forwarding address. Traffic for several has to come to us.
-pub fn next_hop(route: &wren_core::Route) -> Option<Ipv4Addr> {
+fn next_hop(route: &wren_core::Route) -> Option<Ipv4Addr> {
     match route.nexthops[..] {
         [wren_core::NextHop {
             gateway: Some(IpAddr::V4(gateway)),
@@ -451,8 +437,7 @@ struct Ospf {
     /// The AS-wide database of AS-external (type-5) LSAs (not area-scoped).
     external_lsdb: Lsdb,
     /// The external destinations this ASBR currently originates, prefix → type-2
-    /// metric. Seeded from `redistribute-static` and updated by RIB-based
-    /// redistribution (`[ospf] redistribute`).
+    /// metric, as the router hands them over (`redistribute`, `redistribute-static`).
     externals: BTreeMap<Prefix, External>,
     /// The external destinations of NSSAs that this router translates to type 5 as a
     /// border router (RFC 3101 §3.2).
@@ -815,9 +800,6 @@ pub async fn run(
     }
     drop(pkt_tx);
 
-    // Seed the external set from the from-config statics (`redistribute-static`);
-    // RIB-based redistribution then adds to it over the run.
-    let externals = static_externals(&cfg.redistribute);
     let seq_store = match cfg.auth {
         Auth::Md5 { .. } => {
             SeqStore::open(&format!("ospf-auth-seq-{}", cfg.router_id), u32::MAX.into())
@@ -831,7 +813,7 @@ pub async fn run(
         loopbacks,
         areas,
         external_lsdb: Lsdb::new(),
-        externals,
+        externals: BTreeMap::new(),
         translated: BTreeMap::new(),
         network_ids: HashMap::new(),
         lsa_seqs: HashMap::new(),
@@ -3768,19 +3750,6 @@ fn strip_ip_header(data: &[u8]) -> Option<&[u8]> {
     Some(&data[ihl..])
 }
 
-/// The external destinations among the static routes. OSPFv2 is IPv4-only.
-fn static_externals(routes: &[RedistRoute]) -> BTreeMap<Prefix, External> {
-    let ipv4 = routes.iter().filter(|r| r.prefix.is_ipv4());
-    ipv4.map(|r| {
-        let external = External {
-            metric: r.metric,
-            next_hop: r.next_hop,
-        };
-        (r.prefix, external)
-    })
-    .collect()
-}
-
 fn default_route() -> Prefix {
     Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).expect("0 is a valid length")
 }
@@ -4158,7 +4127,6 @@ mod tests {
             dead_interval: 40,
             interfaces: Vec::new(),
             passive_interfaces: HashSet::new(),
-            redistribute: Vec::new(),
             redistribute_metric: 20,
             stub_areas: HashSet::new(),
             stub_default_cost: 1,

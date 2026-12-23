@@ -537,8 +537,8 @@ pub struct Ospf {
     /// [`Ospf::interfaces`] or a `[[ospf.interface]]` entry).
     #[serde(default, rename = "passive-interfaces")]
     pub passive_interfaces: Vec<String>,
-    /// Redistribute the configured static routes into OSPF as AS-external (type-5)
-    /// LSAs (making this router an ASBR).
+    /// Redistribute the static routes that are installed into OSPF as AS-external
+    /// (type-5) LSAs (making this router an ASBR). `[export] ospf` does not apply.
     #[serde(default, rename = "redistribute-static")]
     pub redistribute_static: bool,
     /// Protocols whose RIB best-path routes are redistributed into OSPF as
@@ -692,7 +692,7 @@ pub struct Ospf3 {
     /// has interfaces in several areas). Reuses the [`OspfInterface`] shape.
     #[serde(default)]
     pub interface: Vec<OspfInterface>,
-    /// Redistribute the configured static routes into OSPFv3 as AS-external LSAs
+    /// Redistribute the static routes that are installed into OSPFv3 as AS-external LSAs
     /// (making this router an ASBR). Only IPv6 statics are redistributed.
     #[serde(default, rename = "redistribute-static")]
     pub redistribute_static: bool,

@@ -334,7 +334,9 @@ follows [Semantic Versioning](https://semver.org/).
   static route, for example because its uplink has no address, protocols that
   redistribute static routes do not announce it, also right after the start. Other
   routers therefore do not send traffic that this one cannot forward. A learned route
-  for the same prefix is used until the static one can be installed.
+  for the same prefix is used until the static one can be installed. This includes
+  `redistribute-static` of OSPFv2 and OSPFv3, and a reload that changes static routes
+  does not restart OSPFv2.
 - **A reload says which BGP changes it does not take over.** A reload adds and removes
   neighbors. Every other change to BGP takes a restart of wren, and the log says so at
   each reload: a change to a neighbor that stays, with its filters, to the rest of
