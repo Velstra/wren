@@ -863,6 +863,10 @@ follows [Semantic Versioning](https://semver.org/).
   **Upgrading:** after a crash and quick restart of a neighbor its routes are now gone until
   the exchange is complete, about five seconds. With OSPFv2 a graceful restart of the
   neighbor avoids that. For OSPFv3 Wren has no helper.
+- **OSPFv2 helps FRR through a planned graceful restart.** FRR announces one only to
+  neighbors that set the O-bit (RFC 5250) in their Database Descriptions, which Wren did
+  not. Wren now sets it. It reads the announcement of a restart, and acknowledges other
+  opaque LSAs without keeping or forwarding them, as before.
 - **A quick or graceful restart of Wren no longer costs its only neighbor the routes for
   about five seconds.** With several neighbors that can still happen. When the neighbor returned Wren's Router-LSA from before the restart,
   Wren answered at once with one that did not have the link to it yet. The complete one

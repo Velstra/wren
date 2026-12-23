@@ -57,7 +57,7 @@ use wren_ospf::packet::{
 use wren_ospf::spf::{self, AsbrPath, ForwardingPaths, P2pNeighbor, SpfResult, SpfRoute};
 use wren_ospf::{
     ALL_D_ROUTERS, ALL_SPF_ROUTERS, INITIAL_SEQUENCE_NUMBER, IP_PROTOCOL, LS_INFINITY,
-    LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_NP,
+    LS_REFRESH_TIME, MAX_AGE, MAX_SEQUENCE_NUMBER, OPT_E, OPT_NP, OPT_O,
 };
 
 use crate::auth_seq::{clock_secs, SeqStore};
@@ -1358,7 +1358,7 @@ impl Ospf {
     async fn start_dd_exchange(&mut self, idx: usize, nbr_id: Ipv4Addr) {
         let seq = self.alloc_dd_seq();
         let area = self.ifaces[idx].area;
-        let options = self.area_options(area);
+        let options = self.dd_options(area);
         let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) else {
             return;
         };
@@ -1522,7 +1522,7 @@ impl Ospf {
     /// Send the next Exchange DD: the part of our database summary that fits the
     /// interface MTU, empty once all of it is described.
     async fn send_exchange_dd(&mut self, idx: usize, nbr_id: Ipv4Addr) {
-        let options = self.area_options(self.ifaces[idx].area);
+        let options = self.dd_options(self.ifaces[idx].area);
         let max_headers = DatabaseDescription::max_headers(self.max_body(&self.ifaces[idx]));
         let iface = &mut self.ifaces[idx];
         let mtu = iface.mtu.get();
@@ -1563,7 +1563,8 @@ impl Ospf {
                 .any(|h| h.ls_type == LsType::AsExternal)
     }
 
-    /// Note which of the neighbour's advertised LSAs we need (§10.6 / §10.9).
+    /// Note which of the neighbour's advertised LSAs we need (§10.6 / §10.9). Opaque ones are
+    /// not among them: `handle_lsu` keeps none, so a request for one would stay open.
     fn process_dd_headers(&mut self, idx: usize, nbr_id: Ipv4Addr, headers: &[LsaHeader]) {
         let area = self.ifaces[idx].area;
         let has_old_copies = headers.iter().any(|h| {
@@ -1572,7 +1573,7 @@ impl Ospf {
         });
         let needed: Vec<LsaHeader> = headers
             .iter()
-            .filter(|h| self.need_lsa(area, h))
+            .filter(|h| !h.ls_type.is_opaque() && self.need_lsa(area, h))
             .copied()
             .collect();
         let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
@@ -3331,7 +3332,7 @@ impl Ospf {
                 if n.fsm.state == NeighborState::ExStart {
                     let dd = DatabaseDescription {
                         interface_mtu: iface.mtu.get(),
-                        options: self.area_options(iface.area),
+                        options: self.dd_options(iface.area),
                         flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
                         dd_sequence: n.dd_seq,
                         lsa_headers: vec![],
@@ -3544,6 +3545,12 @@ impl Ospf {
         } else {
             OPT_E
         }
+    }
+
+    /// The Options for Database Description packets in `area`. The O-bit there has a neighbour
+    /// send us its opaque LSAs (RFC 5250), and so the Grace-LSA before a planned restart.
+    fn dd_options(&self, area: Ipv4Addr) -> u8 {
+        self.area_options(area) | OPT_O
     }
 
     /// Whether this router is an area border router: it has interfaces in several areas, and
@@ -3996,7 +4003,8 @@ mod tests {
     }
 
     use super::exchange_tests::{
-        announced_into, asbrs_announced_into, links_announced, told_about, two_full_links, Link,
+        announced_into, asbrs_announced_into, links_announced, sent, told_about, two_full_links,
+        Link,
     };
     use super::*;
 
@@ -4754,6 +4762,47 @@ mod tests {
             assert_eq!(networks.remove(&default_route()).is_some(), !is_nssa);
             assert_eq!(networks.is_empty(), no_summary, "{networks:?}");
         }
+    }
+
+    /// A neighbour sends its Grace-LSA only to a router that calls itself opaque-capable in its
+    /// Database Descriptions (RFC 5250). It then lists its opaque LSAs in its own;
+    /// we keep none, and to wait for one we asked for would never end.
+    #[tokio::test]
+    async fn opaque_lsas_are_welcome_but_not_requested() {
+        let mut speaker = speaker(LOW, HIGH, 1500, 1).await;
+        sent();
+        speaker.start_dd_exchange(0, HIGH).await;
+        speaker.retransmit_init_dds().await;
+        speaker.negotiation_done(0, HIGH, true, 5).await;
+        let options: Vec<u8> = sent()
+            .iter()
+            .filter_map(
+                |p| match Packet::decode_auth(p, &speaker.cfg.auth).ok()?.body {
+                    Body::DatabaseDescription(dd) => Some(dd.options),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(options, [OPT_E | OPT_O; 3]);
+
+        let mut headers = Vec::new();
+        for ls_type in [
+            LsType::OpaqueLink,
+            LsType::OpaqueArea,
+            LsType::OpaqueAs,
+            LsType::Router,
+        ] {
+            let mut lsa = router_lsa([4, 0, 0, 0], [4, 0, 0, 0], 1);
+            lsa.header.ls_type = ls_type;
+            headers.push(lsa.header);
+        }
+        speaker.process_dd_headers(0, HIGH, &headers);
+        let requested: Vec<LsType> = neighbor(&speaker)
+            .request_list
+            .keys()
+            .map(|k| k.0)
+            .collect();
+        assert_eq!(requested, [LsType::Router]);
     }
 
     /// `HIGH` announces that it restarts within `grace_period` seconds.

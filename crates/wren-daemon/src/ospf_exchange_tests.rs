@@ -24,7 +24,7 @@ fn kind(packet: &[u8]) -> u8 {
     packet[1]
 }
 
-fn sent() -> Vec<Vec<u8>> {
+pub(super) fn sent() -> Vec<Vec<u8>> {
     SENT.with(|s| s.take())
 }
 
