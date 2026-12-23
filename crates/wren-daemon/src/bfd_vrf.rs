@@ -43,7 +43,8 @@ const DATAGRAM: usize = 64 * 1024;
 /// The VRFs of this system. A VRF is known by the index of its device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vrfs {
-    /// The VRF of every interface that is in one, and of the VRF devices themselves.
+    /// The VRF of every interface, [`DEFAULT_VRF`] if it is in none. A VRF device is in its
+    /// own.
     pub members: HashMap<u32, u32>,
     /// The VRF of each routing table that belongs to one.
     pub devices: HashMap<u32, u32>,
@@ -94,7 +95,7 @@ struct Dump {
 }
 
 /// The result of the first undisturbed dump, or of all together: a disturbed one may lack
-/// links, but hardly the same ones each time.
+/// links, but hardly the same ones each time. The last one that has a link counts.
 fn collect(mut dump: impl FnMut() -> io::Result<Dump>) -> io::Result<Vrfs> {
     let mut found = Vrfs::default();
     for _ in 0..TRIES {
@@ -216,7 +217,7 @@ fn read_links(mut data: &[u8], out: &mut Dump) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Add one link to `out`, if it is in a VRF or is one.
+/// Add one link to `out`.
 fn read_link(message: &[u8], out: &mut Vrfs) -> Option<()> {
     let header = message.get(..IFINFOMSG_LEN)?;
     let ifindex = u32::from_ne_bytes(header[4..8].try_into().ok()?);
@@ -245,12 +246,13 @@ fn read_link(message: &[u8], out: &mut Vrfs) -> Option<()> {
             _ => {}
         }
     }
-    if is_vrf {
-        out.members.insert(ifindex, ifindex);
+    let vrf = if is_vrf {
         out.devices.extend(table.map(|table| (table, ifindex)));
-    } else if let Some(master) = master.filter(|_| in_vrf) {
-        out.members.insert(ifindex, master);
-    }
+        ifindex
+    } else {
+        master.filter(|_| in_vrf).unwrap_or(DEFAULT_VRF)
+    };
+    out.members.insert(ifindex, vrf);
     Some(())
 }
 
@@ -343,7 +345,11 @@ mod tests {
         .concat();
         let mut out = Dump::default();
         assert!(!read_links(&data, &mut out).unwrap());
-        assert_eq!(out.vrfs.members, HashMap::from([(10, 10), (3, 10)]));
+        let none = DEFAULT_VRF;
+        assert_eq!(
+            out.vrfs.members,
+            HashMap::from([(1, none), (10, 10), (3, 10), (4, none)])
+        );
         assert_eq!(out.vrfs.devices, HashMap::from([(100, 10)]));
         assert_eq!((out.vrfs.of(3), out.vrfs.of(4)), (10, DEFAULT_VRF));
         assert_eq!(
@@ -377,6 +383,10 @@ mod tests {
             run([halves, vec![gone]].concat()),
             (vrfs(&[(10, 10), (3, 10), (4, 10)]), 1)
         );
+        // An interface that left the VRF meanwhile is not in it any more.
+        let left = [&[(10, 10), (3, 10)][..], &[(3, DEFAULT_VRF)], &[(10, 10)]];
+        let (left, _) = run(left.map(|m| (vrfs(m), true)).to_vec());
+        assert_eq!((left.of(3), left.of(10)), (DEFAULT_VRF, 10));
         assert!(collect(|| Err(io::ErrorKind::Other.into())).is_err());
     }
 
@@ -394,7 +404,7 @@ mod tests {
         );
         let mut interrupted = link(1, &[]);
         interrupted[6..8].copy_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
-        assert_eq!(out.vrfs, Vrfs::default());
+        assert!(out.vrfs.members.is_empty());
         assert!(!read_links(&interrupted, &mut out).unwrap() && out.interrupted);
     }
 
