@@ -923,6 +923,10 @@ follows [Semantic Versioning](https://semver.org/).
   backup. If the designated router gave up its role and stayed up, all routes over the LAN
   were gone until a neighbor went down. Wren also no longer elects itself when it starts on
   a LAN that has a designated router: the first Hello it got could end its wait too early.
+- **After a graceful restart, an OSPFv2 router takes its role on the LAN back.** The backup
+  designated router took over from a Wren that restarted (RFC 3623 §2), and a helper that
+  had no adjacency with it any more went on helping until the grace period was over. A
+  repeated announcement of a restart that is over no longer starts the help again.
 - **A quick or graceful restart of Wren no longer costs its only neighbor the routes for
   about five seconds.** With several neighbors that can still happen. When the neighbor returned Wren's Router-LSA from before the restart,
   Wren answered at once with one that did not have the link to it yet. The complete one

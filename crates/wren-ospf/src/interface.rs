@@ -240,6 +240,27 @@ impl Interface {
         }
     }
 
+    /// Take back the role from before a graceful restart (RFC 3623 §2): `said`, a neighbour
+    /// that hears us, still gives it to us. That counts only from a router that has the other
+    /// role, or if nobody has it; from another one we would not know who has it. Returns
+    /// whether the wait is over: an election has to follow.
+    pub fn resume_role(&mut self, said: &Candidate, names_backup: bool) -> bool {
+        let is_dr = said.declared_dr == said.router_id;
+        let is_bdr = said.declared_bdr == said.router_id;
+        if self.state != InterfaceState::Waiting {
+            return false;
+        }
+        if said.declared_dr == self.router_id && (is_bdr || !names_backup) {
+            self.dr = self.router_id;
+            true
+        } else if said.declared_bdr == self.router_id && is_dr {
+            self.bdr = self.router_id;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether this router is the DR or BDR on this interface — the §10.4 test
     /// for whether to form full adjacencies with DROther neighbours.
     pub fn is_dr_or_bdr(&self) -> bool {

@@ -260,6 +260,9 @@ struct OspfNeighbor {
     crypto_seq: Option<u32>,
     /// Set while it restarts gracefully and we help it.
     helper: Option<GrHelper>,
+    /// When we stopped helping it. A Grace-LSA from before that is about the restart that is
+    /// over.
+    helped_until: Option<u64>,
 }
 
 /// The help for a neighbour that restarts gracefully (RFC 3623 §3). It goes with the
@@ -308,6 +311,7 @@ impl OspfNeighbor {
             retransmit_list: HashMap::new(),
             crypto_seq: None,
             helper: None,
+            helped_until: None,
         }
     }
 
@@ -1272,12 +1276,14 @@ impl Ospf {
         }
 
         let names_backup = !hello.backup_designated_router.is_unspecified();
-        let event = hello_event(
-            iface.fsm.state,
-            before.as_ref(),
-            after.as_ref(),
-            names_backup,
-        );
+        let resumes = self.cfg.graceful_restart
+            && after.is_some_and(|said| iface.fsm.resume_role(&said, names_backup));
+        let event = if resumes {
+            Some(InterfaceEvent::BackupSeen)
+        } else {
+            let (before, after) = (before.as_ref(), after.as_ref());
+            hello_event(iface.fsm.state, before, after, names_backup)
+        };
         let election_changed = event.is_some_and(|event| self.run_interface_event(idx, event));
 
         self.act_on_neighbor(idx, nbr_id, acts).await;
@@ -1309,9 +1315,9 @@ impl Ospf {
     fn run_interface_event(&mut self, idx: usize, ev: InterfaceEvent) -> bool {
         let cands = candidates(&self.ifaces[idx]);
         let iface = &mut self.ifaces[idx];
-        let (before_dr, before_bdr) = (iface.fsm.dr, iface.fsm.bdr);
+        let before = iface.fsm;
         let _ = iface.fsm.handle(ev, &cands);
-        let changed = iface.fsm.dr != before_dr || iface.fsm.bdr != before_bdr;
+        let changed = iface.fsm != before;
         if changed {
             info!(interface = %iface.name, state = ?iface.fsm.state, dr = %iface.fsm.dr, bdr = %iface.fsm.bdr, "OSPF DR election");
         }
@@ -1712,6 +1718,12 @@ impl Ospf {
         // from inactivity and BFD-down teardown for that long.
         if n.fsm.state != NeighborState::Full {
             debug!(neighbor = %router_id, "ignoring Grace-LSA from a non-Full neighbour");
+            return;
+        }
+        // A copy from before the end of the last restart, which the DR of the LAN can send
+        // again. The sequence number does not tell: each restart can begin with the same one.
+        let originated = now.saturating_sub(lsa.header.ls_age.into());
+        if n.helped_until.is_some_and(|end| originated <= end) {
             return;
         }
         // The period began when the LSA was originated.
@@ -3184,11 +3196,21 @@ impl Ospf {
     fn end_help(&mut self, idx: usize, now: u64) -> bool {
         let mut ended = false;
         let mut changed = false;
-        for n in self.ifaces[idx].neighbors.values_mut() {
+        let keys = self.ifaces[idx].neighbors.keys().copied();
+        let no_adjacency: HashSet<Ipv4Addr> =
+            keys.filter(|key| !self.adjacency_ok(idx, *key)).collect();
+        for (key, n) in &mut self.ifaces[idx].neighbors {
             let Some(helper) = n.helper else { continue };
             let id = n.fsm.router_id;
             if helper.was_down && n.fsm.state == NeighborState::Full {
                 info!(neighbor = %id, "OSPF graceful-restart helper: neighbour restart complete, exiting helper mode");
+            } else if helper.was_down
+                && n.fsm.state == NeighborState::TwoWay
+                && no_adjacency.contains(key)
+            {
+                // It came back with another role, and so without an adjacency with us.
+                info!(neighbor = %id, "OSPF graceful-restart helper: neighbour is back without its role, exiting helper mode");
+                changed = true;
             } else if now >= helper.deadline {
                 info!(neighbor = %id, "OSPF graceful-restart helper: grace period expired, exiting helper mode");
                 changed = true; // it may not be Full yet
@@ -3196,6 +3218,7 @@ impl Ospf {
                 continue;
             }
             n.helper = None;
+            n.helped_until = Some(now);
             ended = true;
         }
         // Until now it kept its role on the LAN.
@@ -4951,6 +4974,120 @@ mod tests {
             let helper = speaker.ifaces[0].neighbors[&HIGH].helper;
             assert_eq!(helper.map(|h| h.deadline), until, "age {age}");
         }
+    }
+
+    /// The DR of a LAN can send the Grace-LSA of another router again after the return. That
+    /// is no new restart. One that was originated after the return is, whatever its number.
+    #[tokio::test]
+    async fn an_old_grace_lsa_does_not_start_the_help_again() {
+        let (mut speaker, _) = two_full_links().await;
+        announce_restart(&mut speaker, 0, HIGH, 0, 10).await;
+        one_way_hello(&mut speaker, 0, 13).await;
+        let set_full = |speaker: &mut Ospf| {
+            let high = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+            high.fsm.state = NeighborState::Full;
+        };
+        set_full(&mut speaker);
+        speaker.age_neighbors(15).await;
+        assert_eq!(helps(&speaker), [false, false]);
+        announce_restart(&mut speaker, 0, HIGH, 7, 17).await;
+        assert_eq!(helps(&speaker), [false, false]);
+        announce_restart(&mut speaker, 0, HIGH, 1, 20).await;
+        assert_eq!(helps(&speaker), [true, false]);
+    }
+
+    /// After a graceful restart a router takes the role back that the others still give it
+    /// (RFC 3623 section 2). Without it the backup would take over, and all routes over the
+    /// LAN change.
+    #[tokio::test]
+    async fn a_role_is_taken_back_after_a_graceful_restart() {
+        const THIRD: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
+        const NONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+        let says = |from, dr, bdr| exchange_tests::LanHello {
+            from,
+            priority: 5,
+            dr,
+            bdr,
+            hears: &[LOW],
+        };
+        for (graceful, hellos, expected) in [
+            (true, vec![says(HIGH, LOW, HIGH)], (LOW, HIGH)),
+            // The third router does not tell us who the backup is: we have not heard it.
+            (true, vec![says(THIRD, LOW, HIGH)], (NONE, NONE)),
+            (
+                true,
+                vec![says(THIRD, LOW, HIGH), says(HIGH, LOW, HIGH)],
+                (LOW, HIGH),
+            ),
+            (
+                true,
+                vec![says(THIRD, HIGH, LOW), says(HIGH, HIGH, LOW)],
+                (HIGH, LOW),
+            ),
+            (
+                true,
+                vec![says(HIGH, THIRD, HIGH), says(THIRD, THIRD, HIGH)],
+                (THIRD, HIGH),
+            ),
+            // Without a graceful restart the others have let us go.
+            (false, vec![says(HIGH, HIGH, LOW)], (NONE, NONE)),
+        ] {
+            let mut speaker = lan_speaker().await;
+            speaker.cfg.graceful_restart = graceful;
+            for said in &hellos {
+                lan_hello(&mut speaker, *said).await;
+            }
+            let fsm = speaker.ifaces[0].fsm;
+            assert_eq!((fsm.dr, fsm.bdr), expected);
+        }
+
+        // Nobody else can be the backup.
+        let mut speaker = lan_speaker().await;
+        speaker.cfg.graceful_restart = true;
+        let mut said = says(HIGH, LOW, NONE);
+        said.priority = 0;
+        lan_hello(&mut speaker, said).await;
+        assert_eq!(speaker.ifaces[0].fsm.state, InterfaceState::Dr);
+        let state = lan_neighbor(&mut speaker, HIGH).fsm.state;
+        assert_eq!(state, NeighborState::ExStart);
+    }
+
+    /// The help ends when the neighbour comes back with another role and there is no adjacency
+    /// between it and us any more.
+    #[tokio::test]
+    async fn the_help_ends_when_no_adjacency_is_due() {
+        const THIRD: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
+        const FOURTH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 4);
+        let says = |from, dr, bdr| exchange_tests::LanHello {
+            from,
+            priority: 5,
+            dr,
+            bdr,
+            hears: &[LOW],
+        };
+        let mut speaker = lan_speaker().await;
+        for from in [THIRD, HIGH, FOURTH, THIRD] {
+            lan_hello(&mut speaker, says(from, HIGH, THIRD)).await;
+        }
+        for id in [HIGH, THIRD] {
+            lan_neighbor(&mut speaker, id).fsm.state = NeighborState::Full;
+        }
+        let from = lan_neighbor(&mut speaker, THIRD).addr;
+        announce_restart(&mut speaker, 0, from, 0, 0).await;
+        assert!(lan_neighbor(&mut speaker, HIGH).helper.is_some());
+        let mut deaf = says(HIGH, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED);
+        deaf.hears = &[];
+        lan_hello(&mut speaker, deaf).await;
+        speaker.age_neighbors(1).await;
+        assert!(lan_neighbor(&mut speaker, HIGH).helper.is_some());
+
+        lan_hello(&mut speaker, says(HIGH, THIRD, FOURTH)).await;
+        lan_hello(&mut speaker, says(FOURTH, THIRD, FOURTH)).await;
+        lan_hello(&mut speaker, says(THIRD, THIRD, FOURTH)).await;
+        speaker.age_neighbors(2).await;
+        let high = lan_neighbor(&mut speaker, HIGH);
+        assert_eq!(high.fsm.state, NeighborState::TwoWay);
+        assert!(high.helper.is_none());
     }
 
     /// On a LAN a neighbour is known by its address, and its Grace-LSA can come from another
