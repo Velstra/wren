@@ -105,7 +105,10 @@ node=1; start "$WREN" -c "$WORK/1.toml" --backend kernel --socket "$WORK/1.sock"
 node=2; start nsenter -t "$BPID" -n "$WREN" -c "$WORK/2.toml" --backend kernel --socket "$WORK/2.sock"
 node=3; start in_c "$WREN" -c "$WORK/3.toml" --backend kernel --socket "$WORK/3.sock"
 await "the direct path is used and the other is ready" 90 ready
-sleep 2
+# Full is not enough for the other path: a router refuses the LSA with the new link if it
+# follows the one before within a second (MinLSArrival), and has it when it is sent again
+# after 5 seconds.
+sleep 7
 
 pinging 5
 sleep 1
