@@ -33,10 +33,13 @@ const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 1;
 /// Set on every message of a dump, and on no notification about a link.
 const NLM_F_MULTI: u16 = 2;
+/// Set on a dump during which something changed: it may be incomplete.
+const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLM_F_DUMP: u16 = 0x300;
 const IFINFOMSG_LEN: usize = 16;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MASTER: u16 = 10;
+const IFLA_CARRIER_DOWN_COUNT: u16 = 48;
 /// The attribute type without the nested / byte-order flag bits.
 const NLA_TYPE_MASK: u16 = 0x3fff;
 /// A cached per-destination clone, not a route anyone configured.
@@ -92,9 +95,17 @@ struct LinkState {
     flags: u32,
     name: Vec<u8>,
     master: Vec<u8>,
+    /// How often it lost its carrier so far. The kernel announces a loss that is over
+    /// quickly as one change, and none at all if the notification is lost.
+    carrier_losses: Option<u32>,
 }
 
 impl LinkState {
+    /// Whether the link went down between `self`, the earlier state, and `now`.
+    fn dropped_until(&self, now: &Self) -> bool {
+        self.is_up() && (!now.is_up() || self.carrier_losses != now.carrier_losses)
+    }
+
     /// Whether the link can carry traffic: administratively up, and with a carrier.
     fn is_up(&self) -> bool {
         const UP: u32 = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
@@ -120,6 +131,8 @@ pub struct Link {
 #[derive(Debug, Default)]
 struct LinkTable {
     known: HashMap<i32, LinkState>,
+    /// The links as they were known before the listing under way.
+    before: HashMap<i32, LinkState>,
     /// Links that went down since the last report.
     dropped: HashSet<i32>,
     /// The sequence number of the last dump requested.
@@ -128,20 +141,36 @@ struct LinkTable {
     complete: bool,
     /// Whether another dump has to be requested.
     stale: bool,
+    /// Whether links changed during the dump under way, so that some may be missing.
+    interrupted: bool,
+    /// Why the kernel refuses to list them.
+    refused: Option<i32>,
     /// Whether anything changed since the last report.
     changed: bool,
 }
 
 impl LinkTable {
     fn set(&mut self, index: i32, state: LinkState) {
-        if self.known.get(&index).is_some_and(LinkState::is_up) && !state.is_up() {
+        let known = self.known.get(&index).or(self.before.get(&index));
+        if known.is_some_and(|known| known.dropped_until(&state)) {
             self.dropped.insert(index);
         }
         self.known.insert(index, state);
         self.changed = true;
     }
 
-    /// A dump ended, or was refused with the error `errno`.
+    /// The table for the listing number `sequence`, which replaces what is known.
+    fn listed_again(mut self, sequence: u32) -> Self {
+        self.before.extend(self.known);
+        LinkTable {
+            before: self.before,
+            dropped: self.dropped,
+            sequence,
+            ..LinkTable::default()
+        }
+    }
+
+    /// A dump ended, with the error `errno` if it is not 0.
     fn dump_ended(&mut self, sequence: u32, errno: i32) {
         if self.complete {
             return;
@@ -149,9 +178,22 @@ impl LinkTable {
         if sequence != self.sequence {
             // One from before the loss, which kept the kernel from starting ours.
             self.stale = true;
-        } else if errno == 0 {
+        } else if errno != 0 {
+            self.refused = Some(errno);
+        } else if self.interrupted {
+            self.stale = true;
+        } else {
             self.complete = true;
             self.changed = true;
+            self.before.clear();
+        }
+    }
+
+    /// The dump number `sequence` was not started, because of the error `errno`.
+    fn dump_refused(&mut self, sequence: u32, errno: i32) {
+        // Busy with one from before the loss: its end is the time to ask again.
+        if !self.complete && sequence == self.sequence && errno != -libc::EBUSY && errno != 0 {
+            self.refused = Some(errno);
         }
     }
 }
@@ -254,12 +296,10 @@ impl KernelMonitor {
         mem::take(&mut self.early)
     }
 
-    /// Ask for all links, forgetting those known.
+    /// Ask for all links again. What was known before only tells which went down since.
     fn request_links(&mut self) -> io::Result<()> {
-        self.links = LinkTable {
-            sequence: self.links.sequence.wrapping_add(1),
-            ..LinkTable::default()
-        };
+        let sequence = self.links.sequence.wrapping_add(1);
+        self.links = mem::take(&mut self.links).listed_again(sequence);
         let mut request = [0u8; NLMSGHDR_LEN + IFINFOMSG_LEN];
         let length = request.len() as u32;
         request[0..4].copy_from_slice(&length.to_ne_bytes());
@@ -291,6 +331,9 @@ impl KernelMonitor {
                 Ok(Some(length)) => {
                     let datagram = &self.buffer[..length];
                     decode(datagram, &mut self.links, &mut events);
+                    if let Some(errno) = self.links.refused {
+                        return Err(io::Error::from_raw_os_error(-errno));
+                    }
                     if self.links.stale {
                         self.request_links()?;
                     }
@@ -358,6 +401,7 @@ fn decode(mut bytes: &[u8], links: &mut LinkTable, events: &mut Vec<KernelEvent>
             return;
         }
         let message = &bytes[..length];
+        links.interrupted |= message[6..8] == (NLM_F_MULTI | NLM_F_DUMP_INTR).to_ne_bytes();
         let event = match u16::from_ne_bytes(message[4..6].try_into().unwrap()) {
             kind @ (RTM_NEWLINK | RTM_DELLINK) => link_event(message, kind == RTM_DELLINK, links),
             RTM_NEWADDR | RTM_DELADDR => Some(KernelEvent::Address),
@@ -365,9 +409,11 @@ fn decode(mut bytes: &[u8], links: &mut LinkTable, events: &mut Vec<KernelEvent>
             kind @ (NLMSG_DONE | NLMSG_ERROR) => {
                 let word = |at: usize| Some(message.get(at..at + 4)?.try_into().unwrap());
                 let sequence = word(8).map_or(0, u32::from_ne_bytes);
-                let failed = kind == NLMSG_ERROR;
                 let errno = word(NLMSGHDR_LEN).map_or(0, i32::from_ne_bytes);
-                links.dump_ended(sequence, if failed { errno } else { 0 });
+                match kind {
+                    NLMSG_DONE => links.dump_ended(sequence, errno),
+                    _ => links.dump_refused(sequence, errno),
+                }
                 None
             }
             _ => None,
@@ -410,6 +456,7 @@ fn link_event(message: &[u8], removed: bool, links: &mut LinkTable) -> Option<Ke
     let index = i32::from_ne_bytes(header[4..8].try_into().unwrap());
     if removed {
         links.known.remove(&index);
+        links.before.remove(&index);
         links.changed = true;
         return Some(KernelEvent::Link);
     }
@@ -424,12 +471,17 @@ fn link_event(message: &[u8], removed: bool, links: &mut LinkTable) -> Option<Ke
             .unwrap_or_default()
     };
     let relevant = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_LOWER_UP) as u32;
+    let known = links.known.get(&index);
+    let carrier_losses = value(IFLA_CARRIER_DOWN_COUNT).try_into().ok();
     let state = LinkState {
+        // Some messages, such as those about wireless events, do not tell.
+        carrier_losses: carrier_losses
+            .map(u32::from_ne_bytes)
+            .or(known.and_then(|known| known.carrier_losses)),
         flags: u32::from_ne_bytes(header[8..12].try_into().unwrap()) & relevant,
         name: value(IFLA_IFNAME),
         master: value(IFLA_MASTER),
     };
-    let known = links.known.get(&index);
     if u16::from_ne_bytes([message[6], message[7]]) & NLM_F_MULTI != 0 {
         // A listing is no change, and a notification since its start is newer.
         if known.is_none() {
@@ -588,11 +640,61 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_listing_is_not_complete() {
+    fn a_listing_that_fails_is_reported_unless_another_is_under_way() {
+        for (kind, errno, refused) in [
+            (NLMSG_ERROR, libc::EBUSY, None),
+            (NLMSG_ERROR, libc::ENOMEM, Some(-libc::ENOMEM)),
+            (NLMSG_DONE, libc::EMSGSIZE, Some(-libc::EMSGSIZE)),
+        ] {
+            let mut links = LinkTable::default();
+            decoded(&message(kind, &(-errno).to_ne_bytes()), &mut links);
+            assert_eq!((links.complete, links.refused), (false, refused));
+        }
+    }
+
+    #[test]
+    fn a_listing_during_which_links_changed_is_repeated() {
         let mut links = LinkTable::default();
-        let refused = message(NLMSG_ERROR, &(-libc::EBUSY).to_ne_bytes());
-        decoded(&refused, &mut links);
-        assert!(!links.complete);
+        let mut listed = dumped(link(0, 7, UP, "wan0", &[]), 0);
+        listed[6..8].copy_from_slice(&(NLM_F_MULTI | NLM_F_DUMP_INTR).to_ne_bytes());
+        decoded(&listed, &mut links);
+        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), 0), &mut links);
+        assert!(!links.complete && links.stale);
+        links = links.listed_again(1);
+        decoded(&dumped(link(0, 7, UP, "wan0", &[]), 1), &mut links);
+        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), 1), &mut links);
+        assert!(links.complete && links.dropped.is_empty());
+    }
+
+    /// Notifications were lost. The listing after that has to show what they said.
+    #[test]
+    fn a_drop_among_lost_notifications_is_found_and_other_links_are_left_alone() {
+        let up = |index, name, losses: u32| {
+            let losses = losses.to_ne_bytes();
+            link(0, index, UP, name, &[(IFLA_CARRIER_DOWN_COUNT, &losses)])
+        };
+        let down = link(0, 9, libc::IFF_UP, "wan2", &[]);
+        let mut links = LinkTable::default();
+        for known in [
+            up(7, "wan0", 3),
+            up(8, "wan1", 1),
+            up(9, "wan2", 1),
+            up(10, "wan3", 1),
+        ] {
+            decoded(&known, &mut links);
+        }
+        // Seen, but not reported yet.
+        decoded(&up(10, "wan3", 2), &mut links);
+        links = links.listed_again(1);
+        // Lost again before the end: the first state is still the one to compare with.
+        decoded(&dumped(up(8, "wan1", 1), 1), &mut links);
+        links = links.listed_again(2);
+        for listed in [up(7, "wan0", 4), up(8, "wan1", 1), down, up(10, "wan3", 2)] {
+            decoded(&dumped(listed, 2), &mut links);
+        }
+        decoded(&dumped(message(NLMSG_DONE, &[0; 4]), 2), &mut links);
+        assert!(links.complete && links.before.is_empty());
+        assert_eq!(links.dropped, HashSet::from([7, 9, 10]));
     }
 
     /// Needs no privileges.
@@ -612,6 +714,18 @@ mod tests {
             decoded(&link(0, 7, flags, "wan0", &[]), &mut links);
         }
         assert!(links.known[&7].is_up() && links.dropped.contains(&7));
+
+        // The kernel may announce it as one change.
+        let mut links = LinkTable::default();
+        for losses in [1u32, 2] {
+            let losses = losses.to_ne_bytes();
+            let up = link(0, 7, UP, "wan0", &[(IFLA_CARRIER_DOWN_COUNT, &losses)]);
+            assert_eq!(decoded(&up, &mut links), vec![KernelEvent::Link]);
+            assert_eq!(decoded(&up, &mut links), vec![]);
+        }
+        assert!(links.dropped.contains(&7));
+        // Not every message tells.
+        assert_eq!(decoded(&link(0, 7, UP, "wan0", &[]), &mut links), vec![]);
     }
 
     fn notified(kind: u16, route: &Route) -> KernelEvent {
