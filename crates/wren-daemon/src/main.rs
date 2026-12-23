@@ -3002,6 +3002,7 @@ fn build_bgp_config(
         local_as: bgp.local_as,
         router_id,
         hold_time,
+        fast_external_failover: bgp.fast_external_failover,
         peers,
         originate,
         next_hop6,

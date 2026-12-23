@@ -827,6 +827,12 @@ pub struct Bgp {
     /// require-policy`, which overrides whatever is set here.
     #[serde(rename = "ebgp-require-policy")]
     pub ebgp_require_policy: Option<bool>,
+    /// Whether the session with a directly connected eBGP neighbour, or one with a
+    /// link-local address, ends as soon as the link to it goes down. On by default. Turned
+    /// off, the session survives a short interruption, and a neighbour that is really gone
+    /// is only noticed by BFD or after the hold time.
+    #[serde(rename = "fast-external-failover", default = "default_true")]
+    pub fast_external_failover: bool,
     /// An RTR (RFC 8210) validating cache to fetch ROAs from live, instead of (or in
     /// addition to) the static `[[bgp.roa]]` entries. Unset disables RTR.
     pub rtr: Option<BgpRtr>,
@@ -2691,6 +2697,7 @@ distance = 254
         .expect("valid config");
         let bgp = cfg.bgp.expect("bgp present");
         assert_eq!(bgp.ebgp_require_policy, None);
+        assert!(bgp.fast_external_failover);
         assert_eq!(bgp.neighbor[0].require_policy, None);
 
         // The global turned off, with one neighbour re-arming itself and another
@@ -2702,6 +2709,7 @@ distance = 254
             enabled             = true
             local-as            = 65001
             ebgp-require-policy = false
+            fast-external-failover = false
             [[bgp.neighbor]]
             address        = "10.0.0.2"
             remote-as      = 65002
@@ -2715,6 +2723,7 @@ distance = 254
         .expect("valid config");
         let bgp = cfg.bgp.expect("bgp present");
         assert_eq!(bgp.ebgp_require_policy, Some(false));
+        assert!(!bgp.fast_external_failover);
         assert_eq!(bgp.neighbor[0].require_policy, Some(true));
         assert_eq!(bgp.neighbor[1].require_policy, Some(false));
     }

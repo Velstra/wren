@@ -30,7 +30,6 @@ use std::ptr;
 
 #[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
 use std::sync::RwLock;
-#[cfg(feature = "_ifaddr")]
 use wren_core::Prefix;
 
 /// The virtual addresses our VRRP routers add and remove, with their interfaces.
@@ -47,7 +46,6 @@ pub fn set_virtual_addresses(addrs: Vec<(String, IpAddr)>) {
 /// Convert an IPv4 netmask to a prefix length, or `None` if it is not a contiguous
 /// run of high bits. Kept local so this module (used by every protocol runner) does
 /// not depend on a protocol crate.
-#[cfg(feature = "_ifaddr")]
 fn netmask_to_len(mask: Ipv4Addr) -> Option<u8> {
     let bits = u32::from(mask);
     let len = bits.leading_ones();
@@ -116,26 +114,28 @@ fn has_loopback_flag(ifa: &libc::ifaddrs) -> bool {
     ifa.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0
 }
 
-/// The interface that has the address `addr`; `None` if none has, or several do, as they
-/// may in different VRFs.
-pub fn interface_of(addr: IpAddr) -> Option<String> {
-    let mut found: Vec<String> = Vec::new();
+/// The interface that has the address `local` and the neighbour `peer` on its link: in the
+/// subnet of that address, or as its point-to-point peer. `None` also if several have it, as
+/// they may in different VRFs.
+pub fn link_between(local: IpAddr, peer: IpAddr) -> Option<String> {
+    let mut found: Vec<(String, bool)> = Vec::new();
     for_each_ifaddr(|name, ifa| {
-        if ifa.ifa_addr.is_null() {
+        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
             return;
         }
-        // SAFETY: reading sa_family from a non-null sockaddr is always valid.
-        let has = match unsafe { (*ifa.ifa_addr).sa_family } as i32 {
-            libc::AF_INET => IpAddr::V4(read_sin_addr(ifa.ifa_addr)),
-            libc::AF_INET6 => IpAddr::V6(read_sin6_addr(ifa.ifa_addr)),
-            _ => return,
+        let Some((_, len)) = addr_of(ifa.ifa_addr, ifa.ifa_netmask).filter(|a| a.0 == local) else {
+            return;
         };
-        if has == addr && !found.iter().any(|f| f == name) {
-            found.push(name.to_string());
-        }
+        let in_subnet = Prefix::new(local, len).is_ok_and(|net| net.contains(peer));
+        // For a broadcast interface this is the broadcast address.
+        let point_to_point = !ifa.ifa_ifu.is_null()
+            && ifa.ifa_flags & libc::IFF_BROADCAST as libc::c_uint == 0
+            && addr_of(ifa.ifa_ifu, ifa.ifa_netmask).is_some_and(|a| a.0 == peer);
+        found.push((name.to_string(), in_subnet || point_to_point));
     })
     .ok()?;
-    found.pop().filter(|_| found.is_empty())
+    let (name, is_neighbour) = found.pop()?;
+    (is_neighbour && found.iter().all(|(other, _)| *other == name)).then_some(name)
 }
 
 /// Whether `ifname` is a loopback interface: it has addresses, but no neighbours. `false`
@@ -391,7 +391,6 @@ pub fn resolve_link6(local_v6: Ipv6Addr) -> Option<(String, Ipv6Addr)> {
 /// An interface's address and prefix length from its address and netmask sockaddrs,
 /// for AF_INET / AF_INET6. Returns `None` for other families and a non-contiguous
 /// mask.
-#[cfg(feature = "_ifaddr")]
 fn addr_of(addr: *const libc::sockaddr, netmask: *const libc::sockaddr) -> Option<(IpAddr, u8)> {
     let addr = ip_of(addr)?;
     let len = match addr {
@@ -433,7 +432,6 @@ fn read_sin6_addr(sa: *const libc::sockaddr) -> Ipv6Addr {
 
 /// The prefix length implied by a 16-byte IPv6 netmask, or `None` if it is not a
 /// contiguous run of one-bits.
-#[cfg(feature = "_ifaddr")]
 fn v6_mask_len(mask: Ipv6Addr) -> Option<u8> {
     let bits = u128::from(mask);
     let ones = bits.leading_ones();
@@ -534,5 +532,15 @@ mod tests {
         assert!(!is_loopback("no-such-interface"));
         let found = networks(&addresses("lo").unwrap());
         assert!(!found.iter().any(|n| n.addr().is_loopback()), "{found:?}");
+    }
+
+    /// `lo` has `127.0.0.1/8`.
+    #[test]
+    fn a_neighbour_is_on_the_link_whose_subnet_it_is_in() {
+        let link =
+            |local: &str, peer: &str| link_between(local.parse().unwrap(), peer.parse().unwrap());
+        assert_eq!(link("127.0.0.1", "127.9.9.9").as_deref(), Some("lo"));
+        assert_eq!(link("127.0.0.1", "192.0.2.1"), None, "further away");
+        assert_eq!(link("192.0.2.2", "192.0.2.1"), None, "not our address");
     }
 }

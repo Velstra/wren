@@ -143,6 +143,8 @@ pub struct BgpConfig {
     pub router_id: Ipv4Addr,
     /// The Hold Time proposed in our OPEN, in seconds.
     pub hold_time: u16,
+    /// Whether the session of a directly connected peer ends as soon as its link goes down.
+    pub fast_external_failover: bool,
     /// The configured peers.
     pub peers: Vec<BgpPeerCfg>,
     /// Networks this speaker originates into BGP (IPv4 and/or IPv6).
@@ -2200,6 +2202,7 @@ pub async fn run(
 
     let members = cfg.confederation_members.clone();
     let vrf_table = cfg.vrf_table;
+    let fast_external_failover = cfg.fast_external_failover;
     // `local` is swapped for a fresh `Arc` on each live neighbour add/remove (SIGHUP),
     // so it is mutable; the initial connectors and the listener capture the startup one.
     let mut local = Arc::new(Local {
@@ -2827,8 +2830,9 @@ pub async fn run(
                 }
                 info!(peer = %p, "BGP session established");
                 bfd.local_address(p, cfg.vrf_table, local_addr);
-                let link = local.peers.get(&p).and_then(|props| {
-                    PeerLink::of(props, local_addr, scopes.get(&p).map(String::as_str))
+                let props = local.peers.get(&p).filter(|_| fast_external_failover);
+                let link = props.and_then(|props| {
+                    PeerLink::of(props, local_addr, p, scopes.get(&p).map(String::as_str))
                 });
                 match link {
                     Some(link) => peer_links.insert(p, link),
@@ -5265,14 +5269,15 @@ struct PeerLink {
 }
 
 impl PeerLink {
-    /// The link to a peer whose session has the local address `local`, if it depends on
+    /// The link to `peer`, whose session has the local address `local`, if it depends on
     /// one: for a link-local address, that of the interface `scope`, and for an external
-    /// peer that may only be one hop away. Any other can be reached another way.
-    fn of(props: &PeerProps, local: IpAddr, scope: Option<&str>) -> Option<Self> {
+    /// peer that of the subnet it shares with us. Any other can be reached another way, also
+    /// an external one further away: that works without `ebgp-multihop`.
+    fn of(props: &PeerProps, local: IpAddr, peer: IpAddr, scope: Option<&str>) -> Option<Self> {
         let ifname = match scope {
             Some(scope) => scope.to_string(),
             None if one_hop_away(props.peer_type, props.ebgp_multihop, props.ttl_security) => {
-                crate::connected::interface_of(local)?
+                crate::connected::link_between(local, peer)?
             }
             None => return None,
         };
@@ -5290,7 +5295,7 @@ impl PeerLink {
     }
 }
 
-/// Whether a peer can only be reached if it is directly connected.
+/// Whether a peer is meant to be directly connected.
 fn one_hop_away(peer_type: PeerType, multihop: Option<u8>, ttl_security: Option<u8>) -> bool {
     peer_type == PeerType::Ebgp
         && multihop.is_none_or(|ttl| ttl == 1)

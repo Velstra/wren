@@ -93,7 +93,7 @@ OSPFv2, OSPFv3, IS-IS and Babel still need all of their interfaces at startup: i
 Wren listens to the kernel for link changes. As soon as an interface is set down or loses its carrier, these protocols stop using it, without waiting for a hold or route timeout:
 
 - RIP and RIPng withdraw the routes through it and choose other paths; PIM-SM drops its neighbors on it, IGMP and MLD the members.
-- BGP ends the sessions of neighbors with a link-local address on it, and of external neighbors that are directly connected. Sessions with internal neighbors, with `ebgp-multihop`, or with a `ttl-security` of more than one hop may use another path and stay up.
+- BGP ends the sessions of neighbors with a link-local address on it, and of external neighbors that are directly connected. "Directly connected" means that the neighbor is in the subnet of the interface. Sessions with other or internal neighbors, with `ebgp-multihop`, or with a `ttl-security` of more than one hop may use another path and stay up. [`fast-external-failover = false`](protocols/bgp.md#fast-external-failover) turns this off.
 - RIP and RIPng no longer advertise the network of the interface, even if there are no neighbors on it: **an interface without a carrier is not advertised**. A bridge without a port that is up has no carrier either.
 
 A link that is down also ends a graceful restart of the neighbor behind it, and its BFD sessions.
