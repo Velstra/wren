@@ -82,6 +82,11 @@ follows [Semantic Versioning](https://semver.org/).
   When both neighbours of a router came up at the same moment, each could miss routes of
   the other. Such LSAs are now sent, and repeated until they are acknowledged. A
   neighbour whose last missing LSA came from another router no longer stays in Loading.
+- **OSPFv2 elects again when a neighbour takes or gives up a role on a LAN (RFC 2328
+  §9.2).** Wren only did so when a neighbour appeared or went away. After an outage of
+  the LAN two routers could both stay designated router, and after the restart of a
+  router the others could go on without an adjacency with it. OSPFv2 routes over the LAN
+  were missing then until a router was restarted. A changed priority counts as well.
 - **OSPFv3: the neighbours find a router again after its restart (RFC 2328 §13.4).** Wren
   withdraws its Link-LSA when it stops. After the start it took the withdrawn copy back
   from a neighbour instead of replacing it, so the neighbours had no next hop to it, and

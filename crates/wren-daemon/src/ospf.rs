@@ -215,6 +215,14 @@ impl OspfNeighbor {
             retransmit_list: HashMap::new(),
         }
     }
+
+    /// What counts for the election: its priority, and whether it declares itself the DR or
+    /// the BDR. `None` while it does not hear us. A change is a NeighborChange (§9.2).
+    fn claim(&self) -> Option<(u8, bool, bool)> {
+        let n = &self.fsm;
+        let (is_dr, is_bdr) = (n.declared_dr == n.router_id, n.declared_bdr == n.router_id);
+        n.is_bidirectional().then_some((n.priority, is_dr, is_bdr))
+    }
 }
 
 /// One OSPF-speaking interface.
@@ -1008,15 +1016,23 @@ impl Ospf {
             .neighbors
             .entry(nbr_id)
             .or_insert_with(|| OspfNeighbor::new(router_id, src, now));
-        let was_bidir = entry.fsm.is_bidirectional();
+        let before = entry.claim();
         // The neighbour is stored under its key; what it is *called* comes off
         // the packet, and is kept current in case it renumbers.
         entry.fsm.router_id = router_id;
         entry.addr = src;
         entry.last_seen = now;
-        entry.fsm.priority = hello.router_priority;
-        entry.fsm.declared_dr = declared_dr;
-        entry.fsm.declared_bdr = declared_bdr;
+        let two_way = hello.neighbors.contains(&self_id);
+        let reveals_dr = !hello.designated_router.is_unspecified()
+            || !hello.backup_designated_router.is_unspecified();
+        // A router that could have a role and names nobody is still waiting, for example
+        // after a graceful restart. It has not given its role up yet.
+        let undecided = !reveals_dr && hello.router_priority > 0;
+        if !(undecided && two_way && before.is_some()) {
+            entry.fsm.priority = hello.router_priority;
+            entry.fsm.declared_dr = declared_dr;
+            entry.fsm.declared_bdr = declared_bdr;
+        }
 
         let ctx = NeighborContext {
             adjacency_ok,
@@ -1024,7 +1040,6 @@ impl Ospf {
         };
         let prev_state = entry.fsm.state;
         let mut acts = entry.fsm.handle(NeighborEvent::HelloReceived, ctx);
-        let two_way = hello.neighbors.contains(&self_id);
         let ev = if two_way {
             NeighborEvent::TwoWayReceived
         } else {
@@ -1032,17 +1047,15 @@ impl Ospf {
         };
         acts.extend(entry.fsm.handle(ev, ctx));
         let new_state = entry.fsm.state;
-        let now_bidir = entry.fsm.is_bidirectional();
+        let after = entry.claim();
         if new_state != prev_state {
             info!(interface = %iface.name, neighbor = %nbr_id, from = ?prev_state, to = ?new_state, "OSPF neighbour state change");
         }
 
-        let reveals_dr = !hello.designated_router.is_unspecified()
-            || !hello.backup_designated_router.is_unspecified();
         let waiting = iface.fsm.state == InterfaceState::Waiting;
         let election_changed = if waiting && reveals_dr {
             self.run_interface_event(idx, InterfaceEvent::BackupSeen)
-        } else if was_bidir != now_bidir {
+        } else if before != after {
             self.run_interface_event(idx, InterfaceEvent::NeighborChange)
         } else {
             false
@@ -1051,6 +1064,10 @@ impl Ospf {
         self.act_on_neighbor(idx, nbr_id, acts).await;
         if election_changed {
             self.reeval_adjacencies(idx).await;
+            // With all adjacencies as before, the link in our Router-LSA still has to lead to
+            // the new designated router, and a Network-LSA of ours comes or goes.
+            self.reoriginate_and_flood().await;
+            self.run_spf_and_announce().await;
         }
     }
 
@@ -3207,6 +3224,10 @@ fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Op
 mod exchange_tests;
 
 #[cfg(test)]
+#[path = "ospf_election_tests.rs"]
+mod election_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn a_source_is_on_link_only_within_the_interface_mask() {
@@ -3484,7 +3505,7 @@ mod tests {
 
     /// A speaker with neighbours in ExStart, each given by its key and its Router ID.
     /// What it sends is kept in `exchange_tests::SENT`.
-    async fn speaker(
+    pub(super) async fn speaker(
         router_id: Ipv4Addr,
         iface_type: InterfaceType,
         neighbors: &[(Ipv4Addr, Ipv4Addr)],
