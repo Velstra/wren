@@ -66,7 +66,7 @@ A rejected reload leaves the running configuration active. Check the daemon log 
 | The reload | Protocol | Its routes |
 | --- | --- | --- |
 | does not change the protocol | keeps running | stay |
-| changes a setting | restarts and finds its neighbors again | stay in use until they are learned again |
+| changes a setting | restarts and finds its neighbors again | stay in use until they are learned again; those of Babel are withdrawn and come back after some seconds |
 | removes the protocol | ends | are withdrawn at once, from the kernel and from the protocols that pass them on |
 | finds it stopped by an error | starts again | come back as they are learned |
 
