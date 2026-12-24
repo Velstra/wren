@@ -383,7 +383,7 @@ async fn a_dd_out_of_sequence_restarts_the_exchange() {
     sent();
 }
 
-/// A speaker with a Full neighbour gives `packet` to it. That is repeated only once the
+/// `speaker` has just sent a packet of the type `packet`. That is repeated only once the
 /// retransmission interval has passed since, and then every time it has passed again.
 async fn assert_repeated_in_time(speaker: &mut Ospf, packet: u8) {
     let second = Duration::from_secs(1);
@@ -455,6 +455,67 @@ async fn an_older_request_does_not_take_a_newer_one_along() {
         panic!("{lengths:?}");
     };
     assert!(first < second);
+}
+
+/// The wait timer starts an exchange that is through within a moment, in the same second in
+/// which all other timers are due.
+#[tokio::test]
+async fn an_exchange_from_the_wait_timer_is_not_repeated_in_the_same_second() {
+    // Its router ID is below ours, so we are the master.
+    const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 0);
+    let mut speaker = lan_speaker().await;
+    lan_hello(&mut speaker, says(PEER, 5, NONE, NONE)).await;
+    pass(8 * RXMT_INTERVAL).await;
+    sent();
+    speaker.ifaces[0].wait_deadline = Some(0);
+    speaker.fire_wait_timers(0).await;
+    let answer = DatabaseDescription {
+        flags: DD_FLAG_MORE,
+        ..init_dd(1500, neighbor(&speaker).dd_seq)
+    };
+    speaker.handle_dd(0, PEER, &answer).await;
+    assert_eq!(state(&speaker), NeighborState::Exchange);
+    let descriptions = |sent: Vec<Vec<u8>>| sent.iter().filter(|p| kind(p) == DESCRIPTION).count();
+    assert_eq!(descriptions(sent()), 2, "the first one and the next");
+
+    repeat_unanswered(&mut speaker).await;
+    speaker.retransmit_lsas().await;
+    assert_eq!(descriptions(sent()), 0);
+}
+
+/// A neighbour restarts shortly before our packets are due again. The new exchange has times
+/// of its own.
+#[tokio::test]
+async fn a_restarted_neighbour_does_not_get_a_repeat_of_the_exchange_before() {
+    let wanted = router_lsa([9, 9, 9, 9], [9, 9, 9, 9], 5).header;
+    let almost = RXMT_INTERVAL - Duration::from_secs(1);
+    let mut high = speaker(HIGH, LOW, 1500, 300).await;
+    high.start_dd_exchange(0, LOW).await;
+    for round in 0..2 {
+        // It takes our number and describes an LSA that we ask for.
+        let answer = DatabaseDescription {
+            flags: DD_FLAG_MORE,
+            lsa_headers: vec![wanted],
+            ..init_dd(1500, neighbor(&high).dd_seq)
+        };
+        sent();
+        high.handle_dd(0, LOW, &answer).await;
+        settle(&mut high).await;
+        assert_eq!(state(&high), NeighborState::Exchange);
+        assert_eq!(sent().len(), 2, "round {round}");
+        pass(almost).await;
+        repeat_unanswered(&mut high).await;
+        assert_eq!(sent().len(), 0, "round {round}");
+        if round == 0 {
+            high.handle_dd(0, LOW, &init_dd(1500, 99)).await;
+            assert_eq!(state(&high), NeighborState::ExStart);
+        }
+    }
+    pass(RXMT_INTERVAL - almost).await;
+    repeat_unanswered(&mut high).await;
+    let mut kinds: Vec<u8> = sent().iter().map(|p| kind(p)).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, [DESCRIPTION, REQUEST]);
 }
 
 /// The first Database Description is repeated every second, because the neighbour may not
