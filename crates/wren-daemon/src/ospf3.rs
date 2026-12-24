@@ -24,7 +24,6 @@
 //! Raw sockets need `CAP_NET_RAW`; the `unshare -Urn` netns used to smoke-test the
 //! other runners grants it.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
@@ -201,10 +200,10 @@ struct Ospf3Neighbor {
     /// When it was sent.
     request_sent: LastSent,
     /// The link-state retransmission list (RFC 2328 §13.5 as applied by RFC 5340):
-    /// every LSA flooded to this neighbour that it has not yet acknowledged, and when
-    /// it was last sent. Each is resent every [`RXMT_INTERVAL_SECS`] until a matching
-    /// Link State Acknowledgment removes it — the self-healing path for a lost LSU.
-    retransmit_list: HashMap<LsaKey, (Lsa, LastSent)>,
+    /// every LSA flooded to this neighbour that it has not yet acknowledged. The
+    /// [`RXMT_INTERVAL_SECS`] timer resends everything here until a matching Link
+    /// State Acknowledgment removes it — the self-healing path for a lost LSU.
+    retransmit_list: HashMap<LsaKey, Lsa>,
     /// The highest cryptographic sequence number accepted from this neighbour, by packet
     /// type (RFC 7166 §4.1): one that is not above it is a replay. They go with the
     /// neighbour, so one that lost its numbers is accepted again after the dead interval.
@@ -684,6 +683,12 @@ pub async fn run(
     let mut refresh = tokio::time::interval(Duration::from_secs(LS_REFRESH_TIME as u64));
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
     refresh.tick().await;
+    // Retransmission of LSAs (RFC 2328 §13.6): everything on the lists every RxmtInterval,
+    // also what went out a moment ago. That does no harm, and a neighbour that got two
+    // instances of an LSA within MinLSArrival and dropped the second has it sooner.
+    let mut rxmt = tokio::time::interval(Duration::from_secs(RXMT_INTERVAL_SECS));
+    rxmt.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    rxmt.tick().await;
     // The wall-clock second at which the LSDBs were last aged, so a delayed or
     // coalesced housekeeping tick advances age by the true elapsed time.
     let mut last_aged: u64 = 0;
@@ -695,14 +700,13 @@ pub async fn run(
                 ospf.withdraw_self_originated().await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                 let mut retry = tokio::time::interval(Duration::from_millis(200));
-                retry.tick().await;
                 while ospf.ifaces.iter().any(|i| i.neighbors.values().any(|n| !n.retransmit_list.is_empty())) {
                     tokio::select! {
                         _ = tokio::time::sleep_until(deadline) => {
                             warn!("OSPFv3 shutdown withdrawal acknowledgments timed out");
                             break;
                         }
-                        _ = retry.tick() => ospf.retransmit_pending(Duration::ZERO).await,
+                        _ = retry.tick() => ospf.retransmit_lsas().await,
                         Some(pkt) = pkt_rx.recv() => ospf.handle_packet(&pkt, start.elapsed().as_secs(), true).await,
                     }
                 }
@@ -724,7 +728,7 @@ pub async fn run(
                 ospf.age_neighbors(now).await;
                 ospf.fire_wait_timers(now).await;
                 ospf.retransmit_init_dds().await;
-                ospf.retransmit_pending(Duration::from_secs(RXMT_INTERVAL_SECS)).await;
+                ospf.retransmit_exchange().await;
                 ospf.flush_leftovers(now).await;
                 // Advance LSDB age by the true elapsed seconds and reap any LSA
                 // that has reached MaxAge (a dead neighbour's LSAs, or ones we
@@ -739,6 +743,7 @@ pub async fn run(
                 ospf.scheduled_spf().await;
             }
             _ = refresh.tick() => ospf.refresh_own_lsas().await,
+            _ = rxmt.tick() => ospf.retransmit_lsas().await,
             Some(r) = redist.recv() => {
                 ospf.apply_redistribution(r).await;
             }
@@ -2347,16 +2352,7 @@ impl Ospf {
         // What was just flooded to it is on the list already.
         let lsas: Vec<Lsa> = lsas
             .into_iter()
-            .filter(|lsa| match n.retransmit_list.entry(lsa.key()) {
-                Entry::Occupied(mut listed) => {
-                    listed.get_mut().0 = lsa.clone();
-                    false
-                }
-                Entry::Vacant(place) => {
-                    place.insert((lsa.clone(), LastSent::now()));
-                    true
-                }
-            })
+            .filter(|lsa| n.retransmit_list.insert(lsa.key(), lsa.clone()).is_none())
             .collect();
         let iface = &self.ifaces[idx];
         let packets = self.update_packets(iface, lsas, addr);
@@ -2462,8 +2458,7 @@ impl Ospf {
             );
             send(&iface.sock, addr, iface.ifindex, &bytes).await;
             if let Some(n) = self.ifaces[idx].neighbors.get_mut(&rid) {
-                n.retransmit_list
-                    .insert(key, (lsa.clone(), LastSent::now()));
+                n.retransmit_list.insert(key, lsa.clone());
             }
         }
     }
@@ -2911,38 +2906,39 @@ impl Ospf {
         }
     }
 
-    /// Retransmit everything a neighbour has not acknowledged (RFC 2328 §13.5,
-    /// §10.8, §10.9): every LSA still on its link-state retransmission list, and —
-    /// while it is still synchronising — its outstanding Link State Request list and,
-    /// if we are the master of the exchange, our last Database Description. Each of them
-    /// only if at least `interval` has passed since it was last sent: the answer to one
-    /// that has just gone out is still to come. A matching LSAck empties the
-    /// retransmission list and a received LSU empties the request list, so a converged,
-    /// lossless adjacency retransmits nothing.
-    async fn retransmit_pending(&mut self, interval: Duration) {
+    /// Retransmit every LSA that a neighbour has not acknowledged (RFC 2328 §13.6). A
+    /// matching LSAck empties the list, so a converged, lossless adjacency retransmits
+    /// nothing.
+    async fn retransmit_lsas(&self) {
+        for iface in &self.ifaces {
+            for n in iface.neighbors.values() {
+                if n.fsm.state < NeighborState::Exchange {
+                    continue;
+                }
+                let lsas = n.retransmit_list.values().cloned().collect();
+                let packets = self.update_packets(iface, lsas, n.addr);
+                send_all(&iface.sock, n.addr, iface.ifindex, &packets).await;
+            }
+        }
+    }
+
+    /// Repeat what a neighbour that is still synchronising has not answered: the Link
+    /// State Request (RFC 2328 §10.9) and, if we are the master, the last Database
+    /// Description (§10.8). Each only once RxmtInterval has passed since it was last sent:
+    /// some routers do not get over the last Database Description arriving twice at once.
+    async fn retransmit_exchange(&mut self) {
+        let interval = Duration::from_secs(RXMT_INTERVAL_SECS);
         for idx in 0..self.ifaces.len() {
             let nbr_ids: Vec<Ipv4Addr> = self.ifaces[idx].neighbors.keys().copied().collect();
             for nbr_id in nbr_ids {
-                let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+                let n = &self.ifaces[idx].neighbors[&nbr_id];
                 let state = n.fsm.state;
                 if state < NeighborState::Exchange {
                     continue;
                 }
                 let resend_dd =
                     state == NeighborState::Exchange && n.master && n.dd_sent.is_due(interval);
-                let resend_request = !n.request_list.is_empty() && n.request_sent.is_due(interval);
-                let mut lsas = Vec::new();
-                for (lsa, last_sent) in n.retransmit_list.values_mut() {
-                    if last_sent.is_due(interval) {
-                        *last_sent = LastSent::now();
-                        lsas.push(lsa.clone());
-                    }
-                }
-                let addr = n.addr;
-                let iface = &self.ifaces[idx];
-                let packets = self.update_packets(iface, lsas, addr);
-                send_all(&iface.sock, addr, iface.ifindex, &packets).await;
-                if resend_request {
+                if !n.request_list.is_empty() && n.request_sent.is_due(interval) {
                     self.send_lsr(idx, nbr_id).await;
                 }
                 if resend_dd {
@@ -3352,10 +3348,10 @@ fn dd_identity(dd: &DatabaseDescription) -> DdIdentity {
 /// when the ack is for the same or a newer instance than the one we hold pending,
 /// so an ack for a stale instance leaves the newer copy on the list.
 /// The withdrawal of an LSA is newer than the live one with the same number (§13.1).
-fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, (Lsa, LastSent)>, acked: &[LsaHeader]) {
+fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, Lsa>, acked: &[LsaHeader]) {
     for hdr in acked {
         let key = (hdr.ls_type, hdr.link_state_id, hdr.advertising_router);
-        if let Some((pending, _)) = retransmit_list.get(&key) {
+        if let Some(pending) = retransmit_list.get(&key) {
             if hdr.compare_recency(&pending.header).is_ge() {
                 retransmit_list.remove(&key);
             }
@@ -3743,9 +3739,9 @@ mod tests {
     fn lsack_clears_matching_instance_but_keeps_stale_ack() {
         let a = router_lsa([1, 1, 1, 1], [1, 1, 1, 1], 5);
         let b = router_lsa([2, 2, 2, 2], [2, 2, 2, 2], 9);
-        let mut rxmt = HashMap::new();
-        rxmt.insert(a.key(), (a.clone(), LastSent::now()));
-        rxmt.insert(b.key(), (b.clone(), LastSent::now()));
+        let mut rxmt: HashMap<LsaKey, Lsa> = HashMap::new();
+        rxmt.insert(a.key(), a.clone());
+        rxmt.insert(b.key(), b.clone());
 
         let ack_a = a.header;
         let mut stale_b = b.header;
@@ -4312,8 +4308,7 @@ mod tests {
         // What is sent again until it is acknowledged.
         let pending = |speaker: &Ospf, idx: usize, id| {
             let list = &speaker.ifaces[idx].neighbors[&id].retransmit_list;
-            let lsas = list.values().map(|(l, _)| l);
-            let lsas = lsas.filter(|l| l.header.ls_type == LsType::Link);
+            let lsas = list.values().filter(|l| l.header.ls_type == LsType::Link);
             lsas.map(|l| (l.header.ls_seq, l.header.ls_age))
                 .collect::<Vec<_>>()
         };
