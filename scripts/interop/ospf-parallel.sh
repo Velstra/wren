@@ -23,7 +23,5 @@ peer_conf
 igp_peer_start
 pcap_start
 wren_start
-interop_known_fail "down-wren-adj down-peer-adj" \
-  "$OSPF_LINK_DOWN" ospf_link_down_stays
 parallel_case 40 20
 interop_finish

@@ -56,7 +56,9 @@ interop_topology() {
 link_down_wire() {  # <0|1> <pid of the router>: wren<n> - switch - peer0
   in_switch ip link add "br$1" type bridge
   in_switch ip link set "br$1" up
-  in_switch ip link add "w$1" type veth peer name "wren$1" netns $$
+  # With its own number: the kernel can take up to a second to report the loss of the carrier
+  # on a veth that has the same number as its peer in the other namespace.
+  in_switch ip link add "w$1" type veth peer name "wren$1" index "$((100 + $1))" netns $$
   in_switch ip link add "r$1" type veth peer name "$PEER_IF" netns "$2"
   in_switch ip link set "w$1" master "br$1" up
   in_switch ip link set "r$1" master "br$1" up

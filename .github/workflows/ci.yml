@@ -193,6 +193,7 @@ jobs:
             rip-redistribute-smoke.sh      # RIPv2
             ripng-redistribute-smoke.sh    # RIPng
             isis-nexthop-smoke.sh          # IS-IS next hops, ECMP, default route
+            isis-late-address-smoke.sh     # IS-IS on a link that gets its addresses late
             isis-dis-smoke.sh              # IS-IS LAN while its DIS dies
             isis-leak-withdraw-smoke.sh    # IS-IS leaking between the levels
             config-hotreload-smoke.sh      # full-config SIGHUP hot-reload

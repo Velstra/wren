@@ -24,12 +24,8 @@
 use std::collections::HashMap;
 #[cfg(feature = "_connected")]
 use std::collections::HashSet;
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-use std::ptr;
 #[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
 use std::sync::RwLock;
 use wren_core::Prefix;
@@ -57,6 +53,11 @@ pub struct IfaceAddr {
     pub addr: IpAddr,
     /// The prefix length it is configured with.
     pub len: u8,
+    /// The address at the other end, if it is configured with one: `10.0.0.1 peer
+    /// 10.0.0.2/32`, as usual on a tunnel. The kernel has a route to it, while the network of
+    /// the own address is only the address itself.
+    #[cfg_attr(not(feature = "isis"), allow(dead_code))]
+    pub other_end: Option<IpAddr>,
     /// Whether the interface is a loopback.
     pub loopback: bool,
 }
@@ -75,40 +76,6 @@ impl IfaceAddr {
     pub fn is_link_local(&self) -> bool {
         matches!(self.addr, IpAddr::V6(a) if (a.segments()[0] & 0xffc0) == 0xfe80)
     }
-}
-
-/// Call `f` with the name and the entry of every interface address, and once more
-/// for each interface itself (family `AF_PACKET`).
-///
-/// Can take minutes while other programs create and delete links: `getifaddrs` starts
-/// again whenever something changed.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-pub fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) -> io::Result<()> {
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`; we check its result
-    // and free the list below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        f(without_label(&name), ifa);
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-    Ok(())
-}
-
-/// The interface of an address that getifaddrs names by its label, such as `lo:1`.
-/// The kernel allows no colon in the name of an interface.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-fn without_label(name: &str) -> &str {
-    name.split(':').next().unwrap_or(name)
 }
 
 /// The addresses of all interfaces, without waiting for anything if somebody listens to the
@@ -184,11 +151,27 @@ impl IfaceAddrs {
             let addr = IfaceAddr {
                 addr: a.addr,
                 len: a.len,
+                other_end: a.other_end,
                 loopback,
             };
             all.entry(a.interface).or_default().push(addr);
         }
         Ok(Self(all))
+    }
+
+    /// These addresses, given as interface, address and length.
+    #[cfg(all(test, feature = "isis"))]
+    pub fn for_tests(addrs: &[(&str, &str, u8)]) -> Self {
+        let mut all: HashMap<String, Vec<IfaceAddr>> = HashMap::new();
+        for (ifname, addr, len) in addrs {
+            all.entry(ifname.to_string()).or_default().push(IfaceAddr {
+                addr: addr.parse().unwrap(),
+                len: *len,
+                other_end: None,
+                loopback: *ifname == "lo",
+            });
+        }
+        Self(all)
     }
 
     /// The IPv4 and IPv6 addresses of `ifname`, in the kernel's order (the primary
@@ -201,12 +184,7 @@ impl IfaceAddrs {
 }
 
 /// The addresses of the one interface `ifname`, as [`IfaceAddrs::of`] has them.
-#[cfg(any(
-    feature = "ospf",
-    feature = "ospf3",
-    feature = "isis",
-    all(test, feature = "_ifaddr")
-))]
+#[cfg(all(test, feature = "_ifaddr"))]
 pub fn addresses(ifname: &str) -> io::Result<Vec<IfaceAddr>> {
     Ok(IfaceAddrs::read()?.of(ifname).to_vec())
 }
@@ -242,25 +220,29 @@ pub struct ConnectedNet {
 /// Discover the IPv4/IPv6 networks directly attached to `ifnames`, each once.
 /// Interfaces not in the list, non-contiguous netmasks, IPv6 link-local prefixes and
 /// the host-only addresses [`IfaceAddrs::of`] leaves out are skipped.
-#[cfg(feature = "_connected")]
+#[cfg(any(feature = "rip", feature = "babel"))]
 pub fn discover(ifnames: &[String]) -> io::Result<Vec<ConnectedNet>> {
-    let addrs = IfaceAddrs::read()?;
-    let mut out: Vec<ConnectedNet> = Vec::new();
-    let mut seen = HashSet::new();
-    for ifname in ifnames {
-        if !seen.insert(ifname) {
-            continue; // listed twice
+    Ok(IfaceAddrs::read()?.attached(ifnames))
+}
+
+#[cfg(feature = "_connected")]
+impl IfaceAddrs {
+    /// [`discover`] in this reading.
+    pub fn attached<'a>(&self, ifnames: impl IntoIterator<Item = &'a String>) -> Vec<ConnectedNet> {
+        let mut out: Vec<ConnectedNet> = Vec::new();
+        let mut seen = HashSet::new();
+        for ifname in ifnames {
+            if !seen.insert(ifname) {
+                continue; // listed twice
+            }
+            let networks = networks(self.of(ifname)).into_iter();
+            out.extend(networks.map(|prefix| ConnectedNet {
+                ifname: ifname.clone(),
+                prefix,
+            }));
         }
-        out.extend(
-            networks(addrs.of(ifname))
-                .into_iter()
-                .map(|prefix| ConnectedNet {
-                    ifname: ifname.clone(),
-                    prefix,
-                }),
-        );
+        out
     }
-    Ok(out)
 }
 
 /// Resolve the local interface facing a BGP transport whose local IPv4 address is
@@ -285,18 +267,6 @@ fn link_local_beside(addrs: &[InterfaceAddress], local: IpAddr) -> Option<(Strin
     Some((ifname.clone(), addrs.iter().find_map(link_local)?))
 }
 
-/// The addresses at the other end of `ifname`, for its addresses that are configured
-/// with one: `10.0.0.1 peer 10.0.0.2/32`, as usual on a tunnel. The kernel has a route
-/// to them, while the network of the own address is only the address itself.
-#[cfg(feature = "isis")]
-pub fn peer_addresses(ifname: &str) -> Vec<IpAddr> {
-    let addrs = all().unwrap_or_default().into_iter();
-    addrs
-        .filter(|a| a.interface == ifname)
-        .filter_map(|a| a.other_end)
-        .collect()
-}
-
 /// Resolve the local interface facing a BGP transport whose local IPv6 address is
 /// `local_v6` (an unnumbered / RFC 5549 session): its name and that interface's IPv6
 /// link-local (`fe80::/10`), if any. `local_v6` may itself be the link-local.
@@ -308,38 +278,6 @@ pub fn resolve_link6(local_v6: Ipv6Addr) -> Option<(String, Ipv6Addr)> {
     link_local_beside(&all().ok()?, local_v6.into())
 }
 
-/// The IP address in a socket address of `getifaddrs`, if there is one.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-pub fn ip_of(addr: *const libc::sockaddr) -> Option<IpAddr> {
-    if addr.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null `addr` points to a sockaddr, whose family says which one it is.
-    match i32::from(unsafe { (*addr).sa_family }) {
-        libc::AF_INET => Some(read_sin_addr(addr).into()),
-        libc::AF_INET6 => Some(read_sin6_addr(addr).into()),
-        _ => None,
-    }
-}
-
-/// Read the 4-byte IPv4 address out of a `sockaddr` known to be `AF_INET`.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-fn read_sin_addr(sa: *const libc::sockaddr) -> Ipv4Addr {
-    // SAFETY: the caller only passes pointers whose family is AF_INET, so the
-    // sockaddr is really a sockaddr_in. `s_addr` is in network byte order.
-    let sin = unsafe { &*(sa as *const libc::sockaddr_in) };
-    Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))
-}
-
-/// Read the 16-byte IPv6 address out of a `sockaddr` known to be `AF_INET6`.
-#[cfg(any(feature = "ospf", feature = "ospf3"))]
-fn read_sin6_addr(sa: *const libc::sockaddr) -> Ipv6Addr {
-    // SAFETY: the caller only passes pointers whose family is AF_INET6, so the
-    // sockaddr is really a sockaddr_in6. `s6_addr` is already in byte order.
-    let sin6 = unsafe { &*(sa as *const libc::sockaddr_in6) };
-    Ipv6Addr::from(sin6.sin6_addr.s6_addr)
-}
-
 #[cfg(all(test, feature = "_ifaddr"))]
 mod tests {
     use super::*;
@@ -348,6 +286,7 @@ mod tests {
         IfaceAddr {
             addr: addr.parse().unwrap(),
             len,
+            other_end: None,
             loopback: ifname == "lo",
         }
     }
@@ -414,13 +353,6 @@ mod tests {
                 "2001:db8:2::100/128",
             ]
         );
-    }
-
-    #[test]
-    #[cfg(any(feature = "ospf", feature = "ospf3"))]
-    fn a_labelled_address_belongs_to_its_interface() {
-        assert_eq!(without_label("lo:1"), "lo");
-        assert_eq!(without_label("eth0.100"), "eth0.100");
     }
 
     /// Read from the real `lo`, which has `127.0.0.1/8` wherever the tests run.

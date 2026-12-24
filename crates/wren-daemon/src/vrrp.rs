@@ -1755,40 +1755,11 @@ fn iface_primary(ifname: &str, ipv6: bool, virtual_addresses: &[IpAddr]) -> Opti
         .find(|ip| eligible_primary(*ip, ipv6, virtual_addresses))
 }
 
+/// The addresses `ifname` has now. They are listed each time: the kernel listener would tell
+/// us of an address that we have just added or removed ourselves only later.
 fn iface_addresses(ifname: &str) -> Option<Vec<IpAddr>> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
-    }
-    let mut result = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let node = unsafe { &*cur };
-        if !node.ifa_addr.is_null() {
-            // SAFETY: ifa_name is a valid C string; ifa_addr points at a sockaddr.
-            let name = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) };
-            let fam = unsafe { (*node.ifa_addr).sa_family } as i32;
-            if name.to_bytes() == ifname.as_bytes() {
-                if fam == libc::AF_INET {
-                    // SAFETY: AF_INET sockaddr is a sockaddr_in.
-                    let sin = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    result.push(IpAddr::V4(ip));
-                } else if fam == libc::AF_INET6 {
-                    // SAFETY: AF_INET6 sockaddr is a sockaddr_in6.
-                    let sin6 = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in6) };
-                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    result.push(IpAddr::V6(ip));
-                }
-            }
-        }
-        cur = node.ifa_next;
-    }
-    // SAFETY: `head` came from getifaddrs and is freed exactly once.
-    unsafe { libc::freeifaddrs(head) };
-    Some(result)
+    let found = wren_netlink::addresses_on(iface_index(ifname)?).ok()?;
+    Some(found.into_iter().map(|a| a.addr).collect())
 }
 
 /// Only a real interface address can identify this router in an election.

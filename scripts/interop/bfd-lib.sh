@@ -27,10 +27,12 @@ bfd_ups() { grep -c 'BFD session state change.*"Up"' "$CASE_DIR/wren.log" || tru
 
 # Wait for BFD on both ends and for 5 s without another transition, longer than a
 # peer needs to agree on the fast timers. True if every session came Up only once.
+# Wren holds back a link that keeps going down, for 30 s at the most: the sixth flap in a
+# short time gets there. Then the neighbours have to find each other again.
 bfd_settles() {  # <ups before the link came up>
   local want
   want=$(( $1 + $(wc -w <<<"$FAMS") ))
-  wait_until 30 "BFD Up on both ends" bfd_both_up || return 1
+  wait_until 45 "BFD Up on both ends" bfd_both_up || return 1
   sleep 5
   bfd_both_up && [[ "$(bfd_ups)" -eq "$want" ]]
 }

@@ -34,7 +34,7 @@ use wren_core::{Fib, FibChange, FibError, FibErrorKind, NextHop, Prefix, Protoco
 mod addresses;
 mod monitor;
 
-pub use addresses::{interface_addresses, Address, InterfaceAddress};
+pub use addresses::{addresses_on, interface_addresses, Address, InterfaceAddress};
 pub use monitor::{KernelEvent, KernelMonitor, Link, RouteChange, FIRST_LISTING};
 
 // --- rtnetlink constants (stable kernel ABI; not all are in `libc`) ----------
