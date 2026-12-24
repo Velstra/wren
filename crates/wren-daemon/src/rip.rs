@@ -764,6 +764,7 @@ mod tests {
             let kind = |u: &RouteUpdate| match u {
                 RouteUpdate::Announce(r) => (true, r.prefix.to_string()),
                 RouteUpdate::Withdraw { prefix, .. } => (false, prefix.to_string()),
+                other => panic!("unexpected {other:?}"),
             };
             updates.iter().map(kind).collect()
         };

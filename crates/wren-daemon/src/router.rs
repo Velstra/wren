@@ -20,6 +20,7 @@ use wren_filter::{Decision, Filter};
 use wren_netlink::KernelEvent;
 
 use crate::ecmp::{self, installed_paths, Installed, PathStates};
+use crate::ended::{self, FailedEngines, Run};
 use crate::fib::FibHandle;
 use crate::fibwatch::{calls_for_pass, Throttle, Trigger};
 use crate::monitor::{fanout, Feed, Subscriber};
@@ -68,6 +69,8 @@ pub struct ReloadStatus {
     pub failed_routes: Vec<FailedRoute>,
     /// Internal admission barrier; not part of the public receipt grammar.
     pub in_flight: bool,
+    /// The engines that failed and are down. Shown in `state` and `detail`.
+    pub failed_engines: FailedEngines,
 }
 
 /// A prefix the kernel FIB did not take in a completed reconciliation pass:
@@ -95,6 +98,7 @@ impl ReloadStatus {
             detail: None,
             failed_routes: Vec::new(),
             in_flight: false,
+            failed_engines: FailedEngines::new(),
         }
     }
 
@@ -133,6 +137,7 @@ impl ReloadStatus {
                 statics_first(routes),
             ),
         };
+        let (state, detail) = ended::add_to_status(&self.failed_engines, state, detail);
         Self {
             generation: self.generation,
             state,
@@ -140,6 +145,7 @@ impl ReloadStatus {
             detail,
             failed_routes,
             in_flight: false,
+            failed_engines: self.failed_engines.clone(),
         }
     }
 
@@ -169,7 +175,7 @@ impl ReloadStatus {
             self.generation, self.state, self.pending_prefixes
         );
         if let Some(detail) = &self.detail {
-            // Details are fixed diagnostics, never configuration contents.
+            // Fixed diagnostics and the errors of engines, never configuration contents.
             let _ = writeln!(text, "detail {}", detail.replace(['\n', '\r'], " "));
         }
         for failed in self.failed_routes.iter().take(MAX_REPORTED_FAILURES) {
@@ -477,6 +483,16 @@ pub enum RouteUpdate {
         /// The source discriminator within that protocol.
         source: u64,
     },
+    /// An engine ended and nothing takes its place: withdraw its routes. With an error,
+    /// show that it failed.
+    Ended {
+        /// Which engine, and which run of it.
+        run: Run,
+        /// Why it ended, if it was not told to.
+        error: Option<String>,
+    },
+    /// The failure of this run is over: the engine was started again, or removed.
+    Forget(Run),
 }
 
 /// A read-only question for the router about its current state, posed over the
@@ -625,22 +641,20 @@ pub async fn run(
                     // steady state `try_recv` returns empty immediately, so a lone
                     // update behaves exactly as before with no added latency.
                     let mut coalesced: BTreeMap<(u32, Prefix), FibChange> = BTreeMap::new();
-                    if let Some(change) = ingest(rib, first, &imports, &mut refusals) {
-                        coalesced.insert(fib_key(&change), change);
-                    }
+                    let mut is_news =
+                        fold(rib, first, &imports, &mut refusals, &mut coalesced, &status);
                     let mut drained = 0;
                     while drained < MAX_COALESCE_BATCH {
                         match updates.try_recv() {
                             Ok(u) => {
                                 drained += 1;
-                                if let Some(change) = ingest(rib, u, &imports, &mut refusals) {
-                                    coalesced.insert(fib_key(&change), change);
-                                }
+                                is_news |=
+                                    fold(rib, u, &imports, &mut refusals, &mut coalesced, &status);
                             }
                             Err(_) => break, // channel empty (or closed — recv() catches close)
                         }
                     }
-                    if coalesced.is_empty() { continue; }
+                    if coalesced.is_empty() && !is_news { continue; }
                     begin_attempt(&status, generation);
                     managed.extend(coalesced.keys().copied());
                     let changed: BTreeSet<_> = coalesced.keys().chain(failed.iter()).copied().collect();
@@ -1598,6 +1612,47 @@ pub fn render_routes(
     }
 }
 
+/// Fold one update into the RIB and its best-path changes into `changes`. Returns whether
+/// the status has to be published again even if no route changed.
+fn fold(
+    rib: &mut Rib,
+    update: RouteUpdate,
+    imports: &ImportFilters,
+    refusals: &mut Refusals,
+    changes: &mut BTreeMap<(u32, Prefix), FibChange>,
+    status: &watch::Sender<ReloadStatus>,
+) -> bool {
+    let keyed = |change: FibChange| (fib_key(&change), change);
+    match update {
+        RouteUpdate::Ended { run, error } => {
+            let withdrawn = run.withdraw_routes(rib);
+            if !withdrawn.is_empty() {
+                info!(
+                    protocol = run.engine,
+                    routes = withdrawn.len(),
+                    "routes of the stopped engine withdrawn"
+                );
+            }
+            changes.extend(withdrawn.into_iter().map(keyed));
+            let Some(error) = error else { return false };
+            status.send_modify(|status| {
+                status.failed_engines.insert(run, error);
+            });
+            true
+        }
+        RouteUpdate::Forget(run) => {
+            status.send_modify(|status| {
+                status.failed_engines.remove(&run);
+            });
+            true
+        }
+        update => {
+            changes.extend(ingest(rib, update, imports, refusals).map(keyed));
+            false
+        }
+    }
+}
+
 /// Fold one protocol update into the RIB and, if the best path changed, program
 /// the forwarding plane. An announced route is first run through its protocol's
 /// import filter (if any): a rejected route is dropped — and any prior candidate
@@ -1638,6 +1693,8 @@ fn ingest(
             protocol,
             source,
         } => rib.withdraw(table, prefix, protocol, source),
+        // For `fold`: these are not about one route.
+        RouteUpdate::Ended { .. } | RouteUpdate::Forget(_) => None,
     }
 }
 
@@ -3654,6 +3711,7 @@ mod tests {
             detail: None,
             failed_routes: Vec::new(),
             in_flight: false,
+            failed_engines: FailedEngines::new(),
         });
         publish_completion(
             &status,
@@ -4532,6 +4590,7 @@ mod tests {
     /// The ends of a running router loop that a test drives.
     struct Driver {
         kernel: SharedKernel,
+        updates: mpsc::Sender<RouteUpdate>,
         events: mpsc::Sender<Vec<KernelEvent>>,
         queries: mpsc::Sender<QueryRequest>,
         reloads: mpsc::Sender<RouterReload>,
@@ -4622,6 +4681,7 @@ mod tests {
         let driver = async {
             driver(Driver {
                 kernel,
+                updates: updates.clone(),
                 events,
                 queries,
                 reloads,
@@ -4632,6 +4692,68 @@ mod tests {
             drop(updates);
         };
         tokio::join!(router, driver);
+    }
+
+    /// The routes of an engine that ends go, those of others stay. Its failure is shown
+    /// until it is history, whatever else happens to the routes.
+    #[tokio::test]
+    async fn an_ended_engine_leaves_no_routes_and_its_failure_is_shown() {
+        with_router(
+            SharedKernel::default(),
+            &installed_routes(),
+            |mut ends| async move {
+                let kernel = ends.kernel.clone();
+                let protocols = || {
+                    kernel.with(|kernel| {
+                        let installed = kernel.inner.installed.values();
+                        installed.map(|route| route.protocol).collect::<Vec<_>>()
+                    })
+                };
+                let ended = |engine, error: Option<&str>| RouteUpdate::Ended {
+                    run: Run::new(engine),
+                    error: error.map(Into::into),
+                };
+
+                // OSPF for IPv4 has no routes here, the ones of OSPFv3 are not its own.
+                ends.updates.send(ended("ospf", None)).await.unwrap();
+                ends.show_routes().await;
+                assert!(protocols().contains(&Protocol::Ospf));
+                assert_eq!(ends.status.borrow().state, "converged");
+
+                let failure = ended("ospf3", Some("no socket\nfor eth0"));
+                let RouteUpdate::Ended { run, .. } = failure else {
+                    unreachable!()
+                };
+                ends.updates.send(failure).await.unwrap();
+                assert!(ends.reaches("degraded").await);
+                let mut left = protocols();
+                left.sort_by_key(|protocol| protocol.name());
+                assert_eq!(left, [Protocol::Bgp, Protocol::Static, Protocol::Static]);
+                let shown = "state degraded\npending-prefixes 0\n\
+                detail ospf3 stopped: no socket for eth0; restart wren\n";
+                assert!(ends.status.borrow().render().ends_with(shown));
+
+                // One that had no routes is shown as well.
+                ends.updates.send(ended("pim", Some("no"))).await.unwrap();
+                let both =
+                    |status: &ReloadStatus| status.render().contains("wren; pim stopped: no;");
+                let shown = ends.status.wait_for(both);
+                tokio::time::timeout(PROMPT, shown).await.unwrap().unwrap();
+
+                let status = ends.reload(&installed_routes()[..1]).await;
+                assert_eq!(status.state, "degraded");
+                assert!(status.is_adopted());
+                assert!(both(&status));
+
+                ends.updates.send(RouteUpdate::Forget(run)).await.unwrap();
+                let only = |status: &ReloadStatus| {
+                    status.detail.as_deref() == Some("pim stopped: no; restart wren")
+                };
+                let shown = ends.status.wait_for(only);
+                tokio::time::timeout(PROMPT, shown).await.unwrap().unwrap();
+            },
+        )
+        .await;
     }
 
     /// [`with_router`] with `installed_routes` in RIB and kernel.

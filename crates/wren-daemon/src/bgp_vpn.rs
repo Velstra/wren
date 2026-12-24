@@ -903,6 +903,7 @@ mod tests {
             .map(|u| match u {
                 RouteUpdate::Announce(r) => r.table,
                 RouteUpdate::Withdraw { table, .. } => *table,
+                other => panic!("unexpected {other:?}"),
             })
             .collect();
         assert_eq!(tables, vec![100, 200]);

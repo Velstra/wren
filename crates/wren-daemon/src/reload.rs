@@ -46,6 +46,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::ended::{Fate, Reporter};
+
 /// One managed engine's *reload signature*: the configuration a SIGHUP compares to
 /// decide whether the engine must be (re)started. It covers the engine's **effective
 /// settings** — its whole configuration section plus the shared top-level inputs its
@@ -255,7 +257,7 @@ where
 /// handle and the parked sender ends that keep its fresh channels open.
 pub struct SpawnOut {
     /// The spawned engine task.
-    pub join: JoinHandle<()>,
+    pub join: JoinHandle<anyhow::Result<()>>,
     /// Sender ends kept alive for the generation's lifetime.
     pub parked: Vec<Parked>,
 }
@@ -280,10 +282,12 @@ struct Slot {
     running: Option<Sig>,
     /// Stop signal for the running generation (flip to `true` to end it).
     stop: Option<watch::Sender<bool>>,
+    /// What becomes of the latest generation, and with it of its routes.
+    fate: Option<watch::Sender<Fate>>,
     /// Owned cancellation handle; replacing/stopping the generation must not
     /// leave its daemon-wide shutdown subscription behind.
     relay: Option<JoinHandle<()>>,
-    /// Task handle of a generation *this supervisor* spawned (a reload restart). The
+    /// Task that watches a generation *this supervisor* spawned (a reload restart). The
     /// startup generation's handle lives in `main`'s `proto_handles` instead, so it is
     /// awaited within the graceful-shutdown window; a reload-spawned generation is
     /// detached and stopped via its `stop` signal on shutdown.
@@ -312,14 +316,17 @@ pub struct Supervisor {
     /// that a small relay flips when this fires, so an engine still emits its protocol
     /// goodbye on Ctrl-C exactly as a startup-spawned one does.
     global: watch::Sender<bool>,
+    /// Tells the router how the engines end.
+    reporter: Reporter,
 }
 
 impl Supervisor {
     /// Create an empty supervisor tied to the daemon-wide shutdown signal.
-    pub fn new(global: watch::Sender<bool>) -> Self {
+    pub fn new(global: watch::Sender<bool>, reporter: Reporter) -> Self {
         Supervisor {
             slots: Vec::new(),
             global,
+            reporter,
         }
     }
 
@@ -364,6 +371,7 @@ impl Supervisor {
                 name,
                 running: None,
                 stop: None,
+                fate: None,
                 relay: None,
                 join: None,
                 parked: Vec::new(),
@@ -398,10 +406,12 @@ impl Supervisor {
     ) -> watch::Receiver<bool> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let relay = spawn_shutdown_relay(&self.global, stop_tx.clone());
+        let fate = Some(watch::Sender::new(Fate::Running));
         if let Some(slot) = self.slot_mut(name) {
             stop_slot(slot);
             slot.running = Some(sig);
             slot.stop = Some(stop_tx);
+            slot.fate = fate;
             slot.relay = Some(relay);
             slot.parked = parked;
         } else {
@@ -410,6 +420,7 @@ impl Supervisor {
                 name,
                 running: Some(sig),
                 stop: Some(stop_tx),
+                fate,
                 relay: Some(relay),
                 join: None,
                 parked,
@@ -418,6 +429,31 @@ impl Supervisor {
             });
         }
         stop_rx
+    }
+
+    /// Watch the task of the engine that was [marked as started](Self::mark_started) as
+    /// `name`. The returned task takes its place in `main`'s `proto_handles`.
+    #[cfg_attr(
+        not(any(
+            feature = "ospf",
+            feature = "ospf3",
+            feature = "rip",
+            feature = "babel",
+            feature = "isis",
+            feature = "vrrp"
+        )),
+        allow(dead_code)
+    )]
+    pub fn watch(
+        &self,
+        name: &'static str,
+        task: JoinHandle<anyhow::Result<()>>,
+    ) -> JoinHandle<()> {
+        let slot = self.slots.iter().find(|slot| slot.name == name);
+        match slot.and_then(|slot| slot.fate.as_ref()) {
+            Some(fate) => self.reporter.watch_supervised(name, task, fate.subscribe()),
+            None => self.reporter.watch(name, task),
+        }
     }
 
     /// Apply a freshly-read configuration to every managed engine: start newly-enabled
@@ -434,17 +470,20 @@ impl Supervisor {
                 Action::None => {}
                 Action::Stop => {
                     stop_slot(slot);
+                    if let Some(fate) = &slot.fate {
+                        fate.send_replace(Fate::Removed);
+                    }
                     info!(protocol = slot.name, "stopped (removed from configuration)");
                 }
                 Action::Start => {
-                    if spawn_generation(&global, slot, cfg) {
+                    if spawn_generation(&global, &self.reporter, slot, cfg) {
                         slot.running = Some(new_sig);
                         info!(protocol = slot.name, "started (task spawn)");
                     }
                 }
                 Action::Restart => {
                     stop_slot(slot);
-                    if spawn_generation(&global, slot, cfg) {
+                    if spawn_generation(&global, &self.reporter, slot, cfg) {
                         slot.running = Some(new_sig);
                         info!(protocol = slot.name, "reloaded (task restart)");
                     }
@@ -469,6 +508,10 @@ impl Supervisor {
 /// Flip a slot's running generation off: signal its stop, drop (detach) its task handle
 /// and its parked channels. The task ends on its own once it observes the stop.
 fn stop_slot(slot: &mut Slot) {
+    // Before the engine hears of it: when it ends, it waits for the decision.
+    if let Some(fate) = &slot.fate {
+        fate.send_replace(Fate::Stopping);
+    }
     if let Some(stop) = slot.stop.take() {
         let _ = stop.send(true);
     }
@@ -483,18 +526,35 @@ fn stop_slot(slot: &mut Slot) {
 /// Spawn a fresh generation for a slot: mint a per-engine stop, relay the daemon
 /// shutdown into it, and call the slot's respawn closure. Returns whether a generation
 /// actually started (the closure returns `None` when the protocol is disabled or its
-/// config failed to resolve — already logged).
+/// config failed to resolve — already logged). Only then does the generation before it
+/// lose its routes.
 fn spawn_generation(
     global: &watch::Sender<bool>,
+    reporter: &Reporter,
     slot: &mut Slot,
     cfg: &wren_config::Config,
 ) -> bool {
     let (stop_tx, stop_rx) = watch::channel(false);
-    match (slot.respawn)(cfg, stop_rx) {
+    // A generation that was removed earlier may still be ending: it must not withdraw
+    // what this one announces.
+    let before = slot.fate.take();
+    if let Some(fate) = &before {
+        fate.send_replace(Fate::Stopping);
+    }
+    let spawned = (slot.respawn)(cfg, stop_rx);
+    if let Some(fate) = &before {
+        fate.send_replace(match spawned {
+            Some(_) => Fate::Replaced,
+            None => Fate::Removed,
+        });
+    }
+    match spawned {
         Some(out) => {
+            let (fate_tx, fate_rx) = watch::channel(Fate::Running);
             slot.relay = Some(spawn_shutdown_relay(global, stop_tx.clone()));
             slot.stop = Some(stop_tx);
-            slot.join = Some(out.join);
+            slot.fate = Some(fate_tx);
+            slot.join = Some(reporter.watch_supervised(slot.name, out.join, fate_rx));
             slot.parked = out.parked;
             true
         }
@@ -537,7 +597,11 @@ fn spawn_shutdown_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router::RouteUpdate;
     use std::collections::BTreeMap;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use wren_core::{NextHop, Protocol, Route};
 
     async fn subscriptions(global: &watch::Sender<bool>, expected: usize) {
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -552,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_generations_release_their_shutdown_relays() {
         let (global, _) = watch::channel(false);
-        let mut supervisor = Supervisor::new(global.clone());
+        let mut supervisor = Supervisor::new(global.clone(), Reporter::unheard(&global));
         supervisor.register(
             "test-engine",
             Box::new(|cfg| Sig::new(cfg.router_id.is_some(), cfg.router_id.iter().cloned())),
@@ -564,6 +628,7 @@ mod tests {
                                 break;
                             }
                         }
+                        Ok(())
                     }),
                     parked: vec![],
                 })
@@ -605,7 +670,7 @@ mod tests {
     #[tokio::test]
     async fn exited_startup_engine_and_failed_spawn_do_not_keep_subscriptions() {
         let (global, _) = watch::channel(false);
-        let mut supervisor = Supervisor::new(global.clone());
+        let mut supervisor = Supervisor::new(global.clone(), Reporter::unheard(&global));
         let startup = supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]), Vec::new());
         assert_eq!(global.receiver_count(), 1);
         drop(startup);
@@ -622,7 +687,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_supervisor_cancels_relays_and_stops_active_engine() {
         let (global, _) = watch::channel(false);
-        let mut supervisor = Supervisor::new(global.clone());
+        let mut supervisor = Supervisor::new(global.clone(), Reporter::unheard(&global));
         let engine = supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]), Vec::new());
         drop(supervisor);
         assert!(*engine.borrow());
@@ -632,7 +697,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_already_set_before_relay_starts_is_delivered() {
         let (global, _) = watch::channel(true);
-        let mut supervisor = Supervisor::new(global.clone());
+        let mut supervisor = Supervisor::new(global.clone(), Reporter::unheard(&global));
         let mut engine =
             supervisor.mark_started("test-engine", Sig::new(true, ["eth0"]), Vec::new());
         tokio::time::timeout(
@@ -677,7 +742,7 @@ mod tests {
     #[tokio::test]
     async fn control_queries_reach_the_running_generation() {
         let (global, _) = watch::channel(false);
-        let mut supervisor = Supervisor::new(global);
+        let mut supervisor = Supervisor::new(global.clone(), Reporter::unheard(&global));
         let (queries, route) =
             crate::query::broker::<()>(4, crate::query::Unrouted::protocol("test"));
         // Each generation answers with the router-id it was started from.
@@ -685,7 +750,7 @@ mod tests {
             id: String,
             mut stop: watch::Receiver<bool>,
             mut requests: tokio::sync::mpsc::Receiver<crate::query::QueryRequest<()>>,
-        ) -> JoinHandle<()> {
+        ) -> JoinHandle<anyhow::Result<()>> {
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -696,6 +761,7 @@ mod tests {
                         _ = stop.wait_for(|stopped| *stopped) => break,
                     }
                 }
+                Ok(())
             })
         }
         assert_eq!(ask(&queries).await, "test is not enabled\n");
@@ -727,6 +793,90 @@ mod tests {
         assert_eq!(ask(&queries).await, "test is not enabled\n");
         supervisor.apply(&router_id(Some("192.0.2.3")));
         assert_eq!(ask(&queries).await, "192.0.2.3");
+    }
+
+    /// An engine that announces one route when it starts, and ends when it is told to
+    /// and `end` allows it. The routes carry the router-id as their next hop.
+    fn announcing_engine(
+        updates: mpsc::Sender<RouteUpdate>,
+        end: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Respawn {
+        Box::new(move |cfg, mut stop| {
+            let id = cfg.router_id.clone().filter(|id| id != "refused")?;
+            let (updates, end) = (updates.clone(), end.clone());
+            let join = tokio::spawn(async move {
+                let route = Route::new(
+                    "10.0.0.0/24".parse()?,
+                    Protocol::Rip,
+                    vec![NextHop::via(id.parse()?)],
+                    1,
+                );
+                updates.send(RouteUpdate::Announce(route)).await?;
+                let _ = stop.wait_for(|stopped| *stopped).await;
+                end.acquire().await?.forget();
+                Ok(())
+            });
+            Some(SpawnOut {
+                join,
+                parked: Vec::new(),
+            })
+        })
+    }
+
+    /// The gateway of the next message, `None` for the end of an engine.
+    async fn next(updates: &mut mpsc::Receiver<RouteUpdate>) -> Option<String> {
+        let update = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await;
+        match update.expect("a message").unwrap() {
+            RouteUpdate::Announce(route) => route.nexthops[0].gateway.map(|ip| ip.to_string()),
+            RouteUpdate::Ended { run, error } => {
+                assert_eq!((run.engine, error), ("rip", None));
+                None
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Only an engine without a successor withdraws its routes, also when the successor
+    /// comes with a later reload but before the old one is done.
+    #[tokio::test]
+    async fn an_engine_withdraws_its_routes_unless_another_one_follows() {
+        let (global, _) = watch::channel(false);
+        let (updates_tx, mut updates) = mpsc::channel(8);
+        let reporter = Reporter::new(updates_tx.clone(), global.clone());
+        let mut supervisor = Supervisor::new(global, reporter);
+        let end = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let respawn = announcing_engine(updates_tx, end.clone());
+        supervisor.register("rip", Box::new(router_id_sig), respawn);
+        let quiet = Duration::from_millis(50);
+
+        supervisor.apply(&router_id(Some("192.0.2.1")));
+        assert_eq!(next(&mut updates).await.as_deref(), Some("192.0.2.1"));
+
+        // Restarted.
+        supervisor.apply(&router_id(Some("192.0.2.2")));
+        end.add_permits(1);
+        assert_eq!(next(&mut updates).await.as_deref(), Some("192.0.2.2"));
+        assert!(tokio::time::timeout(quiet, updates.recv()).await.is_err());
+
+        // Removed, and there again before the old one has ended.
+        supervisor.apply(&router_id(None));
+        supervisor.apply(&router_id(Some("192.0.2.3")));
+        end.add_permits(1);
+        assert_eq!(next(&mut updates).await.as_deref(), Some("192.0.2.3"));
+        assert!(tokio::time::timeout(quiet, updates.recv()).await.is_err());
+
+        // To be restarted, but the new one does not start.
+        supervisor.apply(&router_id(Some("refused")));
+        end.add_permits(1);
+        assert_eq!(next(&mut updates).await, None);
+
+        // Removed.
+        supervisor.apply(&router_id(Some("192.0.2.4")));
+        assert_eq!(next(&mut updates).await.as_deref(), Some("192.0.2.4"));
+        supervisor.apply(&router_id(None));
+        assert!(tokio::time::timeout(quiet, updates.recv()).await.is_err());
+        end.add_permits(1);
+        assert_eq!(next(&mut updates).await, None);
     }
 
     // --- protocol enable/disable/restart planning -------------------------------

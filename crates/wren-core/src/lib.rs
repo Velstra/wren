@@ -525,6 +525,22 @@ impl Rib {
         Self::diff(table, prefix, before, after)
     }
 
+    /// Withdraw every candidate that `is_gone` names, in all tables. Returns the
+    /// resulting FIB changes, one for each prefix whose best route changed.
+    pub fn withdraw_where(&mut self, is_gone: impl Fn(&Route) -> bool) -> Vec<FibChange> {
+        let mut changes = Vec::new();
+        self.entries.retain(|(table, prefix), entry| {
+            if !entry.candidates.iter().any(&is_gone) {
+                return true;
+            }
+            let before = entry.best().cloned();
+            entry.candidates.retain(|route| !is_gone(route));
+            changes.extend(Self::diff(*table, *prefix, before, entry.best().cloned()));
+            !entry.candidates.is_empty()
+        });
+        changes
+    }
+
     /// The current best route for `prefix` in the default VRF, if any.
     pub fn best(&self, prefix: &Prefix) -> Option<&Route> {
         self.best_in(RT_TABLE_MAIN, prefix)
@@ -788,6 +804,41 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(better, FibChange::Install(ref r) if r.metric == 3));
+    }
+
+    #[test]
+    fn rib_withdraw_where_reports_only_the_best_routes_that_change() {
+        let mut rib = Rib::new();
+        let route = |prefix: &str, protocol| {
+            Route::new(p(prefix), protocol, vec![NextHop::via(gw("192.0.2.1"))], 5)
+        };
+        for prefix in ["10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"] {
+            rib.update(route(prefix, Protocol::Rip));
+        }
+        rib.update(route("10.0.1.0/24", Protocol::Static));
+        rib.update(route("10.0.2.0/24", Protocol::Bgp));
+        rib.update(route("10.0.4.0/24", Protocol::Bgp));
+        rib.update(route("10.0.5.0/24", Protocol::Rip).with_table(100));
+
+        let changes = rib.withdraw_where(|route| route.protocol == Protocol::Rip);
+
+        let gone = |table, prefix| FibChange::Remove {
+            table,
+            prefix: p(prefix),
+        };
+        assert_eq!(
+            changes,
+            [
+                gone(100, "10.0.5.0/24"),
+                // Below the static route nothing changes, and BGP takes over.
+                FibChange::Install(route("10.0.2.0/24", Protocol::Bgp)),
+                gone(RT_TABLE_MAIN, "10.0.3.0/24"),
+            ]
+        );
+        assert_eq!(rib.len(), 3);
+        assert!(rib
+            .withdraw_where(|route| route.protocol == Protocol::Rip)
+            .is_empty());
     }
 
     #[test]
