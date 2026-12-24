@@ -939,17 +939,34 @@ follows [Semantic Versioning](https://semver.org/).
   helper in a graceful restart (RFC 3623), Wren now keeps the routes over a link until the
   neighbor has restarted and is fully adjacent on it again; it used to stop at the first
   Hello. A link that was not fully adjacent before the restart is not kept.
-  **Upgrading:** after a crash and quick restart of a neighbor its routes are now gone until
-  the exchange is complete, about five seconds. With OSPFv2 a graceful restart of the
-  neighbor avoids that. For OSPFv3 Wren has no helper.
+  **Upgrading:** after a crash and quick restart of a neighbor, or a short failure of the
+  link, its routes are now gone until the exchange is complete. With the default Hello
+  interval of 10 seconds that took 5 to 16 seconds in our tests. With OSPFv2 a graceful
+  restart of the neighbor avoids it. For OSPFv3 Wren has no helper.
+- **OSPFv2 and OSPFv3 are often adjacent sooner after a restart or a short link failure.** A
+  neighbor that starts the database exchange has heard Wren, but Wren ignored that until
+  the neighbor's next Hello said so too (RFC 2328 §10.6), and then waited for a repetition.
+  With the default timers that cost up to ten seconds.
 - **OSPFv2 helps FRR through a planned graceful restart.** FRR announces one only to
   neighbors that set the O-bit (RFC 5250) in their Database Descriptions, which Wren did
   not. Wren now sets it. It reads the announcement of a restart, and acknowledges other
   opaque LSAs without keeping or forwarding them, as before. A designated router that
   restarts keeps its role meanwhile, so the routes over the LAN stay too. During the grace
   period, neither the dead interval nor BFD takes the routes through that neighbor away.
-  A backup designated router is not always helped yet: Wren can miss that a neighbor has
-  become the backup, and then has no adjacency with it.
+- **OSPFv2 and OSPFv3 notice a new designated router on a LAN.** Wren elected one only when
+  a neighbor came up or went down, not when a neighbor that was up took or gave up the
+  role, or changed its priority (RFC 2328 §10.5). It could lack the adjacency with the
+  backup. If the designated router gave up its role and stayed up, all routes over the LAN
+  were gone until a neighbor went down. Wren also no longer elects itself when it starts on
+  a LAN that has a designated router: the first Hello it got could end its wait too early.
+- **OSPFv3 routes are complete on a LAN with four or more routers.** Routers that are neither
+  the designated router nor its backup had no routes through each other: they learn the
+  next hop from a Link-LSA, which Wren did not pass on to them (RFC 5340 §4.5.2). Wren now
+  floods it to the others on the link, and lets that of a router that is gone age out.
+- **After a graceful restart, an OSPFv2 router takes its role on the LAN back.** The backup
+  designated router took over from a Wren that restarted (RFC 3623 §2), and a helper that
+  had no adjacency with it any more went on helping until the grace period was over. A
+  repeated announcement of a restart that is over no longer starts the help again.
 - **A quick or graceful restart of Wren no longer costs its only neighbor the routes for
   about five seconds.** With several neighbors that can still happen. When the neighbor returned Wren's Router-LSA from before the restart,
   Wren answered at once with one that did not have the link to it yet. The complete one

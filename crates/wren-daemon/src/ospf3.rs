@@ -44,7 +44,9 @@ use tracing::{debug, info, warn};
 
 use wren_core::Prefix;
 use wren_ospfv3::flood::{decide_flood, FloodDecision, FloodInput};
-use wren_ospfv3::interface::{Candidate, Interface, InterfaceEvent, InterfaceState, InterfaceType};
+use wren_ospfv3::interface::{
+    hello_event, Candidate, Interface, InterfaceEvent, InterfaceState, InterfaceType,
+};
 use wren_ospfv3::lsa::{
     AsExternalLsa, InterAreaPrefixLsa, InterAreaRouterLsa, IntraAreaPrefixLsa, IntraPrefix,
     LinkLsa, LsType, Lsa, LsaBody, LsaHeader, NetworkLsa, Prefix as V3Prefix, RouterLink,
@@ -202,6 +204,16 @@ struct Ospf3Neighbor {
 }
 
 impl Ospf3Neighbor {
+    /// What it brings into the election (§9.4).
+    fn candidate(&self) -> Candidate {
+        Candidate {
+            router_id: self.fsm.router_id,
+            priority: self.fsm.priority,
+            declared_dr: self.fsm.declared_dr,
+            declared_bdr: self.fsm.declared_bdr,
+        }
+    }
+
     fn new(router_id: Ipv4Addr, addr: Ipv6Addr, now: u64) -> Self {
         Ospf3Neighbor {
             fsm: Neighbor::new(router_id),
@@ -1014,7 +1026,7 @@ impl Ospf {
             .neighbors
             .entry(nbr_id)
             .or_insert_with(|| Ospf3Neighbor::new(nbr_id, src, now));
-        let was_bidir = entry.fsm.is_bidirectional();
+        let before = entry.fsm.is_bidirectional().then(|| entry.candidate());
         entry.addr = src;
         entry.last_seen = now;
         entry.fsm.priority = hello.router_priority;
@@ -1036,25 +1048,49 @@ impl Ospf {
         };
         acts.extend(entry.fsm.handle(ev, ctx));
         let new_state = entry.fsm.state;
-        let now_bidir = entry.fsm.is_bidirectional();
+        let after = entry.fsm.is_bidirectional().then(|| entry.candidate());
         if new_state != prev_state {
             info!(interface = %iface.name, neighbor = %nbr_id, from = ?prev_state, to = ?new_state, "OSPFv3 neighbour state change");
         }
 
-        let reveals_dr = !hello.designated_router.is_unspecified()
-            || !hello.backup_designated_router.is_unspecified();
-        let waiting = iface.fsm.state == InterfaceState::Waiting;
-        let election_changed = if waiting && reveals_dr {
-            self.run_interface_event(idx, InterfaceEvent::BackupSeen)
-        } else if was_bidir != now_bidir {
-            self.run_interface_event(idx, InterfaceEvent::NeighborChange)
-        } else {
-            false
-        };
+        let names_backup = !hello.backup_designated_router.is_unspecified();
+        let event = hello_event(
+            iface.fsm.state,
+            before.as_ref(),
+            after.as_ref(),
+            names_backup,
+        );
+        let election_changed = event.is_some_and(|event| self.run_interface_event(idx, event));
 
         self.act_on_neighbor(idx, nbr_id, acts).await;
         if election_changed {
-            self.reeval_adjacencies(idx).await;
+            self.after_election(idx).await;
+        }
+    }
+
+    /// Another DR, with all adjacencies as before: the link in our Router-LSA leads to it
+    /// now, and a Network-LSA of ours comes or goes.
+    async fn after_election(&mut self, idx: usize) {
+        self.reeval_adjacencies(idx).await;
+        self.reoriginate_and_flood().await;
+        self.schedule_spf();
+    }
+
+    /// A neighbour in Init sent a Database Description, so it hears us, although its last
+    /// Hello did not say so (RFC 2328 §10.6).
+    async fn two_way_by_dd(&mut self, idx: usize, nbr_id: Ipv4Addr) {
+        let ctx = NeighborContext {
+            adjacency_ok: self.adjacency_ok(idx, nbr_id),
+            request_list_empty: true,
+        };
+        let iface = &mut self.ifaces[idx];
+        let n = iface.neighbors.get_mut(&nbr_id).unwrap();
+        let acts = n.fsm.handle(NeighborEvent::TwoWayReceived, ctx);
+        info!(interface = %iface.name, neighbor = %nbr_id, from = ?NeighborState::Init, to = ?n.fsm.state, "OSPFv3 neighbour state change");
+        let election_changed = self.run_interface_event(idx, InterfaceEvent::NeighborChange);
+        self.act_on_neighbor(idx, nbr_id, acts).await;
+        if election_changed {
+            self.after_election(idx).await;
         }
     }
 
@@ -1174,7 +1210,6 @@ impl Ospf {
         let Some(n) = iface.neighbors.get_mut(&nbr_id) else {
             return;
         };
-        let state = n.fsm.state;
         // RFC 2328 §10.6 (applied by RFC 5340): reject a DD that names a larger
         // Interface MTU than ours — the neighbour could send packets that this
         // interface cannot receive.
@@ -1187,12 +1222,16 @@ impl Ospf {
         ) {
             return;
         }
+        if n.fsm.state == NeighborState::Init {
+            self.two_way_by_dd(idx, nbr_id).await;
+        }
+        let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
         let is_init = dd.flags & DD_FLAG_INIT != 0
             && dd.flags & DD_FLAG_MORE != 0
             && dd.flags & DD_FLAG_MASTER != 0
             && dd.lsa_headers.is_empty();
 
-        match state {
+        match n.fsm.state {
             NeighborState::ExStart => {
                 if is_init && u32::from(nbr_id) > u32::from(self_id) {
                     n.last_received_dd = Some(dd_identity(dd));
@@ -1214,6 +1253,7 @@ impl Ospf {
             NeighborState::Exchange | NeighborState::Loading | NeighborState::Full => {
                 self.exchange_dd(idx, nbr_id, dd).await;
             }
+            // In 2-Way no adjacency is due.
             _ => {}
         }
     }
@@ -1434,26 +1474,23 @@ impl Ospf {
         let mut reflood_ext = Vec::new();
         for lsa in upd.lsas {
             let scope = lsa.header.ls_type.scope();
-            // MinLSArrival (RFC 2328 §13 step 5a, RFC 5340) protects the flooded
-            // scopes: an install-time slot keyed exactly like `lsa_seqs`
-            // (`(area, key)` / `(AS_SCOPE, key)`). Link-local LSAs are single-hop
-            // and never reflooded, so they are not a storm vector and are left
-            // unthrottled.
+            // MinLSArrival (RFC 2328 §13 step 5a, RFC 5340): when we installed what we
+            // hold, by scope. For a Link-LSA that is the link, by our Interface ID, since we
+            // can have two interfaces on the same one.
             let arrival_scope = match scope {
-                wren_ospfv3::lsa::Scope::As => Some(AS_SCOPE),
-                wren_ospfv3::lsa::Scope::LinkLocal => None,
-                _ => Some(area),
+                wren_ospfv3::lsa::Scope::As => AS_SCOPE,
+                wren_ospfv3::lsa::Scope::LinkLocal => Ipv4Addr::from(self.ifaces[idx].interface_id),
+                _ => area,
             };
             let on_request_list = self.ifaces[idx]
                 .neighbors
                 .get(&nbr_id)
                 .map(|n| n.request_list.contains_key(&lsa.key()))
                 .unwrap_or(false);
-            let db_copy_age_since_install = arrival_scope.and_then(|s| {
-                self.lsa_installed_at
-                    .get(&(s, lsa.key()))
-                    .map(|&at| now.saturating_sub(at).min(u16::MAX as u64) as u16)
-            });
+            let db_copy_age_since_install = self
+                .lsa_installed_at
+                .get(&(arrival_scope, lsa.key()))
+                .map(|&at| now.saturating_sub(at).min(u16::MAX as u64) as u16);
             // A duplicate the neighbour floods back while we are retransmitting it
             // is an implied acknowledgment (§13 step 7a, RFC 5340).
             let on_retransmit_list = self.ifaces[idx]
@@ -1501,13 +1538,11 @@ impl Ospf {
                                 reclaim_self = true;
                                 continue;
                             }
-                            // Link-LSAs are single-hop: install, ack, never reflood.
-                            // But the others on the link have described it as well, and
-                            // this answers what we asked them (§13.3 step 1b).
-                            for n in self.ifaces[idx].neighbors.values_mut() {
-                                n.takes_flooded(&lsa.header);
-                            }
+                            // Never to another link. On this one the routers without an
+                            // adjacency with each other have it from us only.
+                            self.flood_out(&lsa, src_addr, |i, _| i == idx).await;
                             self.ifaces[idx].link_lsdb.install(lsa);
+                            self.lsa_installed_at.insert((arrival_scope, key), now);
                         }
                         wren_ospfv3::lsa::Scope::As => {
                             if !third_party {
@@ -2453,6 +2488,12 @@ impl Ospf {
                 changed = true;
             }
         }
+        for iface in &mut self.ifaces {
+            for key in iface.link_lsdb.age(secs) {
+                iface.link_lsdb.remove(&key);
+                changed = true;
+            }
+        }
         for key in self.external_lsdb.age(secs) {
             self.external_lsdb.remove(&key);
             changed = true;
@@ -3113,12 +3154,7 @@ fn candidates(iface: &Iface) -> Vec<Candidate> {
         .neighbors
         .values()
         .filter(|n| n.fsm.is_bidirectional())
-        .map(|n| Candidate {
-            router_id: n.fsm.router_id,
-            priority: n.fsm.priority,
-            declared_dr: n.fsm.declared_dr,
-            declared_bdr: n.fsm.declared_bdr,
-        })
+        .map(Ospf3Neighbor::candidate)
         .collect()
 }
 
@@ -4029,6 +4065,53 @@ mod tests {
         speaker
     }
 
+    /// `LOW` on a LAN, in Waiting state.
+    pub(super) async fn lan_speaker() -> Ospf {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        speaker.cfg.iface_type = InterfaceType::Broadcast;
+        let iface = &mut speaker.ifaces[0];
+        iface.fsm = Interface::new(LOW, 1, InterfaceType::Broadcast);
+        iface.fsm.handle(InterfaceEvent::InterfaceUp, &[]);
+        iface.neighbors.clear();
+        speaker
+    }
+
+    pub(super) async fn lan_hello(speaker: &mut Ospf, said: exchange_tests::LanHello) {
+        let hello = Hello {
+            interface_id: 7,
+            router_priority: said.priority,
+            options: SELF_OPTIONS,
+            hello_interval: 10,
+            dead_interval: 40,
+            designated_router: said.dr,
+            backup_designated_router: said.bdr,
+            neighbors: said.hears.to_vec(),
+        };
+        let src = "fe80::7".parse().unwrap();
+        speaker.handle_hello(0, said.from, src, &hello, 0).await;
+    }
+
+    /// The first Database Description of the router `from` on the LAN.
+    pub(super) async fn lan_dd(speaker: &mut Ospf, from: Ipv4Addr) {
+        speaker.handle_dd(0, from, &init_dd(1500, 7)).await;
+    }
+
+    pub(super) fn lan_neighbor(speaker: &mut Ospf, id: Ipv4Addr) -> &mut Ospf3Neighbor {
+        speaker.ifaces[0].neighbors.get_mut(&id).unwrap()
+    }
+
+    /// The designated router that the link in our Router-LSA in the database leads to.
+    pub(super) fn transit_dr(speaker: &Ospf) -> Option<Ipv4Addr> {
+        let lsdb = &speaker.areas[&BACKBONE].lsdb;
+        let ours = lsdb.iter().filter(|l| l.header.advertising_router == LOW);
+        let mut links = ours.flat_map(|l| match &l.body {
+            LsaBody::Router(body) => body.links.clone(),
+            _ => Vec::new(),
+        });
+        let link = links.find(|l| l.link_type == RouterLinkType::Transit)?;
+        Some(link.neighbor_router_id)
+    }
+
     /// `HIGH` sends a Hello on the interface `idx` that does not list us.
     pub(super) async fn one_way_hello(speaker: &mut Ospf, idx: usize, now: u64) {
         let neighbor = &speaker.ifaces[idx].neighbors[&HIGH];
@@ -4169,9 +4252,93 @@ mod tests {
         assert_eq!(last_dd(&low).interface_mtu, 1500);
     }
 
-    /// A Link-LSA is not flooded on, but every neighbour on the link describes it, and
-    /// the first copy answers all of them (§13.3 step 1b). A request left over would
-    /// make the next copy a BadLSReq and start that exchange over.
+    fn link_lsa(router: Ipv4Addr, seq: i32, age: u16) -> Lsa {
+        let mut lsa = router_lsa([0, 0, 0, 7], router.octets(), 1);
+        lsa.header.ls_type = LsType::Link;
+        lsa.header.ls_seq = seq;
+        lsa.header.ls_age = age;
+        lsa.body = LsaBody::Link(LinkLsa {
+            router_priority: 0,
+            options: SELF_OPTIONS,
+            link_local_address: "fe80::3".parse().unwrap(),
+            prefixes: Vec::new(),
+        });
+        lsa.stamp();
+        lsa
+    }
+
+    /// Two routers that are neither the designated router nor the backup have no adjacency
+    /// with each other, and get the Link-LSA with the next hop from those (RFC 5340 §4.5.2).
+    #[tokio::test]
+    async fn a_link_lsa_is_flooded_to_the_others_on_its_link_only() {
+        const THIRD: Ipv4Addr = Ipv4Addr::new(3, 3, 3, 3);
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let full = |iface: &mut Iface, id| {
+            let mut n = Ospf3Neighbor::new(id, "::2".parse().unwrap(), 0);
+            n.fsm.state = NeighborState::Full;
+            iface.neighbors.insert(id, n);
+        };
+        attach(&mut speaker, BACKBONE, 2);
+        full(&mut speaker.ifaces[0], THIRD);
+        full(&mut speaker.ifaces[1], THIRD);
+        let from = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        from.fsm.state = NeighborState::Full;
+        from.addr = "::1".parse().unwrap();
+        // What is sent again until it is acknowledged.
+        let pending = |speaker: &Ospf, idx: usize, id| {
+            let list = &speaker.ifaces[idx].neighbors[&id].retransmit_list;
+            let lsas = list.values().filter(|l| l.header.ls_type == LsType::Link);
+            lsas.map(|l| (l.header.ls_seq, l.header.ls_age))
+                .collect::<Vec<_>>()
+        };
+
+        // The second one comes sooner than MinLSArrival (RFC 2328 §13 step 5a), and the last
+        // one withdraws the LSA.
+        for (at, seq, age, sent) in [
+            (100, 5, 1, (5, 1)),
+            (100, 6, 1, (5, 1)),
+            (105, 6, 1, (6, 1)),
+            (110, 6, MAX_AGE, (6, MAX_AGE)),
+        ] {
+            let lsa = link_lsa(HIGH, seq, age);
+            let key = lsa.key();
+            let update = LinkStateUpdate { lsas: vec![lsa] };
+            speaker.handle_lsu(0, HIGH, update, at).await;
+            assert_eq!(pending(&speaker, 0, THIRD), [sent]);
+            assert_eq!(pending(&speaker, 0, HIGH), [], "back to the sender");
+            assert_eq!(pending(&speaker, 1, THIRD), [], "to another link");
+            assert!(speaker.ifaces[1].link_lsdb.get(&key).is_none());
+        }
+
+        let key = link_lsa(HIGH, 6, MAX_AGE).key();
+        speaker.remove_withdrawn();
+        assert!(speaker.ifaces[0].link_lsdb.get(&key).is_some());
+        let ack = LinkStateAck {
+            lsa_headers: vec![link_lsa(HIGH, 6, MAX_AGE).header],
+        };
+        speaker.handle_lsack(0, THIRD, &ack);
+        speaker.remove_withdrawn();
+        assert!(speaker.ifaces[0].link_lsdb.get(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_link_lsa_of_a_router_that_is_gone_ages_out() {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let lsa = link_lsa(HIGH, 5, 10);
+        speaker.ifaces[0].link_lsdb.install(lsa.clone());
+        let age = |speaker: &Ospf| {
+            let lsa = speaker.ifaces[0].link_lsdb.get(&lsa.key());
+            lsa.map(|l| l.header.ls_age)
+        };
+        speaker.age_lsdbs(100).await;
+        assert_eq!(age(&speaker), Some(110));
+        speaker.age_lsdbs(MAX_AGE - 110).await;
+        assert_eq!(age(&speaker), None);
+    }
+
+    /// Every neighbour on the link describes a Link-LSA, and the first copy answers all of
+    /// them (§13.3 step 1b). A request left over would make the next copy a BadLSReq and
+    /// start that exchange over.
     #[tokio::test]
     async fn a_link_lsa_answers_the_requests_to_all_neighbours_on_the_link() {
         const LOW: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
