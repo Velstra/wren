@@ -19,7 +19,7 @@
 #   * a graceful restart of B does not keep its routes when the link goes down (BGP, OSPFv2).
 #
 # Usage:  bash scripts/link-down-smoke.sh [PROTOCOL...]
-#         (default: rip ripng ospf ospf3 isis bgp)
+#         (default: rip ripng ospf ospf3 babel isis bgp)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,7 +32,7 @@ if [[ ! -x "$WREN" ]]; then
   (cd "$REPO" && cargo build -p wren-daemon)
 fi
 
-PROTOCOLS="${*:-rip ripng ospf ospf3 isis bgp}"
+PROTOCOLS="${*:-rip ripng ospf ospf3 babel isis bgp}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 

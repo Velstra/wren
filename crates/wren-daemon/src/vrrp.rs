@@ -15,6 +15,7 @@
 //! IPv6); an IPv6 virtual router sources its advertisements from the interface's
 //! link-local address, as the RFC requires.
 
+use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -807,8 +808,9 @@ pub async fn run(
                     let idx = instances.len();
                     instances.push(start_instance(idx, cfg, ifindex, sock, &adv_tx).await);
                 }
+                let mut present = Present::default();
                 for (idx, inst) in instances.iter_mut().enumerate() {
-                    poll_primary(inst, idx, &adv_tx).await;
+                    poll_primary(inst, idx, &adv_tx, &mut present).await;
                     poll_tracking(inst).await;
                 }
             }
@@ -1295,7 +1297,12 @@ async fn apply_actions(inst: &mut Instance, actions: Vec<Action>) {
 
 /// DHCP and address changes can occur after the daemon starts. Never elect
 /// ourselves using an unspecified address or a VIP left by an earlier election.
-async fn poll_primary(inst: &mut Instance, idx: usize, adv_tx: &mpsc::Sender<AdvIn>) {
+async fn poll_primary(
+    inst: &mut Instance,
+    idx: usize,
+    adv_tx: &mpsc::Sender<AdvIn>,
+    present: &mut Present,
+) {
     let election_index = iface_index(&inst.ifname);
     let address_index = iface_index(&inst.addr_ifname);
     let address_mac = read_mac(&inst.addr_ifname);
@@ -1304,7 +1311,11 @@ async fn poll_primary(inst: &mut Instance, idx: usize, adv_tx: &mpsc::Sender<Adv
         && address_index.is_some()
         && address_mac.is_some()
     {
-        iface_primary(&inst.ifname, inst.ipv6, &inst.addresses)
+        let Some(addresses) = present.on(&inst.ifname) else {
+            // Not known now, which is no reason to give up the election.
+            return;
+        };
+        primary_among(addresses, inst.ipv6, &inst.addresses)
     } else {
         None
     };
@@ -1325,7 +1336,8 @@ async fn poll_primary(inst: &mut Instance, idx: usize, adv_tx: &mpsc::Sender<Adv
         // reconciliation. A master must repair ownership, rather than keep
         // advertising forever with no reachable VIP.
         if inst.fsm.state() == wren_vrrp::State::Master
-            && iface_addresses(&inst.addr_ifname)
+            && present
+                .on(&inst.addr_ifname)
                 .is_some_and(|present| inst.addresses.iter().any(|vip| !present.contains(vip)))
         {
             apply_actions(inst, vec![Action::AssumeVip]).await;
@@ -1750,9 +1762,27 @@ fn bind_to_device(fd: i32, ifname: &str) -> Result<()> {
 /// The primary address of `ifname` for the family: the first global IPv4, or the
 /// interface's IPv6 link-local (the source VRRPv3 uses for IPv6 advertisements).
 fn iface_primary(ifname: &str, ipv6: bool, virtual_addresses: &[IpAddr]) -> Option<IpAddr> {
-    iface_addresses(ifname)?
-        .into_iter()
-        .find(|ip| eligible_primary(*ip, ipv6, virtual_addresses))
+    primary_among(&iface_addresses(ifname)?, ipv6, virtual_addresses)
+}
+
+fn primary_among(present: &[IpAddr], ipv6: bool, virtual_addresses: &[IpAddr]) -> Option<IpAddr> {
+    let mut present = present.iter().copied();
+    present.find(|ip| eligible_primary(*ip, ipv6, virtual_addresses))
+}
+
+/// The addresses of the interfaces in one round over all virtual routers, which reads
+/// those of each interface once.
+#[derive(Default)]
+struct Present(HashMap<String, Option<Vec<IpAddr>>>);
+
+impl Present {
+    /// `None` if they could not be read.
+    fn on(&mut self, ifname: &str) -> Option<&[IpAddr]> {
+        if !self.0.contains_key(ifname) {
+            self.0.insert(ifname.into(), iface_addresses(ifname));
+        }
+        self.0[ifname].as_deref()
+    }
 }
 
 /// The addresses `ifname` has now. They are listed each time: the kernel listener would tell
@@ -1980,6 +2010,44 @@ pub fn parse_vrrp_query(line: &str) -> Option<VrrpQuery> {
 
 #[cfg(test)]
 mod tests {
+    /// The election goes on if the kernel cannot list the addresses for once. It ends when
+    /// the address is known to be gone.
+    #[tokio::test]
+    async fn addresses_that_cannot_be_read_do_not_end_the_election() {
+        let cfg = InstanceConfig {
+            interface: "lo".into(),
+            vrid: 7,
+            priority: 100,
+            advert_int_cs: 100,
+            preempt: true,
+            addresses: vec!["192.0.2.100".parse().unwrap()],
+            address_interface: "lo".into(),
+            prefix_len: 24,
+            track_interfaces: Vec::new(),
+            priority_decrement: 0,
+        };
+        let index = iface_index("lo").unwrap();
+        let (adv_tx, _adv_rx) = mpsc::channel(1);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // It has no address that identifies this router, so it does not start yet.
+        let mut inst = start_instance(0, cfg, index, socket, &adv_tx).await;
+        assert_eq!(inst.fsm.state(), wren_vrrp::State::Initialize);
+        inst.primary = "192.0.2.1".parse().unwrap();
+        inst.fsm.set_local_primary(inst.primary);
+        let actions = inst.fsm.on_startup();
+        apply_actions(&mut inst, actions).await;
+        let read = |found| Present([("lo".to_string(), found)].into());
+
+        for (found, state) in [
+            (Some(vec![inst.primary]), wren_vrrp::State::Backup),
+            (None, wren_vrrp::State::Backup),
+            (Some(Vec::new()), wren_vrrp::State::Initialize),
+        ] {
+            poll_primary(&mut inst, 0, &adv_tx, &mut read(found)).await;
+            assert_eq!(inst.fsm.state(), state);
+        }
+    }
+
     #[test]
     fn an_ineligible_request_still_says_whether_state_is_held() {
         let held = |agent: Option<wren_ha::Agent>, now| {

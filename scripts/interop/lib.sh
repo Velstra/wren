@@ -249,10 +249,7 @@ wren_stop() {
 
 wren_cli() { "$WREN" --socket "$WREN_SOCK" "$@" 2>&1; }
 
-# Reload the configuration. Wren refuses while it compares the kernel with its RIB
-# ("busy; retry later"), so ask again.
-wren_reload() { wait_until 10 "Wren takes the reload" wren_reload_once; }
-wren_reload_once() { wren_cli reload >>"$CASE_DIR/wren-reload.txt"; }
+wren_reload() { wren_cli reload >>"$CASE_DIR/wren-reload.txt"; }
 
 # ---------------------------------------------------------------------------
 # FRR (zebra + bgpd [+ bfdd]) in the peer namespace.

@@ -29,6 +29,7 @@ mod bmp_feed;
 mod connected;
 mod control;
 mod ecmp;
+mod ended;
 mod fib;
 mod fibwatch;
 #[cfg(feature = "igmp")]
@@ -461,7 +462,7 @@ async fn main() -> Result<()> {
     // this task must continue polling. Completion remains separately readable.
     let (reload_tx, reload_rx) = mpsc::channel::<router::RouterReload>(1);
     let (reload_requests_tx, mut reload_requests_rx) =
-        mpsc::channel::<tokio::sync::oneshot::Sender<router::ReloadStatus>>(1);
+        mpsc::channel::<tokio::sync::oneshot::Sender<router::ReloadStatus>>(QUERY_QUEUE);
     let (reload_status, mut reload_progress) = tokio::sync::watch::channel(startup.status());
     // SIGHUP BGP neighbour hot-reload → the BGP task. On SIGHUP the reload task diffs the
     // re-read neighbour set against the running one and sends the add/remove delta here;
@@ -543,7 +544,13 @@ async fn main() -> Result<()> {
     // daemon.
     // Startup-spawned engines call `mark_started` below (getting their stop signal from
     // it); their respawn closures are registered just before the reload task.
-    let mut supervisor = reload::Supervisor::new(shutdown_tx.clone());
+    // `reporter` has the router withdraw the routes of an engine that ends.
+    let reporter = ended::Reporter::new(
+        updates_tx.clone(),
+        reload_status.clone(),
+        shutdown_tx.clone(),
+    );
+    let mut supervisor = reload::Supervisor::new(shutdown_tx.clone(), reporter.clone());
 
     // Start the single BFD engine if any protocol enables it; protocols register
     // their peers over `bfd_register` once their sessions warrant it.
@@ -678,18 +685,21 @@ async fn main() -> Result<()> {
                 let (qrx, qroute) = query::open(&vrrp_query_route, QUERY_QUEUE);
                 let shutdown = supervisor.mark_started("vrrp", vrrp_sig(&cfg), vec![qroute]);
                 let ha = cfg.ha.clone();
-                proto_handles.push(tokio::spawn(async move {
-                    let result = if let Some(ha) = ha {
-                        vrrp::run_ha(instances, ha, qrx, shutdown).await
-                    } else {
-                        vrrp::run(instances, qrx, shutdown).await
-                    };
-                    if let Err(e) = result {
-                        error!(error = format_args!("{e:#}"), "VRRP engine stopped");
-                    }
-                }));
+                proto_handles.push(supervisor.watch(
+                    "vrrp",
+                    tokio::spawn(async move {
+                        if let Some(ha) = ha {
+                            vrrp::run_ha(instances, ha, qrx, shutdown).await
+                        } else {
+                            vrrp::run(instances, qrx, shutdown).await
+                        }
+                    }),
+                ));
             }
-            Err(e) => error!(error = %e, "VRRP not started"),
+            Err(e) => {
+                error!(error = %e, "VRRP not started");
+                reporter.set_failed("vrrp", e.to_string());
+            }
         }
     }
 
@@ -732,8 +742,9 @@ async fn main() -> Result<()> {
         let breg = bfd_register_tx.clone();
         let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ripcfg_bfd);
         let sd = supervisor.mark_started("rip", rip_sig(&cfg), parked);
-        proto_handles.push(tokio::spawn(async move {
-            if let Err(e) = rip::run(
+        proto_handles.push(supervisor.watch(
+            "rip",
+            tokio::spawn(rip::run(
                 interfaces,
                 rip_table,
                 tx,
@@ -745,12 +756,8 @@ async fn main() -> Result<()> {
                 bnotify,
                 bdrx,
                 sd,
-            )
-            .await
-            {
-                error!(error = %e, "RIP engine stopped");
-            }
-        }));
+            )),
+        ));
     }
 
     // Spawn the RIPng (IPv6) engine if it is configured.
@@ -779,13 +786,17 @@ async fn main() -> Result<()> {
         let (qrx, qroute) = query::open(&ripng_query_route, QUERY_QUEUE);
         parked.push(qroute);
         let sd = supervisor.mark_started("ripng", ripng_sig(&cfg), parked);
-        proto_handles.push(tokio::spawn(async move {
-            if let Err(e) =
-                ripng::run(interfaces, tx, redist_rx, redistribute_metric, qrx, sd).await
-            {
-                error!(error = %e, "RIPng engine stopped");
-            }
-        }));
+        proto_handles.push(supervisor.watch(
+            "ripng",
+            tokio::spawn(ripng::run(
+                interfaces,
+                tx,
+                redist_rx,
+                redistribute_metric,
+                qrx,
+                sd,
+            )),
+        ));
     }
 
     // Spawn the OSPFv2 engine if it is configured.
@@ -813,15 +824,17 @@ async fn main() -> Result<()> {
                 let breg = bfd_register_tx.clone();
                 let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ospfcfg.bfd);
                 let sd = supervisor.mark_started("ospf", ospf_sig(&cfg), parked);
-                proto_handles.push(tokio::spawn(async move {
-                    if let Err(e) =
-                        ospf::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
-                    {
-                        error!(error = %e, "OSPF engine stopped");
-                    }
-                }));
+                proto_handles.push(supervisor.watch(
+                    "ospf",
+                    tokio::spawn(ospf::run(
+                        run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd,
+                    )),
+                ));
             }
-            Err(e) => error!(error = %e, "OSPF not started"),
+            Err(e) => {
+                error!(error = %e, "OSPF not started");
+                reporter.set_failed("ospf", e.to_string());
+            }
         }
     }
 
@@ -848,15 +861,17 @@ async fn main() -> Result<()> {
                 let breg = bfd_register_tx.clone();
                 let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, ospf3cfg.bfd);
                 let sd = supervisor.mark_started("ospf3", ospf3_sig(&cfg), parked);
-                proto_handles.push(tokio::spawn(async move {
-                    if let Err(e) =
-                        ospf3::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
-                    {
-                        error!(error = %e, "OSPFv3 engine stopped");
-                    }
-                }));
+                proto_handles.push(supervisor.watch(
+                    "ospf3",
+                    tokio::spawn(ospf3::run(
+                        run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd,
+                    )),
+                ));
             }
-            Err(e) => error!(error = %e, "OSPFv3 not started"),
+            Err(e) => {
+                error!(error = %e, "OSPFv3 not started");
+                reporter.set_failed("ospf3", e.to_string());
+            }
         }
     }
 
@@ -979,8 +994,9 @@ async fn main() -> Result<()> {
                 };
                 let sd = shutdown_tx.subscribe();
                 let rcrx = bgp_reload_rx.take().expect("bgp reload rx taken once");
-                proto_handles.push(tokio::spawn(async move {
-                    if let Err(e) = bgp::run(
+                proto_handles.push(reporter.watch(
+                    "bgp",
+                    tokio::spawn(bgp::run(
                         run_cfg,
                         tx,
                         qrx,
@@ -993,12 +1009,8 @@ async fn main() -> Result<()> {
                         sd,
                         rcrx,
                         vpn_io,
-                    )
-                    .await
-                    {
-                        error!(error = %e, "BGP engine stopped");
-                    }
-                }));
+                    )),
+                ));
                 // Register each `bfd = true` neighbour with the BFD engine (RFC 5880).
                 // When BFD reports the peer down, the engine notifies `bfd_down_tx`,
                 // which the BGP engine reads to tear the session down.
@@ -1006,7 +1018,10 @@ async fn main() -> Result<()> {
                 bgp_bfd_sessions =
                     Some(bfd_bgp::BgpSessions::start(&cfg, bgpcfg, register, notify).await);
             }
-            Err(e) => error!(error = %e, "BGP not started"),
+            Err(e) => {
+                error!(error = %e, "BGP not started");
+                reporter.set_failed("bgp", e.to_string());
+            }
         }
     }
 
@@ -1041,15 +1056,17 @@ async fn main() -> Result<()> {
                 let breg = bfd_register_tx.clone();
                 let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, babelcfg.bfd);
                 let sd = supervisor.mark_started("babel", babel_sig(&cfg), parked);
-                proto_handles.push(tokio::spawn(async move {
-                    if let Err(e) =
-                        babel::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
-                    {
-                        error!(error = %e, "Babel engine stopped");
-                    }
-                }));
+                proto_handles.push(supervisor.watch(
+                    "babel",
+                    tokio::spawn(babel::run(
+                        run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd,
+                    )),
+                ));
             }
-            Err(e) => error!(error = %e, "Babel not started"),
+            Err(e) => {
+                error!(error = %e, "Babel not started");
+                reporter.set_failed("babel", e.to_string());
+            }
         }
     }
 
@@ -1073,22 +1090,24 @@ async fn main() -> Result<()> {
                 if mccfg.igmp.unwrap_or(true) {
                     let sd = shutdown_tx.subscribe();
                     let run_cfg = run_cfg.clone();
-                    proto_handles.push(tokio::spawn(async move {
-                        if let Err(e) = igmp::run(run_cfg, sd).await {
-                            error!(error = %e, "IGMP querier stopped");
-                        }
-                    }));
+                    proto_handles
+                        .push(reporter.watch("igmp", tokio::spawn(igmp::run(run_cfg, sd))));
                 }
                 if mccfg.mld.unwrap_or(false) {
                     let sd = shutdown_tx.subscribe();
-                    proto_handles.push(tokio::spawn(async move {
-                        if let Err(e) = mld::run(run_cfg, sd).await {
-                            error!(error = %e, "MLD querier stopped");
-                        }
-                    }));
+                    proto_handles.push(reporter.watch("mld", tokio::spawn(mld::run(run_cfg, sd))));
                 }
             }
-            Err(e) => error!(error = %e, "IGMP/MLD not started"),
+            Err(e) => {
+                error!(error = %e, "IGMP/MLD not started");
+                let asked = [
+                    ("igmp", mccfg.igmp.unwrap_or(true)),
+                    ("mld", mccfg.mld.unwrap_or(false)),
+                ];
+                for (engine, _) in asked.into_iter().filter(|(_, is_asked)| *is_asked) {
+                    reporter.set_failed(engine, e.to_string());
+                }
+            }
         }
     }
 
@@ -1105,13 +1124,13 @@ async fn main() -> Result<()> {
                         .take()
                         .expect("pim membership rx taken once");
                     let qrx = pim_queries_rx.take().expect("pim queries rx taken once");
-                    proto_handles.push(tokio::spawn(async move {
-                        if let Err(e) = pim::run(run_cfg, mrx, qrx, sd).await {
-                            error!(error = %e, "PIM-SM router stopped");
-                        }
-                    }));
+                    proto_handles
+                        .push(reporter.watch("pim", tokio::spawn(pim::run(run_cfg, mrx, qrx, sd))));
                 }
-                Err(e) => error!(error = %e, "PIM-SM not started"),
+                Err(e) => {
+                    error!(error = %e, "PIM-SM not started");
+                    reporter.set_failed("pim", e.to_string());
+                }
             }
         }
     }
@@ -1147,15 +1166,17 @@ async fn main() -> Result<()> {
                 let breg = bfd_register_tx.clone();
                 let (bnotify, bdrx) = bfd_generation(&bfd_launcher, &cfg, isiscfg.bfd);
                 let sd = supervisor.mark_started("isis", isis_sig(&cfg), parked);
-                proto_handles.push(tokio::spawn(async move {
-                    if let Err(e) =
-                        isis::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd).await
-                    {
-                        error!(error = %e, "IS-IS engine stopped");
-                    }
-                }));
+                proto_handles.push(supervisor.watch(
+                    "isis",
+                    tokio::spawn(isis::run(
+                        run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, sd,
+                    )),
+                ));
             }
-            Err(e) => error!(error = %e, "IS-IS not started"),
+            Err(e) => {
+                error!(error = %e, "IS-IS not started");
+                reporter.set_failed("isis", e.to_string());
+            }
         }
     }
 
@@ -1168,14 +1189,14 @@ async fn main() -> Result<()> {
             let (qrx, qroute) = query::open(&spb_query_route, QUERY_QUEUE);
             let (srx, sroute) = spb::open_subscribe(&spb_subscribe_route, QUERY_QUEUE);
             let sd = supervisor.mark_started("spb", spb_sig(&cfg), vec![qroute, sroute]);
-            proto_handles.push(tokio::spawn(async move {
-                if let Err(e) = spb::run(settings, qrx, srx, sd).await {
-                    error!(error = format_args!("{e:#}"), "SPB engine stopped");
-                }
-            }));
+            proto_handles
+                .push(supervisor.watch("spb", tokio::spawn(spb::run(settings, qrx, srx, sd))));
         }
         Ok(None) => {}
-        Err(e) => error!(error = %e, "SPB not started"),
+        Err(e) => {
+            error!(error = %e, "SPB not started");
+            reporter.set_failed("spb", e.to_string());
+        }
     }
 
     // Register each dynamic protocol's hot-reload behaviour with the supervisor: how to
@@ -1214,13 +1235,9 @@ async fn main() -> Result<()> {
                 let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ospfcfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let join = tokio::spawn(async move {
-                    if let Err(e) =
-                        ospf::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
-                    {
-                        error!(error = %e, "OSPF engine stopped");
-                    }
-                });
+                let join = tokio::spawn(ospf::run(
+                    run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop,
+                ));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1252,13 +1269,9 @@ async fn main() -> Result<()> {
                 let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ospf3cfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let join = tokio::spawn(async move {
-                    if let Err(e) =
-                        ospf3::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
-                    {
-                        error!(error = %e, "OSPFv3 engine stopped");
-                    }
-                });
+                let join = tokio::spawn(ospf3::run(
+                    run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop,
+                ));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1298,16 +1311,10 @@ async fn main() -> Result<()> {
                 let (bnotify, bdrx) = bfd_generation(&bfd, cfg, ripcfg_bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let join = tokio::spawn(async move {
-                    if let Err(e) = rip::run(
+                let join = tokio::spawn(rip::run(
                         interfaces, rip_table, tx, redist_rx, metric, qrx, ripcfg_bfd, breg,
                         bnotify, bdrx, stop,
-                    )
-                    .await
-                    {
-                        error!(error = %e, "RIP engine stopped");
-                    }
-                });
+                    ));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1339,11 +1346,7 @@ async fn main() -> Result<()> {
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 parked.push(qroute);
                 let tx = updates_tx.clone();
-                let join = tokio::spawn(async move {
-                    if let Err(e) = ripng::run(interfaces, tx, redist_rx, metric, qrx, stop).await {
-                        error!(error = %e, "RIPng engine stopped");
-                    }
-                });
+                let join = tokio::spawn(ripng::run(interfaces, tx, redist_rx, metric, qrx, stop));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1384,13 +1387,9 @@ async fn main() -> Result<()> {
                 let (bnotify, bdrx) = bfd_generation(&bfd, cfg, babelcfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let join = tokio::spawn(async move {
-                    if let Err(e) =
-                        babel::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
-                    {
-                        error!(error = %e, "Babel engine stopped");
-                    }
-                });
+                let join = tokio::spawn(babel::run(
+                    run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop,
+                ));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1431,13 +1430,9 @@ async fn main() -> Result<()> {
                 let (bnotify, bdrx) = bfd_generation(&bfd, cfg, isiscfg.bfd);
                 let tx = updates_tx.clone();
                 let breg = breg.clone();
-                let join = tokio::spawn(async move {
-                    if let Err(e) =
-                        isis::run(run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop).await
-                    {
-                        error!(error = %e, "IS-IS engine stopped");
-                    }
-                });
+                let join = tokio::spawn(isis::run(
+                    run_cfg, tx, redist_rx, qrx, breg, bnotify, bdrx, stop,
+                ));
                 Some(reload::SpawnOut { join, parked })
             }),
         );
@@ -1462,13 +1457,10 @@ async fn main() -> Result<()> {
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let ha = cfg.ha.clone();
                 let join = tokio::spawn(async move {
-                    let result = if let Some(ha) = ha {
+                    if let Some(ha) = ha {
                         vrrp::run_ha(instances, ha, qrx, stop).await
                     } else {
                         vrrp::run(instances, qrx, stop).await
-                    };
-                    if let Err(e) = result {
-                        error!(error = format_args!("{e:#}"), "VRRP engine stopped");
                     }
                 });
                 Some(reload::SpawnOut {
@@ -1497,11 +1489,7 @@ async fn main() -> Result<()> {
                 };
                 let (qrx, qroute) = query::open(&query_route, QUERY_QUEUE);
                 let (srx, sroute) = spb::open_subscribe(&subscribe_route, QUERY_QUEUE);
-                let join = tokio::spawn(async move {
-                    if let Err(e) = spb::run(settings, qrx, srx, stop).await {
-                        error!(error = format_args!("{e:#}"), "SPB engine stopped");
-                    }
-                });
+                let join = tokio::spawn(spb::run(settings, qrx, srx, stop));
                 Some(reload::SpawnOut {
                     join,
                     parked: vec![qroute, sroute],
@@ -1598,7 +1586,9 @@ async fn main() -> Result<()> {
                         let start = || bfd_launcher.ensure_running(|| bfd_engine_config(bfd));
                         sessions.reload(&reloaded.cfg, start).await;
                     }
-                    apply_protocol_reload(reloaded, &bgp_reload_tx, &mut bgp_running, &mut supervisor);
+                    let has_started = apply_protocol_reload(
+                        reloaded, &bgp_reload_tx, &mut bgp_running, &mut supervisor);
+                    reloads.on_followed(has_started);
                 }
             }
             _ = received(&mut hup) => reloads.on_hangup(),
@@ -2459,10 +2449,7 @@ fn begin_reload(
         (receipt, None)
     };
     if receipt.in_flight {
-        return reject(
-            receipt,
-            "routing reconciliation busy; generation unchanged; retry later",
-        );
+        return reject(receipt, control::RELOAD_BUSY);
     }
     let reloaded = match reload_config(config_path) {
         Ok(config) => config,
@@ -2500,12 +2487,9 @@ fn begin_reload(
             "routing queue unavailable; running generation unchanged",
         );
     }
-    receipt.generation = generation;
-    receipt.state = "pending";
-    receipt.pending_prefixes = reloaded.statics.len();
-    receipt.detail = None;
-    receipt.in_flight = true;
-    status.send_replace(receipt.clone());
+    // In place: an engine may have failed while the file was read.
+    status.send_modify(|status| status.admit(generation, reloaded.statics.len()));
+    receipt.clone_from(&status.borrow());
     info!(
         generation,
         "routing generation admitted; convergence pending"
@@ -2514,13 +2498,14 @@ fn begin_reload(
 }
 
 /// Existing protocol reload consumers run only after routing reconciliation.
-/// Their adjacency convergence is deliberately outside the routing receipt.
+/// Their adjacency convergence is deliberately outside the routing receipt. Returns whether
+/// an engine was started.
 fn apply_protocol_reload(
     reloaded: ReloadedConfig,
     bgp_reload_tx: &mpsc::Sender<bgp::BgpReconfig>,
     bgp_running: &mut bgp_reload::Running,
     supervisor: &mut reload::Supervisor,
-) {
+) -> bool {
     // BGP: hand the neighbours that come and go to the engine, and name every other
     // change, which the engine does not take over.
     let peers = reloaded.bgp_peers.unwrap_or_default();
@@ -2548,7 +2533,7 @@ fn apply_protocol_reload(
     // stop, or restart just the ones whose enable flag or effective settings changed.
     #[cfg(feature = "vrrp")]
     connected::set_virtual_addresses(managed_addresses(&reloaded.cfg));
-    supervisor.apply(&reloaded.cfg);
+    supervisor.apply(&reloaded.cfg)
 }
 
 /// Resolve each VRF's `import` / `export` route-maps to compiled filters, keyed by the
@@ -4423,6 +4408,29 @@ mod tests {
         assert_eq!(*status.borrow(), current);
     }
 
+    /// A refused reload is an answer, not a state: what fails after it is shown.
+    #[test]
+    fn a_failure_after_a_rejected_reload_is_shown() {
+        let baseline = ReloadBaseline::new(
+            &wren_config::Config::default(),
+            &router::ImportFilters::new(),
+            &std::collections::HashMap::new(),
+        );
+        let (status, _) = tokio::sync::watch::channel(router::ReloadStatus::startup());
+        let (updates, shutdown) = (mpsc::channel(1).0, tokio::sync::watch::channel(false).0);
+        let reporter = ended::Reporter::new(updates, status.clone(), shutdown);
+        let (tx, _rx) = mpsc::channel(1);
+        reporter.set_failed("rip", "no socket".into());
+        let file = std::path::Path::new("/not/a/config");
+        let (reply, _) = begin_reload(file, &baseline, &tx, &status);
+        assert_eq!(reply.state, "rejected");
+        assert!(!reply.render().contains("rip"));
+        reporter.set_failed("vrrp", "read-only".into());
+        let shown = status.borrow().render();
+        assert!(shown.contains("generation 0\nstate degraded\n"), "{shown}");
+        assert!(shown.contains("vrrp stopped: read-only"), "{shown}");
+    }
+
     #[test]
     fn reload_admission_requires_restart_for_dynamic_import_and_structural_vrf_changes() {
         let cfg = wren_config::Config::default();
@@ -4675,7 +4683,8 @@ mod tests {
     ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (global, _) = tokio::sync::watch::channel(false);
-        let mut supervisor = reload::Supervisor::new(global);
+        let reporter = ended::Reporter::unheard(&global);
+        let mut supervisor = reload::Supervisor::new(global, reporter);
         let spawned = std::sync::Arc::new(AtomicUsize::new(0));
         let count = spawned.clone();
         supervisor.register(
@@ -4686,6 +4695,7 @@ mod tests {
                 Some(reload::SpawnOut {
                     join: tokio::spawn(async move {
                         let _ = stop.wait_for(|stopped| *stopped).await;
+                        Ok(())
                     }),
                     parked: Vec::new(),
                 })
@@ -4970,7 +4980,8 @@ default = "reject"
         let (registry, targets) = tokio::sync::watch::channel(router::RedistTargets::new());
         let (seen_tx, mut seen) = mpsc::unbounded_channel::<(String, Redistribution)>();
         let (global, _) = tokio::sync::watch::channel(false);
-        let mut supervisor = reload::Supervisor::new(global);
+        let reporter = ended::Reporter::unheard(&global);
+        let mut supervisor = reload::Supervisor::new(global, reporter);
         // A test engine redistributing static routes; each generation reports what it
         // is sent, tagged with the router-id it was started from.
         supervisor.register(
@@ -4998,6 +5009,7 @@ default = "reject"
                             _ = stop.wait_for(|stopped| *stopped) => break,
                         }
                     }
+                    Ok(())
                 });
                 Some(reload::SpawnOut { join, parked })
             }),

@@ -21,7 +21,7 @@
 #   * the daemon starts again while the link is down: once it is up, the route is learned.
 #
 # Usage:  bash scripts/late-interface-smoke.sh [PROTOCOL...]
-#         (default: rip ripng ospf ospf3 isis bgp)
+#         (default: rip ripng ospf ospf3 babel isis bgp)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,7 +34,7 @@ if [[ ! -x "$WREN" ]]; then
   (cd "$REPO" && cargo build -p wren-daemon)
 fi
 
-PROTOCOLS="${*:-rip ripng ospf ospf3 isis bgp}"
+PROTOCOLS="${*:-rip ripng ospf ospf3 babel isis bgp}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 

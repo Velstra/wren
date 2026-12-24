@@ -185,6 +185,30 @@ pub fn elect_dr_bdr(candidates: &[Candidate], self_id: Ipv4Addr) -> (Ipv4Addr, I
     (dr, bdr)
 }
 
+/// The event that a Hello causes on an interface in `state` (§9.2, §10.5).
+///
+/// `before` and `after` are its sender as it was and as it is now, `None` while it does not
+/// hear us: such a router has no say in the election. `names_backup` tells whether the Hello
+/// names a Backup Designated Router, whoever that is.
+pub fn hello_event(
+    state: InterfaceState,
+    before: Option<&Candidate>,
+    after: Option<&Candidate>,
+    names_backup: bool,
+) -> Option<InterfaceEvent> {
+    // Its priority, and whether it declares itself the DR or the BDR.
+    let claim = |c: &Candidate| {
+        let is_dr = c.declared_dr == c.router_id;
+        (c.priority, is_dr, c.declared_bdr == c.router_id)
+    };
+    let (before, after) = (before.map(claim), after.map(claim));
+    if state == InterfaceState::Waiting {
+        let (_, is_dr, is_bdr) = after?;
+        return (is_bdr || is_dr && !names_backup).then_some(InterfaceEvent::BackupSeen);
+    }
+    (before != after).then_some(InterfaceEvent::NeighborChange)
+}
+
 /// One router's view of an interface (§9.1): its identity and priority, the
 /// interface type, the current state and the elected DR/BDR.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -213,6 +237,27 @@ impl Interface {
             state: InterfaceState::Down,
             dr: Ipv4Addr::UNSPECIFIED,
             bdr: Ipv4Addr::UNSPECIFIED,
+        }
+    }
+
+    /// Take back the role from before a graceful restart (RFC 3623 §2): `said`, a neighbour
+    /// that hears us, still gives it to us. That counts only from a router that has the other
+    /// role, or if nobody has it; from another one we would not know who has it. Returns
+    /// whether the wait is over: an election has to follow.
+    pub fn resume_role(&mut self, said: &Candidate, names_backup: bool) -> bool {
+        let is_dr = said.declared_dr == said.router_id;
+        let is_bdr = said.declared_bdr == said.router_id;
+        if self.state != InterfaceState::Waiting {
+            return false;
+        }
+        if said.declared_dr == self.router_id && (is_bdr || !names_backup) {
+            self.dr = self.router_id;
+            true
+        } else if said.declared_bdr == self.router_id && is_dr {
+            self.bdr = self.router_id;
+            true
+        } else {
+            false
         }
     }
 

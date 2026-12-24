@@ -142,6 +142,9 @@ async fn forward(
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => return Some(error),
         }
+        // Without a pause in the changes there is none here either, and the timers of the
+        // engines would not go off meanwhile.
+        tokio::task::yield_now().await;
     }
 }
 

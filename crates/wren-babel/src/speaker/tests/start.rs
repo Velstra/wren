@@ -67,6 +67,34 @@ fn an_interface_that_appears_later_starts_with_a_retraction_too() {
         .all(Option::is_some));
 }
 
+/// A neighbour uses the link after two Hellos, so the first one does not wait for the next
+/// round. It is not sent at once either: a neighbour that starts at the same time, as when a
+/// cable is plugged in, would not be listening yet.
+#[test]
+fn an_interface_that_can_send_gets_a_hello_soon() {
+    let hellos = |outputs: &[Output], iface: u32| {
+        let is_hello = |t: &Tlv| matches!(t, Tlv::Hello { .. });
+        let sent = outputs.iter().filter(|o| match o {
+            Output::Send { iface: i, data, .. } if *i == iface => {
+                Packet::decode(data).unwrap().body.iter().any(is_hello)
+            }
+            _ => false,
+        });
+        sent.count()
+    };
+    let mut s = Speaker::new(rid(1), 1, Limits::default(), 0);
+    run_from(&mut s, 0, 500);
+    s.set_interface(2, None, None, 500);
+    assert_eq!(hellos(&run_from(&mut s, 500, 1000), 2), 0);
+    s.set_interface(2, Some(ll(1)), None, 1000);
+    assert_eq!(hellos(&run_from(&mut s, 1000, 1050), 2), 0);
+    assert_eq!(hellos(&run_from(&mut s, 1050, 1200), 2), 1);
+    // The next ones keep to the interval, also if the address is learned again.
+    s.set_interface(2, Some(ll(1)), None, 1200);
+    assert_eq!(hellos(&run_from(&mut s, 1200, 5000), 2), 0);
+    assert_eq!(hellos(&run_from(&mut s, 5000, 5200), 2), 1);
+}
+
 /// A router crashes, is back at once and announces another prefix than before. The old
 /// one is gone, and does not come back when the link is usable again after two Hellos.
 #[test]

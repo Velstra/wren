@@ -220,7 +220,7 @@ pub struct ConnectedNet {
 /// Discover the IPv4/IPv6 networks directly attached to `ifnames`, each once.
 /// Interfaces not in the list, non-contiguous netmasks, IPv6 link-local prefixes and
 /// the host-only addresses [`IfaceAddrs::of`] leaves out are skipped.
-#[cfg(any(feature = "rip", feature = "babel"))]
+#[cfg(feature = "rip")]
 pub fn discover(ifnames: &[String]) -> io::Result<Vec<ConnectedNet>> {
     Ok(IfaceAddrs::read()?.attached(ifnames))
 }

@@ -62,6 +62,7 @@ use wren_isis::{
 };
 
 use crate::connected::{self, IfaceAddrs};
+use crate::ended::connected_source;
 use crate::links::Housekeeping;
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::setsockopt_struct;
@@ -498,6 +499,9 @@ struct Isis {
     v6_reach: Vec<Prefix>,
     /// The interface of each of them, as announced to the RIB.
     connected: BTreeMap<Prefix, String>,
+    /// Whether the router was told which ones there are, and so which are left from the
+    /// engine before this one.
+    is_told: bool,
     /// Routes redistributed from the RIB (other protocols), advertised as IP/IPv6
     /// reachability in our own LSP at their stored metric. Prefix → metric.
     ext_v4: BTreeMap<Prefix, u32>,
@@ -809,6 +813,7 @@ pub async fn run(
         v4_reach: Vec::new(),
         v6_reach: Vec::new(),
         connected: BTreeMap::new(),
+        is_told: false,
         ext_v4: BTreeMap::new(),
         ext_v6: BTreeMap::new(),
         leaked_into_l2: BTreeMap::new(),
@@ -992,16 +997,18 @@ impl Isis {
         let links = self.ifaces.iter().map(|i| &i.name);
         let found = addrs.attached(links.chain(&self.loopbacks)).into_iter();
         let found: BTreeMap<Prefix, String> = found.map(|net| (net.prefix, net.ifname)).collect();
-        if found == self.connected {
+        let is_changed = found != self.connected;
+        if !is_changed && self.is_told {
             return false;
         }
+        let source = connected_source("isis");
         for prefix in self.connected.keys().filter(|p| !found.contains_key(p)) {
             info!(%prefix, "IS-IS no longer advertising connected network");
             let withdraw = RouteUpdate::Withdraw {
                 table: self.cfg.vrf_table,
                 prefix: *prefix,
                 protocol: Protocol::Connected,
-                source: 0,
+                source,
             };
             let _ = self.updates.send(withdraw).await;
         }
@@ -1012,15 +1019,24 @@ impl Isis {
             info!(%prefix, interface = %ifname, "IS-IS advertising connected network");
             let nexthops = vec![NextHop::dev(ifname.clone())];
             let route = Route::new(*prefix, Protocol::Connected, nexthops, 0);
-            let announce = RouteUpdate::Announce(route.with_table(self.cfg.vrf_table));
-            let _ = self.updates.send(announce).await;
+            let route = route.with_table(self.cfg.vrf_table).with_source(source);
+            let _ = self.updates.send(RouteUpdate::Announce(route)).await;
             // It takes precedence over a redistributed route.
             self.ext_v4.remove(prefix);
             self.ext_v6.remove(prefix);
         }
+        if !self.is_told {
+            self.is_told = true;
+            let attached = RouteUpdate::Attached {
+                engine: "isis",
+                table: self.cfg.vrf_table,
+                networks: found.keys().copied().collect(),
+            };
+            let _ = self.updates.send(attached).await;
+        }
         (self.v4_reach, self.v6_reach) = found.keys().partition(|p| p.is_ipv4());
         self.connected = found;
-        true
+        is_changed
     }
 
     /// Snapshot every adjacency (neighbour × active level), for `show isis
@@ -3004,6 +3020,7 @@ mod tests {
             v4_reach: vec![],
             v6_reach: vec![],
             connected: BTreeMap::new(),
+            is_told: false,
             ext_v4: BTreeMap::new(),
             ext_v6: BTreeMap::new(),
             leaked_into_l2: BTreeMap::new(),
@@ -3029,6 +3046,8 @@ mod tests {
         assert_eq!(isis.v4_reach, ["10.0.0.0/24".parse().unwrap()]);
         let announced = to_rib.try_recv();
         assert!(matches!(announced, Ok(RouteUpdate::Announce(_))));
+        let attached = to_rib.try_recv();
+        assert!(matches!(attached, Ok(RouteUpdate::Attached { .. })));
         isis.reoriginate(IsLevel::L2).await;
         isis.reoriginate_pseudonode(0, IsLevel::L2).await;
         let pn_id = LspId::new(isis.cfg.system_id, 1, 0);
@@ -3068,6 +3087,13 @@ mod tests {
             Ok(RouteUpdate::Announce(route)) => route.nexthops[0].iface.clone().unwrap(),
             _ => panic!("no announcement"),
         };
+        // Even with no network at all it says so, once.
+        assert!(!isis.follow_networks(&IfaceAddrs::default()).await);
+        let attached = to_rib.try_recv();
+        assert!(matches!(
+            attached,
+            Ok(RouteUpdate::Attached { engine: "isis", networks, .. }) if networks.is_empty()
+        ));
         for ifname in ["isist-absent0", "lo"] {
             let addrs = IfaceAddrs::for_tests(&[(ifname, "10.255.0.1", 32)]);
             assert!(isis.follow_networks(&addrs).await);

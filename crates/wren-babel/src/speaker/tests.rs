@@ -1397,9 +1397,9 @@ fn a_neighbour_is_forgotten_on_its_own_interface_only() {
     }
 }
 
-/// All neighbours on an interface that went down are lost at once, and nobody else.
+/// All neighbours on a removed interface are lost at once, and nobody else.
 #[test]
-fn an_interface_that_goes_down_takes_its_neighbours_with_it() {
+fn a_removed_interface_takes_its_neighbours_with_it() {
     const OTHER: &str = "2001:db8:2::/64";
     let mut b = Bench::new();
     b.s.set_interface(2, Some(ll(1)), None, b.now);
@@ -1409,7 +1409,7 @@ fn an_interface_that_goes_down_takes_its_neighbours_with_it() {
     b.recv_from(IFACE, 3, vec![Tlv::RouterId(rid(3)), update(OTHER, 1, 0)]);
     b.recv_from(2, PEER, vec![Tlv::RouterId(rid(2)), update(V6, 1, 50)]);
     b.run(500);
-    b.s.interface_down(IFACE, b.now);
+    b.s.remove_interface(IFACE, b.now);
     let out = b.run(200);
     assert_eq!(lost(&out), [at(IFACE, PEER), at(IFACE, 3)]);
     let left: Vec<_> = b.s.neighbours().ids().collect();
@@ -1419,6 +1419,73 @@ fn an_interface_that_goes_down_takes_its_neighbours_with_it() {
             .map(|(p, r)| (p, r.neighbour))
             .collect();
     assert_eq!(used, [(p(V6), at(2, PEER))]);
+}
+
+fn sent_on(outputs: &[Output], iface: u32) -> usize {
+    let is_there = |o: &&Output| matches!(o, Output::Send { iface: i, .. } if *i == iface);
+    outputs.iter().filter(is_there).count()
+}
+
+/// Nothing is sent on a removed interface, not even what was waiting. When it is back it
+/// starts like a new one, with the usual cost unless another one is set.
+#[test]
+fn a_removed_interface_is_silent_until_it_is_back() {
+    let mut b = Bench::new();
+    b.s.set_rxcost(IFACE, 500);
+    b.recv(vec![Tlv::RouteRequest { prefix: None }]);
+    b.s.take_outputs();
+    b.s.remove_interface(IFACE, b.now);
+    assert_eq!(sent_on(&b.run(40_000), IFACE), 0);
+    // A datagram that was still on its way.
+    b.hello(IFACE, PEER);
+    assert_eq!(b.s.neighbours().ids().count(), 0);
+
+    b.s.set_interface(IFACE, Some(ll(1)), None, b.now);
+    let out = b.run(300);
+    let is_retraction = |o: &&Output| match o {
+        Output::Send { data, .. } => {
+            let body = Packet::decode(data).unwrap().body;
+            matches!(body[..], [Tlv::RetractAll { .. }])
+        }
+        _ => false,
+    };
+    assert_eq!(out.iter().filter(is_retraction).count(), 3);
+    b.link_up(IFACE, PEER);
+    let id = at(IFACE, PEER);
+    assert_eq!(b.s.neighbours().rxcost(&id), 256);
+}
+
+/// The neighbours on a removed interface cannot acknowledge anything. A prefix that waits
+/// only for them is released, one that is lost together with them never waits, and one that
+/// others may use goes on waiting for those.
+#[test]
+fn nobody_on_a_removed_interface_is_waited_for() {
+    let withdrawn = vec![Output::Withdraw(p(V6))];
+    let (mut b, out) = retracted_bench();
+    assert_eq!(removals(&out, V6), vec![Output::Unreachable(p(V6))]);
+    b.s.remove_interface(IFACE, b.now);
+    assert_eq!(removals(&b.run(0), V6), withdrawn);
+
+    for has_other in [false, true] {
+        let mut b = Bench::new();
+        b.link_up(IFACE, 3);
+        b.s.set_interface(2, Some(ll(1)), None, b.now);
+        if has_other {
+            b.link_up(2, 4);
+        }
+        b.recv(vec![Tlv::RouterId(rid(2)), update(V6, 1, 0)]);
+        b.run(2000);
+        b.s.remove_interface(IFACE, b.now);
+        let out = b.run(200);
+        if has_other {
+            assert_eq!(removals(&out, V6), vec![Output::Unreachable(p(V6))]);
+            assert_eq!(ack_requests(&out, 4, V6).len(), 1);
+        } else {
+            assert_eq!(removals(&out, V6), withdrawn);
+        }
+        assert_eq!(sent_on(&out, IFACE), 0);
+        assert!(sent_on(&out, 2) > 0, "the retraction");
+    }
 }
 
 /// A neighbour that sends our own route back uses us, even if it had retracted another

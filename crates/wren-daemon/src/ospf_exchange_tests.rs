@@ -366,6 +366,82 @@ async fn a_dd_out_of_sequence_restarts_the_exchange() {
     sent();
 }
 
+/// Only a router that hears us sends a Database Description, so it takes the place of the
+/// Hello that says so, and is answered itself (section 10.6). Otherwise the exchange waits
+/// until the neighbour repeats it.
+#[tokio::test]
+async fn a_dd_from_a_neighbour_in_init_starts_the_exchange() {
+    // The neighbour is the master: we take its number and describe what we have.
+    let mut low = speaker(LOW, HIGH, 1500, 3).await;
+    one_way_hello(&mut low, 0, 1).await;
+    assert_eq!(state(&low), NeighborState::Init);
+    sent();
+    low.handle_dd(0, HIGH, &init_dd(1500, 7)).await;
+    assert_eq!(state(&low), NeighborState::Exchange);
+    assert_eq!(last_dd(&low).dd_sequence, 7);
+    assert_eq!(last_dd(&low).lsa_headers.len(), 3);
+
+    // We are: our own first one goes out at once.
+    let mut high = speaker(HIGH, LOW, 1500, 3).await;
+    let neighbor = high.ifaces[0].neighbors.get_mut(&LOW).unwrap();
+    neighbor.fsm.state = NeighborState::Init;
+    sent();
+    high.handle_dd(0, LOW, &init_dd(1500, 7)).await;
+    assert_eq!(state(&high), NeighborState::ExStart);
+    assert_eq!(sent().len(), 1);
+}
+
+/// One that we reject says nothing, and a Hello that still does not list us has the last word:
+/// the Database Description was from before the neighbour restarted.
+#[tokio::test]
+async fn a_neighbour_stays_in_init_without_a_valid_dd() {
+    let mut low = speaker(LOW, HIGH, 1500, 3).await;
+    one_way_hello(&mut low, 0, 1).await;
+    low.handle_dd(0, HIGH, &init_dd(9000, 7)).await;
+    assert_eq!(state(&low), NeighborState::Init);
+    low.handle_dd(0, HIGH, &init_dd(1500, 7)).await;
+    assert_ne!(state(&low), NeighborState::Init);
+    one_way_hello(&mut low, 0, 2).await;
+    assert_eq!(state(&low), NeighborState::Init);
+    assert!(neighbor(&low).last_dd.is_none());
+    sent();
+}
+
+/// On a LAN the Database Description makes no adjacency that is not due, and the router that
+/// sent it has a say in the election again.
+#[tokio::test]
+async fn a_dd_from_a_neighbour_in_init_on_a_lan() {
+    const FOURTH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 4);
+    let deaf = |from, dr, bdr| LanHello {
+        hears: &[],
+        ..says(from, 5, dr, bdr)
+    };
+    // Neither the designated router nor the backup, and nor are we.
+    let mut speaker = full_with_dr_and_backup().await;
+    lan_hello(&mut speaker, deaf(FOURTH, THIRD, HIGH)).await;
+    sent();
+    lan_dd(&mut speaker, FOURTH).await;
+    let fourth = lan_neighbor(&mut speaker, FOURTH).fsm.state;
+    assert_eq!(fourth, NeighborState::TwoWay);
+    assert!(sent().is_empty());
+
+    lan_hello(&mut speaker, deaf(THIRD, THIRD, HIGH)).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, HIGH);
+    lan_dd(&mut speaker, THIRD).await;
+    assert_eq!(elected(&speaker), (THIRD, HIGH));
+    let third = lan_neighbor(&mut speaker, THIRD).fsm.state;
+    assert_eq!(third, NeighborState::Exchange);
+
+    // Before the first election nobody is adjacent.
+    let mut speaker = lan_speaker().await;
+    lan_hello(&mut speaker, deaf(HIGH, NONE, NONE)).await;
+    lan_dd(&mut speaker, HIGH).await;
+    let high = lan_neighbor(&mut speaker, HIGH).fsm.state;
+    assert_eq!(high, NeighborState::TwoWay);
+    assert_eq!(speaker.ifaces[0].fsm.state, InterfaceState::Waiting);
+    sent();
+}
+
 /// What the database holds is what the wire carries, also after an LSA was changed:
 /// flushed, or originated again with a new sequence number.
 #[tokio::test]
@@ -1568,4 +1644,352 @@ async fn a_neighbour_that_is_no_longer_full_is_no_next_hop() {
         let told = told_about(&mut speaker, network).await;
         assert_eq!(told, Some(vec![far_end(9)]), "{expected:?}");
     }
+}
+
+const NONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+const THIRD: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
+
+/// A Hello on the LAN, with router IDs also where OSPFv2 has addresses.
+#[derive(Clone, Copy)]
+pub(super) struct LanHello {
+    pub(super) from: Ipv4Addr,
+    pub(super) priority: u8,
+    pub(super) dr: Ipv4Addr,
+    pub(super) bdr: Ipv4Addr,
+    pub(super) hears: &'static [Ipv4Addr],
+}
+
+/// A Hello of a router that hears us.
+fn says(from: Ipv4Addr, priority: u8, dr: Ipv4Addr, bdr: Ipv4Addr) -> LanHello {
+    LanHello {
+        from,
+        priority,
+        dr,
+        bdr,
+        hears: &[LOW],
+    }
+}
+
+fn elected(speaker: &Ospf) -> (Ipv4Addr, Ipv4Addr) {
+    (speaker.ifaces[0].fsm.dr, speaker.ifaces[0].fsm.bdr)
+}
+
+/// `THIRD` is the designated router and `HIGH` its backup, and we are Full with both.
+async fn full_with_dr_and_backup() -> Ospf {
+    let mut speaker = lan_speaker().await;
+    for from in [HIGH, THIRD, HIGH] {
+        lan_hello(&mut speaker, says(from, 5, THIRD, HIGH)).await;
+    }
+    assert_eq!(elected(&speaker), (THIRD, HIGH));
+    for id in [HIGH, THIRD] {
+        lan_neighbor(&mut speaker, id).fsm.state = NeighborState::Full;
+    }
+    speaker.reoriginate_and_flood().await;
+    assert_eq!(transit_dr(&speaker), Some(THIRD));
+    speaker
+}
+
+/// All start together. We elect before the others have declared anything, and `HIGH` finds
+/// out later that it is the backup (RFC 2328 section 10.5).
+#[tokio::test]
+async fn a_neighbour_that_becomes_or_stops_being_the_backup_is_noticed() {
+    let mut speaker = lan_speaker().await;
+    for (from, priority) in [(HIGH, 5), (THIRD, 9)] {
+        lan_hello(&mut speaker, says(from, priority, NONE, NONE)).await;
+    }
+    speaker.ifaces[0].wait_deadline = Some(0);
+    speaker.fire_wait_timers(0).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, THIRD);
+
+    lan_hello(&mut speaker, says(THIRD, 9, THIRD, NONE)).await;
+    lan_hello(&mut speaker, says(HIGH, 5, THIRD, HIGH)).await;
+    assert_eq!(elected(&speaker), (THIRD, HIGH));
+    let state = lan_neighbor(&mut speaker, HIGH).fsm.state;
+    assert_eq!(state, NeighborState::ExStart, "adjacent with the backup");
+
+    // Not eligible any more.
+    lan_hello(&mut speaker, says(HIGH, 0, THIRD, NONE)).await;
+    assert_eq!(elected(&speaker), (THIRD, LOW));
+}
+
+/// The designated router gives up its role and stays up. The link in our Router-LSA has to
+/// lead to its successor, or every route over the LAN is lost.
+#[tokio::test]
+async fn our_lsa_follows_a_designated_router_that_resigns() {
+    let mut speaker = full_with_dr_and_backup().await;
+    lan_hello(&mut speaker, says(THIRD, 0, HIGH, NONE)).await;
+    lan_hello(&mut speaker, says(HIGH, 5, HIGH, LOW)).await;
+    assert_eq!(elected(&speaker), (HIGH, LOW));
+    assert_eq!(transit_dr(&speaker), Some(HIGH));
+}
+
+/// We are the designated router, until a better one takes the role and we stay up. Our
+/// Network-LSA has to go then: it would describe the LAN a second time.
+#[tokio::test]
+async fn our_network_lsa_goes_when_another_router_takes_the_role() {
+    let live = |speaker: &Ospf| {
+        let all = lsdbs(speaker).into_iter().flat_map(|db| db.iter());
+        all.filter(|l| l.header.ls_type == LsType::Network)
+            .filter(|l| l.header.advertising_router == LOW && l.header.ls_age < MAX_AGE)
+            .count()
+    };
+    let mut speaker = lan_speaker().await;
+    lan_hello(&mut speaker, says(HIGH, 0, NONE, NONE)).await;
+    speaker.ifaces[0].wait_deadline = Some(0);
+    speaker.fire_wait_timers(0).await;
+    assert_eq!(elected(&speaker), (LOW, NONE));
+    lan_neighbor(&mut speaker, HIGH).fsm.state = NeighborState::Full;
+    speaker.reoriginate_and_flood().await;
+    assert_eq!(live(&speaker), 1);
+
+    lan_hello(&mut speaker, says(HIGH, 9, HIGH, NONE)).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, HIGH);
+    assert_eq!(live(&speaker), 0);
+    sent();
+}
+
+/// Another router declares itself designated, as after a LAN that was split: the better one
+/// of the two keeps the role, and the one that loses it says so.
+#[tokio::test]
+async fn of_two_designated_routers_the_better_one_is_used() {
+    let mut speaker = full_with_dr_and_backup().await;
+    lan_hello(&mut speaker, says(HIGH, 9, HIGH, NONE)).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, HIGH);
+    assert_eq!(transit_dr(&speaker), Some(HIGH));
+    lan_hello(&mut speaker, says(THIRD, 5, HIGH, THIRD)).await;
+    assert_eq!(elected(&speaker), (HIGH, THIRD));
+}
+
+#[tokio::test]
+async fn a_changed_priority_is_noticed() {
+    let mut speaker = full_with_dr_and_backup().await;
+    lan_hello(&mut speaker, says(THIRD, 5, THIRD, NONE)).await;
+    // Both declare themselves.
+    lan_hello(&mut speaker, says(HIGH, 5, HIGH, NONE)).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, THIRD);
+    lan_hello(&mut speaker, says(HIGH, 6, HIGH, NONE)).await;
+    assert_eq!(speaker.ifaces[0].fsm.dr, HIGH);
+}
+
+/// The wait ends early only when the backup itself, or a designated router without one,
+/// speaks to us (RFC 2328 section 9.2). Before that we do not know the roles, and a router
+/// that knows nobody would elect itself.
+#[tokio::test]
+async fn the_wait_ends_when_a_role_is_certain() {
+    let deaf = |said: LanHello| LanHello { hears: &[], ..said };
+    let waiting = (NONE, NONE);
+    for (said, expected) in [
+        (deaf(says(HIGH, 5, HIGH, NONE)), waiting),
+        (deaf(says(HIGH, 5, THIRD, HIGH)), waiting),
+        (says(HIGH, 5, THIRD, NONE), waiting),
+        (says(HIGH, 5, HIGH, THIRD), waiting),
+        (says(HIGH, 5, THIRD, THIRD), waiting),
+        (says(HIGH, 5, HIGH, NONE), (HIGH, LOW)),
+    ] {
+        let mut speaker = lan_speaker().await;
+        lan_hello(&mut speaker, said).await;
+        assert_eq!(
+            elected(&speaker),
+            expected,
+            "dr {} bdr {}",
+            said.dr,
+            said.bdr
+        );
+        let is_waiting = speaker.ifaces[0].fsm.state == InterfaceState::Waiting;
+        assert_eq!(is_waiting, expected == waiting);
+    }
+    let mut speaker = lan_speaker().await;
+    lan_hello(&mut speaker, says(THIRD, 5, THIRD, HIGH)).await;
+    lan_hello(&mut speaker, says(HIGH, 5, THIRD, HIGH)).await;
+    assert_eq!(elected(&speaker), (THIRD, HIGH));
+}
+
+/// A router in [`Lan`]: its interface and what the others told it.
+struct Router {
+    iface: Interface,
+    heard: BTreeMap<Ipv4Addr, Candidate>,
+    /// How often its roles changed.
+    changes: usize,
+}
+
+impl Router {
+    fn run(&mut self, event: InterfaceEvent) {
+        let before = (self.iface.dr, self.iface.bdr);
+        let others: Vec<Candidate> = self.heard.values().copied().collect();
+        self.iface.handle(event, &others);
+        self.changes += usize::from(before != (self.iface.dr, self.iface.bdr));
+    }
+}
+
+/// Nothing but the elections of several routers that hear each other.
+struct Lan(Vec<Router>);
+
+impl Lan {
+    fn new(priorities: &[u8]) -> Self {
+        let routers = priorities.iter().zip(1..).map(|(priority, n)| {
+            let id = Ipv4Addr::new(10, 0, 0, n);
+            let mut iface = Interface::new(id, *priority, InterfaceType::Broadcast);
+            iface.handle(InterfaceEvent::InterfaceUp, &[]);
+            Router {
+                iface,
+                heard: BTreeMap::new(),
+                changes: 0,
+            }
+        });
+        Lan(routers.collect())
+    }
+
+    /// Every router sends a Hello, in `order`. All of them say what was true before the round
+    /// if they send `at_once`.
+    fn round(&mut self, order: &[usize], at_once: bool) {
+        let say = |r: &Router| Candidate {
+            router_id: r.iface.router_id,
+            priority: r.iface.priority,
+            declared_dr: r.iface.dr,
+            declared_bdr: r.iface.bdr,
+        };
+        let early: Vec<Candidate> = self.0.iter().map(say).collect();
+        for from in order {
+            let said = if at_once {
+                early[*from]
+            } else {
+                say(&self.0[*from])
+            };
+            for to in (0..self.0.len()).filter(|to| to != from) {
+                let router = &mut self.0[to];
+                let before = router.heard.insert(said.router_id, said);
+                let names_backup = !said.declared_bdr.is_unspecified();
+                let state = router.iface.state;
+                let event = hello_event(state, before.as_ref(), Some(&said), names_backup);
+                if let Some(event) = event {
+                    router.run(event);
+                }
+            }
+        }
+    }
+
+    /// Goes on until nobody changes a role any more, and checks that all agree then.
+    fn settles(&mut self, order: &[usize], at_once: bool, case: &str) {
+        let changes = |lan: &Lan| lan.0.iter().map(|r| r.changes).sum::<usize>();
+        let start = changes(self);
+        for _ in 0..5 {
+            self.round(order, at_once);
+        }
+        let settled = changes(self);
+        for _ in 0..5 {
+            self.round(order, at_once);
+        }
+        assert_eq!(changes(self), settled, "it goes on changing: {case}");
+        let most = 3 * self.0.len();
+        assert!(
+            settled - start <= most,
+            "{} changes: {case}",
+            settled - start
+        );
+        let roles: HashSet<_> = self.0.iter().map(|r| (r.iface.dr, r.iface.bdr)).collect();
+        assert_eq!(roles.len(), 1, "they do not agree: {case}");
+        let eligible = self.0.iter().filter(|r| r.iface.priority > 0).count();
+        let (dr, bdr) = roles.into_iter().next().unwrap();
+        assert_eq!(!dr.is_unspecified(), eligible > 0, "{case}");
+        assert_eq!(!bdr.is_unspecified(), eligible > 1, "{case}");
+        assert!(dr != bdr || eligible == 0, "{case}");
+    }
+}
+
+/// All routers of a LAN agree on the designated router and the backup within a few Hellos,
+/// and nobody changes a role after that: when they start together, when two parts of a LAN
+/// with a designated router each are joined, and when a priority changes.
+#[test]
+fn elections_come_to_an_end() {
+    let orders = [
+        vec![0, 1, 2, 3],
+        vec![3, 2, 1, 0],
+        vec![2, 0, 3, 1],
+        vec![1, 3, 0, 2],
+    ];
+    for n in 0..3_usize.pow(4) * orders.len() * 2 * 2 {
+        let (n, at_once) = (n / 2, n % 2 == 1);
+        let (n, was_split) = (n / 2, n % 2 == 1);
+        let (n, order) = (n / orders.len(), &orders[n % orders.len()]);
+        let priorities = [n % 3, n / 3 % 3, n / 9 % 3, n / 27 % 3].map(|p| p as u8);
+        let case = format!("{priorities:?} {order:?} at once {at_once} split {was_split}");
+
+        let mut lan = Lan::new(&priorities);
+        if was_split {
+            // Everybody is alone and elects itself, if it can.
+            lan.0
+                .iter_mut()
+                .for_each(|r| r.run(InterfaceEvent::WaitTimer));
+        } else {
+            lan.round(order, at_once);
+            for from in order {
+                lan.0[*from].run(InterfaceEvent::WaitTimer);
+                lan.round(order, at_once);
+            }
+        }
+        lan.settles(order, at_once, &case);
+
+        for (who, priority) in [(3, 0), (0, 9), (3, 9)] {
+            lan.0[who].iface.priority = priority;
+            lan.0[who].run(InterfaceEvent::NeighborChange);
+            lan.settles(
+                order,
+                at_once,
+                &format!("{case}, then {who} has {priority}"),
+            );
+        }
+    }
+}
+
+/// A Hello that says nothing new, or comes from a router that does not hear us, is no reason
+/// for an election.
+#[test]
+fn only_news_cause_an_election() {
+    use InterfaceEvent::{BackupSeen, NeighborChange};
+    use InterfaceState::{Backup, Waiting};
+    let router = |priority, declared_dr, declared_bdr| Candidate {
+        router_id: HIGH,
+        priority,
+        declared_dr,
+        declared_bdr,
+    };
+    let other = router(1, THIRD, LOW);
+    for (before, after, expected) in [
+        (Some(other), Some(other), None),
+        (Some(other), Some(router(1, LOW, THIRD)), None),
+        (None, None, None),
+        (None, Some(other), Some(NeighborChange)),
+        (Some(other), None, Some(NeighborChange)),
+        (
+            Some(other),
+            Some(router(2, THIRD, LOW)),
+            Some(NeighborChange),
+        ),
+        (
+            Some(other),
+            Some(router(1, HIGH, LOW)),
+            Some(NeighborChange),
+        ),
+        (
+            Some(router(1, HIGH, LOW)),
+            Some(other),
+            Some(NeighborChange),
+        ),
+        (
+            Some(other),
+            Some(router(1, THIRD, HIGH)),
+            Some(NeighborChange),
+        ),
+        (
+            Some(router(1, THIRD, HIGH)),
+            Some(other),
+            Some(NeighborChange),
+        ),
+    ] {
+        let event = hello_event(Backup, before.as_ref(), after.as_ref(), true);
+        assert_eq!(event, expected, "{before:?} {after:?}");
+    }
+    let event = hello_event(Waiting, None, Some(&router(1, THIRD, HIGH)), true);
+    assert_eq!(event, Some(BackupSeen));
+    assert_eq!(hello_event(Waiting, None, Some(&other), true), None);
 }

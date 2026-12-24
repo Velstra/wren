@@ -82,18 +82,6 @@ pass() { echo "OK: $*"; }
 fail() { echo "FAIL: $*"; bad=1; }
 wren() { "$WREN" --socket "$WORK/a.sock" "$@"; }
 
-reload() { # reload — one that comes during a reconciliation is refused; ask again
-  local rc out
-  for _ in $(seq 1 50); do
-    rc=0
-    out=$(wren reload 2>&1) || rc=$?
-    [[ $out == *"reconciliation busy"* ]] || break
-    sleep 0.05
-  done
-  printf '%s\n' "$out"
-  return "$rc"
-}
-
 have() { # have FAMILY TABLE PREFIX — did wren install it?
   ip "$1" route show table "$2" exact "$3" 2>/dev/null | grep -q "proto static"
 }
@@ -174,7 +162,7 @@ if ((n == 5)); then pass "one warning per missing route"; else fail "$n warnings
 echo "=== a reload while routes are missing ==="
 cp "$WORK/ospf.toml" "$WORK/a.toml"
 t0=$(smoke_now_ms)
-if reload >"$WORK/reload.log" 2>&1; then pass "reload succeeds after $(($(smoke_now_ms) - t0)) ms"
+if wren reload >"$WORK/reload.log" 2>&1; then pass "reload succeeds after $(($(smoke_now_ms) - t0)) ms"
 else fail "reload fails after $(($(smoke_now_ms) - t0)) ms"; cat "$WORK/reload.log"; fi
 for _ in $(seq 1 100); do grep -q "OSPF up.*interface=lan0" "$WORK/a.log" && break; sleep 0.02; done
 if grep -q "OSPF up.*interface=lan0" "$WORK/a.log"; then pass "the added protocol runs"
@@ -184,14 +172,14 @@ missing "254 0.0.0.0/0" "254 ::/0" "254 10.40.0.0/16" "254 2001:db8:40::/48" "10
 echo "=== a reload that adds a mistake ==="
 all=("254 0.0.0.0/0" "254 ::/0" "254 10.40.0.0/16" "254 2001:db8:40::/48" "100 0.0.0.0/0")
 cp "$WORK/mistake.toml" "$WORK/a.toml"
-if reload >"$WORK/reload.log" 2>&1; then pass "the reload succeeds"
+if wren reload >"$WORK/reload.log" 2>&1; then pass "the reload succeeds"
 else fail "the reload fails"; cat "$WORK/reload.log"; fi
 if grep -qx "state degraded" "$WORK/reload.log" &&
    grep -qx "failed-route 254 10.50.0.0/16 static" "$WORK/reload.log"
 then pass "it names the route"; else fail "it does not name the route"; cat "$WORK/reload.log"; fi
 missing "${all[@]}" "254 10.50.0.0/16"
 cp "$WORK/ospf.toml" "$WORK/a.toml"
-if reload >"$WORK/reload.log" 2>&1; then pass "the previous file is accepted"
+if wren reload >"$WORK/reload.log" 2>&1; then pass "the previous file is accepted"
 else fail "the previous file is refused"; cat "$WORK/reload.log"; fi
 missing "${all[@]}"
 

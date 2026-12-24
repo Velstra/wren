@@ -245,7 +245,14 @@ ospf_lan_crash() {  # <seconds to converge> <seconds to notice a dead router>
   igp_snapshot dr-dead
   igp_peer_again
   require_within "$1" dr-back "the old DR is back: all routes are there" lan_complete
-  check_within 5 dr-back-same "the old DR is back: the third router stays DR" ospf_lan_dr "$THIRD_RID" peer
+  if [[ "$PEER/$IGP" == frr/ospf3 ]]; then
+    # FRR's ospf6d takes the role again, also on a LAN of three FRR routers: when it hears
+    # that there is a backup, it elects itself before the others have heard it.
+    check_within 20 dr-back-again "the old DR is back: it is DR again, for everybody" \
+      eval 'ospf_lan_dr "$PEER_RID" peer && ospf_lan_dr "$PEER_RID" third'
+  else
+    check_within 5 dr-back-same "the old DR is back: the third router stays DR" ospf_lan_dr "$THIRD_RID" peer
+  fi
 }
 # Cut a router off without killing it: each side has a DR of its own then, and when
 # the LAN is whole again one of the two has to give way.
@@ -460,4 +467,17 @@ ospf_planned_restart_lan() {  # dr|backup|other
   require_within 20 back "three routers: Wren has the routes of both and forwards" lan_complete
   check_within 5 back-dr "the DR is still $dr" ospf_lan_dr "$dr" third
   igp_snapshot back
+}
+
+# The designated router gives up its role, by a priority of 0, and stays up. Nobody comes or
+# goes, so the others learn it from the Hellos alone.
+ospf_lan_resign() {  # <seconds to converge>
+  if [[ "$PEER" == bird ]]; then
+    sed -i "s/priority $PEER_PRIO;/priority 0;/" "$CASE_DIR/bird.conf"
+    birdc configure
+  elif [[ "$IGP" == ospf ]]; then vtysh -c "configure terminal" -c "interface $PEER_IF" -c "ip ospf priority 0"
+  else vtysh -c "configure terminal" -c "interface $PEER_IF" -c "ipv6 ospf6 priority 0"; fi
+  check_within "$1" resign-dr "the DR resigned: the third router is DR" ospf_lan_dr "$THIRD_RID" peer
+  check_within "$1" resign "the DR resigned: Wren has the routes of both and forwards" lan_complete
+  igp_snapshot resign
 }
