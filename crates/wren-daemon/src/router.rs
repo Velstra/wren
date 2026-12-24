@@ -537,6 +537,14 @@ pub enum RouteUpdate {
         /// The source discriminator within that protocol.
         source: u64,
     },
+    /// An engine has just announced these networks as [`Protocol::Connected`], and there are
+    /// no others: withdraw those of its predecessor. Sent once by each run.
+    #[cfg_attr(not(feature = "_connected"), allow(dead_code))]
+    Attached {
+        engine: &'static str,
+        table: u32,
+        networks: BTreeSet<Prefix>,
+    },
     /// The engine with this name ended and nothing takes its place: withdraw its routes.
     Ended(&'static str),
 }
@@ -1659,9 +1667,21 @@ fn fold(
     changes: &mut BTreeMap<(u32, Prefix), FibChange>,
 ) {
     let keyed = |change: FibChange| (fib_key(&change), change);
-    let RouteUpdate::Ended(engine) = update else {
-        changes.extend(ingest(rib, update, imports, refusals).map(keyed));
-        return;
+    let engine = match update {
+        RouteUpdate::Ended(engine) => engine,
+        RouteUpdate::Attached {
+            engine,
+            table,
+            networks,
+        } => {
+            let gone = ended::keep_attached(engine, table, &networks, rib);
+            changes.extend(gone.into_iter().map(keyed));
+            return;
+        }
+        update => {
+            changes.extend(ingest(rib, update, imports, refusals).map(keyed));
+            return;
+        }
     };
     let withdrawn = ended::withdraw_routes(engine, rib);
     if !withdrawn.is_empty() {
@@ -1715,7 +1735,7 @@ fn ingest(
             source,
         } => rib.withdraw(table, prefix, protocol, source),
         // For `fold`: these are not about one route.
-        RouteUpdate::Ended(_) => None,
+        RouteUpdate::Attached { .. } | RouteUpdate::Ended(_) => None,
     }
 }
 

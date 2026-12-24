@@ -5,19 +5,34 @@
 //! error as long as the engine is down. An engine that a reload replaces hands its routes over to
 //! its successor, and when the daemon stops all routes stay in the kernel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tracing::{error, warn};
-use wren_core::{FibChange, Protocol, Rib};
+use wren_core::{FibChange, Prefix, Protocol, Rib, Route};
 
 use crate::router::{ReloadStatus, RouteUpdate};
 
-/// Whether the routes of `protocol` to IPv4 or IPv6 prefixes come from `engine`, which is
-/// the name of a section in the configuration. There is only one of each, so all tables
-/// are its own. Connected routes do not count: several engines announce the same ones.
-fn announces(engine: &str, protocol: Protocol, is_ipv4: bool) -> bool {
+/// The source of the connected routes that `engine` announces. Several engines can be on
+/// the same interface, and its network stays as long as one of them is.
+pub fn connected_source(engine: &str) -> u64 {
+    match engine {
+        "rip" => 1,
+        "ripng" => 2,
+        "isis" => 3,
+        "babel" => 4,
+        _ => 0,
+    }
+}
+
+/// Whether `route` comes from `engine`, which is the name of a section in the
+/// configuration. There is only one of each, so all tables are its own.
+fn announces(engine: &str, route: &Route) -> bool {
+    let (protocol, is_ipv4) = (route.protocol, route.prefix.is_ipv4());
+    if protocol == Protocol::Connected {
+        return route.source != 0 && route.source == connected_source(engine);
+    }
     match engine {
         "rip" => protocol == Protocol::Rip && is_ipv4,
         "ripng" => protocol == Protocol::Rip && !is_ipv4,
@@ -33,7 +48,21 @@ fn announces(engine: &str, protocol: Protocol, is_ipv4: bool) -> bool {
 /// Withdraw the routes of `engine`. Returns the prefixes with a new best route, or with
 /// none.
 pub fn withdraw_routes(engine: &str, rib: &mut Rib) -> Vec<FibChange> {
-    rib.withdraw_where(|route| announces(engine, route.protocol, route.prefix.is_ipv4()))
+    rib.withdraw_where(|route| announces(engine, route))
+}
+
+/// Withdraw the networks that an earlier run of `engine` was attached to and this one, with
+/// `networks` in `table`, is not.
+pub fn keep_attached(
+    engine: &str,
+    table: u32,
+    networks: &BTreeSet<Prefix>,
+    rib: &mut Rib,
+) -> Vec<FibChange> {
+    rib.withdraw_where(|route| {
+        let is_kept = route.table == table && networks.contains(&route.prefix);
+        route.protocol == Protocol::Connected && announces(engine, route) && !is_kept
+    })
 }
 
 /// How much of an error the status shows. A receipt has room for 4 KiB.
@@ -214,7 +243,7 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use std::time::Duration;
-    use wren_core::{NextHop, Prefix, Route};
+    use wren_core::NextHop;
 
     const QUIET: Duration = Duration::from_millis(50);
 
@@ -379,6 +408,38 @@ mod tests {
         for engine in ["vrrp", "spb", "igmp", "mld", "pim"] {
             assert_eq!(own(engine), []);
         }
+    }
+
+    /// Two engines on one interface, and one of them on another as well.
+    #[test]
+    fn a_network_stays_as_long_as_one_engine_is_attached() {
+        let net = |net: &str| net.parse::<Prefix>().unwrap();
+        let (both, one) = (net("10.0.0.0/24"), net("10.1.0.0/24"));
+        let mut full = Rib::new();
+        for (engine, prefix) in [("rip", both), ("isis", both), ("rip", one)] {
+            let route = Route::new(prefix, Protocol::Connected, vec![NextHop::dev("eth0")], 0);
+            full.update(route.with_source(connected_source(engine)));
+        }
+        let left = |rib: &Rib| rib.iter_best().map(|r| r.prefix).collect::<Vec<_>>();
+
+        let mut rib = full.clone();
+        withdraw_routes("rip", &mut rib);
+        assert_eq!(left(&rib), [both]);
+        withdraw_routes("ospf", &mut rib);
+        assert_eq!(left(&rib), [both]);
+        withdraw_routes("isis", &mut rib);
+        assert_eq!(left(&rib), []);
+
+        // RIP runs again, on one of them, and then in another table.
+        let main = wren_core::RT_TABLE_MAIN;
+        let mut rib = full.clone();
+        assert!(keep_attached("rip", main, &[both, one].into(), &mut rib).is_empty());
+        keep_attached("rip", main, &[both].into(), &mut rib);
+        assert_eq!(left(&rib), [both]);
+        withdraw_routes("isis", &mut rib);
+        assert_eq!(left(&rib), [both]);
+        keep_attached("rip", 100, &[both].into(), &mut rib);
+        assert_eq!(left(&rib), []);
     }
 
     #[test]

@@ -395,6 +395,12 @@ impl Route {
         self
     }
 
+    /// Tell this route from others of its protocol (builder): see [`Route::source`].
+    pub fn with_source(mut self, source: u64) -> Self {
+        self.source = source;
+        self
+    }
+
     /// Mark this route RIB-only (builder): see [`Route::rib_only`].
     pub fn with_rib_only(mut self, rib_only: bool) -> Self {
         self.rib_only = rib_only;
