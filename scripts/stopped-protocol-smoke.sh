@@ -3,9 +3,10 @@
 # failed is shown and started again. Self-contained, rootless: runs inside throwaway
 # namespaces (`smoke_ns`) and never touches the host.
 #
-#   B --- RIP, RIPng --- A --- OSPF --- C
+#   B --- RIP, RIPng --- A --- OSPF, IS-IS, BGP --- C
 #
-# B announces one route per address family. A passes the one from RIP on into OSPF.
+# B announces one route per address family. A passes the one from RIP on into OSPF. C
+# announces one route in IS-IS and one in BGP.
 #
 # Checks:
 #   * a reload that changes a setting of RIP does not interrupt its route;
@@ -16,7 +17,8 @@
 #     and names it with the error, the log says what to do, and a reload succeeds;
 #   * a reload of the same file starts VRRP once it can, and the state is `converged`;
 #   * the answer of each of these reloads has the state after it, not the one before;
-#   * when the daemon stops, the routes stay in the kernel.
+#   * when the daemon stops, the routes of RIP, RIPng, IS-IS and BGP stay in the kernel
+#     without an interruption.
 #
 # Usage:  bash scripts/stopped-protocol-smoke.sh
 set -euo pipefail
@@ -58,6 +60,8 @@ not() { ! "$@"; }
 a_has() { ip route show 10.91.0.0/16 | grep -q "via 10.0.1.2 dev b0"; }
 a_shows() { a show routes rip | grep -q "^10.91.0.0/16 "; }
 a_has_v6() { ip -6 route show 2001:db8:91::/48 | grep -q "via fe80::2 dev b0"; }
+a_has_isis() { ip route show 10.93.0.0/16 proto isis | grep -q "via 10.0.2.2 dev c0"; }
+a_has_bgp() { ip route show 10.92.0.0/16 proto bgp | grep -q "via 10.0.2.2 dev c0"; }
 c_has() { in_c ip route show 10.91.0.0/16 | grep -q "via 10.0.2.1 dev c1"; }
 state() { a show reload | grep -qx "state $1"; }
 reload_says() { # reload_says STATE: the receipt has to say so itself
@@ -74,6 +78,9 @@ config() { # config RIP-METRIC|off [ha]
   printf '[ripng]\nenabled = true\ninterfaces = ["b0"]\n'
   printf '[ospf]\nenabled = true\nhello-interval = 1\ndead-interval = 4\n'
   printf 'network-type = "point-to-point"\ninterfaces = ["c0"]\nredistribute = ["rip"]\n'
+  printf '[isis]\nenabled = true\ninterfaces = ["c0"]\n'
+  printf '[bgp]\nenabled = true\nlocal-as = 65001\nebgp-require-policy = false\n'
+  printf '[[bgp.neighbor]]\naddress = "10.0.2.2"\nremote-as = 65003\n'
   if [[ ${2:-} == ha ]]; then
     printf '[ha]\ncluster = "stopped-protocol-smoke"\nnode = 1\npriority = 100\n'
     printf 'secret = "only-for-this-test-only-for-this-test"\nwitness = "10.0.1.2:7000"\n'
@@ -122,6 +129,21 @@ hello-interval = 1
 dead-interval = 4
 network-type = "point-to-point"
 interfaces = ["c1"]
+[isis]
+enabled = true
+interfaces = ["c1"]
+redistribute = ["static"]
+[bgp]
+enabled = true
+local-as = 65003
+ebgp-require-policy = false
+network = ["10.92.0.0/16"]
+[[bgp.neighbor]]
+address = "10.0.2.1"
+remote-as = 65001
+[[static]]
+prefix = "10.93.0.0/16"
+blackhole = true
 EOF
 export NO_COLOR=1 RUST_LOG=info
 in_b "$WREN" -c "$WORK/b.toml" --backend kernel --socket "$WORK/b.sock" >"$WORK/b.log" 2>&1 &
@@ -132,6 +154,8 @@ daemon=$!
 within 40 "A has the route from RIP" a_has
 within 40 "A has the route from RIPng" a_has_v6
 within 40 "C has the route through OSPF" c_has
+within 40 "A has the route from IS-IS" a_has_isis
+within 40 "A has the route from BGP" a_has_bgp
 
 echo "=== a setting of RIP changes ==="
 ip -o monitor route >"$WORK/monitor" & monitor=$!
@@ -181,9 +205,17 @@ a show vrrp | grep "10.0.1.100" || { fail "VRRP does not run"; a show vrrp; }
 a_has || fail "A lost the route"
 
 echo "=== the daemon stops ==="
+ip -o monitor route >"$WORK/monitor" & monitor=$!
 kill "$daemon"
 wait "$daemon" || true
-if a_has && a_has_v6; then pass "the routes stay in the kernel"; else fail "routes are gone"; ip route; fi
+sleep 1
+kill "$monitor"
+if a_has && a_has_v6 && a_has_isis && a_has_bgp; then
+  pass "the routes stay in the kernel"
+else
+  fail "routes are gone"; ip route; ip -6 route
+fi
+if grep -E "^Deleted (10\.9|2001:db8:91)" "$WORK/monitor"; then fail "a route was interrupted"; fi
 if ((bad)); then tail -n 60 "$WORK/a.log"; fi
 exit "$bad"
 TEST
