@@ -57,7 +57,8 @@ ALL_CASES=(
   ospf-parallel-one-way ospf-planned-restart ospf-planned-lan-dr ospf-planned-lan-backup
   ospf-planned-lan-other
   ospf-ids ospf-ids-area ospf-areas-border ospf-areas-inside ospf-areas-ring ospf-areas-nssa
-  ospf3-p2p ospf3-broadcast ospf3-mtu9000 ospf3-auth ospf3-forward-addr ospf3-loopback ospf3-bfd
+  ospf3-p2p ospf3-broadcast ospf3-broadcast-peer ospf3-mtu9000 ospf3-auth ospf3-forward-addr
+  ospf3-loopback ospf3-bfd
   ospf3-lan ospf3-lan-split ospf3-lan-resign ospf3-parallel ospf3-quick-restart ospf3-restart-changed ospf3-one-way
   ospf3-parallel-one-way
   ospf3-areas-border ospf3-areas-inside ospf3-areas-ring
@@ -68,7 +69,7 @@ ALL_CASES=(
 )
 ALL_PEERS=(frr bird)
 # Two minutes and more: started first, so that a parallel run does not end with them.
-SLOW_CASES=" ospf3-bfd ospf3-broadcast ospf3-lan ospf3-lan-split ospf-bfd ospf-broadcast "
+SLOW_CASES=" ospf3-bfd ospf3-broadcast ospf3-broadcast-peer ospf3-lan ospf3-lan-split ospf-bfd ospf-broadcast "
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 

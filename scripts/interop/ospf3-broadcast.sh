@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Interop case: OSPFv3 on a broadcast link (RFC 5340), with the designated router on
-# either side. Topology and phases: igp.sh. The rounds are those of ospf-broadcast;
-# the wait timer before an election is the RFC default of 40 s here, because Wren
-# has no timer options for OSPFv3.
+# Interop case: OSPFv3 on a broadcast link (RFC 5340) with Wren as the designated
+# router. Topology and phases: igp.sh. ospf3-broadcast-peer is the other way round, and
+# the two are the rounds of ospf-broadcast. They are cases of their own because Wren has
+# no timer options for OSPFv3: the wait timer before each election is the RFC default of
+# 40 s, and it runs at the start and after each of the two link flaps.
 #
 # Usage: bash scripts/interop/ospf3-broadcast.sh frr|bird
 set -euo pipefail
@@ -19,7 +20,4 @@ IGP=ospf3 FAMS=6
 OSPF_TYPE=broadcast WREN_PRIO=100 PEER_PRIO=50
 ospf_start
 ospf_dr_round wren-dr 70
-WREN_PRIO=50 PEER_PRIO=100
-ospf_again
-ospf_dr_round peer-dr 70
 interop_finish
