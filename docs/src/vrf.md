@@ -53,6 +53,10 @@ The receiving router learns `10.99.0.0/24 via 10.9.0.1` in table 100. The same p
 
 [Lab source](https://github.com/Velstra/wren/blob/main/scripts/vrf-bgp-smoke.sh).
 
+## Redistribute within one table {#redistribution}
+
+A protocol instance announces the routes of the table it runs in: the main table, or the table of its `vrf`. `redistribute` and `redistribute-static` do not see routes of other tables, and the same prefix may exist in several of them. To announce the routes of a VRF, run the instance in that VRF. OSPFv3 and RIPng have no `vrf` setting and always use the main table. [Test for every protocol](https://github.com/Velstra/wren/blob/main/scripts/vrf-redistribute-smoke.sh).
+
 <a id="route-maps"></a>
 
 ## Distinguish table selection from route policy {#route-distinguishers}

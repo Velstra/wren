@@ -682,6 +682,13 @@ async fn main() -> Result<()> {
         if backend == Backend::Memory {
             warn!("RIP is enabled but the backend is in-memory — learned routes will not be installed in the kernel");
         }
+        // The VRF this RIP instance runs in (its routes go into that VRF's table).
+        let rip_table = match &ripcfg.vrf {
+            Some(name) => cfg
+                .vrf_table(name)
+                .with_context(|| format!("rip references unknown vrf {name:?}"))?,
+            None => wren_core::RT_TABLE_MAIN,
+        };
         // Wire redistribution: the router pushes best-path routes of the configured
         // source protocols (through the optional `[export] rip` filter) for RIP to
         // advertise to its neighbours.
@@ -692,6 +699,7 @@ async fn main() -> Result<()> {
             &ripcfg.redistribute,
             rip_export,
             &by_name,
+            rip_table,
             redist_tx,
         ) {
             Ok(Some(target)) => {
@@ -704,13 +712,6 @@ async fn main() -> Result<()> {
         let redistribute_metric = ripcfg.redistribute_metric.unwrap_or(1);
         let interfaces = ripcfg.interfaces.clone();
         let ripcfg_bfd = ripcfg.bfd;
-        // The VRF this RIP instance runs in (its routes go into that VRF's table).
-        let rip_table = match &ripcfg.vrf {
-            Some(name) => cfg
-                .vrf_table(name)
-                .with_context(|| format!("rip references unknown vrf {name:?}"))?,
-            None => wren_core::RT_TABLE_MAIN,
-        };
         let tx = updates_tx.clone();
         let qrx = rip_queries_rx.take().expect("rip queries rx taken once");
         // BFD (RFC 5880) plumbing: the engine registration channel, RIP's own notify
@@ -757,6 +758,7 @@ async fn main() -> Result<()> {
             &ripngcfg.redistribute,
             ripng_export,
             &by_name,
+            wren_core::RT_TABLE_MAIN,
             redist_tx,
         ) {
             Ok(Some(target)) => {
@@ -803,6 +805,7 @@ async fn main() -> Result<()> {
                     &ospfcfg.redistribute,
                     ospf_export,
                     &by_name,
+                    run_cfg.vrf_table,
                     redist_tx,
                 ) {
                     Ok(Some(target)) => {
@@ -850,6 +853,7 @@ async fn main() -> Result<()> {
                         protocol: Protocol::Ospf,
                         sources: HashSet::from([Protocol::Static]),
                         filter: None,
+                        table: wren_core::RT_TABLE_MAIN,
                         tx: redist_tx,
                     });
                     info!("OSPFv3 redistribution of static routes active");
@@ -894,6 +898,7 @@ async fn main() -> Result<()> {
                     &bgpcfg.redistribute,
                     bgp_export,
                     &by_name,
+                    run_cfg.vrf_table,
                     redist_tx,
                 ) {
                     Ok(Some(target)) => {
@@ -1051,6 +1056,7 @@ async fn main() -> Result<()> {
                     &babelcfg.redistribute,
                     babel_export,
                     &by_name,
+                    run_cfg.vrf_table,
                     redist_tx,
                 ) {
                     Ok(Some(target)) => {
@@ -1166,6 +1172,7 @@ async fn main() -> Result<()> {
                     &isiscfg.redistribute,
                     isis_export,
                     &by_name,
+                    run_cfg.vrf_table,
                     redist_tx,
                 ) {
                     Ok(Some(target)) => {
@@ -1650,12 +1657,19 @@ fn build_ospf_config(
             area,
         });
     }
-    // Redistribute the configured static routes as AS-external destinations.
+    let vrf_table = match &ospf.vrf {
+        Some(name) => cfg
+            .vrf_table(name)
+            .with_context(|| format!("ospf references unknown vrf {name:?}"))?,
+        None => wren_core::RT_TABLE_MAIN,
+    };
+    // Redistribute the static routes of its table as AS-external destinations.
     let redistribute = if ospf.redistribute_static {
         let metric = ospf.redistribute_metric.unwrap_or(20);
         cfg.static_routes()
             .context("resolving static routes for OSPF redistribution")?
             .into_iter()
+            .filter(|r| r.table == vrf_table)
             .map(|r| ospf::RedistRoute {
                 prefix: r.prefix,
                 metric,
@@ -1699,12 +1713,6 @@ fn build_ospf_config(
         anyhow::bail!("area {a} cannot be both a stub and an NSSA area");
     }
     let auth = build_ospf_auth(ospf)?;
-    let vrf_table = match &ospf.vrf {
-        Some(name) => cfg
-            .vrf_table(name)
-            .with_context(|| format!("ospf references unknown vrf {name:?}"))?,
-        None => wren_core::RT_TABLE_MAIN,
-    };
     Ok(ospf::OspfConfig {
         router_id,
         iface_type,
@@ -1824,13 +1832,15 @@ fn build_ospf3_config(
             area,
         });
     }
-    // Redistribute the configured static routes; the runner keeps only the IPv6.
+    // Redistribute the static routes of the main table, where OSPFv3 always runs; the
+    // runner keeps only the IPv6.
     let redistribute_metric = ospf3.redistribute_metric.unwrap_or(20);
     let redistribute = if ospf3.redistribute_static {
         let metric = redistribute_metric;
         cfg.static_routes()
             .context("resolving static routes for OSPFv3 redistribution")?
             .into_iter()
+            .filter(|r| r.table == wren_core::RT_TABLE_MAIN)
             .map(|r| ospf3::RedistRoute {
                 prefix: r.prefix,
                 metric,
@@ -3237,12 +3247,13 @@ fn parse_mac(s: &str) -> Result<[u8; 6]> {
 /// source protocols whose routes it re-originates) and an optional export filter.
 /// Returns `None` when no source protocols are configured. The consuming protocol
 /// is rejected from its own source set so it never redistributes its own routes
-/// (a loop).
+/// (a loop). `table` is the one the protocol runs in; it hears of no other.
 fn build_redist_target(
     protocol: Protocol,
     redistribute: &[String],
     export_filter: Option<&str>,
     by_name: &std::collections::HashMap<String, Filter>,
+    table: u32,
     tx: mpsc::Sender<router::Redistribution>,
 ) -> Result<Option<router::RedistTarget>> {
     let mut sources = HashSet::new();
@@ -3269,6 +3280,7 @@ fn build_redist_target(
         protocol,
         sources,
         filter,
+        table,
         tx,
     }))
 }
@@ -4000,6 +4012,55 @@ mod tests {
             ),
             vec![route]
         );
+    }
+
+    /// `redistribute-static` reads the static routes at the start: those of the table
+    /// the instance runs in, also when a prefix exists in both.
+    #[test]
+    #[cfg(all(feature = "ospf", feature = "ospf3"))]
+    fn ospf_redistributes_the_static_routes_of_its_own_table() {
+        let config = |vrf: &str| {
+            let route = |prefix: &str, vrf: &str| {
+                format!("[[static]]\nprefix = \"{prefix}\"\nblackhole = true\n{vrf}\n")
+            };
+            let blue = "vrf = \"blue\"";
+            let toml = [
+                "router-id = \"10.0.0.1\"\n[[vrf]]\nname = \"blue\"\ntable = 100\n".into(),
+                route("10.1.0.0/24", ""),
+                route("10.2.0.0/24", blue),
+                route("2001:db8:1::/64", ""),
+                route("2001:db8:2::/64", blue),
+                format!("[ospf]\nenabled = true\nredistribute-static = true\n{vrf}\n"),
+                "[ospf3]\nenabled = true\nredistribute-static = true\n".into(),
+            ]
+            .concat();
+            wren_config::Config::from_toml(&toml).unwrap()
+        };
+        for (vrf, expected) in [
+            ("", ["10.1.0.0/24", "2001:db8:1::/64"]),
+            ("vrf = \"blue\"", ["10.2.0.0/24", "2001:db8:2::/64"]),
+        ] {
+            let cfg = config(vrf);
+            let ospf = build_ospf_config(&cfg, cfg.ospf.as_ref().unwrap()).unwrap();
+            let prefixes: Vec<_> = ospf
+                .redistribute
+                .iter()
+                .map(|r| r.prefix.to_string())
+                .collect();
+            assert_eq!(prefixes, expected, "OSPFv2 with {vrf:?}");
+            // OSPFv3 has no `vrf` setting: it runs in the main table.
+            let ospf3 = build_ospf3_config(&cfg, cfg.ospf3.as_ref().unwrap()).unwrap();
+            let prefixes: Vec<_> = ospf3
+                .redistribute
+                .iter()
+                .map(|r| r.prefix.to_string())
+                .collect();
+            assert_eq!(
+                prefixes,
+                ["10.1.0.0/24", "2001:db8:1::/64"],
+                "OSPFv3 with {vrf:?}"
+            );
+        }
     }
 
     /// Resolve a `[bgp]` block from TOML through [`build_bgp_config`] with no named

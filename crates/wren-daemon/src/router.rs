@@ -286,6 +286,10 @@ pub struct RedistTarget {
     /// An optional export filter applied to each redistributed route (reusing the
     /// same `wren-filter` engine as import/kernel-export).
     pub filter: Option<Filter>,
+    /// The kernel table the consuming instance runs in. It hears of the routes of
+    /// this table only; a change in another table is not even a withdrawal, as the
+    /// same prefix may exist in both.
+    pub table: u32,
     /// The channel to the consuming protocol's task.
     pub tx: mpsc::Sender<Redistribution>,
 }
@@ -296,8 +300,8 @@ pub struct RedistTarget {
 enum RedistEvent {
     /// `prefix`'s best path appeared or changed to this route.
     Changed(Route),
-    /// `prefix`'s best path disappeared.
-    Gone(Prefix),
+    /// `prefix`'s best path in `table` disappeared.
+    Gone { table: u32, prefix: Prefix },
 }
 
 /// A route change announced by a protocol engine for the router to reconcile.
@@ -1103,14 +1107,18 @@ pub async fn redistribute_seed(redist: &[RedistTarget], rib: &Rib) {
     }
 }
 
-/// Fan a best-path change out to every redistribution target. For each target,
+/// Fan a best-path change out to every redistribution target of its table. For each,
 /// a route whose origin protocol is one of the target's `sources` (and not the
 /// target's own protocol) is run through its filter and announced; any other
 /// best-path change (a non-source protocol now winning, or the prefix gone) sends
 /// a withdraw so a previously-redistributed prefix cannot linger. The consuming
 /// engine treats a withdraw for a prefix it never originated as a no-op.
 async fn redistribute(targets: &[RedistTarget], event: &RedistEvent) {
-    for t in targets {
+    let table = match event {
+        RedistEvent::Changed(route) => route.table,
+        RedistEvent::Gone { table, .. } => *table,
+    };
+    for t in targets.iter().filter(|t| t.table == table) {
         let msg = match event {
             RedistEvent::Changed(route) => {
                 if route.protocol != t.protocol && t.sources.contains(&route.protocol) {
@@ -1127,7 +1135,7 @@ async fn redistribute(targets: &[RedistTarget], event: &RedistEvent) {
                     Redistribution::Withdraw(route.prefix)
                 }
             }
-            RedistEvent::Gone(prefix) => Redistribution::Withdraw(*prefix),
+            RedistEvent::Gone { prefix, .. } => Redistribution::Withdraw(*prefix),
         };
         let _ = t.tx.send(msg).await;
     }
@@ -1304,7 +1312,10 @@ fn fib_key(change: &FibChange) -> (u32, Prefix) {
 fn redist_event(change: &FibChange) -> RedistEvent {
     match change {
         FibChange::Install(route) => RedistEvent::Changed(route.clone()),
-        FibChange::Remove { prefix, .. } => RedistEvent::Gone(*prefix),
+        FibChange::Remove { table, prefix } => RedistEvent::Gone {
+            table: *table,
+            prefix: *prefix,
+        },
     }
 }
 
@@ -2134,6 +2145,7 @@ mod tests {
             protocol: Protocol::Bgp,
             sources,
             filter: None,
+            table: wren_core::RT_TABLE_MAIN,
             tx,
         }];
 
@@ -2153,11 +2165,79 @@ mod tests {
         ));
 
         // A prefix going away withdraws everywhere.
-        redistribute(&targets, &RedistEvent::Gone("10.0.0.0/24".parse().unwrap())).await;
+        redistribute(&targets, &gone(254, "10.0.0.0/24")).await;
         assert!(matches!(
             rx.try_recv().unwrap(),
             Redistribution::Withdraw(_)
         ));
+    }
+
+    fn gone(table: u32, prefix: &str) -> RedistEvent {
+        redist_event(&FibChange::Remove {
+            table,
+            prefix: prefix.parse().unwrap(),
+        })
+    }
+
+    /// The instances of two tables, each redistributing static and BGP routes: every
+    /// message has to come from the instance's own table, at the start and later.
+    #[tokio::test]
+    async fn redistribution_stays_in_the_table_of_the_instance() {
+        let target = |table| {
+            let (tx, rx) = mpsc::channel(16);
+            let target = RedistTarget {
+                protocol: Protocol::Ospf,
+                sources: HashSet::from([Protocol::Static, Protocol::Bgp]),
+                filter: None,
+                table,
+                tx,
+            };
+            (target, rx)
+        };
+        let ((main, mut main_rx), (blue, mut blue_rx)) = (target(254), target(100));
+        let targets = [main, blue];
+        fn heard(rx: &mut mpsc::Receiver<Redistribution>) -> Vec<String> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|message| match message {
+                    Redistribution::Announce(r) => format!("+{} {}", r.prefix, r.table),
+                    Redistribution::Withdraw(prefix) => format!("-{prefix}"),
+                })
+                .collect()
+        }
+
+        // The start: one prefix in both tables, and one in each of them alone.
+        let mut rib = Rib::new();
+        for route in [
+            static_route("10.1.0.0/24"),
+            static_route("10.2.0.0/24"),
+            static_route("10.2.0.0/24").with_table(100),
+            static_route("10.3.0.0/24").with_table(100),
+        ] {
+            rib.update(route);
+        }
+        redistribute_seed(&targets, &rib).await;
+        assert_eq!(
+            heard(&mut main_rx),
+            ["+10.1.0.0/24 254", "+10.2.0.0/24 254"]
+        );
+        assert_eq!(
+            heard(&mut blue_rx),
+            ["+10.2.0.0/24 100", "+10.3.0.0/24 100"]
+        );
+
+        // Learned routes of a VRF are bound to it as static ones are.
+        let learned = bgp_route("10.4.0.0/24", 0).with_table(100);
+        redistribute(&targets, &RedistEvent::Changed(learned)).await;
+        assert!(heard(&mut main_rx).is_empty());
+        assert_eq!(heard(&mut blue_rx), ["+10.4.0.0/24 100"]);
+
+        // The shared prefix goes away in one table and stays in the other.
+        redistribute(&targets, &gone(100, "10.2.0.0/24")).await;
+        assert!(heard(&mut main_rx).is_empty());
+        assert_eq!(heard(&mut blue_rx), ["-10.2.0.0/24"]);
+        redistribute(&targets, &gone(254, "10.2.0.0/24")).await;
+        assert_eq!(heard(&mut main_rx), ["-10.2.0.0/24"]);
+        assert!(heard(&mut blue_rx).is_empty());
     }
 
     #[tokio::test]
@@ -2177,6 +2257,7 @@ mod tests {
             protocol: Protocol::Bgp,
             sources,
             filter: Some(filter),
+            table: wren_core::RT_TABLE_MAIN,
             tx,
         }];
 

@@ -18,6 +18,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **An instance redistributes the routes of its own table only.** OSPF, OSPFv3, IS-IS,
+  RIP, RIPng, Babel and BGP announce what `redistribute` and `redistribute-static` name
+  from the table they run in: the main table, or the table of their `vrf`. A change to
+  the same prefix in another table does not affect the announcement. To announce the
+  routes of a VRF, run the instance in that VRF. OSPFv3 and RIPng have no `vrf` setting
+  and always use the main table.
 - **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the
   kernel's table back was limited to 8 MiB, and routes of other programs and tables
   count as well. Beyond that wren changed no route in the kernel any more, although its
