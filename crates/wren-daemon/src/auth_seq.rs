@@ -109,6 +109,12 @@ impl SeqStore {
         seq
     }
 
+    /// The highest number used so far.
+    #[cfg(any(feature = "ospf", test))]
+    pub(crate) fn used(&self) -> u64 {
+        self.used.load(Relaxed)
+    }
+
     /// Write `seq` to the file.
     fn keep(&self, seq: u64) {
         let Some(path) = &self.path else {
@@ -194,6 +200,18 @@ mod tests {
         assert_eq!(store.next(&last, 10, MAX), 2001);
         // Another interface has its own counter.
         assert_eq!(store.next(&AtomicU64::new(0), 2000, MAX), 2000);
+    }
+
+    /// Its neighbours may remember the numbers of an interface that is opened again.
+    #[test]
+    fn a_new_counter_can_go_on_where_the_last_one_ended() {
+        let store = SeqStore::default();
+        let old = AtomicU64::new(0);
+        for _ in 0..3 {
+            store.next(&old, 100, MAX);
+        }
+        let new = AtomicU64::new(store.used());
+        assert_eq!(store.next(&new, 100, MAX), 103);
     }
 
     #[test]

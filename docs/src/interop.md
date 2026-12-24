@@ -51,7 +51,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-loopback`, `ospf3-loopback` | An address on `lo`, a passive OSPF interface, is a host route at the peer and answers. | PASS | PASS |
 | `ospf-lan` | OSPFv2 with three routers on one LAN. The designated router crashes, its backup takes over and keeps the role when the old one returns. Then the new one is cut off without losing its link, so for a while there are two. | PASS | PASS |
 | `ospf-lan-resign`, `ospf3-lan-resign` | Three routers on one LAN. The designated router gives up its role, by a priority of 0, and stays up. Its backup takes over, and the routes over the LAN return. | PASS | PASS |
-| `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops. Then the link that carries the traffic fails: down at Wren, down at the peer, and silently. The other one has to take over; a ping every 100 ms measures the outage (`timing.txt`). | XFAIL | XFAIL |
+| `ospf-parallel`, `ospf3-parallel` | Two parallel links of the same cost: both sides install both next hops. Then the link that carries the traffic fails: down at Wren, down at the peer, and silently. The other one has to take over; a ping every 100 ms measures the outage (`timing.txt`). | PASS | PASS |
 | `ospf-one-way`, `ospf3-one-way` | Wren's packets get lost and the peer's still arrive. Wren gives up the peer's routes once the peer says that it does not hear Wren, and has them again when the link works. | PASS | PASS |
 | `ospf-parallel-one-way`, `ospf3-parallel-one-way` | The same on one of two parallel links, the one that carries the traffic: both sides use only the other one, no traffic is lost, and both links are used again when the link works. | PASS | PASS |
 | `ospf-quick-restart`, `ospf3-quick-restart` | The peer, then Wren, crashes, is back within a second and announces another external prefix than before. The old one has to go. | PASS | PASS |
@@ -78,12 +78,12 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `isis` | IS-IS level 2 on a point-to-point link, IPv4 and IPv6: life cycle. BIRD has no IS-IS. | PASS | N/A |
 | `isis-v6` | The same with IPv6 only. | PASS | N/A |
 | `isis-lan` | IS-IS level 2 with three routers on one LAN. The designated router crashes, Wren takes over and gives the role back. Then the third router is cut off and returns. | PASS | N/A |
-| `isis-parallel` | Two parallel LANs of the same cost, IPv4 and IPv6, as `ospf-parallel`. | XFAIL | N/A |
+| `isis-parallel` | Two parallel LANs of the same cost, IPv4 and IPv6, as `ospf-parallel`. | PASS | N/A |
 | `isis-attached` | The attached bit (ISO/IEC 10589 section 7.2.9): the default route of a level-1 router towards Wren as level-1-2 router, gone while the other area is cut off, and the same with the roles swapped. | PASS | N/A |
 | `isis-auth` | A password and HMAC-MD5 (RFC 5304). A wrong key and no key keep the adjacency and the routes away. | PASS | N/A |
-| `link-down-rip`, `link-down-ripng`, `link-down-bgp` | The link in use fails, and there is a second path over another router. The interface goes down at Wren, or loses its carrier while the router keeps it. Traffic has to move within a second. | PASS | PASS |
-| `link-down-ospf`, `link-down-ospf3`, `link-down-babel` | The same for OSPFv2, OSPFv3 and Babel. | XFAIL | XFAIL |
-| `link-down-isis` | The same for IS-IS. | XFAIL | N/A |
+| `link-down-rip`, `link-down-ripng`, `link-down-ospf`, `link-down-ospf3`, `link-down-bgp` | The link in use fails, and there is a second path over another router. The interface goes down at Wren, or loses its carrier while the router keeps it. Traffic has to move within a second. | PASS | PASS |
+| `link-down-babel` | The same for Babel. | XFAIL | XFAIL |
+| `link-down-isis` | The same for IS-IS. | PASS | N/A |
 | `link-down-ospf3-bfd` | The same for OSPFv3 with BFD at 200 ms × 3. | PASS | PASS |
 | `reinstall` | After the link was down for 3 s, a static route over it is back in the kernel within 3 s. No routing protocol runs, so nothing but the kernel's change brings it back. | PASS | PASS |
 
@@ -195,7 +195,7 @@ These are the defects behind the XFAIL cells. The reason in `matrix.md` names th
 
 | Defect | Cases |
 | --- | --- |
-| OSPFv2, OSPFv3, IS-IS and Babel do not react when an interface goes down or loses its carrier (for OSPF: RFC 2328 sections 9.2 and 10.2). Traffic moves to a second path only when the neighbour times out: about ten seconds for Babel, up to 40 s for OSPFv3. BFD at 200 ms × 3 keeps it under a second for OSPFv2, OSPFv3 and IS-IS (`link-down-ospf3-bfd` checks OSPFv3 in every run). | `link-down-ospf`, `link-down-ospf3`, `link-down-isis`, `link-down-babel`, `ospf-parallel`, `ospf3-parallel`, `isis-parallel` |
+| Babel does not react when an interface goes down or loses its carrier. Traffic moves to a second path only when the neighbour times out, after about ten seconds. | `link-down-babel` |
 
 ## Defects the matrix found {#found}
 

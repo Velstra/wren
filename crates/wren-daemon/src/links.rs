@@ -70,6 +70,12 @@ pub(crate) fn addresses() -> Option<Vec<InterfaceAddress>> {
     LINKS.borrow().addresses()
 }
 
+/// Whether the interface `name` is up and has a carrier, if that is known.
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
+pub(crate) fn is_up(name: &str) -> Option<bool> {
+    LINKS.borrow().by_name.get(name).map(|link| link.up)
+}
+
 /// Whether the interface `name` is a loopback, if that is known.
 #[cfg(feature = "_ifaddr")]
 pub(crate) fn is_loopback(name: &str) -> Option<bool> {

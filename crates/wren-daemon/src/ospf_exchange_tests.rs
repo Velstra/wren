@@ -1058,6 +1058,74 @@ async fn a_summary_from_before_a_restart_is_aged_out() {
     assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
 }
 
+/// Make `speaker` the designated router of its link, or let it give up that role.
+async fn set_designated(speaker: &mut Ospf, designated: bool) {
+    let router_id = speaker.cfg.router_id;
+    let fsm = &mut speaker.ifaces[0].fsm;
+    fsm.iface_type = InterfaceType::Broadcast;
+    fsm.dr = if designated {
+        router_id
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    speaker.reoriginate_and_flood().await;
+}
+
+/// What a speaker holds from the first router about a network whose designated router that
+/// is, with the sequence number. Every such LSA has the ID of an interface or its address.
+fn of_the_network(speaker: &Ospf) -> Vec<(LsaKey, i32)> {
+    let ours = |l: &&Lsa| {
+        l.header.advertising_router == LOW
+            && l.header.ls_age < MAX_AGE
+            && l.key().0 != LsType::Router
+            && !l.key().1.is_unspecified()
+    };
+    let lsas = lsdbs(speaker)[AREA_DB].iter().filter(ours);
+    lsas.map(|l| (l.key(), l.header.ls_seq)).collect()
+}
+
+/// A designated router whose link went down, or that was restarted, cannot reach the others
+/// to withdraw what it announced for the network. They return it when it is back. It is aged
+/// out if another router has the role now (RFC 2328 §13.4), and replaced if not.
+#[tokio::test]
+async fn the_lsas_of_a_former_designated_router_are_aged_out() {
+    for returns_to_the_role in [false, true] {
+        let mut link = Link::new(1500, [0, 0]).await;
+        assert!(link.run(5, |_| 1).await, "{}", link.describe());
+        set_designated(&mut link.sides[0], true).await;
+        link.collect(0);
+        link.run_spf().await;
+        let before = of_the_network(&link.sides[1]);
+        assert!(!before.is_empty());
+
+        link.restart(0).await;
+        assert!(link.run(5, |_| 1).await, "{}", link.describe());
+        link.run_spf().await;
+        assert_eq!(of_the_network(&link.sides[1]), before, "too early");
+        link.now += 2; // past MinLSArrival
+        if returns_to_the_role {
+            set_designated(&mut link.sides[0], true).await;
+            link.collect(0);
+            link.run_spf().await;
+        }
+
+        link.now += 60;
+        link.sides[0].flush_leftovers(link.now).await;
+        link.collect(0);
+        link.run_spf().await;
+        let after = of_the_network(&link.sides[1]);
+        if returns_to_the_role {
+            assert_eq!(after.len(), before.len());
+            let newer =
+                |((key, seq), old): (&(LsaKey, i32), &(LsaKey, i32))| *key == old.0 && *seq > old.1;
+            assert!(after.iter().zip(&before).all(newer), "{after:?}");
+        } else {
+            assert_eq!(after, [], "still there");
+        }
+        assert_eq!(databases(&link.sides[0]), databases(&link.sides[1]));
+    }
+}
+
 impl Link {
     /// The second after its start in which `sides[0]` withdraws a summary from before. The
     /// exchange is over at once, in second 3.

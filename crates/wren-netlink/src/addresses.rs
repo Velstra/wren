@@ -219,6 +219,15 @@ pub fn interface_addresses() -> io::Result<Vec<InterfaceAddress>> {
     Ok(named.collect())
 }
 
+/// The addresses of the interface with this index, as [`interface_addresses`] has them, but
+/// without a lookup of the names of all others.
+pub fn addresses_on(index: u32) -> io::Result<Vec<Address>> {
+    let socket = open()?;
+    let found = collect(|sequence| list(&socket, sequence))?.into_iter();
+    let here = found.filter(|(on, _)| *on == index);
+    Ok(here.map(|(_, address)| address).collect())
+}
+
 /// The result of the first undisturbed listing, or of all together: a disturbed one may
 /// lack addresses, but hardly the same ones each time.
 fn collect(mut list: impl FnMut(u32) -> io::Result<(Vec<Entry>, bool)>) -> io::Result<Vec<Entry>> {
@@ -609,5 +618,9 @@ mod tests {
         let loopback = found.iter().find(is_loopback).unwrap();
         assert_eq!((loopback.interface.as_str(), loopback.len), ("lo", 8));
         assert_eq!(loopback.other_end, None);
+        let here = addresses_on(loopback.index).unwrap();
+        let same = found.iter().filter(|a| a.index == loopback.index);
+        assert!(here.iter().map(|a| a.addr).eq(same.map(|a| a.addr)));
+        assert!(addresses_on(u32::MAX).unwrap().is_empty());
     }
 }

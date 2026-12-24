@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Link down smoke test for a host with many containers — RIP and BGP start and notice a
+# Link down smoke test for a host with many containers — the protocols start and notice a
 # link failure although other programs create and delete links all the time, so that the kernel
 # interrupts every listing of the links and addresses. Self-contained, rootless: runs
 # inside a throwaway namespace (`smoke_ns`) and never touches the host.
 #
 # Checks, with 2000 links and four programs creating and deleting pairs of them:
-#   * RIP is running on lan0 within 10 seconds;
-#   * it gives lan0 up within a second each time that loses its carrier;
+#   * RIP, OSPFv2, OSPFv3 and IS-IS are running on lan0 within 10 seconds;
+#   * they give lan0 up within a second each time that loses its carrier;
 #   * the BFD session of the BGP neighbour comes up within 10 seconds;
 #   * BGP ends the session over wan0 within a second each time that does;
 #   * `show bgp`, which BGP's central task answers, never takes longer than a second;
@@ -36,7 +36,9 @@ config() { # config AS PEER_AS — on standard output
   printf '[[bgp.neighbor]]\naddress = "10.1.2.%s"\nremote-as = 6500%s\nbfd = true\n' "$2" "$2"
 }
 config 1 2 >"$WORK/a.toml"
-printf '[rip]\nenabled = true\ninterfaces = ["lan0"]\n' >>"$WORK/a.toml"
+for p in rip ospf ospf3 isis; do
+  printf '[%s]\nenabled = true\ninterfaces = ["lan0"]\n' "$p" >>"$WORK/a.toml"
+done
 config 2 1 >"$WORK/b.toml"
 seq "$LINKS" | sed 's/.*/link add d& type dummy/' >"$WORK/links"
 
@@ -54,8 +56,16 @@ await() { # await SECONDS COMMAND...
   done
 }
 count() { grep -c "$1" "$WORK/a.log" || true; }
-given_up() { (($(count "RIP lets go of the interface interface=lan0") >= $1)); }
-running() { (($(count "RIP listening on 224.0.0.9:520 interface=lan0") >= $1)); }
+each() { # each N MESSAGE... — whether every one of them is in the log at least N times for lan0
+  local n=$1 message; shift
+  for message in "$@"; do
+    if (($(count ": $message interface=lan0") < n)); then missing=$message; return 1; fi
+  done
+}
+given_up() { each "$1" "RIP lets go of the interface" "OSPF lets go of the interface" \
+  "OSPFv3 lets go of the interface" "IS-IS lets go of the interface"; }
+running() { each "$1" "RIP listening on 224.0.0.9:520" "OSPF up (proto 89)" \
+  "OSPFv3 up (proto 89)" "IS-IS listening (802.2 LLC)"; }
 in_b() { nsenter -t "$BPID" -n "$@"; }
 sessions() { (($(count "BGP session established") >= $1)); }
 lost() { (($(count "peer's link went down") >= $1)); }
@@ -100,17 +110,17 @@ sleep 1
 t0=$(smoke_now_ms)
 NO_COLOR=1 RUST_LOG=${RUST_LOG:-info} "$WREN" -c "$WORK/a.toml" --backend kernel \
   --socket "$WORK/a.sock" >"$WORK/a.log" 2>&1 &
-if await 10 running 1; then pass "RIP runs on lan0 after $(($(smoke_now_ms) - t0)) ms"
-else fail "RIP does not run on lan0"; fi
+if await 10 running 1; then pass "all run on lan0 after $(($(smoke_now_ms) - t0)) ms"
+else fail "not on lan0: $missing"; fi
 for i in 1 2 3; do
   sleep 1
   t0=$(smoke_now_ms)
   ip link set lan0p down
-  if await 1 given_up "$i"; then pass "RIP gave lan0 up after $(($(smoke_now_ms) - t0)) ms"
-  else fail "RIP keeps lan0"; fi
+  if await 1 given_up "$i"; then pass "all gave lan0 up after $(($(smoke_now_ms) - t0)) ms"
+  else fail "lan0 stays: $missing"; fi
   ip link set lan0p up
   # A link that keeps going down is held back for a few seconds.
-  await 15 running $((i + 1)) || fail "RIP does not return to lan0"
+  await 15 running $((i + 1)) || fail "not back on lan0: $missing"
 done
 if await 30 sessions 1; then pass "the BGP session is established"
 else fail "no BGP session"; fi
