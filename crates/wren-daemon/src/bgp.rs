@@ -138,6 +138,10 @@ const OPEN_ROLE_MISMATCH: u8 = 8;
 /// same peer (a simultaneous open) share a peer address but get distinct ids, so
 /// the central task can tell the surviving session's events from a stale loser's.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+/// Numbers the configurations of peers, in the order they came into force.
+static NEXT_CONFIG_ID: AtomicU64 = AtomicU64::new(1);
+/// How much of a FlowSpec rule goes into a log line.
+const LOG_RULE_CHARS: usize = 200;
 /// Bound on the central task's inbound event queue.
 const PEER_QUEUE: usize = 256;
 /// Bound on the central→session command queue. Routes do not go through it.
@@ -512,7 +516,26 @@ impl TcpAuth {
         match self {
             TcpAuth::None => Ok(()),
             TcpAuth::Md5(pw) => set_tcp_md5(fd, peer, pw),
-            TcpAuth::Ao { key, key_id } => set_tcp_ao(fd, peer, key, *key_id),
+            TcpAuth::Ao { key, key_id } => set_tcp_ao(fd, peer, key, *key_id, AO_USE_NOW),
+        }
+    }
+
+    /// Install this scheme's key for `peer` on socket `fd`, which is listening already.
+    fn install_on_listener(&self, fd: i32, peer: IpAddr) -> std::io::Result<()> {
+        match self {
+            // A listener has no key in use, only keys to choose from.
+            TcpAuth::Ao { key, key_id } => set_tcp_ao(fd, peer, key, *key_id, 0),
+            auth => auth.install(fd, peer),
+        }
+    }
+
+    /// Remove this scheme's key for `peer` from the listening socket `fd`.
+    fn remove(&self, fd: i32, peer: IpAddr) -> std::io::Result<()> {
+        match self {
+            TcpAuth::None => Ok(()),
+            // An empty key stands for none.
+            TcpAuth::Md5(_) => set_tcp_md5(fd, peer, ""),
+            TcpAuth::Ao { key_id, .. } => remove_tcp_ao(fd, peer, *key_id),
         }
     }
 }
@@ -605,6 +628,8 @@ impl Local {
 /// A configured peer's properties, looked up by address for inbound connections.
 #[derive(Clone, Copy)]
 struct PeerProps {
+    /// Which configuration of the peer this is; see [`is_configured`].
+    config_id: u64,
     remote_as: u32,
     rr_client: bool,
     peer_type: PeerType,
@@ -642,9 +667,11 @@ struct PeerProps {
     hold_time: Option<u16>,
     /// Whether this neighbour is administratively shut down (`shutdown`): its inbound
     /// connections are refused.
+    /// connections are refused.
     shutdown: bool,
+    /// Whether the peer may connect to us; see [`Listener::add`].
+    inbound: bool,
 }
-
 /// One prefix this speaker originates, with the COMMUNITIES to attach. The central
 /// task owns the full origination set and offers it to each session (in its
 /// [`Outbox`]); the session builds the per-peer UPDATE attributes itself
@@ -871,6 +898,8 @@ fn evpn_origination(evpn: &EvpnConfig) -> Vec<EvpnOriginRoute> {
 #[derive(Clone, Copy)]
 struct PeerInfo {
     addr: IpAddr,
+    /// Which configuration of the peer the session follows; see [`is_configured`].
+    config_id: u64,
     remote_as: u32,
     /// Whether this iBGP peer is a route-reflector client (RFC 4456).
     rr_client: bool,
@@ -920,6 +949,8 @@ enum PeerMsg {
         peer_id: Ipv4Addr,
         inbound: bool,
         conn_id: u64,
+        /// The configuration of the peer that the session follows.
+        config_id: u64,
         /// What the peer's Graceful Restart capability (RFC 4724) offers, if it
         /// advertised one: the central task retains the listed families' routes for
         /// the Restart Time when the session drops.
@@ -2165,7 +2196,7 @@ pub async fn run(
     let vrf_table = cfg.vrf_table;
     let fast_external_failover = cfg.fast_external_failover;
     // `local` is swapped for a fresh `Arc` on each live neighbour add/remove (SIGHUP),
-    // so it is mutable; the initial connectors and the listener capture the startup one.
+    // so it is mutable; the initial connectors capture the startup one.
     let mut local = Arc::new(Local {
         local_as: cfg.local_as,
         router_id: cfg.router_id,
@@ -2176,38 +2207,7 @@ pub async fn run(
         peers: cfg
             .peers
             .iter()
-            .map(|p| {
-                (
-                    p.addr,
-                    PeerProps {
-                        remote_as: p.remote_as,
-                        rr_client: p.rr_client,
-                        // Classify against this peer's effective local AS (the `local-as`
-                        // override if set, else the global one), so an override flips the
-                        // eBGP/iBGP determination for the session (RFC 4271 §1.1).
-                        peer_type: classify(
-                            p.local_as.unwrap_or(cfg.local_as),
-                            &members,
-                            p.remote_as,
-                        ),
-                        ttl_security: p.ttl_security,
-                        max_prefix: p.max_prefix,
-                        require_policy: p.require_policy,
-                        add_path: p.add_path,
-                        ext_nexthop: p.ext_nexthop,
-                        evpn: p.evpn,
-                        flowspec: p.flowspec,
-                        srpolicy: p.srpolicy,
-                        link_state: p.link_state,
-                        vpnv4: p.vpnv4,
-                        role: p.role,
-                        local_as: p.local_as,
-                        ebgp_multihop: p.ebgp_multihop,
-                        hold_time: p.hold_time,
-                        shutdown: p.shutdown,
-                    },
-                )
-            })
+            .map(|p| (p.addr, peer_props(p, cfg.local_as, &members, true)))
             .collect(),
         exports: cfg
             .peers
@@ -2237,15 +2237,20 @@ pub async fn run(
     } else {
         bind_listener_dualstack(vrf_dev)
     };
-    match bound {
+    // The accept loop looks a peer up in what is configured at that moment.
+    let (configured, accepts) = tokio::sync::watch::channel(local.clone());
+    let mut listener = match bound {
         Ok(listener) => {
             info!(port = PORT, "BGP listening");
-            let local = local.clone();
-            let tx = tx.clone();
-            tokio::spawn(async move { accept_loop(listener, local, tx).await });
+            let listener = Listener::new(listener, &cfg.peers);
+            tokio::spawn(accept_loop(listener.socket.clone(), accepts, tx.clone()));
+            Some(listener)
         }
-        Err(e) => warn!(error = %e, "BGP could not bind listener; active-connect only"),
-    }
+        Err(e) => {
+            warn!(error = %e, "BGP could not bind listener; active-connect only");
+            None
+        }
+    };
 
     // A sender kept for the whole run so the live neighbour hot-reload (SIGHUP) can spawn
     // a connector for a newly-configured peer. It also keeps `rx` open even with no peers
@@ -2639,6 +2644,9 @@ pub async fn run(
                     peers.remove(&addr);
                     exports.remove(&addr);
                     local = Arc::new(local_with_peers(&local, peers, exports));
+                    if let Some(listener) = listener.as_mut() {
+                        listener.remove(addr);
+                    }
                 }
                 // Bring up the newly-configured peers.
                 for peer in rc.add {
@@ -2669,49 +2677,27 @@ pub async fn run(
                     if let Some(f) = peer.import.clone() {
                         imports.insert(addr, f);
                     }
+                    let inbound = listener.as_mut().is_some_and(|l| l.add(&peer));
                     // Add the peer to the shared `Local` (its props + export filter) so the
                     // central task and the new connector see it.
                     let mut peers = local.peers.clone();
                     let mut exports = local.exports.clone();
                     peers.insert(
                         addr,
-                        PeerProps {
-                            remote_as: peer.remote_as,
-                            rr_client: peer.rr_client,
-                            peer_type: classify(
-                                peer.local_as.unwrap_or(local.local_as),
-                                &members,
-                                peer.remote_as,
-                            ),
-                            ttl_security: peer.ttl_security,
-                            max_prefix: peer.max_prefix,
-                            require_policy: peer.require_policy,
-                            add_path: peer.add_path,
-                            ext_nexthop: peer.ext_nexthop,
-                            evpn: peer.evpn,
-                            flowspec: peer.flowspec,
-                            srpolicy: peer.srpolicy,
-                            link_state: peer.link_state,
-                            vpnv4: peer.vpnv4,
-                            role: peer.role,
-                            local_as: peer.local_as,
-                            ebgp_multihop: peer.ebgp_multihop,
-                            hold_time: peer.hold_time,
-                            shutdown: peer.shutdown,
-                        },
+                        peer_props(&peer, local.local_as, &members, inbound),
                     );
                     if let Some(f) = peer.export.clone() {
                         exports.insert(addr, f);
                     }
                     local = Arc::new(local_with_peers(&local, peers, exports));
-                    // Dial the peer (active). A passive added peer would rely on the accept
-                    // loop, which holds the startup `Local` snapshot and does not know it —
-                    // a documented limitation of live neighbour add. An admin-shutdown peer
+                    // Dial the peer, unless it is the one to dial. An admin-shutdown peer
                     // is added to state but never dialled.
                     if peer.shutdown {
                         info!(peer = %addr, "BGP reconfig: neighbour is admin-shutdown; not dialling");
+                    } else if peer.passive && listener.is_none() {
+                        warn!(peer = %addr, "BGP does not listen; this passive neighbour can connect once wren is restarted");
                     } else if peer.passive {
-                        warn!(peer = %addr, "BGP reconfig: adding a passive neighbour at runtime is unsupported; not dialling");
+                        debug!(peer = %addr, "BGP reconfig: neighbour is passive; waiting for its connection");
                     } else {
                         let cancel = spawn_bgp_connector(
                             &peer,
@@ -2723,6 +2709,7 @@ pub async fn run(
                         connector_cancels.insert(addr, cancel);
                     }
                 }
+                configured.send_replace(local.clone());
                 continue;
             }
         };
@@ -2732,6 +2719,7 @@ pub async fn run(
                 peer_id,
                 inbound,
                 conn_id,
+                config_id,
                 gr,
                 add_path_send: ap_send,
                 cmd_tx,
@@ -2743,6 +2731,13 @@ pub async fn run(
                 received_open,
                 neg_hold,
             } => {
+                // A reload can remove a neighbour, and configure it anew, while one of
+                // its connections is being opened. That session has the old settings.
+                if !is_configured(&local, p, config_id) {
+                    debug!(peer = %p, "BGP session of a neighbour that is no longer configured like this; closing it");
+                    let _ = cmd_tx.try_send(SessionCmd::CeaseDeconfigured);
+                    continue;
+                }
                 // A peer damped for exceeding its max-prefix limit is kept down: shut
                 // any reconnection straight back down without advertising to it.
                 if damped.contains(&p) {
@@ -2778,6 +2773,7 @@ pub async fn run(
                             peer_id,
                             inbound,
                             conn_id,
+                            config_id,
                             gr,
                             add_path_send: ap_send,
                             cmd_tx,
@@ -3235,8 +3231,8 @@ pub async fn run(
                     }
                 }
                 let import = imports.get(&peer);
-                // RFC 8212 §3: reachability from an eBGP peer with no import policy is
-                // never eligible for the Decision Process, so it is discarded here — the
+                // RFC 8212 §3: reachability from an eBGP peer with no import policy, in
+                // any address family, is never eligible for the Decision Process, so it is discarded here — the
                 // RFC asks for the routes to be dropped, not for the session to be reset,
                 // so the peer keeps talking and its withdrawals above are still honoured.
                 // What was dropped is counted per peer (`show bgp neighbors`), because a
@@ -3245,8 +3241,8 @@ pub async fn run(
                     local.peers.get(&peer).is_some_and(|pp| pp.require_policy);
                 let import_deny =
                     rfc8212_deny(peer_require_policy, facts.from_ebgp, import.is_some());
-                if import_deny {
-                    let dropped = reachable_unicast(&update).count();
+                let update = if import_deny {
+                    let (update, dropped) = without_reachability(update);
                     if dropped > 0 {
                         if let Some(n) = neighbors.get_mut(&peer) {
                             n.policy_denied_in += dropped as u64;
@@ -3257,9 +3253,12 @@ pub async fn run(
                             "RFC 8212: no import policy on this eBGP peer; reachability discarded"
                         );
                     }
-                }
+                    update
+                } else {
+                    update
+                };
                 // IPv4 reachability: base NLRI with the IPv4 NEXT_HOP attribute.
-                if !import_deny && !update.nlri.is_empty() {
+                if !update.nlri.is_empty() {
                     match base_next_hop(&update) {
                         Some(nh) => {
                             let mut path = build_path(&update, IpAddr::V4(nh), None, facts);
@@ -3290,9 +3289,7 @@ pub async fn run(
                 // Unicast reachability in MP_REACH_NLRI, which carries its own next hop
                 // (RFC 4760). A link-local one (RFC 2545) is pinned to the ingress
                 // interface.
-                for (next_hop, routes, is_link_local) in
-                    mp_reach_unicast(&update).filter(|_| !import_deny)
-                {
+                for (next_hop, routes, is_link_local) in mp_reach_unicast(&update) {
                     let iface = if is_link_local {
                         ingress_iface.clone()
                     } else {
@@ -3448,9 +3445,7 @@ pub async fn run(
                 // into the VRFs whose import Route Targets it carries. The same RFC 8212
                 // / OTC gate as unicast applies; per-neighbour import filters do not
                 // (VRF membership is decided by Route Targets).
-                if let Some((nh_octets, nlris)) =
-                    mp_reach_vpn(&update).filter(|_| vpn_peer && !import_deny)
-                {
+                if let Some((nh_octets, nlris)) = mp_reach_vpn(&update).filter(|_| vpn_peer) {
                     match decode_vpn_next_hop(nh_octets) {
                         Some(nh @ IpAddr::V4(_)) => {
                             let mut path = build_path(&update, nh, None, facts);
@@ -4237,6 +4232,22 @@ fn reachability_to_withdrawals(
     }
 }
 
+/// `update` with its withdrawals only, and how many routes of all address families it
+/// announced.
+fn without_reachability(update: Update) -> (Update, usize) {
+    let mp = update.attributes.iter().filter_map(|a| a.mp_reach_len());
+    let announced = update.nlri.len() + mp.sum::<usize>();
+    let mut attributes = update.attributes;
+    attributes.retain(|a| a.mp_reach_len().is_none());
+    let update = Update {
+        attributes,
+        nlri: Vec::new(),
+        nlri_path_ids: Vec::new(),
+        ..update
+    };
+    (update, announced)
+}
+
 /// Every unicast prefix an UPDATE announces, in the IPv4 NLRI field and in
 /// MP_REACH_NLRI.
 fn reachable_unicast(update: &Update) -> impl Iterator<Item = &Prefix> {
@@ -4344,6 +4355,26 @@ fn mp_unreach_unicast(update: &Update) -> impl Iterator<Item = (u32, &Prefix)> {
         .flatten()
 }
 
+/// Take the routes of address families that are not in `negotiated` out of `update`, and
+/// name those families. IPv4 unicast stays in any case, because a peer without the
+/// Multiprotocol capability has that family. `None` if no routes are left, so that the
+/// remains are not taken for an End-of-RIB.
+fn keep_negotiated(update: &Update, negotiated: &[(u16, u8)]) -> (Option<Update>, Vec<(u16, u8)>) {
+    let is_kept =
+        |family: &(u16, u8)| *family == (AFI_IPV4, SAFI_UNICAST) || negotiated.contains(family);
+    let families = update.attributes.iter().filter_map(|a| a.mp_family());
+    let (kept, ignored): (Vec<_>, Vec<_>) = families.partition(is_kept);
+    let mut update = update.clone();
+    if ignored.is_empty() {
+        return (Some(update), ignored);
+    }
+    let is_empty = kept.is_empty() && update.nlri.is_empty() && update.withdrawn.is_empty();
+    update
+        .attributes
+        .retain(|a| a.mp_family().is_none_or(|f| is_kept(&f)));
+    ((!is_empty).then_some(update), ignored)
+}
+
 /// The MP_REACH_NLRI carrying EVPN routes (AFI 25 / SAFI 70, RFC 7432 §7): the raw
 /// next-hop octets (the advertising VTEP, 4 or 16 bytes) and the EVPN NLRI.
 fn mp_reach_evpn(update: &Update) -> Option<(Vec<u8>, &[EvpnNlri])> {
@@ -4368,15 +4399,21 @@ fn mp_unreach_evpn(update: &Update) -> impl Iterator<Item = &EvpnNlri> {
 /// The MP_REACH_NLRI carrying FlowSpec rules (SAFI 133, RFC 8955 §4): the AFI and
 /// the flow specifications (owned, so the caller can install them while `update`
 /// stays borrowed elsewhere). The next hop is ignored (§4).
+///
+/// Leaves out the rules with an offset in a prefix (RFC 8956 §3.1). They are valid, but
+/// nothing behind the FlowSpec RIB can match on the middle of an address.
 fn mp_reach_flowspec(update: &Update) -> Option<(u16, Vec<FlowSpec>)> {
-    update.attributes.iter().find_map(|a| match a {
-        PathAttribute::MpReachFlowSpec { afi, nlri, .. } => Some((*afi, nlri.clone())),
+    let (afi, nlri) = update.attributes.iter().find_map(|a| match a {
+        PathAttribute::MpReachFlowSpec { afi, nlri, .. } => Some((*afi, nlri)),
         _ => None,
-    })
+    })?;
+    let usable = nlri.iter().filter(|rule| !rule.has_prefix_offset());
+    Some((afi, usable.cloned().collect()))
 }
 
 /// The MP_UNREACH_NLRI FlowSpec withdrawals of an UPDATE (SAFI 133, RFC 8955),
-/// returned as owned NLRI keyed by their AFI.
+/// returned as owned NLRI keyed by their AFI. Those that [`mp_reach_flowspec`] leaves
+/// out were never installed and are left out here too.
 fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
     update
         .attributes
@@ -4385,6 +4422,7 @@ fn mp_unreach_flowspec(update: &Update) -> Vec<FlowSpecNlri> {
             PathAttribute::MpUnreachFlowSpec { afi, withdrawn } => Some(
                 withdrawn
                     .iter()
+                    .filter(|spec| !spec.has_prefix_offset())
                     .map(|spec| FlowSpecNlri {
                         afi: *afi,
                         spec: spec.clone(),
@@ -4995,6 +5033,7 @@ fn spawn_bgp_connector(
 ) -> tokio::sync::watch::Sender<bool> {
     let info = PeerInfo {
         addr: peer.addr,
+        config_id: local.peers.get(&peer.addr).map_or(0, |p| p.config_id),
         remote_as: peer.remote_as,
         rr_client: peer.rr_client,
         // Classify against the effective local AS (the `local-as` override if set).
@@ -5059,10 +5098,163 @@ pub struct BgpReconfig {
     pub remove: Vec<IpAddr>,
 }
 
-/// Accept inbound connections and run a session for each known peer.
-async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<PeerMsg>) {
+/// The properties of a peer whose configuration comes into force now.
+fn peer_props(peer: &BgpPeerCfg, local_as: u32, members: &[u32], inbound: bool) -> PeerProps {
+    PeerProps {
+        config_id: NEXT_CONFIG_ID.fetch_add(1, Ordering::Relaxed),
+        remote_as: peer.remote_as,
+        rr_client: peer.rr_client,
+        // Classify against this peer's effective local AS (the `local-as` override if
+        // set, else the global one), so an override flips the eBGP/iBGP determination
+        // for the session (RFC 4271 §1.1).
+        peer_type: classify(peer.local_as.unwrap_or(local_as), members, peer.remote_as),
+        ttl_security: peer.ttl_security,
+        max_prefix: peer.max_prefix,
+        require_policy: peer.require_policy,
+        add_path: peer.add_path,
+        ext_nexthop: peer.ext_nexthop,
+        evpn: peer.evpn,
+        flowspec: peer.flowspec,
+        srpolicy: peer.srpolicy,
+        link_state: peer.link_state,
+        vpnv4: peer.vpnv4,
+        role: peer.role,
+        local_as: peer.local_as,
+        ebgp_multihop: peer.ebgp_multihop,
+        hold_time: peer.hold_time,
+        shutdown: peer.shutdown,
+        inbound,
+    }
+}
+
+/// Whether `peer` is configured, and still the way a session with this `config_id` was
+/// told when it started.
+fn is_configured(local: &Local, peer: IpAddr, config_id: u64) -> bool {
+    let current = local.peers.get(&peer);
+    current.is_some_and(|props| props.config_id == config_id)
+}
+
+/// More connections than can wait to be accepted (`net.core.somaxconn` is 4096).
+const MAX_WAITING: usize = 8192;
+
+/// The listening socket with the keys of the peers on it.
+struct Listener {
+    socket: Arc<TcpListener>,
+    keys: HashMap<IpAddr, TcpAuth>,
+}
+
+impl Listener {
+    /// `socket` was bound with the keys of `peers`.
+    fn new(socket: TcpListener, peers: &[BgpPeerCfg]) -> Self {
+        let keys = peers.iter().map(|p| (p.addr, p.tcp_auth()));
+        Self {
+            socket: Arc::new(socket),
+            keys: keys.filter(|(_, auth)| auth.is_enabled()).collect(),
+        }
+    }
+
+    fn fd(&self) -> i32 {
+        std::os::fd::AsRawFd::as_raw_fd(&*self.socket)
+    }
+
+    /// Prepare for the connections of a peer that a reload adds, before the accept loop
+    /// gets to know it. `false` if they have to be refused: without its key on the socket
+    /// the peer would be let in unauthenticated.
+    fn add(&mut self, peer: &BgpPeerCfg) -> bool {
+        let ipv4_only = self.socket.local_addr().is_ok_and(|a| a.is_ipv4());
+        if ipv4_only && peer.addr.is_ipv6() {
+            warn!(peer = %peer.addr, "BGP listens on IPv4 only; this neighbour can connect once wren is restarted");
+            return false;
+        }
+        // A key that could not be removed would still open the door.
+        self.remove(peer.addr);
+        if self.keys.contains_key(&peer.addr) {
+            return false;
+        }
+        let auth = peer.tcp_auth();
+        if !auth.is_enabled() {
+            return true;
+        }
+        if let Err(e) = auth.install_on_listener(self.fd(), peer.addr) {
+            warn!(peer = %peer.addr, error = %e, "BGP cannot listen with the key of this neighbour; its connections are refused");
+            return false;
+        }
+        self.keys.insert(peer.addr, auth);
+        if let Err(e) = self.drop_waiting() {
+            warn!(peer = %peer.addr, error = %e, "BGP cannot close connections older than the key of this neighbour; its connections are refused");
+            return false;
+        }
+        true
+    }
+
+    /// Take away the key of a peer that a reload removes: the kernel would refuse its
+    /// connections if it came back without one.
+    fn remove(&mut self, peer: IpAddr) {
+        let Some(auth) = self.keys.get(&peer) else {
+            return;
+        };
+        match auth.remove(self.fd(), peer) {
+            Ok(()) => drop(self.keys.remove(&peer)),
+            Err(e) => {
+                warn!(%peer, error = %e, "BGP cannot remove the key of this neighbour from the listener")
+            }
+        }
+    }
+
+    /// Close the connections that wait to be accepted. They can be older than the key just
+    /// installed, and the kernel checks a key only while it opens a connection. The other
+    /// peers among them connect again. An error means that some may still wait.
+    fn drop_waiting(&self) -> std::io::Result<()> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        for _ in 0..MAX_WAITING {
+            let (none, flags) = (std::ptr::null_mut(), libc::SOCK_CLOEXEC);
+            // SAFETY: the socket is open, and accept4 takes null for an address that is not
+            // wanted. It does not block, as the runtime has set the socket to non-blocking.
+            let fd = unsafe { libc::accept4(self.fd(), none, none.cast(), flags) };
+            if fd >= 0 {
+                // SAFETY: accept4 has just returned this descriptor, so nobody else owns it.
+                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                continue;
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EAGAIN) => return Ok(()),
+                Some(libc::EINTR | libc::ECONNABORTED) => {}
+                // An error of the connection itself, which is gone with it: accept(2).
+                Some(
+                    libc::ENETDOWN
+                    | libc::EPROTO
+                    | libc::ENOPROTOOPT
+                    | libc::EHOSTDOWN
+                    | libc::ENONET
+                    | libc::EHOSTUNREACH
+                    | libc::EOPNOTSUPP
+                    | libc::ENETUNREACH,
+                ) => {}
+                _ => return Err(error),
+            }
+        }
+        Err(std::io::Error::other("more connections wait than expected"))
+    }
+}
+
+/// Accept inbound connections and run a session for each peer that is configured then.
+async fn accept_loop(
+    listener: Arc<TcpListener>,
+    mut configured: tokio::sync::watch::Receiver<Arc<Local>>,
+    tx: mpsc::Sender<PeerMsg>,
+) {
+    let mut local = configured.borrow_and_update().clone();
     loop {
-        match listener.accept().await {
+        // A connection accepted before a change belongs to the configuration before it.
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            Ok(()) = configured.changed() => {
+                local = configured.borrow_and_update().clone();
+                continue;
+            }
+        };
+        match accepted {
             Ok((stream, addr)) => {
                 // The dual-stack listener delivers IPv4 peers as v4-mapped IPv6
                 // (`::ffff:a.b.c.d`); normalise back to a plain IPv4 address so it
@@ -5078,8 +5270,14 @@ async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<
                     debug!(peer = %ip, "inbound BGP from admin-shutdown peer; dropping");
                     continue;
                 }
+                if !props.inbound {
+                    debug!(peer = %ip, "inbound BGP without the key of the peer; dropping");
+                    continue;
+                }
+                let local = local.clone();
                 let peer = PeerInfo {
                     addr: ip,
+                    config_id: props.config_id,
                     remote_as: props.remote_as,
                     rr_client: props.rr_client,
                     peer_type: props.peer_type,
@@ -5100,7 +5298,6 @@ async fn accept_loop(listener: TcpListener, local: Arc<Local>, tx: mpsc::Sender<
                     ebgp_multihop: props.ebgp_multihop,
                     hold_time: props.hold_time,
                 };
-                let local = local.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = drive_session(stream, peer, &local, &tx, true).await {
@@ -5276,6 +5473,10 @@ const _: () = {
 
 /// The `TCP_AO_ADD_KEY` setsockopt name (`<linux/tcp.h>`; not in libc).
 const TCP_AO_ADD_KEY: libc::c_int = 38;
+/// The `TCP_AO_DEL_KEY` setsockopt name.
+const TCP_AO_DEL_KEY: libc::c_int = 39;
+/// `set_current` and `set_rnext`: use the key right away.
+const AO_USE_NOW: u32 = 0b11;
 /// The maximum TCP-AO key length, and the HMAC-SHA-1-96 MAC length (RFC 5926).
 const TCP_AO_MAXKEYLEN: usize = 80;
 const TCP_AO_SHA1_MACLEN: u8 = 12;
@@ -5283,9 +5484,9 @@ const TCP_AO_SHA1_MACLEN: u8 = 12;
 /// Install a TCP-AO master key (RFC 5925) for `peer` on socket `fd`, using HMAC-SHA-1
 /// (the RFC 5926 mandatory algorithm) with `key_id` as both the SendID and the RecvID.
 /// Set before the handshake, the kernel then derives per-connection traffic keys and
-/// authenticates every segment to/from that peer; the key becomes the current active
-/// key immediately (`set_current` / `set_rnext`).
-fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8) -> std::io::Result<()> {
+/// authenticates every segment to/from that peer. With the `flags` [`AO_USE_NOW`] the
+/// key becomes the current active key immediately; a listening socket takes no flags.
+fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8, flags: u32) -> std::io::Result<()> {
     let kb = key.as_bytes();
     if kb.is_empty() || kb.len() > TCP_AO_MAXKEYLEN {
         return Err(std::io::Error::new(
@@ -5297,8 +5498,8 @@ fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8) -> std::io::Result<(
     ao.addr = key_address(fd, peer)?;
     let alg = b"hmac(sha1)";
     ao.alg_name[..alg.len()].copy_from_slice(alg);
-    ao.set_flags = 0b11; // set_current | set_rnext: use this key right away
-                         // A full host match for the peer address: /32 for IPv4, /128 for IPv6.
+    ao.set_flags = flags;
+    // A full host match for the peer address: /32 for IPv4, /128 for IPv6.
     ao.prefix = if peer.is_ipv6() { 128 } else { 32 };
     ao.sndid = key_id;
     ao.rcvid = key_id;
@@ -5312,6 +5513,49 @@ fn set_tcp_ao(fd: i32, peer: IpAddr, key: &str, key_id: u8) -> std::io::Result<(
             TCP_AO_ADD_KEY,
             std::ptr::addr_of!(ao) as *const libc::c_void,
             std::mem::size_of::<TcpAoAdd>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Linux `struct tcp_ao_del` (the argument to the `TCP_AO_DEL_KEY` setsockopt).
+#[repr(C, align(8))]
+struct TcpAoDel {
+    addr: libc::sockaddr_storage,
+    ifindex: i32,
+    flags: u32,
+    reserved2: u16,
+    prefix: u8,
+    sndid: u8,
+    rcvid: u8,
+    current_key: u8,
+    rnext: u8,
+    keyflags: u8,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(TcpAoDel, prefix) == 138);
+    assert!(std::mem::size_of::<TcpAoDel>() == 144);
+};
+
+/// Remove the TCP-AO key of `peer` with `key_id` from the listening socket `fd`.
+fn remove_tcp_ao(fd: i32, peer: IpAddr, key_id: u8) -> std::io::Result<()> {
+    let mut ao: TcpAoDel = unsafe { std::mem::zeroed() };
+    ao.addr = key_address(fd, peer)?;
+    ao.prefix = if peer.is_ipv6() { 128 } else { 32 };
+    ao.sndid = key_id;
+    ao.rcvid = key_id;
+    // SAFETY: `ao` lives until the call returns, and the length is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_AO_DEL_KEY,
+            std::ptr::addr_of!(ao).cast(),
+            std::mem::size_of::<TcpAoDel>() as libc::socklen_t,
         )
     };
     if rc != 0 {
@@ -5853,6 +6097,9 @@ async fn drive_session(
         peer_id: Ipv4Addr::UNSPECIFIED,
         four_octet: false,
         mp_ipv4: false,
+        families: Vec::new(),
+        ignored_families: Vec::new(),
+        offsets_reported: false,
         mp_ipv6: false,
         evpn_cfg: peer.evpn,
         mp_evpn: false,
@@ -5962,6 +6209,9 @@ async fn drive_session(
                             // 4-octet AS_PATH only when both speakers advertised the
                             // capability (RFC 6793 §4); we always do.
                             sess.four_octet = o.supports_four_octet_as();
+                            // Of the families we offered, those the peer has too.
+                            sess.families
+                                .retain(|&(afi, safi)| o.supports_multiprotocol(afi, safi));
                             // Send IPv4 / IPv6 NLRI only if the peer can receive them
                             // (RFC 4760 §8).
                             sess.mp_ipv4 = o.supports_ipv4_unicast();
@@ -6018,6 +6268,9 @@ async fn drive_session(
                     Message::Update(u) => {
                         if fsm.is_established() {
                             malformed_log.report(u, rd.last_message());
+                        }
+                        let update = fsm.is_established().then(|| sess.negotiated_part(u));
+                        if let Some(u) = update.flatten() {
                             if let Some((afi, safi)) = u.end_of_rib() {
                                 // An End-of-RIB marker (RFC 4724 §2): the peer has
                                 // finished re-advertising one family. Signal the
@@ -6040,7 +6293,7 @@ async fn drive_session(
                                     from_confed: sess.peer_type == PeerType::Confed,
                                     from_client: sess.peer.rr_client,
                                     ingress_iface: sess.link.as_ref().map(|(n, _)| n.clone()),
-                                    update: u.clone(),
+                                    update: u,
                                 });
                             }
                         }
@@ -6362,6 +6615,13 @@ struct Session<'a> {
     /// family in a Multiprotocol capability, or advertised none at all. Every IPv4
     /// advertisement, withdrawal and End-of-RIB is gated on it.
     mp_ipv4: bool,
+    /// The address families, as `(AFI, SAFI)`, that our OPEN offers, and once the peer's
+    /// has arrived, those that both have (RFC 4760 §8).
+    families: Vec<(u16, u8)>,
+    /// The families whose routes were ignored and that the log has named.
+    ignored_families: Vec<(u16, u8)>,
+    /// Whether the log has named a FlowSpec rule with a prefix offset.
+    offsets_reported: bool,
     /// Whether the peer advertised the IPv6-unicast Multiprotocol capability
     /// (RFC 4760) — only then do we send it IPv6 NLRI in MP_REACH_NLRI.
     mp_ipv6: bool,
@@ -6441,6 +6701,38 @@ impl Session<'_> {
     /// My-AS and the eBGP AS_PATH prepend / AGGREGATOR / OTC AS toward an eBGP peer.
     fn eff_external_as(&self) -> u32 {
         self.local_as_override.unwrap_or(self.local.external_as())
+    }
+
+    /// `update` with the routes of the negotiated address families only. The log names each
+    /// other family once per session.
+    fn negotiated_part(&mut self, update: &Update) -> Option<Update> {
+        let (update, ignored) = keep_negotiated(update, &self.families);
+        for family in ignored {
+            if !self.ignored_families.contains(&family) {
+                self.ignored_families.push(family);
+                let (afi, safi) = family;
+                warn!(peer = %self.peer.addr, afi, safi, "BGP neighbour sends routes of an address family that the session did not negotiate; ignored");
+            }
+        }
+        let update = update?;
+        self.report_offsets(&update);
+        Some(update)
+    }
+
+    /// Say once per session that the peer announces FlowSpec rules which
+    /// [`mp_reach_flowspec`] leaves out.
+    fn report_offsets(&mut self, update: &Update) {
+        let rules = update.attributes.iter().filter_map(|a| match a {
+            PathAttribute::MpReachFlowSpec { nlri, .. } => Some(nlri),
+            _ => None,
+        });
+        let first = rules.flatten().find(|rule| rule.has_prefix_offset());
+        if let Some(first) = first.filter(|_| !self.offsets_reported) {
+            self.offsets_reported = true;
+            // A rule can fill a message.
+            let rule: String = first.to_string().chars().take(LOG_RULE_CHARS).collect();
+            warn!(peer = %self.peer.addr, rule, "FlowSpec rules with a prefix offset are not supported; ignored");
+        }
     }
 
     /// Carry out the FSM's actions; returns `true` if the TCP connection must be
@@ -6529,6 +6821,11 @@ impl Session<'_> {
                             safi: SAFI_MPLS_VPN,
                         });
                     }
+                    let offered = open.capabilities.iter().filter_map(|c| match c {
+                        Capability::Multiprotocol { afi, safi } => Some((*afi, *safi)),
+                        _ => None,
+                    });
+                    self.families = offered.collect();
                     // Keep the encoded OPEN for the BMP Peer Up (RFC 7854 §4.10).
                     let open_msg = Message::Open(open);
                     self.sent_open = open_msg.encode(true, AddPath::ipv4(false));
@@ -6564,6 +6861,7 @@ impl Session<'_> {
                         peer_id: self.peer_id,
                         inbound: self.inbound,
                         conn_id: self.conn_id,
+                        config_id: self.peer.config_id,
                         gr: self.peer_gr,
                         add_path_send: self.add_path_send,
                         cmd_tx,
@@ -6884,6 +7182,80 @@ mod tests {
     /// A 32-bit BGP identifier (router id) — stays `Ipv4Addr` even for IPv6 sessions.
     fn id(o: [u8; 4]) -> Ipv4Addr {
         Ipv4Addr::from(o)
+    }
+
+    #[test]
+    fn only_routes_of_negotiated_families_are_kept() {
+        let evpn = PathAttribute::MpUnreachEvpn { withdrawn: vec![] };
+        let flows = |afi| PathAttribute::MpUnreachFlowSpec {
+            afi,
+            withdrawn: vec![],
+        };
+        let unicast = |afi| PathAttribute::MpUnreachNlri {
+            afi,
+            safi: SAFI_UNICAST,
+            withdrawn: vec![],
+            path_ids: vec![],
+        };
+        let origin = PathAttribute::Origin(Origin::Igp);
+        let update = |attributes: &[&PathAttribute]| Update {
+            attributes: attributes.iter().copied().cloned().collect(),
+            ..Default::default()
+        };
+        let negotiated = [(AFI_IPV6, SAFI_UNICAST), (AFI_IPV6, SAFI_FLOWSPEC)];
+        let keep = |update: &Update| keep_negotiated(update, &negotiated);
+
+        for attribute in [unicast(AFI_IPV4), unicast(AFI_IPV6), flows(AFI_IPV6)] {
+            let update = update(&[&attribute]);
+            assert_eq!(keep(&update), (Some(update.clone()), vec![]));
+        }
+        // Each family counts for itself, and what is left is not an End-of-RIB.
+        let ignored = vec![(AFI_IPV4, SAFI_FLOWSPEC)];
+        assert_eq!(keep(&update(&[&flows(AFI_IPV4)])), (None, ignored.clone()));
+        assert_eq!(keep(&update(&[&origin, &evpn])).0, None);
+        let end_of_rib = Update::default();
+        assert_eq!(keep(&end_of_rib), (Some(end_of_rib.clone()), vec![]));
+        // The rest of the UPDATE stays.
+        let mixed = update(&[&origin, &flows(AFI_IPV4), &unicast(AFI_IPV6)]);
+        let rest = update(&[&origin, &unicast(AFI_IPV6)]);
+        assert_eq!(keep(&mixed), (Some(rest), ignored.clone()));
+        let classic = Update {
+            nlri: vec!["192.0.2.0/24".parse().unwrap()],
+            ..update(&[&origin, &flows(AFI_IPV4)])
+        };
+        let rest = Update {
+            attributes: vec![origin.clone()],
+            ..classic.clone()
+        };
+        assert_eq!(keep(&classic), (Some(rest), ignored));
+    }
+
+    #[test]
+    fn flowspec_rules_with_a_prefix_offset_are_left_out_both_ways() {
+        // One UPDATE, both ways: a rule with an offset of 3, then one without.
+        let rules = [
+            6, 1, 20, 3, 0x45, 0x87, 0x80, 7, 1, 32, 0, 0x20, 1, 0xd, 0xb8,
+        ];
+        let reach = [&[0, 2, SAFI_FLOWSPEC, 0, 0][..], &rules].concat();
+        let unreach = [&[0, 2, SAFI_FLOWSPEC][..], &rules].concat();
+        let attributes = [(14, reach), (15, unreach)].map(|(ty, value)| {
+            let raw = [&[0x80, ty, value.len() as u8][..], &value].concat();
+            match PathAttribute::decode(&raw, true).expect("valid rules").0 {
+                wren_bgp::attr::AttrOutcome::Keep(attr) => attr,
+                other => panic!("{other:?}"),
+            }
+        });
+        let update = Update {
+            attributes: attributes.to_vec(),
+            ..Default::default()
+        };
+        let (afi, usable) = mp_reach_flowspec(&update).unwrap();
+        assert_eq!(afi, AFI_IPV6);
+        let shown: Vec<String> = usable.iter().map(|r| r.to_string()).collect();
+        assert_eq!(shown, ["dst 2001:db8::/32"]);
+        let withdrawn = mp_unreach_flowspec(&update);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].spec, usable[0]);
     }
 
     #[test]
@@ -8285,6 +8657,7 @@ mod tests {
     fn test_peer(addr: IpAddr) -> PeerInfo {
         PeerInfo {
             addr,
+            config_id: 1,
             remote_as: 65001,
             rr_client: false,
             peer_type: PeerType::Ibgp,
@@ -8645,6 +9018,67 @@ mod tests {
             markers.push(update.end_of_rib().expect("only End-of-RIB markers"));
         }
         assert_eq!(markers[0], (AFI_IPV4, SAFI_UNICAST));
+    }
+
+    /// The families of the UPDATE a session hands on, for one that carries an IPv4
+    /// prefix, an IPv6 prefix and an IPv4 flow rule. Both ends offer unicast; the flow
+    /// rules are up to them.
+    async fn families_taken(we_offer: bool, they_offer: bool) -> Vec<(u16, u8)> {
+        let mut peer = test_peer(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        peer.flowspec = we_offer;
+        let flowspec = Capability::Multiprotocol {
+            afi: AFI_IPV4,
+            safi: SAFI_FLOWSPEC,
+        };
+        let open = test_peer_open(they_offer.then_some(flowspec).into_iter().collect());
+        let (_rd, mut wr, mut rx, _session, _, _) =
+            quiet_established_session(test_local(), peer, open).await;
+        let prefix = |text: &str| -> Prefix { text.parse().unwrap() };
+        let rule = FlowSpec {
+            components: vec![wren_bgp::flowspec::Component::DestPrefix(prefix(
+                "192.0.2.0/24",
+            ))],
+        };
+        let update = Update {
+            attributes: vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(vec![AsPathSegment::Sequence(vec![65002])]),
+                PathAttribute::LocalPref(100),
+                PathAttribute::MpUnreachFlowSpec {
+                    afi: AFI_IPV4,
+                    withdrawn: vec![rule],
+                },
+                PathAttribute::MpReachNlri {
+                    afi: AFI_IPV6,
+                    safi: SAFI_UNICAST,
+                    next_hop: Ipv6Addr::LOCALHOST.octets().to_vec(),
+                    nlri: vec![prefix("2001:db8:1::/48")],
+                    path_ids: vec![],
+                },
+            ],
+            withdrawn: vec![prefix("198.51.100.0/24")],
+            ..Default::default()
+        };
+        peer_send(&mut wr, &Message::Update(update)).await;
+        match timeout(Duration::from_secs(2), rx.recv()).await.unwrap() {
+            Some(PeerMsg::Update { update, .. }) => {
+                assert_eq!(update.withdrawn.len(), 1);
+                let families = update.attributes.iter().filter_map(|a| a.mp_family());
+                families.collect()
+            }
+            _ => panic!("expected the UPDATE"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_takes_the_families_that_both_ends_offered() {
+        let unicast = vec![(AFI_IPV6, SAFI_UNICAST)];
+        assert_eq!(families_taken(false, false).await, unicast);
+        assert_eq!(families_taken(true, false).await, unicast);
+        assert_eq!(families_taken(false, true).await, unicast);
+        let mut both = families_taken(true, true).await;
+        both.sort();
+        assert_eq!(both, [(AFI_IPV4, SAFI_FLOWSPEC), (AFI_IPV6, SAFI_UNICAST)]);
     }
 
     #[tokio::test]

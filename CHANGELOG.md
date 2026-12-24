@@ -23,6 +23,32 @@ follows [Semantic Versioning](https://semver.org/).
   `wren reload` still succeeds, so monitor the state. The log line of a stopped protocol
   is now `engine stopped` with `protocol="ospf"`; it was `OSPF engine stopped`. Adapt
   filters that look for it.
+- **BGP: an eBGP neighbor needs a policy in every address family, in both directions.
+  Before the update, give each eBGP neighbor with `evpn`, `flowspec`, `srpolicy` or
+  `link-state` an `import` and an `export` filter.** RFC 8212 has applied to unicast and
+  VPN-IPv4 routes; it now applies to EVPN, FlowSpec, SR Policy and BGP-LS routes as well,
+  and without a filter none of them is taken or sent. One filter per direction counts for
+  every family. A neighbor that has both needs no change. For one without filters, this
+  keeps the other families going and unicast routes out:
+
+  ```toml
+  [[filter]]
+  name    = "no-unicast"
+  default = "reject"
+
+  [[bgp.neighbor]]
+  address   = "192.0.2.2"
+  remote-as = 65002
+  evpn      = true
+  import    = "no-unicast"
+  export    = "no-unicast"
+  ```
+
+  Filters match unicast routes only: this one rejects those, and the routes of the other
+  families pass. `require-policy = false` on the neighbor lets the other families pass
+  too, but it also starts to exchange all unicast routes in both directions. The log names
+  the neighbors without a policy when their session comes up, and `policy-denied` in
+  `show bgp neighbors` counts the routes not taken. iBGP is not affected.
 
 ### Added
 
@@ -392,6 +418,13 @@ follows [Semantic Versioning](https://semver.org/).
   each reload: a change to a neighbor that stays, with its filters, to the rest of
   `[bgp]`, the router ID, the VPNv4 settings of a `[[vrf]]` or the filter of
   `[export] bgp`.
+- **BGP: a reload also counts for the neighbors that connect to wren.** The part that
+  accepts connections follows the configuration: a neighbor that a reload adds can
+  connect, also with `passive = true` and with a password or TCP-AO key, and one that a
+  reload removes is refused. Two cases need a restart of wren, and the log names them: an
+  IPv6 neighbor while wren listens on IPv4 only, and any neighbor while wren does not
+  listen at all. Connections from a neighbor whose key the kernel does not take are
+  refused.
 - **Changing or removing many IPv4 routes took minutes and cut the traffic
   meanwhile.** Before it removed a route with metric 0, wren read all routes back
   from the kernel, once per route: a new gateway for 2,000 static routes took 23 s,
@@ -542,6 +575,19 @@ follows [Semantic Versioning](https://semver.org/).
   - The end of a learned route no longer withdraws a route wren originates for the
     same prefix.
   - Withdrawals of many prefixes are split to the 4096-octet message size.
+- **BGP: IPv6 FlowSpec rules are read as IPv6.** An IPv6 prefix in a rule carries an
+  offset between its length and its bits (RFC 8956), which wren did not know. It now
+  installs such rules with their IPv6 prefix, and they appear in `show bgp flowspec` and
+  `monitor flowspec`. A rule with an offset other than 0 is valid, but wren cannot use
+  it: it ignores that rule, names the neighbour in the log once per session, and takes
+  the other rules of the UPDATE.
+- **BGP: routes are taken only for address families that the session negotiated.** A
+  session negotiates a family when both ends announce it (RFC 4760). IPv6 unicast is
+  always announced; VPN-IPv4, EVPN, FlowSpec, SR Policy and BGP-LS are with `vpnv4`,
+  `evpn`, `flowspec`, `srpolicy` and `link-state` on the neighbour. Announcements and
+  withdrawals of any other family are ignored; the log names the neighbour and the
+  family once per session. The session and the rest of the UPDATE are not affected, nor
+  is IPv4 unicast.
 - **BGP: an announcement wren may not use takes the peer's earlier one with it.** An
   UPDATE replaces what the peer announced for the same prefix. When the new version
   failed a loop check (AS_PATH, confederation, ORIGINATOR_ID / CLUSTER_LIST) or was
