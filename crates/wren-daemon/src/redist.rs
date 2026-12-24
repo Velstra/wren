@@ -12,10 +12,9 @@
 //! pending. Every message carries the absolute desired state of its prefix, so the
 //! engine still converges on the router's final view, and the buffer is bounded by
 //! the number of distinct prefixes rather than by the number of best-path changes.
-//! The key is the prefix alone, not `(table, prefix)`, because that is how engines
-//! act on redistribution: a [`Redistribution::Withdraw`] names no table, and every
-//! engine keys what it originates by prefix, so the last message for a prefix
-//! decides the engine's state whichever table it came from.
+//! The key is the prefix alone, not `(table, prefix)`: a target hears of the routes
+//! of one table only (see [`crate::router::RedistTarget`]), so a prefix names one
+//! route here, as it does in the engine.
 //! Per prefix nothing is reordered: a message already handed to the engine always
 //! precedes a newer one for the same prefix, and a newer one replaces any older one
 //! still waiting.
