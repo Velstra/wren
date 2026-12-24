@@ -48,6 +48,7 @@ use wren_rip::{
 };
 
 use crate::connected::{self, ConnectedNet};
+use crate::ended::connected_source;
 use crate::router::{Redistribution, RouteUpdate};
 
 /// The RIPv2 multicast group (RFC 2453 §3.1): all-RIP-routers.
@@ -84,6 +85,9 @@ pub(crate) struct OwnNetworks {
     ipv4: bool,
     vrf_table: u32,
     networks: BTreeMap<Prefix, OwnNetwork>,
+    /// Whether the router was told which ones there are, and so which are left from the
+    /// engine before this one.
+    is_told: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -121,6 +125,15 @@ impl OwnNetworks {
             ipv4,
             vrf_table,
             networks: BTreeMap::new(),
+            is_told: false,
+        }
+    }
+
+    fn engine(&self) -> &'static str {
+        if self.ipv4 {
+            "rip"
+        } else {
+            "ripng"
         }
     }
 
@@ -164,6 +177,7 @@ impl OwnNetworks {
     ) -> (Vec<RipEvent>, Vec<RouteUpdate>) {
         let mut events = Vec::new();
         let mut updates = Vec::new();
+        let source = connected_source(self.engine());
         for (prefix, own) in &self.networks {
             if !networks.contains_key(prefix) {
                 info!(%prefix, interface = %own.ifname, "no longer advertising connected network");
@@ -172,7 +186,7 @@ impl OwnNetworks {
                     table: self.vrf_table,
                     prefix: *prefix,
                     protocol: Protocol::Connected,
-                    source: 0,
+                    source,
                 });
             }
         }
@@ -186,7 +200,16 @@ impl OwnNetworks {
             events.extend(table.add_connected(*prefix, held_back_on));
             let nexthops = vec![NextHop::dev(own.ifname.clone())];
             let route = Route::new(*prefix, Protocol::Connected, nexthops, 0);
-            updates.push(RouteUpdate::Announce(route.with_table(self.vrf_table)));
+            let route = route.with_table(self.vrf_table).with_source(source);
+            updates.push(RouteUpdate::Announce(route));
+        }
+        if !self.is_told {
+            self.is_told = true;
+            updates.push(RouteUpdate::Attached {
+                engine: self.engine(),
+                table: self.vrf_table,
+                networks: networks.keys().copied().collect(),
+            });
         }
         self.networks = networks;
         (events, updates)
@@ -772,7 +795,13 @@ mod tests {
         let mut own = OwnNetworks::new(true, 7);
 
         let first = on(&["10.0.0.0/24", "10.1.0.0/24"], 4);
-        let (_, updates) = own.replace(first.clone(), &mut table, 0);
+        let (_, mut updates) = own.replace(first.clone(), &mut table, 0);
+        // What an engine before this one announced is out of date now.
+        let attached = updates.pop().unwrap();
+        assert!(matches!(
+            attached,
+            RouteUpdate::Attached { engine: "rip", table: 7, networks } if networks.len() == 2
+        ));
         assert_eq!(updates.len(), 2);
         assert!(own.is_on(4));
 

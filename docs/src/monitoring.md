@@ -76,7 +76,6 @@ A reload does not clear up everything yet. A restart of Wren does:
 
 - After a changed setting, a route that is not learned again stays.
 - BGP takes over added and removed neighbors only. If `[bgp]` is removed, it goes on with its sessions and routes; the log says that a restart is needed.
-- The networks of the interfaces of a removed RIP, RIPng, Babel or IS-IS are still passed on as `connected` routes.
 
 The neighbors of a removed OSPF, OSPFv3 or IS-IS are not told. They send traffic to this router until their dead or hold time has passed.
 

@@ -37,6 +37,7 @@ use wren_babel::{
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
 use crate::connected::{self, IfaceAddrs};
+use crate::ended::connected_source;
 use crate::links::Housekeeping;
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -310,6 +311,9 @@ struct Interfaces<'a> {
     waiting: Waiting<()>,
     /// The networks they attach us to, each with its interface.
     networks: BTreeMap<Prefix, String>,
+    /// Whether the router was told which ones there are, and so which are left from the
+    /// engine before this one.
+    is_told: bool,
     pkt_tx: mpsc::Sender<Datagram>,
 }
 
@@ -325,6 +329,7 @@ impl<'a> Interfaces<'a> {
             loopbacks: Vec::new(),
             waiting,
             networks: BTreeMap::new(),
+            is_told: false,
             pkt_tx,
         }
     }
@@ -421,6 +426,7 @@ impl<'a> Interfaces<'a> {
         now: u64,
     ) -> Vec<RouteUpdate> {
         let mut updates = Vec::new();
+        let source = connected_source("babel");
         for (prefix, ifname) in &self.networks {
             if networks.contains_key(prefix) {
                 continue;
@@ -434,7 +440,7 @@ impl<'a> Interfaces<'a> {
                 table: self.cfg.vrf_table,
                 prefix: *prefix,
                 protocol: Protocol::Connected,
-                source: 0,
+                source,
             });
         }
         for (prefix, ifname) in &networks {
@@ -445,7 +451,16 @@ impl<'a> Interfaces<'a> {
             speaker.originate(*prefix, Origin::Local, 0, now);
             let nexthops = vec![NextHop::dev(ifname.clone())];
             let route = Route::new(*prefix, Protocol::Connected, nexthops, 0);
-            updates.push(RouteUpdate::Announce(route.with_table(self.cfg.vrf_table)));
+            let route = route.with_table(self.cfg.vrf_table).with_source(source);
+            updates.push(RouteUpdate::Announce(route));
+        }
+        if !self.is_told {
+            self.is_told = true;
+            updates.push(RouteUpdate::Attached {
+                engine: "babel",
+                table: self.cfg.vrf_table,
+                networks: networks.keys().copied().collect(),
+            });
         }
         self.networks = networks;
         updates
@@ -819,8 +834,14 @@ mod tests {
                 } else if let RouteUpdate::Withdraw { prefix, table, .. } = update {
                     assert_eq!(table, 100);
                     format!("-{prefix}")
+                } else if let RouteUpdate::Attached {
+                    table, networks, ..
+                } = update
+                {
+                    assert_eq!(table, 100);
+                    format!("={}", networks.len())
                 } else {
-                    panic!("neither announced nor withdrawn")
+                    panic!("unexpected {update:?}")
                 }
             });
             let updates = updates.collect::<Vec<_>>().join(" ");
@@ -833,7 +854,8 @@ mod tests {
             ("10.2.0.0/24", "eth0"),
             ("10.3.0.0/24", "eth0"),
         ];
-        let added = "+10.1.0.0/24 eth0 +10.2.0.0/24 eth0 +10.3.0.0/24 eth0";
+        // The first time it says that these are all.
+        let added = "+10.1.0.0/24 eth0 +10.2.0.0/24 eth0 +10.3.0.0/24 eth0 =3";
         assert_eq!(replace(&all), (added.into(), [true, true, true]));
         assert_eq!(replace(&all), (String::new(), [true, true, true]));
         let changes = "-10.1.0.0/24 -10.3.0.0/24 +10.2.0.0/24 eth1";
