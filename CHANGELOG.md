@@ -86,6 +86,9 @@ follows [Semantic Versioning](https://semver.org/).
   withdraws its Link-LSA when it stops. After the start it took the withdrawn copy back
   from a neighbour instead of replacing it, so the neighbours had no next hop to it, and
   its routes were missing.
+- **OSPFv3: the designated router passes Link-LSAs on to the other routers on the link
+  (RFC 5340 §4.5.2).** Two routers that have no adjacency with each other missed each
+  other's Link-LSA, and with it the next hop, if it changed or came after the exchange.
 - **OSPFv2 and OSPFv3 store a flushed or re-originated LSA with its new checksum.**
   The database kept the checksum of the instance before, so Database Descriptions
   named another instance than the one wren then sent. After a redistributed route was

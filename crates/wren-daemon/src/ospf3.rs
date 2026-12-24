@@ -1103,9 +1103,8 @@ impl Ospf {
             let scope = lsa.header.ls_type.scope();
             // MinLSArrival (RFC 2328 §13 step 5a, RFC 5340) protects the flooded
             // scopes: an install-time slot keyed exactly like `lsa_seqs`
-            // (`(area, key)` / `(AS_SCOPE, key)`). Link-local LSAs are single-hop
-            // and never reflooded, so they are not a storm vector and are left
-            // unthrottled.
+            // (`(area, key)` / `(AS_SCOPE, key)`). Link-local LSAs stay on their link
+            // and are left unthrottled.
             let arrival_scope = match scope {
                 wren_ospfv3::lsa::Scope::As => Some(AS_SCOPE),
                 wren_ospfv3::lsa::Scope::LinkLocal => None,
@@ -1165,7 +1164,9 @@ impl Ospf {
                                 reclaim_self = true;
                                 continue;
                             }
-                            // Link-LSAs are single-hop: install, ack, never reflood.
+                            // Flooded on its own link only: two routers on it that
+                            // have no adjacency with each other get it from us.
+                            self.flood_link_lsa_except(idx, &lsa, src_addr).await;
                             self.ifaces[idx].link_lsdb.install(lsa);
                         }
                         wren_ospfv3::lsa::Scope::As => {
@@ -1815,10 +1816,17 @@ impl Ospf {
     /// Flood a Link-LSA on its own interface only (link-local scope), recording it
     /// on each recipient's retransmission list.
     async fn flood_link_lsa(&mut self, idx: usize, lsa: &Lsa) {
+        self.flood_link_lsa_except(idx, lsa, Ipv6Addr::UNSPECIFIED)
+            .await;
+    }
+
+    /// Flood a Link-LSA on its own interface to every neighbour from Exchange on, except
+    /// the one at `except`.
+    async fn flood_link_lsa_except(&mut self, idx: usize, lsa: &Lsa, except: Ipv6Addr) {
         let targets: Vec<(usize, Ipv4Addr, Ipv6Addr)> = self.ifaces[idx]
             .neighbors
             .iter()
-            .filter(|(_, n)| n.fsm.state >= NeighborState::Exchange)
+            .filter(|(_, n)| n.fsm.state >= NeighborState::Exchange && n.addr != except)
             .map(|(rid, n)| (idx, *rid, n.addr))
             .collect();
         self.flood_to_targets(lsa, targets).await;
@@ -2891,9 +2899,9 @@ mod tests {
         address.octets()[15]
     }
 
-    /// A Link-LSA is not flooded on, but every neighbour on the link describes it, and the
-    /// first copy answers what we asked all of them. A request left over would make the
-    /// next copy a BadLSReq and start that exchange over.
+    /// Every neighbour on the link describes a Link-LSA, and the first copy answers what we
+    /// asked all of them. A request left over would make the next copy a BadLSReq and
+    /// start that exchange over. The others get the LSA from us, on this link only.
     #[tokio::test]
     async fn a_link_lsa_answers_the_requests_to_all_neighbours_on_the_link() {
         let mut lsa = router_lsa([0, 0, 0, 7], [10, 0, 0, 3], 5);
@@ -2910,17 +2918,24 @@ mod tests {
             n.fsm.state = NeighborState::Loading;
             n.request_list.push(lsa.key());
         }
-        for from in [2, 3] {
+        for (from, waiting) in [(2, vec![3]), (3, vec![])] {
             let update = LinkStateUpdate {
                 lsas: vec![lsa.clone()],
             };
             let from = Ipv4Addr::new(10, 0, 0, from);
             router.handle_lsu(0, from, update, 100).await;
             router.advance_loading().await;
-            for n in router.ifaces[0].neighbors.values() {
-                assert_eq!(n.fsm.state, NeighborState::Full);
-                assert!(!n.retransmit_list.contains_key(&lsa.key()), "sent on");
-            }
+            let neighbors = &router.ifaces[0].neighbors;
+            assert!(neighbors
+                .values()
+                .all(|n| n.fsm.state == NeighborState::Full));
+            // 3 has it when it sends the same instance.
+            let sent = neighbors.iter().filter(|(_, n)| {
+                let sent = n.retransmit_list.get(&lsa.key());
+                sent.is_some_and(|sent| *sent == lsa)
+            });
+            let sent: Vec<u8> = sent.map(|(id, _)| id.octets()[3]).collect();
+            assert_eq!(sent, waiting, "from {from}");
         }
         assert!(router.ifaces[0].link_lsdb.get(&lsa.key()).is_some());
     }
