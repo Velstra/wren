@@ -408,7 +408,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **`wren reload` waits for a busy daemon.** While routes were compared with the kernel or
   written to it, at least every 15 seconds, the command failed with `busy`, and whoever
   ran it had to try again. It now asks again for up to 20 seconds and fails with `busy`
-  only after that. Every other refusal is reported at once.
+  only after that. Every other refusal is reported at once. Several `wren reload` at the
+  same time no longer refuse each other, and one that was killed no longer stands in the
+  way of the next.
 - **`SIGHUP` during startup no longer ends the daemon.** Until all static routes were
   installed there was no handler for the signal. It now leads to a reload once wren runs.
 - **BFD in a VRF.** With `vrf` set on a protocol, its BFD sessions never came up:
