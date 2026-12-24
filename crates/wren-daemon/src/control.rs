@@ -1054,9 +1054,41 @@ async fn reload_response(
     }
 }
 
-/// A bounded request/receipt, not cancellation of a queued routing transaction.
+/// Why a reload is refused while routes are compared with the kernel or written to it.
+/// Nothing has happened, and the same request succeeds a moment later.
+pub const RELOAD_BUSY: &str = "routing reconciliation busy; generation unchanged; retry later";
+
+/// How long `wren reload` goes on asking a busy daemon. The last request may take another
+/// 40 seconds, and systemd ends a reload after 90.
+const BUSY_LIMIT: Duration = Duration::from_secs(20);
+const BUSY_PAUSE: Duration = Duration::from_millis(50);
+
+/// `wren reload`: ask until the daemon takes the request, and print its last answer.
 pub async fn run_reload_client(path: &Path) -> Result<()> {
-    let response = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+    let give_up = Instant::now() + BUSY_LIMIT;
+    let mut response = request_reload(path).await?;
+    while is_busy(&response) && Instant::now() < give_up {
+        tokio::time::sleep(BUSY_PAUSE).await;
+        response = request_reload(path).await?;
+    }
+    print!("{response}");
+    anyhow::ensure!(
+        receipt_reports_completion(&response),
+        "routing reload did not report convergence; inspect wren show reload"
+    );
+    Ok(())
+}
+
+fn is_busy(receipt: &str) -> bool {
+    let detail = receipt
+        .lines()
+        .find_map(|line| line.strip_prefix("detail "));
+    detail == Some(RELOAD_BUSY)
+}
+
+/// A bounded request/receipt, not cancellation of a queued routing transaction.
+async fn request_reload(path: &Path) -> Result<String> {
+    tokio::time::timeout(Duration::from_secs(40), async {
         let mut stream = UnixStream::connect(path).await?;
         stream.write_all(b"reload\n").await?;
         stream.shutdown().await?;
@@ -1066,13 +1098,7 @@ pub async fn run_reload_client(path: &Path) -> Result<()> {
         Ok::<_, anyhow::Error>(response)
     })
     .await
-    .context("reload response timeout; outcome unknown; inspect wren show reload")??;
-    print!("{response}");
-    anyhow::ensure!(
-        receipt_reports_completion(&response),
-        "routing reload did not report convergence; inspect wren show reload"
-    );
-    Ok(())
+    .context("reload response timeout; outcome unknown; inspect wren show reload")?
 }
 
 /// Whether a reload receipt reports a finished generation: `converged`, or
@@ -1672,6 +1698,68 @@ mod flowspec_monitor_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon that gives `answers` in turn, the last one again and again. Returns the
+    /// result of the client and how often it asked.
+    async fn reload_against(name: &str, answers: Vec<String>) -> (Result<()>, usize) {
+        let path = std::env::temp_dir().join(format!("wren-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let requests = std::cell::Cell::new(0);
+        let serve = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                stream.read_to_string(&mut request).await.unwrap();
+                assert_eq!(request, "reload\n");
+                let answer = &answers[requests.get().min(answers.len() - 1)];
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                requests.set(requests.get() + 1);
+            }
+        };
+        let result = tokio::select! {
+            result = run_reload_client(&path) => result,
+            () = serve => unreachable!(),
+        };
+        std::fs::remove_file(&path).unwrap();
+        (result, requests.get())
+    }
+
+    fn refusal(detail: &str) -> String {
+        let mut status = crate::router::ReloadStatus::startup();
+        status.state = "rejected";
+        status.detail = Some(detail.into());
+        status.render()
+    }
+
+    #[tokio::test]
+    async fn the_reload_client_asks_a_busy_daemon_again() {
+        let converged = crate::router::ReloadStatus::startup().render();
+        let answers = vec![refusal(RELOAD_BUSY), refusal(RELOAD_BUSY), converged];
+        let (result, requests) = reload_against("busy", answers).await;
+        result.unwrap();
+        assert_eq!(requests, 3);
+    }
+
+    #[tokio::test]
+    async fn the_reload_client_does_not_repeat_what_was_refused_for_good() {
+        let detail = "invalid configuration; running generation unchanged";
+        let (result, requests) = reload_against("refused", vec![refusal(detail)]).await;
+        assert!(result.is_err());
+        assert_eq!(requests, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reload_client_gives_up_on_a_daemon_that_stays_busy() {
+        let start = Instant::now();
+        let (result, _) = reload_against("stays-busy", vec![refusal(RELOAD_BUSY)]).await;
+        assert!(result.is_err());
+        let took = start.elapsed();
+        assert!(
+            took >= BUSY_LIMIT && took < BUSY_LIMIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
 
     /// The client accepts what ends a reload — `converged`, or `degraded` with
     /// the refused learned routes listed — and nothing that is still open or

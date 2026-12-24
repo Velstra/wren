@@ -405,7 +405,10 @@ follows [Semantic Versioning](https://semver.org/).
   file never took effect. It is now remembered: one reload follows, however many signals
   came, with the file as it is then. It also gets its turn when protocols send updates
   without a pause, which held up the protocol part of an accepted reload as well.
-  `wren reload` still answers `busy`.
+- **`wren reload` waits for a busy daemon.** While routes were compared with the kernel or
+  written to it, at least every 15 seconds, the command failed with `busy`, and whoever
+  ran it had to try again. It now asks again for up to 20 seconds and fails with `busy`
+  only after that. Every other refusal is reported at once.
 - **`SIGHUP` during startup no longer ends the daemon.** Until all static routes were
   installed there was no handler for the signal. It now leads to a reload once wren runs.
 - **BFD in a VRF.** With `vrf` set on a protocol, its BFD sessions never came up:
