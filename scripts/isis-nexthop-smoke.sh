@@ -19,6 +19,8 @@
 #     two links, in both families, and nothing else;
 #   * C has a default route through B, A and B have none;
 #   * pings from dummy to dummy are answered over every hop, in both families;
+#   * B's routes to A's dummy use A's link-local address on both links, although A only
+#     gets the one on the second link after it was started;
 #   * with one link gone the routes keep the other one, and pings still work.
 #
 # Usage:  bash scripts/isis-nexthop-smoke.sh [point-to-point|broadcast]...
@@ -89,6 +91,7 @@ for type in "$@"; do
     up in_b 2 ba1=1 ba2=2 bc=3
     up in_c 3 cb=3
     sleep 2
+    ip -6 addr flush dev ab2 scope link
 
     nsenter -t $B -n "$WREN" --config "$WORK/b.toml" --backend kernel --socket "$WORK/b.sock" >"$WORK/b.log" 2>&1 & WB=$!
     nsenter -t $C -n "$WREN" --config "$WORK/c.toml" --backend kernel --socket "$WORK/c.sock" >"$WORK/c.log" 2>&1 & WC=$!
@@ -130,8 +133,18 @@ for type in "$@"; do
       ping -c 2 -i 0.2 -W 1 -I 10.254.0.1 10.254.0.$1 && ping -6 -c 2 -i 0.2 -W 1 -I 2001:db8:254::1 2001:db8:254::$1
     } >/dev/null 2>&1
 
+    within 10 grep -q "IS-IS listening.*ab2" "$WORK/a.log" || fail "A does not run IS-IS on ab2"
+    sleep 1
+    ip addr add fe80::a2/64 dev ab2
     within 40 routes_are 1 2 || fail "A does not reach B and C over both links"
     echo "both links are next hops, in both families"
+    back_is() {
+      local out
+      out=$(in_b ip -6 route show 2001:db8:254::1)
+      [[ "$out" == *"via fe80::a2 dev ba2"* && "$out" == *"dev ba1"* ]]
+    }
+    within 20 back_is || fail "B does not use the late link-local address: $(in_b ip -6 route show 2001:db8:254::1)"
+    echo "a link-local address that appears later is announced"
     c_default() {
       local v4 v6
       v4=$(in_c ip route show default); v6=$(in_c ip -6 route show default)

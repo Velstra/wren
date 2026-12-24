@@ -82,11 +82,29 @@ An interface named in the configuration does not have to exist when Wren starts,
 | VRRP | exists, is up and has an address to send from; until then `show vrrp` lists the virtual router as `initialize` |
 | IGMP, MLD, PIM-SM | exists |
 
-If an interface is deleted, the protocol gives it up within a second: RIP and RIPng withdraw the routes and networks on it, a BGP session ends when its hold time or BFD does. If it is created again under the same name, the protocol starts on it again. RIP, RIPng and VRRP also follow addresses assigned or removed later.
+If an interface is deleted, the protocol gives it up within a second: RIP and RIPng withdraw the routes and networks on it, and BGP ends the sessions that [depend on it](#link-down). If it is created again under the same name, the protocol starts on it again. RIP, RIPng and VRRP also follow addresses assigned or removed later.
 
 OSPFv2, OSPFv3, IS-IS and Babel still need all of their interfaces at startup: if one is missing, they do not run until Wren restarts or a reload changes their section. `wren check` says so in its warning.
 
 [Test for RIP, RIPng and BGP](https://github.com/Velstra/wren/blob/main/scripts/late-interface-smoke.sh), [VRRP](https://github.com/Velstra/wren/blob/main/scripts/late-vrrp-smoke.sh), [multicast](https://github.com/Velstra/wren/blob/main/scripts/late-multicast-smoke.sh)
+
+## Links that go down {#link-down}
+
+Wren listens to the kernel for link changes. As soon as an interface is set down or loses its carrier, these protocols stop using it, without waiting for a hold or route timeout:
+
+- RIP and RIPng withdraw the routes through it and choose other paths; PIM-SM drops its neighbors on it, IGMP and MLD the members.
+- BGP ends the sessions of neighbors with a link-local address on it, and of external neighbors that are directly connected. "Directly connected" means that the neighbor is in the subnet of the interface. Sessions with other or internal neighbors, with `ebgp-multihop`, or with a `ttl-security` of more than one hop may use another path and stay up. [`fast-external-failover = false`](protocols/bgp.md#fast-external-failover) turns this off.
+- RIP and RIPng no longer advertise the network of the interface, even if there are no neighbors on it: **an interface without a carrier is not advertised**. A bridge without a port that is up has no carrier either.
+
+A link that is down also ends a graceful restart of the neighbor behind it, and its BFD sessions.
+
+Every drop counts, even one of a few milliseconds: the neighbor sees it as well, and waiting to see whether the link returns would delay the reaction to every real failure.
+
+When the link is back, the protocols start on it at once. A link that goes down again within 30 seconds is held back: for 1 second at first, then twice as long each time, up to 30 seconds. The log says so.
+
+OSPFv2, OSPFv3, IS-IS and Babel do not take part in this yet and notice the loss by missing Hellos. VRRP checks its interfaces every 100 ms.
+
+[Test](https://github.com/Velstra/wren/blob/main/scripts/link-down-smoke.sh)
 
 ## Compare competing sources {#best-path-selection}
 

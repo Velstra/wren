@@ -90,6 +90,8 @@ pub enum NeighborAction {
     StartDatabaseExchange,
     /// The adjacency reached Full — (re)originate LSAs / run the routing table.
     AdjacencyUp,
+    /// The adjacency is no longer Full — (re)originate LSAs / run the routing table.
+    AdjacencyDown,
     /// Tear down the adjacency's Link State lists (left Full, resynchronising,
     /// or dropped below ExStart).
     ClearAdjacency,
@@ -149,6 +151,15 @@ impl Neighbor {
     /// Drive the machine with `ev` under `ctx`, mutating [`Neighbor::state`] and
     /// returning the actions the runner must perform (§10.3).
     pub fn handle(&mut self, ev: NeighborEvent, ctx: NeighborContext) -> Vec<NeighborAction> {
+        let was_full = self.state == NeighborState::Full;
+        let mut acts = self.transition(ev, ctx);
+        if was_full && self.state != NeighborState::Full {
+            acts.push(NeighborAction::AdjacencyDown);
+        }
+        acts
+    }
+
+    fn transition(&mut self, ev: NeighborEvent, ctx: NeighborContext) -> Vec<NeighborAction> {
         use NeighborAction::*;
         use NeighborEvent::*;
         use NeighborState::*;
@@ -349,7 +360,7 @@ mod tests {
         let mut n = Neighbor::new(ip([2, 2, 2, 2]));
         n.state = Full;
         let acts = n.handle(SeqNumberMismatch, adj());
-        assert_eq!(acts, vec![ClearAdjacency, StartDdExchange]);
+        assert_eq!(acts, vec![ClearAdjacency, StartDdExchange, AdjacencyDown]);
         assert_eq!(n.state, ExStart);
     }
 
@@ -357,7 +368,10 @@ mod tests {
     fn one_way_drops_back_to_init() {
         let mut n = Neighbor::new(ip([2, 2, 2, 2]));
         n.state = Full;
-        assert_eq!(n.handle(OneWayReceived, adj()), vec![ClearAdjacency]);
+        assert_eq!(
+            n.handle(OneWayReceived, adj()),
+            vec![ClearAdjacency, AdjacencyDown]
+        );
         assert_eq!(n.state, Init);
 
         let mut m = Neighbor::new(ip([3, 3, 3, 3]));
@@ -374,7 +388,7 @@ mod tests {
             adjacency_ok: false,
             request_list_empty: true,
         };
-        assert_eq!(n.handle(AdjOk, ctx), vec![ClearAdjacency]);
+        assert_eq!(n.handle(AdjOk, ctx), vec![ClearAdjacency, AdjacencyDown]);
         assert_eq!(n.state, TwoWay);
     }
 
@@ -382,7 +396,10 @@ mod tests {
     fn inactivity_and_kill_return_to_down() {
         let mut n = Neighbor::new(ip([2, 2, 2, 2]));
         n.state = Full;
-        assert_eq!(n.handle(InactivityTimer, adj()), vec![ClearAdjacency]);
+        assert_eq!(
+            n.handle(InactivityTimer, adj()),
+            vec![ClearAdjacency, AdjacencyDown]
+        );
         assert_eq!(n.state, Down);
 
         let mut m = Neighbor::new(ip([3, 3, 3, 3]));

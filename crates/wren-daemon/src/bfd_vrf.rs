@@ -25,7 +25,7 @@ const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_DUMP: u16 = 0x0100 | 0x0200;
-/// The dump raced a change and is incomplete.
+/// The dump raced a change and may be incomplete.
 const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -43,7 +43,8 @@ const DATAGRAM: usize = 64 * 1024;
 /// The VRFs of this system. A VRF is known by the index of its device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vrfs {
-    /// The VRF of every interface that is in one, and of the VRF devices themselves.
+    /// The VRF of every interface, [`DEFAULT_VRF`] if it is in none. A VRF device is in its
+    /// own.
     pub members: HashMap<u32, u32>,
     /// The VRF of each routing table that belongs to one.
     pub devices: HashMap<u32, u32>,
@@ -66,17 +67,46 @@ impl Vrfs {
     }
 }
 
+/// Dumps to try if links change during each. On a host that creates and deletes links all
+/// the time they always do.
+const TRIES: usize = 3;
+
 /// Read the VRFs from the kernel.
 pub fn read() -> io::Result<Vrfs> {
-    let sock = request(RTM_GETLINK, NLM_F_DUMP, &[0; IFINFOMSG_LEN])?;
-    let mut out = Vrfs::default();
-    let mut buf = vec![0u8; DATAGRAM];
-    loop {
-        let n = receive(&sock, &mut buf)?;
-        if read_links(&buf[..n], &mut out)? {
-            return Ok(out);
+    collect(|| {
+        let sock = request(RTM_GETLINK, NLM_F_DUMP, &[0; IFINFOMSG_LEN])?;
+        let mut dump = Dump::default();
+        let mut buf = vec![0u8; DATAGRAM];
+        loop {
+            let n = receive(&sock, &mut buf)?;
+            if read_links(&buf[..n], &mut dump)? {
+                return Ok(dump);
+            }
         }
+    })
+}
+
+/// What a dump of the links says.
+#[derive(Default)]
+struct Dump {
+    vrfs: Vrfs,
+    /// Whether links changed meanwhile, so that some may be missing.
+    interrupted: bool,
+}
+
+/// The result of the first undisturbed dump, or of all together: a disturbed one may lack
+/// links, but hardly the same ones each time. The last one that has a link counts.
+fn collect(mut dump: impl FnMut() -> io::Result<Dump>) -> io::Result<Vrfs> {
+    let mut found = Vrfs::default();
+    for _ in 0..TRIES {
+        let Dump { vrfs, interrupted } = dump()?;
+        if !interrupted {
+            return Ok(vrfs);
+        }
+        found.members.extend(vrfs.members);
+        found.devices.extend(vrfs.devices);
     }
+    Ok(found)
 }
 
 /// The index of the interface the kernel sends to `dst` through, if there is a route.
@@ -163,8 +193,8 @@ fn read_route(data: &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(value.try_into().ok()?))
 }
 
-/// Add the links in one dump datagram to `out`. Returns whether the dump is complete.
-fn read_links(mut data: &[u8], out: &mut Vrfs) -> io::Result<bool> {
+/// Add the links in one dump datagram to `out`. Returns whether it was the last one.
+fn read_links(mut data: &[u8], out: &mut Dump) -> io::Result<bool> {
     let malformed = || io::Error::from(io::ErrorKind::InvalidData);
     if data.is_empty() {
         return Err(malformed());
@@ -173,14 +203,12 @@ fn read_links(mut data: &[u8], out: &mut Vrfs) -> io::Result<bool> {
         let header = data.get(..NLMSGHDR_LEN).ok_or_else(malformed)?;
         let len = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let message = data.get(NLMSGHDR_LEN..len).ok_or_else(malformed)?;
-        if u16::from_ne_bytes([header[6], header[7]]) & NLM_F_DUMP_INTR != 0 {
-            return Err(io::Error::other("the links changed during the dump"));
-        }
+        out.interrupted |= u16::from_ne_bytes([header[6], header[7]]) & NLM_F_DUMP_INTR != 0;
         match u16::from_ne_bytes([header[4], header[5]]) {
             NLMSG_DONE => return Ok(true),
             NLMSG_ERROR => return Err(io::Error::other("the link dump failed")),
             RTM_NEWLINK => {
-                read_link(message, out).ok_or_else(malformed)?;
+                read_link(message, &mut out.vrfs).ok_or_else(malformed)?;
             }
             _ => {}
         }
@@ -189,7 +217,7 @@ fn read_links(mut data: &[u8], out: &mut Vrfs) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Add one link to `out`, if it is in a VRF or is one.
+/// Add one link to `out`.
 fn read_link(message: &[u8], out: &mut Vrfs) -> Option<()> {
     let header = message.get(..IFINFOMSG_LEN)?;
     let ifindex = u32::from_ne_bytes(header[4..8].try_into().ok()?);
@@ -218,12 +246,13 @@ fn read_link(message: &[u8], out: &mut Vrfs) -> Option<()> {
             _ => {}
         }
     }
-    if is_vrf {
-        out.members.insert(ifindex, ifindex);
+    let vrf = if is_vrf {
         out.devices.extend(table.map(|table| (table, ifindex)));
-    } else if let Some(master) = master.filter(|_| in_vrf) {
-        out.members.insert(ifindex, master);
-    }
+        ifindex
+    } else {
+        master.filter(|_| in_vrf).unwrap_or(DEFAULT_VRF)
+    };
+    out.members.insert(ifindex, vrf);
     Some(())
 }
 
@@ -314,18 +343,56 @@ mod tests {
             ),
         ]
         .concat();
-        let mut out = Vrfs::default();
+        let mut out = Dump::default();
         assert!(!read_links(&data, &mut out).unwrap());
-        assert_eq!(out.members, HashMap::from([(10, 10), (3, 10)]));
-        assert_eq!(out.devices, HashMap::from([(100, 10)]));
-        assert_eq!((out.of(3), out.of(4)), (10, DEFAULT_VRF));
-        assert_eq!((out.table_of(3), out.table_of(4)), (Some(100), None));
+        let none = DEFAULT_VRF;
+        assert_eq!(
+            out.vrfs.members,
+            HashMap::from([(1, none), (10, 10), (3, 10), (4, none)])
+        );
+        assert_eq!(out.vrfs.devices, HashMap::from([(100, 10)]));
+        assert_eq!((out.vrfs.of(3), out.vrfs.of(4)), (10, DEFAULT_VRF));
+        assert_eq!(
+            (out.vrfs.table_of(3), out.vrfs.table_of(4)),
+            (Some(100), None)
+        );
         assert!(read_links(&message(NLMSG_DONE, &[0; 4]), &mut out).unwrap());
+        assert!(!out.interrupted);
+    }
+
+    #[test]
+    fn interrupted_dumps_are_repeated_but_not_forever() {
+        let vrfs = |members: &[(u32, u32)]| Vrfs {
+            members: members.iter().copied().collect(),
+            devices: HashMap::from([(100, 10)]),
+        };
+        let run = |mut dumps: Vec<(Vrfs, bool)>| {
+            dumps.reverse();
+            let found = collect(|| {
+                let (vrfs, interrupted) = dumps.pop().unwrap();
+                Ok(Dump { vrfs, interrupted })
+            });
+            (found.unwrap(), dumps.len())
+        };
+        let gone = (vrfs(&[(10, 10), (9, 10)]), true);
+        let whole = (vrfs(&[(10, 10), (3, 10)]), false);
+        assert_eq!(run(vec![gone.clone(), whole.clone()]), (whole.0, 0));
+        let halves = [vrfs(&[(10, 10)]), vrfs(&[(3, 10)]), vrfs(&[(4, 10)])];
+        let halves = halves.map(|half| (half, true)).to_vec();
+        assert_eq!(
+            run([halves, vec![gone]].concat()),
+            (vrfs(&[(10, 10), (3, 10), (4, 10)]), 1)
+        );
+        // An interface that left the VRF meanwhile is not in it any more.
+        let left = [&[(10, 10), (3, 10)][..], &[(3, DEFAULT_VRF)], &[(10, 10)]];
+        let (left, _) = run(left.map(|m| (vrfs(m), true)).to_vec());
+        assert_eq!((left.of(3), left.of(10)), (DEFAULT_VRF, 10));
+        assert!(collect(|| Err(io::ErrorKind::Other.into())).is_err());
     }
 
     #[test]
     fn a_failed_or_malformed_dump_is_an_error() {
-        let mut out = Vrfs::default();
+        let mut out = Dump::default();
         assert!(read_links(&message(NLMSG_ERROR, &[0xff; 4]), &mut out).is_err());
         let whole = link(1, &[]);
         for cut in [0, 3, NLMSGHDR_LEN, whole.len() - 1] {
@@ -337,8 +404,8 @@ mod tests {
         );
         let mut interrupted = link(1, &[]);
         interrupted[6..8].copy_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
-        assert!(read_links(&interrupted, &mut out).is_err());
-        assert_eq!(out, Vrfs::default());
+        assert!(out.vrfs.members.is_empty());
+        assert!(!read_links(&interrupted, &mut out).unwrap() && out.interrupted);
     }
 
     #[test]

@@ -159,9 +159,6 @@ for p in $PROTOCOLS; do
   for _ in $(seq 1 150); do learned "$p" >/dev/null 2>&1 || continue 2; sleep 0.1; done
   fail "$p keeps the route over a deleted link"
 done
-# Longer than the BGP hold time: the session itself has to end and to come back, and the
-# routes A kept meanwhile (graceful restart) must survive the End-of-RIB marker.
-if [[ $PROTOCOLS == bgp ]]; then sleep 12; fi
 create_link
 await_all "link created again"
 sleep 2

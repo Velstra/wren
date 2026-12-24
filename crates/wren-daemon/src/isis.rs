@@ -349,6 +349,18 @@ impl Iface {
         self.dis[li].into_iter().chain(old)
     }
 
+    /// Take over the link-local ones of `addrs`; the Hellos say so at once. The kernel
+    /// announces one only when no other host on the link has it, a second or two after the
+    /// link came up.
+    fn use_link_local(&mut self, addrs: &[Ipv6Addr]) {
+        let new = addrs.iter().filter(|a| is_link_local(a));
+        let before = self.v6.len();
+        self.v6.extend(new);
+        if self.v6.len() > before {
+            self.hello_changed = [true, true];
+        }
+    }
+
     /// The addresses to reach a neighbour at on this link, out of those its Hello
     /// lists. For IPv4 that is one on a network of ours here. If there is none, a
     /// point-to-point link is unnumbered, and the first address is as good as any: only
@@ -1927,6 +1939,12 @@ impl Isis {
     // --- timers ------------------------------------------------------------
 
     async fn housekeeping(&mut self, now: u64) {
+        for iface in &mut self.ifaces {
+            if !iface.v6.iter().any(is_link_local) {
+                iface.use_link_local(&iface_ips(&iface.name).1);
+            }
+        }
+
         // Expire neighbours whose holding time has elapsed.
         let mut dead_levels: Vec<IsLevel> = Vec::new();
         let mut redo_dis: Vec<(usize, IsLevel)> = Vec::new();
@@ -2828,6 +2846,28 @@ mod tests {
             bfd_notify: mpsc::channel(1).0,
             bfd_registered: HashSet::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_link_local_address_that_appears_later_is_announced_at_once() {
+        let mut isis = dis_instance();
+        let announced = |isis: &Isis| {
+            let tlvs = isis.hello_tlvs(&isis.ifaces[0]);
+            tlvs.into_iter().find_map(|tlv| match tlv {
+                Tlv::Ipv6InterfaceAddresses(addrs) => Some(addrs),
+                _ => None,
+            })
+        };
+        let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        isis.ifaces[0].use_link_local(&[global]);
+        assert_eq!(
+            (announced(&isis), isis.ifaces[0].hello_changed[1]),
+            (None, false)
+        );
+        let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+        isis.ifaces[0].use_link_local(&[global, link_local]);
+        assert_eq!(announced(&isis), Some(vec![link_local]));
+        assert!(isis.ifaces[0].hello_changed[1]);
     }
 
     /// Two links can have a neighbour with the same link-local address, while another

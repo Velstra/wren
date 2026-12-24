@@ -23,6 +23,10 @@
 #                           so D holds TWO paths for 10.50.0.0/24 — impossible from a
 #                           single iBGP peer without ADD-PATH.
 #
+#   Phase 3 (ADD-PATH on) : B crashes. A keeps its path for a graceful restart, so D
+#                           still holds two. Then the link to B goes down, which ends
+#                           that: the path via B is gone from D as well.
+#
 # We assert on D's `show bgp paths` (the Adj-RIB-In view) in each phase.
 #
 # NOTE on shell options: the outer `set -euo pipefail` exports SHELLOPTS (incl.
@@ -149,6 +153,15 @@ smoke_ns bash -c '
   nsenter -t $DPID -n ip link set vda up
   nsenter -t $DPID -n ip link set lo up
 
+  d_paths() { nsenter -t $DPID -n "$WREN" --socket "$WORK/d.sock" show bgp paths || true; }
+  restart_without_a_link() {
+    nsenter -t $BPID -n pkill -9 -f "$WORK/b.sock"
+    sleep 2
+    d_paths >"$WORK/d_restart.txt" 2>&1
+    nsenter -t $BPID -n ip link set vba down
+    sleep 2
+    d_paths >"$WORK/d_gone.txt" 2>&1
+  }
   run_phase() {
     acfg="$1"; dcfg="$2"; out="$3"
     nsenter -t $BPID -n "$WREN" --config "$WORK/b.toml" --backend kernel --socket "$WORK/b.sock" >"$WORK/b.log" 2>&1 &
@@ -156,7 +169,8 @@ smoke_ns bash -c '
     nsenter -t $DPID -n "$WREN" --config "$dcfg" --backend kernel --socket "$WORK/d.sock" >"$WORK/d.log" 2>&1 &
     "$WREN" --config "$acfg" --backend kernel --socket "$WORK/a.sock" >"$WORK/a.log" 2>&1 &
     sleep 14
-    nsenter -t $DPID -n "$WREN" --socket "$WORK/d.sock" show bgp paths >"$out" 2>&1 || true
+    d_paths >"$out" 2>&1
+    [[ $# -lt 4 ]] || "$4"
     pkill -f "$WORK/a.sock" 2>/dev/null || true
     nsenter -t $BPID -n pkill -f "$WORK/b.sock" 2>/dev/null || true
     nsenter -t $CPID -n pkill -f "$WORK/c.sock" 2>/dev/null || true
@@ -165,7 +179,7 @@ smoke_ns bash -c '
   }
 
   run_phase "$WORK/a_off.toml" "$WORK/d_off.toml" "$WORK/d_off.txt"
-  run_phase "$WORK/a_on.toml"  "$WORK/d_on.toml"  "$WORK/d_on.txt"
+  run_phase "$WORK/a_on.toml"  "$WORK/d_on.toml"  "$WORK/d_on.txt" restart_without_a_link
 
   kill $BPID $CPID $DPID 2>/dev/null || true
 '
@@ -174,6 +188,8 @@ echo "=== Phase 1 (ADD-PATH off): D show bgp paths ==="
 cat "$WORK/d_off.txt"
 echo "=== Phase 2 (ADD-PATH on):  D show bgp paths ==="
 cat "$WORK/d_on.txt"
+echo "=== Phase 3 (B restarts, then its link goes down): D show bgp paths ==="
+cat "$WORK/d_restart.txt" - "$WORK/d_gone.txt" <<<"--- link down"
 
 ok=1
 # Phase 1: D holds exactly ONE path for 10.50.0.0/24.
@@ -185,6 +201,12 @@ n_on=$(grep -c "10.50.0.0/24" "$WORK/d_on.txt" || true)
 [[ "$n_on" == "2" ]] || { echo "FAIL: phase 2 expected 2 paths for 10.50.0.0/24, got $n_on"; ok=0; }
 grep -q "10.50.0.0/24 path-id .* via 10.1.0.2" "$WORK/d_on.txt" || { echo "FAIL: phase 2 missing path via B (10.1.0.2)"; ok=0; }
 grep -q "10.50.0.0/24 path-id .* via 10.2.0.2" "$WORK/d_on.txt" || { echo "FAIL: phase 2 missing path via C (10.2.0.2)"; ok=0; }
+# Phase 3: kept while B restarts, gone with the link.
+n_restart=$(grep -c "10.50.0.0/24" "$WORK/d_restart.txt" || true)
+[[ "$n_restart" == "2" ]] || { echo "FAIL: phase 3 expected 2 paths while B restarts, got $n_restart"; ok=0; }
+n_gone=$(grep -c "10.50.0.0/24" "$WORK/d_gone.txt" || true)
+[[ "$n_gone" == "1" ]] && grep -q "10.50.0.0/24 .* via 10.2.0.2" "$WORK/d_gone.txt" \
+  || { echo "FAIL: phase 3 expected the path via C alone when the link to B is down, got $n_gone path(s)"; ok=0; }
 
 if [[ $ok -ne 1 ]]; then
   echo "--- A log ---"; tail -15 "$WORK/a.log"

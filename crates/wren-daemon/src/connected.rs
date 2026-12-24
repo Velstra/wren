@@ -16,25 +16,28 @@
 //! behind: a host address inside a subnet of its interface is not a network of its own,
 //! and the virtual addresses of our VRRP routers are left out.
 //!
-//! It uses `getifaddrs(3)` via `libc`, the same minimal-dependency style as the rest of
-//! the daemon's platform glue.
+//! The addresses come from the kernel listener ([`crate::links::addresses`]), or are listed
+//! where there is none, but not by `getifaddrs(3)`: that can take minutes on a host that
+//! creates and deletes links all the time.
 
 #[cfg(feature = "_ifaddr")]
 use std::collections::HashMap;
 #[cfg(feature = "_connected")]
 use std::collections::HashSet;
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 use std::ffi::CStr;
-#[cfg(feature = "_ifaddr")]
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 use std::ptr;
-
-#[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
-use std::net::IpAddr;
 #[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
 use std::sync::RwLock;
-#[cfg(feature = "_ifaddr")]
 use wren_core::Prefix;
+use wren_netlink::{interface_addresses, InterfaceAddress};
+
+use crate::links;
+#[cfg(feature = "_ifaddr")]
+use crate::waiting::has_flag;
 
 /// The virtual addresses our VRRP routers add and remove, with their interfaces.
 #[cfg(any(feature = "_ifaddr", feature = "vrrp"))]
@@ -45,17 +48,6 @@ static VIRTUAL: RwLock<Vec<(String, IpAddr)>> = RwLock::new(Vec::new());
 #[cfg(feature = "vrrp")]
 pub fn set_virtual_addresses(addrs: Vec<(String, IpAddr)>) {
     *VIRTUAL.write().unwrap_or_else(|e| e.into_inner()) = addrs;
-}
-
-/// Convert an IPv4 netmask to a prefix length, or `None` if it is not a contiguous
-/// run of high bits. Kept local so this module (used by every protocol runner) does
-/// not depend on a protocol crate.
-#[cfg(feature = "_ifaddr")]
-fn netmask_to_len(mask: Ipv4Addr) -> Option<u8> {
-    let bits = u32::from(mask);
-    let len = bits.leading_ones();
-    let expected = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-    (bits == expected).then_some(len as u8)
 }
 
 /// An address on one of our interfaces that means something outside this host.
@@ -87,7 +79,10 @@ impl IfaceAddr {
 
 /// Call `f` with the name and the entry of every interface address, and once more
 /// for each interface itself (family `AF_PACKET`).
-#[cfg(feature = "_ifaddr")]
+///
+/// Can take minutes while other programs create and delete links: `getifaddrs` starts
+/// again whenever something changed.
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 pub fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) -> io::Result<()> {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a linked list into `head`; we check its result
@@ -111,28 +106,55 @@ pub fn for_each_ifaddr(mut f: impl FnMut(&str, &libc::ifaddrs)) -> io::Result<()
 
 /// The interface of an address that getifaddrs names by its label, such as `lo:1`.
 /// The kernel allows no colon in the name of an interface.
-#[cfg(feature = "_ifaddr")]
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 fn without_label(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
 }
 
-#[cfg(feature = "_ifaddr")]
-fn has_loopback_flag(ifa: &libc::ifaddrs) -> bool {
-    ifa.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0
+/// The addresses of all interfaces, without waiting for anything if somebody listens to the
+/// kernel.
+pub fn all() -> io::Result<Vec<InterfaceAddress>> {
+    links::addresses().map_or_else(interface_addresses, Ok)
+}
+
+/// The interface that has the address `local` and the neighbour `peer` on its link: in the
+/// subnet of that address, or at the other end it is configured with (`addr A peer B`), as
+/// is usual on a tunnel but possible on any interface. `None` also if several have it, as
+/// they may in different VRFs, or if the addresses can't be read.
+pub fn link_between(local: IpAddr, peer: IpAddr) -> Option<String> {
+    link_among(&all().ok()?, local, peer)
+}
+
+/// [`link_between`] among these addresses.
+fn link_among(addrs: &[InterfaceAddress], local: IpAddr, peer: IpAddr) -> Option<String> {
+    let mut found = addrs.iter().filter(|a| a.addr == local);
+    let first = found.next()?;
+    if found.any(|other| other.interface != first.interface) {
+        return None;
+    }
+    let is_neighbour = |a: &&InterfaceAddress| {
+        // The prefix on the link is that of the other end, if there is one.
+        let on_link = Prefix::new(a.other_end.unwrap_or(a.addr), a.len);
+        a.addr == local && on_link.is_ok_and(|net| net.contains(peer))
+    };
+    addrs.iter().find(is_neighbour).map(|a| a.interface.clone())
 }
 
 /// Whether `ifname` is a loopback interface: it has addresses, but no neighbours. `false`
 /// if the interfaces can't be read.
 #[cfg(feature = "_ifaddr")]
 pub fn is_loopback(ifname: &str) -> bool {
-    let mut loopback = false;
-    let read = for_each_ifaddr(|name, ifa| loopback |= name == ifname && has_loopback_flag(ifa));
-    read.is_ok() && loopback
+    loopback_flag(ifname).unwrap_or(false)
 }
 
-/// The addresses of all interfaces, from one reading. Reading them takes longer the more
-/// interfaces there are, whether for one or for all: whoever needs those of several
-/// interfaces must not read them for each.
+#[cfg(feature = "_ifaddr")]
+fn loopback_flag(ifname: &str) -> io::Result<bool> {
+    links::is_loopback(ifname).map_or_else(|| has_flag(ifname, libc::IFF_LOOPBACK), Ok)
+}
+
+/// The addresses of all interfaces, from one reading. That takes longer the more interfaces
+/// there are, whether for one or for all: whoever needs those of several interfaces must not
+/// read them for each.
 #[cfg(feature = "_ifaddr")]
 #[derive(Default)]
 pub struct IfaceAddrs(HashMap<String, Vec<IfaceAddr>>);
@@ -145,24 +167,27 @@ impl IfaceAddrs {
         let managed = VIRTUAL.read().unwrap_or_else(|e| e.into_inner());
         let is_virtual = |name: &str, addr| managed.iter().any(|(n, a)| n == name && *a == addr);
         let mut all: HashMap<String, Vec<IfaceAddr>> = HashMap::new();
-        for_each_ifaddr(|name, ifa| {
-            if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
-                return;
+        for a in self::all()? {
+            if a.addr.is_loopback() || is_virtual(&a.interface, a.addr) {
+                continue;
             }
-            let Some((addr, len)) = addr_of(ifa.ifa_addr, ifa.ifa_netmask) else {
-                return;
+            let known = all.get(&a.interface).and_then(|addrs| addrs.first());
+            let loopback = match known.map(|first| first.loopback) {
+                Some(loopback) => loopback,
+                None => match loopback_flag(&a.interface) {
+                    Ok(loopback) => loopback,
+                    // Deleted meanwhile.
+                    Err(e) if e.raw_os_error() == Some(libc::ENODEV) => continue,
+                    Err(e) => return Err(e),
+                },
             };
-            if addr.is_loopback() || is_virtual(name, addr) {
-                return;
-            }
-            let loopback = has_loopback_flag(ifa);
             let addr = IfaceAddr {
-                addr,
-                len,
+                addr: a.addr,
+                len: a.len,
                 loopback,
             };
-            all.entry(name.to_owned()).or_default().push(addr);
-        })?;
+            all.entry(a.interface).or_default().push(addr);
+        }
         Ok(Self(all))
     }
 
@@ -247,80 +272,29 @@ pub fn discover(ifnames: &[String]) -> io::Result<Vec<ConnectedNet>> {
 /// Returns `None` if the address can't be matched or the interface has no
 /// link-local.
 pub fn resolve_link(local_ip: Ipv4Addr) -> Option<(String, Ipv6Addr)> {
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`; checked and freed.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
-    }
+    link_local_beside(&all().ok()?, local_ip.into())
+}
 
-    let mut matched: Option<String> = None;
-    let mut link_locals: Vec<(String, Ipv6Addr)> = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() {
-            continue;
-        }
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        // SAFETY: reading sa_family from a valid sockaddr is always sound.
-        match unsafe { (*ifa.ifa_addr).sa_family } as i32 {
-            libc::AF_INET if read_sin_addr(ifa.ifa_addr) == local_ip => {
-                matched = Some(name);
-            }
-            libc::AF_INET6 => {
-                let a = read_sin6_addr(ifa.ifa_addr);
-                if (a.segments()[0] & 0xffc0) == 0xfe80 {
-                    link_locals.push((name, a));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-
-    let ifname = matched?;
-    link_locals.into_iter().find(|(n, _)| *n == ifname)
+/// The interface with the address `local`, and its IPv6 link-local address.
+fn link_local_beside(addrs: &[InterfaceAddress], local: IpAddr) -> Option<(String, Ipv6Addr)> {
+    let ifname = &addrs.iter().rfind(|a| a.addr == local)?.interface;
+    let link_local = |a: &InterfaceAddress| match a.addr {
+        IpAddr::V6(ip) if ip.is_unicast_link_local() && a.interface == *ifname => Some(ip),
+        _ => None,
+    };
+    Some((ifname.clone(), addrs.iter().find_map(link_local)?))
 }
 
 /// The addresses at the other end of `ifname`, for its addresses that are configured
 /// with one: `10.0.0.1 peer 10.0.0.2/32`, as usual on a tunnel. The kernel has a route
 /// to them, while the network of the own address is only the address itself.
-/// (Of other addresses it returns our own or the broadcast address, which are no peers.)
 #[cfg(feature = "isis")]
 pub fn peer_addresses(ifname: &str) -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`; checked and freed.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return out;
-    }
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        if name != ifname || ifa.ifa_ifu.is_null() {
-            continue;
-        }
-        // SAFETY: reading sa_family from a valid sockaddr is always sound.
-        match unsafe { (*ifa.ifa_ifu).sa_family } as i32 {
-            libc::AF_INET => out.push(IpAddr::V4(read_sin_addr(ifa.ifa_ifu))),
-            libc::AF_INET6 => out.push(IpAddr::V6(read_sin6_addr(ifa.ifa_ifu))),
-            _ => {}
-        }
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-    out
+    let addrs = all().unwrap_or_default().into_iter();
+    addrs
+        .filter(|a| a.interface == ifname)
+        .filter_map(|a| a.other_end)
+        .collect()
 }
 
 /// Resolve the local interface facing a BGP transport whose local IPv6 address is
@@ -331,61 +305,11 @@ pub fn peer_addresses(ifname: &str) -> Vec<IpAddr> {
 /// IPv6 transport address. Returns `None` if the address can't be matched or the
 /// interface has no link-local.
 pub fn resolve_link6(local_v6: Ipv6Addr) -> Option<(String, Ipv6Addr)> {
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a linked list into `head`; checked and freed.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
-    }
-
-    let mut matched: Option<String> = None;
-    let mut link_locals: Vec<(String, Ipv6Addr)> = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() {
-            continue;
-        }
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        // SAFETY: reading sa_family from a valid sockaddr is always sound.
-        if unsafe { (*ifa.ifa_addr).sa_family } as i32 == libc::AF_INET6 {
-            let a = read_sin6_addr(ifa.ifa_addr);
-            if (a.segments()[0] & 0xffc0) == 0xfe80 {
-                link_locals.push((name.clone(), a));
-            }
-            // Match on either the global or the link-local local address.
-            if a == local_v6 {
-                matched = Some(name);
-            }
-        }
-    }
-
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-
-    let ifname = matched?;
-    link_locals.into_iter().find(|(n, _)| *n == ifname)
-}
-
-/// An interface's address and prefix length from its address and netmask sockaddrs,
-/// for AF_INET / AF_INET6. Returns `None` for other families and a non-contiguous
-/// mask.
-#[cfg(feature = "_ifaddr")]
-fn addr_of(addr: *const libc::sockaddr, netmask: *const libc::sockaddr) -> Option<(IpAddr, u8)> {
-    let addr = ip_of(addr)?;
-    let len = match addr {
-        IpAddr::V4(_) => netmask_to_len(read_sin_addr(netmask))?,
-        IpAddr::V6(_) => v6_mask_len(read_sin6_addr(netmask))?,
-    };
-    Some((addr, len))
+    link_local_beside(&all().ok()?, local_v6.into())
 }
 
 /// The IP address in a socket address of `getifaddrs`, if there is one.
-#[cfg(feature = "_ifaddr")]
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 pub fn ip_of(addr: *const libc::sockaddr) -> Option<IpAddr> {
     if addr.is_null() {
         return None;
@@ -399,6 +323,7 @@ pub fn ip_of(addr: *const libc::sockaddr) -> Option<IpAddr> {
 }
 
 /// Read the 4-byte IPv4 address out of a `sockaddr` known to be `AF_INET`.
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 fn read_sin_addr(sa: *const libc::sockaddr) -> Ipv4Addr {
     // SAFETY: the caller only passes pointers whose family is AF_INET, so the
     // sockaddr is really a sockaddr_in. `s_addr` is in network byte order.
@@ -407,25 +332,12 @@ fn read_sin_addr(sa: *const libc::sockaddr) -> Ipv4Addr {
 }
 
 /// Read the 16-byte IPv6 address out of a `sockaddr` known to be `AF_INET6`.
+#[cfg(any(feature = "ospf", feature = "ospf3"))]
 fn read_sin6_addr(sa: *const libc::sockaddr) -> Ipv6Addr {
     // SAFETY: the caller only passes pointers whose family is AF_INET6, so the
     // sockaddr is really a sockaddr_in6. `s6_addr` is already in byte order.
     let sin6 = unsafe { &*(sa as *const libc::sockaddr_in6) };
     Ipv6Addr::from(sin6.sin6_addr.s6_addr)
-}
-
-/// The prefix length implied by a 16-byte IPv6 netmask, or `None` if it is not a
-/// contiguous run of one-bits.
-#[cfg(feature = "_ifaddr")]
-fn v6_mask_len(mask: Ipv6Addr) -> Option<u8> {
-    let bits = u128::from(mask);
-    let ones = bits.leading_ones();
-    let expected = if ones == 0 {
-        0
-    } else {
-        u128::MAX << (128 - ones)
-    };
-    (bits == expected).then_some(ones as u8)
 }
 
 #[cfg(all(test, feature = "_ifaddr"))]
@@ -505,6 +417,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(feature = "ospf", feature = "ospf3"))]
     fn a_labelled_address_belongs_to_its_interface() {
         assert_eq!(without_label("lo:1"), "lo");
         assert_eq!(without_label("eth0.100"), "eth0.100");
@@ -517,5 +430,67 @@ mod tests {
         assert!(!is_loopback("no-such-interface"));
         let found = networks(&addresses("lo").unwrap());
         assert!(!found.iter().any(|n| n.addr().is_loopback()), "{found:?}");
+    }
+
+    /// `lo` has `127.0.0.1/8`.
+    #[test]
+    fn a_neighbour_is_on_the_link_whose_subnet_it_is_in() {
+        let addrs = interface_addresses().unwrap();
+        let link = |local: &str, peer: &str| {
+            link_among(&addrs, local.parse().unwrap(), peer.parse().unwrap())
+        };
+        assert_eq!(link("127.0.0.1", "127.9.9.9").as_deref(), Some("lo"));
+        assert_eq!(link("127.0.0.1", "192.0.2.1"), None, "further away");
+        assert_eq!(link("192.0.2.2", "192.0.2.1"), None, "not our address");
+    }
+
+    fn on(interface: &str, addr: &str, other_end: Option<&str>, len: u8) -> InterfaceAddress {
+        InterfaceAddress {
+            interface: interface.into(),
+            index: 0,
+            addr: addr.parse().unwrap(),
+            other_end: other_end.map(|a| a.parse().unwrap()),
+            len,
+        }
+    }
+
+    #[test]
+    fn a_neighbour_can_be_the_other_end_of_an_address() {
+        let addrs = [
+            on("eth0", "192.0.2.1", None, 32),
+            on("eth0", "192.0.2.1", Some("198.51.100.1"), 32),
+            on("tun0", "2001:db8::1", Some("2001:db8:9::1"), 64),
+            on("red0", "10.0.0.1", None, 24),
+            on("blue0", "10.0.0.1", None, 24),
+        ];
+        let link = |local: &str, peer: &str| {
+            link_among(&addrs, local.parse().unwrap(), peer.parse().unwrap())
+        };
+        assert_eq!(link("192.0.2.1", "198.51.100.1").as_deref(), Some("eth0"));
+        assert_eq!(link("192.0.2.1", "192.0.2.2"), None);
+        assert_eq!(
+            link("2001:db8::1", "2001:db8:9::7").as_deref(),
+            Some("tun0")
+        );
+        assert_eq!(link("2001:db8::1", "2001:db8::7"), None, "not on that link");
+        assert_eq!(link("10.0.0.1", "10.0.0.2"), None, "either could be meant");
+    }
+
+    #[test]
+    fn a_session_has_the_link_local_address_of_its_interface() {
+        let addrs = [
+            on("eth0", "fe80::1", None, 64),
+            on("eth1", "192.0.2.1", None, 24),
+            on("eth1", "2001:db8::1", None, 64),
+            on("eth1", "fe80::2", None, 64),
+            on("eth2", "198.51.100.1", None, 24),
+        ];
+        let beside = |local: &str| link_local_beside(&addrs, local.parse().unwrap());
+        let eth1 = Some(("eth1".to_string(), "fe80::2".parse().unwrap()));
+        for local in ["192.0.2.1", "2001:db8::1", "fe80::2"] {
+            assert_eq!(beside(local), eth1, "{local}");
+        }
+        assert_eq!(beside("198.51.100.1"), None, "it has none");
+        assert_eq!(beside("203.0.113.1"), None, "not our address");
     }
 }

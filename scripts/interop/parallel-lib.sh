@@ -131,6 +131,35 @@ parallel_case() {  # <seconds to converge> <seconds to notice a silent failure>
   parallel_both both-last 20
   parallel_failover silent silent "$2"
 }
+# OSPF only: on the link that carries the traffic, Wren's OSPF packets get lost and the
+# peer's still arrive. Its Hellos keep Wren's dead interval from ending, but say that it
+# does not hear Wren (1-Way). Both sides have to use the other link only, without a gap.
+parallel_one_way_case() {  # <seconds to converge> <seconds after which the peer notices>
+  local used other f="$FAMS" log="$CASE_DIR/ping-one-way.log" pid gap
+  require_within "$1" up "both adjacencies are complete and traffic runs" parallel_works
+  require_within 20 both "both sides use both links" parallel_stays both
+  igp_snapshot both
+  used="$(parallel_in_use)"
+  other=$(( 1 - used ))
+  stdbuf -oL ping -D -n -i 0.1 -I "${WREN_ADDR[$f]}" "${PEER_ADDR[$f]}" >"$log" 2>&1 &
+  pid=$!
+  nft add table inet interop
+  nft add chain inet interop out '{ type filter hook output priority 0; }'
+  nft add rule inet interop out oifname "wren$used" meta l4proto 89 drop
+  check_within "$2" one-way "Wren's packets on link $used, in use, get lost: both sides use the other one only" \
+    parallel_stays "$other"
+  check one-way-adj "Wren is not Full on link $used any more" \
+    not out_has "dev wren$used .*state Full" wren_cli show "$IGP" neighbors
+  igp_snapshot one-way
+  kill "$pid"
+  wait "$pid" 2>/dev/null || true
+  gap="$(parallel_gap "$log")"
+  echo "one-way-outage$f=${gap}ms" | tee -a "$CASE_DIR/timing.txt"
+  check one-way-outage "traffic ran all the time" test "$gap" -le 1000
+  nft delete table inet interop
+  check_within "$1" back "the packets arrive again: both sides use both links" parallel_stays both
+  igp_snapshot back
+}
 # If that failed once, do not wait for it again.
 parallel_both() {  # <id> <seconds>
   if grep -q '^FAIL both ' "$CHECKS"; then return 0; fi

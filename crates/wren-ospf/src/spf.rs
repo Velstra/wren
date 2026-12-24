@@ -15,7 +15,8 @@
 //!
 //! Next hops are computed exactly as §16.1.1 prescribes: a destination one hop
 //! from the root takes a freshly-resolved gateway (the neighbour's interface
-//! address, read out of *its* LSA), and anything deeper inherits the parent
+//! address: on a network read out of *its* LSA, on a point-to-point link the one its
+//! Hellos come from, see [`P2pNeighbor`]), and anything deeper inherits the parent
 //! vertex's next hops. A directly-attached network or an unnumbered point-to-
 //! point link yields an empty gateway set, i.e. an on-link (connected) route —
 //! the runner pins the outgoing interface, which the LSDB alone cannot name.
@@ -33,7 +34,9 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
-use crate::lsa::{LsType, LsaBody, LsaHeader, NetworkLsa, RouterLinkType, RouterLsa, RTR_FLAG_E};
+use crate::lsa::{
+    LsType, LsaBody, LsaHeader, NetworkLsa, RouterLink, RouterLinkType, RouterLsa, RTR_FLAG_E,
+};
 use crate::lsdb::Lsdb;
 use crate::{LS_INFINITY, MAX_AGE};
 
@@ -44,6 +47,14 @@ use crate::{LS_INFINITY, MAX_AGE};
 enum Vertex {
     Router(Ipv4Addr),
     Network(Ipv4Addr),
+}
+
+/// A link of the graph.
+struct Edge<'a> {
+    to: Vertex,
+    cost: u32,
+    /// The link in the Router-LSA it starts from, `None` from a network.
+    link: Option<&'a RouterLink>,
 }
 
 /// What is known about a settled (or candidate) vertex: its distance from the
@@ -105,15 +116,35 @@ pub struct SpfResult {
     pub router_nexthops: BTreeMap<Ipv4Addr, Vec<Ipv4Addr>>,
 }
 
+/// A neighbour on a point-to-point interface of the root, with which it is Full.
+///
+/// Its LSA does not tell which of its links ends at which interface of the root, so with
+/// several links to one neighbour this does (RFC 2328 §16.1.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct P2pNeighbor {
+    /// Its Router ID.
+    pub router_id: Ipv4Addr,
+    /// The address of the root's interface, which is the Link Data in the root's LSA.
+    pub local: Ipv4Addr,
+    /// The address of the neighbour on that link: the gateway.
+    pub addr: Ipv4Addr,
+}
+
 /// Run the intra-area SPF over `db` rooted at `root`, returning the network
-/// routes and the per-router distances.
-pub fn compute(db: &Lsdb, root: Ipv4Addr) -> SpfResult {
-    Spf { db, root }.run()
+/// routes and the per-router distances. A point-to-point link of the root counts only
+/// with a neighbour in `neighbors`.
+pub fn compute(db: &Lsdb, root: Ipv4Addr, neighbors: &[P2pNeighbor]) -> SpfResult {
+    Spf {
+        db,
+        root,
+        neighbors,
+    }
+    .run()
 }
 
 /// Convenience: run the SPF and hand back ready-to-announce [`wren_core::Route`]s.
-pub fn routes(db: &Lsdb, root: Ipv4Addr) -> Vec<Route> {
-    compute(db, root)
+pub fn routes(db: &Lsdb, root: Ipv4Addr, neighbors: &[P2pNeighbor]) -> Vec<Route> {
+    compute(db, root, neighbors)
         .routes
         .iter()
         .map(SpfRoute::to_route)
@@ -370,6 +401,7 @@ fn external_routes_of_type(
 struct Spf<'a> {
     db: &'a Lsdb,
     root: Ipv4Addr,
+    neighbors: &'a [P2pNeighbor],
 }
 
 impl Spf<'_> {
@@ -389,12 +421,14 @@ impl Spf<'_> {
 
         loop {
             let cur = tree.get(&current).cloned().expect("current is settled");
-            for (w, cost) in self.neighbors(current) {
+            for Edge { to: w, cost, link } in self.edges(current) {
                 if tree.contains_key(&w) {
                     continue;
                 }
                 let dist = cur.dist + cost;
-                let gateways = self.initial_gateways(current, &cur.gateways, w);
+                let Some(gateways) = self.initial_gateways(current, &cur.gateways, w, link) else {
+                    continue;
+                };
                 match cand.get_mut(&w) {
                     None => {
                         cand.insert(w, VertexInfo { dist, gateways });
@@ -436,9 +470,9 @@ impl Spf<'_> {
         self.harvest(&tree)
     }
 
-    /// The neighbours of `v` that exist, are not MaxAge and have a link back
-    /// (§16.1, step 2). Each is returned with the cost of the edge from `v`.
-    fn neighbors(&self, v: Vertex) -> Vec<(Vertex, u32)> {
+    /// The edges from `v` to neighbours that exist, are not MaxAge and have a link back
+    /// (§16.1, step 2): one for each link, so there can be several to the same one.
+    fn edges(&self, v: Vertex) -> Vec<Edge<'_>> {
         let mut out = Vec::new();
         match v {
             Vertex::Router(rid) => {
@@ -446,17 +480,22 @@ impl Spf<'_> {
                     return out;
                 };
                 for l in &rl.links {
+                    let edge = |to| Edge {
+                        to,
+                        cost: l.metric.into(),
+                        link: Some(l),
+                    };
                     match l.link_type {
                         RouterLinkType::PointToPoint | RouterLinkType::Virtual => {
                             let w = l.link_id;
                             if self.router_alive(w) && self.router_links_to_router(w, rid) {
-                                out.push((Vertex::Router(w), l.metric as u32));
+                                out.push(edge(Vertex::Router(w)));
                             }
                         }
                         RouterLinkType::Transit => {
                             let dr = l.link_id;
                             if self.network_alive(dr) && self.network_lists_router(dr, rid) {
-                                out.push((Vertex::Network(dr), l.metric as u32));
+                                out.push(edge(Vertex::Network(dr)));
                             }
                         }
                         RouterLinkType::Stub => {} // §16.1.1 second stage
@@ -469,7 +508,11 @@ impl Spf<'_> {
                 };
                 for &w in &nl.attached_routers {
                     if self.router_alive(w) && self.router_links_to_network(w, dr) {
-                        out.push((Vertex::Router(w), 0));
+                        out.push(Edge {
+                            to: Vertex::Router(w),
+                            cost: 0,
+                            link: None,
+                        });
                     }
                 }
             }
@@ -477,21 +520,37 @@ impl Spf<'_> {
         out
     }
 
-    /// The next-hop gateways for child `w` reached from parent `v` (§16.1.1).
+    /// The next-hop gateways for child `w` reached from parent `v` over `link` (§16.1.1).
     /// A parent with gateways already set passes them down unchanged; a parent
     /// that is the root or a directly-attached network resolves a fresh gateway
-    /// (the neighbour's own interface address, from its LSA).
-    fn initial_gateways(&self, v: Vertex, v_gateways: &[Ipv4Addr], w: Vertex) -> Vec<Ipv4Addr> {
+    /// (the neighbour's own interface address). `None` if the root cannot use the link,
+    /// because it has no Full neighbour there.
+    fn initial_gateways(
+        &self,
+        v: Vertex,
+        v_gateways: &[Ipv4Addr],
+        w: Vertex,
+        link: Option<&RouterLink>,
+    ) -> Option<Vec<Ipv4Addr>> {
         if !v_gateways.is_empty() {
-            return v_gateways.to_vec();
+            return Some(v_gateways.to_vec());
         }
-        match (v, w) {
+        let gateways = match (v, w) {
             // Root reaches a point-to-point neighbour: its gateway is the far end
-            // of the link, read from the neighbour's reverse link.
-            (Vertex::Router(rid), Vertex::Router(w_id)) if rid == self.root => self
-                .reverse_p2p_address(w_id, rid)
-                .map(|a| vec![a])
-                .unwrap_or_default(),
+            // of this very link.
+            (Vertex::Router(rid), Vertex::Router(w_id)) if rid == self.root => {
+                let local = link?.link_data;
+                let mut gateways = Vec::new();
+                for n in self.neighbors {
+                    if n.router_id == w_id && n.local == local {
+                        merge_gateways(&mut gateways, &[n.addr]);
+                    }
+                }
+                if gateways.is_empty() {
+                    return None;
+                }
+                gateways
+            }
             // A network one hop from the root: connected (no gateway).
             (Vertex::Router(rid), Vertex::Network(_)) if rid == self.root => vec![],
             // A router across a directly-attached network: its gateway is its own
@@ -501,7 +560,8 @@ impl Spf<'_> {
                 .map(|a| vec![a])
                 .unwrap_or_default(),
             _ => vec![],
-        }
+        };
+        Some(gateways)
     }
 
     /// Build the route set from the settled tree: transit networks (§16.1) then
@@ -612,22 +672,6 @@ impl Spf<'_> {
     fn network_lists_router(&self, dr: Ipv4Addr, rid: Ipv4Addr) -> bool {
         self.network_lsa(dr)
             .is_some_and(|nl| nl.attached_routers.contains(&rid))
-    }
-
-    /// The far-end interface address of the point-to-point link from `peer` back
-    /// to `to` — the gateway to reach `peer`. `None` for an unnumbered link.
-    fn reverse_p2p_address(&self, peer: Ipv4Addr, to: Ipv4Addr) -> Option<Ipv4Addr> {
-        let rl = self.router_lsa(peer)?;
-        rl.links
-            .iter()
-            .find(|l| {
-                matches!(
-                    l.link_type,
-                    RouterLinkType::PointToPoint | RouterLinkType::Virtual
-                ) && l.link_id == to
-            })
-            .map(|l| l.link_data)
-            .filter(|a| !a.is_unspecified())
     }
 
     /// Router `w`'s own interface address on network `dr` — the gateway to reach
@@ -791,6 +835,35 @@ mod tests {
 
     fn ip(o: [u8; 4]) -> Ipv4Addr {
         Ipv4Addr::from(o)
+    }
+
+    /// A Full neighbour on every point-to-point link of the root that has an end in the
+    /// same /24 in the neighbour's LSA.
+    fn neighbors(db: &Lsdb, root: Ipv4Addr) -> Vec<P2pNeighbor> {
+        let ends = |from: Ipv4Addr| {
+            let lsa = db.get(&(LsType::Router, from, from));
+            let links = lsa.map_or(vec![], |lsa| match &lsa.body {
+                LsaBody::Router(router) => router.links.clone(),
+                _ => vec![],
+            });
+            let p2p = |l: &RouterLink| l.link_type == RouterLinkType::PointToPoint;
+            links.into_iter().filter(p2p)
+        };
+        ends(root)
+            .flat_map(|l| {
+                let back = ends(l.link_id).filter(move |b| b.link_id == root);
+                back.map(move |b| P2pNeighbor {
+                    router_id: l.link_id,
+                    local: l.link_data,
+                    addr: b.link_data,
+                })
+            })
+            .filter(|n| n.local.octets()[..3] == n.addr.octets()[..3])
+            .collect()
+    }
+
+    fn compute(db: &Lsdb, root: Ipv4Addr) -> SpfResult {
+        super::compute(db, root, &neighbors(db, root))
     }
 
     fn router_lsa(rid: [u8; 4], flags: u8, links: Vec<RouterLink>, age: u16) -> Lsa {
@@ -1106,6 +1179,92 @@ mod tests {
         assert!(far.gateways.contains(&ip([10, 0, 2, 3])));
     }
 
+    /// A link counts only while there is a Full neighbour on it, whatever the LSAs say. One
+    /// that has the same address on both links is one next hop.
+    #[test]
+    fn a_link_needs_a_full_neighbour() {
+        let r1 = [1, 1, 1, 1];
+        let r2 = [2, 2, 2, 2];
+        let link = |net| p2p(r2, [10, 0, net, 1], 10);
+        let back = |net| p2p(r1, [10, 0, net, 2], 10);
+        let db = two_routers(vec![link(1), link(2)], vec![back(1), back(2)]);
+        let on = |net, addr| P2pNeighbor {
+            router_id: ip(r2),
+            local: ip([10, 0, net, 1]),
+            addr: ip(addr),
+        };
+        let one = [10, 0, 2, 2];
+        for neighbors in [vec![on(2, one)], vec![on(1, one), on(2, one)]] {
+            let res = super::compute(&db, ip(r1), &neighbors);
+            assert_eq!(find(&res, "192.168.2.0/24").gateways, vec![ip(one)]);
+        }
+        let res = super::compute(&db, ip(r1), &[]);
+        assert_eq!(res.routers.get(&ip(r2)), None);
+    }
+
+    /// R1 with `links`, and R2 with its links back in `back` and a stub network, 192.168.2.0.
+    fn two_routers(links: Vec<RouterLink>, mut back: Vec<RouterLink>) -> Lsdb {
+        let mut db = Lsdb::new();
+        back.push(stub([192, 168, 2, 0], [255, 255, 255, 0], 1));
+        db.install(router_lsa([1, 1, 1, 1], 0, links, 1));
+        db.install(router_lsa([2, 2, 2, 2], 0, back, 1));
+        db
+    }
+
+    /// §16.1.1: each of several links to the same neighbour has its own next hop, whatever
+    /// the order in the neighbour's LSA.
+    #[test]
+    fn parallel_links_give_a_next_hop_each() {
+        let r1 = [1, 1, 1, 1];
+        let r2 = [2, 2, 2, 2];
+        let link = |net, metric| p2p(r2, [10, 0, net, 1], metric);
+        let back = |net| p2p(r1, [10, 0, net, 2], 10);
+        let gateway = |net| ip([10, 0, net, 2]);
+        for (links, expected) in [
+            (vec![link(1, 10), link(2, 10)], vec![gateway(1), gateway(2)]),
+            // Only the cheaper one, and over that one.
+            (vec![link(1, 20), link(2, 10)], vec![gateway(2)]),
+            // One is gone at our end only.
+            (vec![link(1, 10)], vec![gateway(1)]),
+            (vec![link(2, 10)], vec![gateway(2)]),
+        ] {
+            let res = compute(&two_routers(links, vec![back(2), back(1)]), ip(r1));
+            assert_eq!(find(&res, "192.168.2.0/24").gateways, expected);
+        }
+
+        // A router behind it inherits both.
+        let mut db = two_routers(
+            vec![link(1, 10), link(2, 10)],
+            vec![back(2), back(1), p2p([3, 3, 3, 3], [10, 0, 3, 2], 10)],
+        );
+        let links = vec![
+            p2p(r2, [10, 0, 3, 3], 10),
+            stub([192, 168, 3, 0], [255; 4], 1),
+        ];
+        db.install(router_lsa([3, 3, 3, 3], 0, links, 1));
+        let res = compute(&db, ip(r1));
+        let behind = find(&res, "192.168.3.0/32");
+        assert_eq!(behind.gateways, vec![gateway(1), gateway(2)]);
+    }
+
+    /// The same for a point-to-point link and a LAN of the same cost.
+    #[test]
+    fn a_lan_beside_a_point_to_point_link_gives_a_next_hop() {
+        let dr = [10, 0, 2, 2];
+        let mut db = two_routers(
+            vec![
+                p2p([2, 2, 2, 2], [10, 0, 1, 1], 10),
+                transit(dr, [10, 0, 2, 1], 10),
+            ],
+            vec![p2p([1, 1, 1, 1], [10, 0, 1, 2], 10), transit(dr, dr, 10)],
+        );
+        let both = vec![[1, 1, 1, 1], [2, 2, 2, 2]];
+        db.install(network_lsa(dr, [2, 2, 2, 2], [255, 255, 255, 0], both));
+        let res = compute(&db, ip([1, 1, 1, 1]));
+        let far = find(&res, "192.168.2.0/24");
+        assert_eq!(far.gateways, vec![ip([10, 0, 1, 2]), ip(dr)]);
+    }
+
     #[test]
     fn to_route_maps_protocol_and_nexthops() {
         let mut db = Lsdb::new();
@@ -1128,7 +1287,8 @@ mod tests {
             1,
         ));
 
-        let routes = routes(&db, ip([1, 1, 1, 1]));
+        let root = ip([1, 1, 1, 1]);
+        let routes = routes(&db, root, &neighbors(&db, root));
         let far = routes
             .iter()
             .find(|r| r.prefix.to_string() == "192.168.2.0/24")
