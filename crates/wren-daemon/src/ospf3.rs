@@ -587,6 +587,7 @@ pub async fn run(
                 }
             }
         }
+        ospf.advance_loading().await;
         // Keep the set of registered BFD sessions in step with the Full neighbours
         // (a no-op when `[ospf3] bfd` is off).
         ospf.reconcile_bfd().await;
@@ -1271,23 +1272,34 @@ impl Ospf {
             self.reoriginate_and_flood().await;
         }
 
-        let loading_done = {
-            let n = self.ifaces[idx].neighbors.get(&nbr_id);
-            n.map(|n| n.fsm.state == NeighborState::Loading && n.request_list.is_empty())
-                .unwrap_or(false)
-        };
-        if loading_done {
-            let acts = {
-                let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
-                n.fsm
-                    .handle(NeighborEvent::LoadingDone, NeighborContext::default())
-            };
-            self.act_on_neighbor(idx, nbr_id, acts).await;
-        }
-
         if installed {
             self.originate_summaries().await;
             self.run_spf_and_announce().await;
+        }
+    }
+
+    /// Take every neighbour whose request list has become empty from Loading to Full
+    /// (§10.9). Run after each event: the last LSA a neighbour was asked for can also
+    /// arrive from another one.
+    async fn advance_loading(&mut self) {
+        loop {
+            let done = self.ifaces.iter().enumerate().find_map(|(idx, iface)| {
+                iface
+                    .neighbors
+                    .iter()
+                    .find(|(_, n)| {
+                        n.fsm.state == NeighborState::Loading && n.request_list.is_empty()
+                    })
+                    .map(|(nbr_id, _)| (idx, *nbr_id))
+            });
+            let Some((idx, nbr_id)) = done else {
+                break;
+            };
+            let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+            let acts = n
+                .fsm
+                .handle(NeighborEvent::LoadingDone, NeighborContext::default());
+            self.act_on_neighbor(idx, nbr_id, acts).await;
         }
     }
 
@@ -2846,6 +2858,15 @@ mod tests {
         v6_static("2001:db8:11::/64")
     }
 
+    /// A packet from router `from` as the receiver task hands it over.
+    pub(super) fn raw(from: u8, packet: &[u8]) -> RawPacket {
+        RawPacket {
+            ifindex: 1,
+            src: address(from),
+            data: packet.to_vec(),
+        }
+    }
+
     /// The router that has `address` in such a network.
     pub(super) fn router_at(address: IpAddr) -> u8 {
         let IpAddr::V6(address) = address else {
@@ -2879,13 +2900,11 @@ mod tests {
             };
             let from = Ipv4Addr::new(10, 0, 0, from);
             router.handle_lsu(0, from, update, 100).await;
+            router.advance_loading().await;
             for n in router.ifaces[0].neighbors.values() {
-                assert!(n.request_list.is_empty() && n.fsm.state >= NeighborState::Loading);
+                assert_eq!(n.fsm.state, NeighborState::Full);
                 assert!(!n.retransmit_list.contains_key(&lsa.key()), "sent on");
             }
-        }
-        for n in router.ifaces[0].neighbors.values() {
-            assert_eq!(n.fsm.state, NeighborState::Full);
         }
         assert!(router.ifaces[0].link_lsdb.get(&lsa.key()).is_some());
     }

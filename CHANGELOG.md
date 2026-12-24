@@ -80,7 +80,8 @@ follows [Semantic Versioning](https://semver.org/).
   2328 §13.3).** An LSA that arrived while a neighbour was in Exchange or Loading was
   not sent to it, and its database stayed behind although the adjacency reached Full.
   When both neighbours of a router came up at the same moment, each could miss routes of
-  the other. Such LSAs are now sent, and repeated until they are acknowledged.
+  the other. Such LSAs are now sent, and repeated until they are acknowledged. A
+  neighbour whose last missing LSA came from another router no longer stays in Loading.
 - **A BGP session with FRR is no longer dropped every few seconds.** When the
   peer's connection had become the session, Wren went on opening its own every
   5 s. FRR takes a new connection from an Established peer as a restart of that
