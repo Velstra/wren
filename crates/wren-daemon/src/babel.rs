@@ -812,14 +812,15 @@ mod tests {
         let mut replace = |networks: &[(&str, &str)]| {
             let networks = networks.iter().map(|(p, i)| (prefix(p), i.to_string()));
             let updates = interfaces.replace_networks(networks.collect(), &mut speaker, 0);
-            let updates = updates.into_iter().map(|update| match update {
-                RouteUpdate::Announce(r) => {
+            let updates = updates.into_iter().map(|update| {
+                if let RouteUpdate::Announce(r) = update {
                     assert_eq!((r.protocol, r.table), (Protocol::Connected, 100));
                     format!("+{} {}", r.prefix, r.nexthops[0].iface.as_ref().unwrap())
-                }
-                RouteUpdate::Withdraw { prefix, table, .. } => {
+                } else if let RouteUpdate::Withdraw { prefix, table, .. } = update {
                     assert_eq!(table, 100);
                     format!("-{prefix}")
+                } else {
+                    panic!("neither announced nor withdrawn")
                 }
             });
             let updates = updates.collect::<Vec<_>>().join(" ");
