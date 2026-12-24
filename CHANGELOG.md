@@ -82,6 +82,10 @@ follows [Semantic Versioning](https://semver.org/).
   When both neighbours of a router came up at the same moment, each could miss routes of
   the other. Such LSAs are now sent, and repeated until they are acknowledged. A
   neighbour whose last missing LSA came from another router no longer stays in Loading.
+- **OSPFv3: the neighbours find a router again after its restart (RFC 2328 §13.4).** Wren
+  withdraws its Link-LSA when it stops. After the start it took the withdrawn copy back
+  from a neighbour instead of replacing it, so the neighbours had no next hop to it, and
+  its routes were missing.
 - **OSPFv2 and OSPFv3 store a flushed or re-originated LSA with its new checksum.**
   The database kept the checksum of the instance before, so Database Descriptions
   named another instance than the one wren then sent. After a redistributed route was

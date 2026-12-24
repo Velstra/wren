@@ -1148,6 +1148,23 @@ impl Ospf {
                     let third_party = lsa.header.advertising_router != self_id;
                     match scope {
                         wren_ospfv3::lsa::Scope::LinkLocal => {
+                            if !third_party {
+                                // Of another interface of ours on the same link: it is
+                                // current, and renewing it here would never end.
+                                let sender = u32::from(lsa.header.link_state_id);
+                                let mut others = self.ifaces.iter().enumerate();
+                                if others.any(|(i, o)| i != idx && o.interface_id == sender) {
+                                    continue;
+                                }
+                                // §13.4: a copy from before a restart, as below.
+                                let slot = self
+                                    .lsa_seqs
+                                    .entry((LINK_SCOPE, key))
+                                    .or_insert(INITIAL_SEQUENCE_NUMBER);
+                                *slot = lsa.header.ls_seq.wrapping_add(1);
+                                reclaim_self = true;
+                                continue;
+                            }
                             // Link-LSAs are single-hop: install, ack, never reflood.
                             self.ifaces[idx].link_lsdb.install(lsa);
                         }
@@ -2906,5 +2923,61 @@ mod tests {
             }
         }
         assert!(router.ifaces[0].link_lsdb.get(&lsa.key()).is_some());
+    }
+
+    /// A router that stops withdraws its Link-LSA. After the restart it gets that copy back
+    /// with a higher sequence number, and has to replace it: without a valid Link-LSA the
+    /// neighbours have no next hop to it (RFC 2328 §13.4).
+    #[tokio::test]
+    async fn a_link_lsa_withdrawn_before_a_restart_is_replaced() {
+        let peer = Ipv4Addr::new(10, 0, 0, 2);
+        let mut router = router(1, &[2]).await;
+        let neighbor = router.ifaces[0].neighbors.get_mut(&peer).unwrap();
+        neighbor.fsm.state = NeighborState::Full;
+        router.reoriginate_and_flood().await;
+        let own = router.ifaces[0].link_lsdb.iter().next().unwrap().clone();
+        let mut withdrawn = own.clone();
+        withdrawn.header.ls_age = MAX_AGE;
+        withdrawn.header.ls_seq += 9;
+        withdrawn.stamp();
+
+        let update = LinkStateUpdate {
+            lsas: vec![withdrawn.clone()],
+        };
+        router.handle_lsu(0, peer, update, 100).await;
+
+        let iface = &router.ifaces[0];
+        let new = iface.link_lsdb.get(&own.key()).unwrap();
+        assert!(new.header.ls_age < MAX_AGE);
+        assert!(new.header.ls_seq > withdrawn.header.ls_seq);
+        assert_eq!(new.body, own.body);
+        let sent = &iface.neighbors[&peer].retransmit_list[&own.key()];
+        assert_eq!(sent, new);
+    }
+
+    /// With two interfaces on one link, the Link-LSA of the one arrives at the other. It is
+    /// current: a new instance would arrive there as well, and so on without end.
+    #[tokio::test]
+    async fn the_link_lsa_of_another_own_interface_is_not_renewed() {
+        let peer = Ipv4Addr::new(10, 0, 0, 2);
+        let mut router = router(1, &[2]).await;
+        let mut second = super::tests::router(1, &[2]).await.ifaces.remove(0);
+        second.ifindex = 2;
+        second.interface_id = 2;
+        router.ifaces.push(second);
+        for iface in &mut router.ifaces {
+            let neighbor = iface.neighbors.get_mut(&peer).unwrap();
+            neighbor.fsm.state = NeighborState::Full;
+        }
+        router.reoriginate_and_flood().await;
+        let own = router.ifaces[1].link_lsdb.iter().next().unwrap().clone();
+
+        let update = LinkStateUpdate {
+            lsas: vec![own.clone()],
+        };
+        router.handle_lsu(0, peer, update, 100).await;
+
+        assert_eq!(router.ifaces[1].link_lsdb.get(&own.key()), Some(&own));
+        assert!(router.ifaces[0].link_lsdb.get(&own.key()).is_none());
     }
 }
