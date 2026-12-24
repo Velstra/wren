@@ -300,13 +300,6 @@ struct Slot {
     respawn: Respawn,
 }
 
-impl Slot {
-    fn has_failed(&self) -> bool {
-        let fate = self.fate.as_ref().map(|fate| *fate.borrow());
-        fate == Some(Fate::Failed)
-    }
-}
-
 impl Drop for Slot {
     fn drop(&mut self) {
         stop_slot(self);
@@ -323,7 +316,7 @@ pub struct Supervisor {
     /// that a small relay flips when this fires, so an engine still emits its protocol
     /// goodbye on Ctrl-C exactly as a startup-spawned one does.
     global: watch::Sender<bool>,
-    /// Tells the router how the engines end.
+    /// Tells others how the engines end.
     reporter: Reporter,
 }
 
@@ -467,16 +460,20 @@ impl Supervisor {
     /// ones, stop newly-disabled ones, and restart ones whose effective settings changed
     /// or that ended with an error.
     /// Non-blocking — it only signals and spawns; a restarted engine reconverges on its
-    /// own. Unaffected engines are left completely untouched.
-    pub fn apply(&mut self, cfg: &wren_config::Config) {
+    /// own. Unaffected engines are left completely untouched. Returns whether it started any.
+    pub fn apply(&mut self, cfg: &wren_config::Config) -> bool {
         // `global` is cloned out so each slot can be borrowed mutably in the loop while
         // the relay helper still reads the daemon shutdown signal.
         let global = self.global.clone();
+        let mut has_started = false;
         for slot in &mut self.slots {
             let new_sig = (slot.sig_of)(cfg);
+            let is_enabled = new_sig.enabled;
             let action = match plan_action(slot.running.as_ref(), &new_sig) {
                 // Nothing changed, but this one ended with an error.
-                Action::None if slot.has_failed() => Action::Restart,
+                Action::None if new_sig.enabled && self.reporter.has_failed(slot.name) => {
+                    Action::Restart
+                }
                 action => action,
             };
             match action {
@@ -491,6 +488,7 @@ impl Supervisor {
                 Action::Start => {
                     if spawn_generation(&global, &self.reporter, slot, cfg) {
                         slot.running = Some(new_sig);
+                        has_started = true;
                         info!(protocol = slot.name, "started (task spawn)");
                     }
                 }
@@ -498,11 +496,16 @@ impl Supervisor {
                     stop_slot(slot);
                     if spawn_generation(&global, &self.reporter, slot, cfg) {
                         slot.running = Some(new_sig);
+                        has_started = true;
                         info!(protocol = slot.name, "reloaded (task restart)");
                     }
                 }
             }
+            if !is_enabled {
+                self.reporter.forget_failure(slot.name);
+            }
         }
+        has_started
     }
 
     /// Await every reload-spawned generation's task within the graceful-shutdown
@@ -538,9 +541,8 @@ fn stop_slot(slot: &mut Slot) {
 
 /// Spawn a fresh generation for a slot: mint a per-engine stop, relay the daemon
 /// shutdown into it, and call the slot's respawn closure. Returns whether a generation
-/// actually started (the closure returns `None` when the protocol is disabled or its
-/// config failed to resolve — already logged). Only then does the generation before it
-/// lose its routes.
+/// actually started (the closure returns `None` when its config failed to resolve — already
+/// logged). If not, the engine is down and the generation before it loses its routes.
 fn spawn_generation(
     global: &watch::Sender<bool>,
     reporter: &Reporter,
@@ -554,6 +556,7 @@ fn spawn_generation(
     if let Some(fate) = &before {
         fate.send_replace(Fate::Stopping);
     }
+    reporter.forget_failure(slot.name);
     let spawned = (slot.respawn)(cfg, stop_rx);
     if let Some(fate) = &before {
         fate.send_replace(match spawned {
@@ -573,6 +576,8 @@ fn spawn_generation(
         }
         None => {
             warn!(protocol = slot.name, "not (re)started; keeping it stopped");
+            let error = "its configuration was refused, see the log".into();
+            reporter.set_failed(slot.name, error);
             false
         }
     }
@@ -610,7 +615,7 @@ fn spawn_shutdown_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::router::RouteUpdate;
+    use crate::router::{ReloadStatus, RouteUpdate};
     use std::collections::BTreeMap;
     use std::time::Duration;
     use tokio::sync::mpsc;
@@ -841,10 +846,7 @@ mod tests {
         let update = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await;
         match update.expect("a message").unwrap() {
             RouteUpdate::Announce(route) => route.nexthops[0].gateway.map(|ip| ip.to_string()),
-            RouteUpdate::Ended { run, error } => {
-                assert_eq!((run.engine, error), ("rip", None));
-                None
-            }
+            RouteUpdate::Ended("rip") => None,
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -855,7 +857,8 @@ mod tests {
     async fn an_engine_withdraws_its_routes_unless_another_one_follows() {
         let (global, _) = watch::channel(false);
         let (updates_tx, mut updates) = mpsc::channel(8);
-        let reporter = Reporter::new(updates_tx.clone(), global.clone());
+        let status = watch::Sender::new(ReloadStatus::startup());
+        let reporter = Reporter::new(updates_tx.clone(), status, global.clone());
         let mut supervisor = Supervisor::new(global, reporter);
         let end = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let respawn = announcing_engine(updates_tx, end.clone());
@@ -898,8 +901,9 @@ mod tests {
     async fn a_reload_starts_a_failed_engine_again() {
         let (global, _) = watch::channel(false);
         let (updates_tx, mut updates) = mpsc::channel(8);
-        let mut supervisor =
-            Supervisor::new(global.clone(), Reporter::new(updates_tx, global.clone()));
+        let status = watch::Sender::new(ReloadStatus::startup());
+        let reporter = Reporter::new(updates_tx, status.clone(), global.clone());
+        let mut supervisor = Supervisor::new(global.clone(), reporter);
         let cfg = router_id(Some("192.0.2.1"));
         // The startup engine fails, and so does the first one after it.
         supervisor.mark_started("rip", router_id_sig(&cfg), Vec::new());
@@ -926,40 +930,56 @@ mod tests {
             }),
         );
         let started = || started.load(std::sync::atomic::Ordering::SeqCst);
-        // What the router hears, with the names of the runs in the order they came up.
-        let mut runs = Vec::new();
-        let mut heard = async |messages: usize| {
-            let mut heard = Vec::new();
-            for _ in 0..messages {
-                let update = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await;
-                match update.expect("a message").unwrap() {
-                    RouteUpdate::Ended { run, error } => {
-                        assert_eq!(error.as_deref(), Some("no socket"));
-                        runs.push(run);
-                        heard.push(format!("{} failed", runs.len()));
-                    }
-                    RouteUpdate::Forget(run) => {
-                        let number = runs.iter().position(|known| *known == run).unwrap();
-                        heard.push(format!("{} over", number + 1));
-                    }
-                    other => panic!("unexpected {other:?}"),
-                }
-            }
-            // Until the watcher has marked it as failed.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            heard.sort();
-            heard
+        let is_down = || status.borrow().failed_engines.contains_key("rip");
+        let mut ended = async || {
+            let update = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await;
+            let update = update.expect("a message").unwrap();
+            assert!(matches!(update, RouteUpdate::Ended("rip")));
         };
 
-        assert_eq!(heard(1).await, ["1 failed"]);
-        supervisor.apply(&cfg);
-        assert_eq!(started(), 1);
-        assert_eq!(heard(2).await, ["1 over", "2 failed"]);
-        supervisor.apply(&cfg);
-        assert_eq!(started(), 2);
-        assert_eq!(heard(1).await, ["2 over"]);
-        supervisor.apply(&cfg);
-        assert_eq!(started(), 2);
+        ended().await;
+        assert!(is_down());
+        // It is not down any more as soon as it is started.
+        assert!(supervisor.apply(&cfg));
+        assert_eq!((started(), is_down()), (1, false));
+        ended().await;
+        assert!(is_down());
+        assert!(supervisor.apply(&cfg));
+        assert_eq!((started(), is_down()), (2, false));
+        assert!(!supervisor.apply(&cfg));
+        assert_eq!((started(), is_down()), (2, false));
+    }
+
+    /// An engine that is configured but does not start is down until it does, or until it is
+    /// not configured any more.
+    #[tokio::test]
+    async fn an_engine_that_is_refused_is_shown_and_tried_again() {
+        let (global, _) = watch::channel(false);
+        let status = watch::Sender::new(ReloadStatus::startup());
+        let updates = mpsc::channel(8).0;
+        let reporter = Reporter::new(updates.clone(), status.clone(), global.clone());
+        let mut supervisor = Supervisor::new(global, reporter);
+        let end = std::sync::Arc::new(tokio::sync::Semaphore::new(9));
+        let respawn = announcing_engine(updates, end);
+        supervisor.register("rip", Box::new(router_id_sig), respawn);
+        let (good, refused) = (Some("192.0.2.1"), Some("refused"));
+        for (id, is_down) in [
+            (refused, true), // from the beginning
+            (refused, true), // still
+            (good, false),
+            (refused, true), // instead of one that ran
+            (None, false),
+        ] {
+            supervisor.apply(&router_id(id));
+            let shown = status.borrow().render();
+            let detail = "detail rip stopped: its configuration was refused, see the log; ";
+            assert_eq!(
+                shown.contains("state degraded\n"),
+                is_down,
+                "{id:?}: {shown}"
+            );
+            assert_eq!(shown.contains(detail), is_down, "{id:?}: {shown}");
+        }
     }
 
     // --- protocol enable/disable/restart planning -------------------------------

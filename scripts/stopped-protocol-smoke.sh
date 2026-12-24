@@ -15,6 +15,7 @@
 #   * VRRP cannot start, because it may not write its state: `show reload` is `degraded`
 #     and names it with the error, the log says what to do, and a reload succeeds;
 #   * a reload of the same file starts VRRP once it can, and the state is `converged`;
+#   * the answer of each of these reloads has the state after it, not the one before;
 #   * when the daemon stops, the routes stay in the kernel.
 #
 # Usage:  bash scripts/stopped-protocol-smoke.sh
@@ -59,6 +60,11 @@ a_shows() { a show routes rip | grep -q "^10.91.0.0/16 "; }
 a_has_v6() { ip -6 route show 2001:db8:91::/48 | grep -q "via fe80::2 dev b0"; }
 c_has() { in_c ip route show 10.91.0.0/16 | grep -q "via 10.0.2.1 dev c1"; }
 state() { a show reload | grep -qx "state $1"; }
+reload_says() { # reload_says STATE: the receipt has to say so itself
+  local receipt
+  receipt=$(a reload) || fail "the reload failed"
+  if grep -qx "state $1" <<<"$receipt"; then pass "the reload says $1"; else fail "the reload does not say $1: $receipt"; fi
+}
 
 config() { # config RIP-METRIC|off [ha]
   echo 'router-id = "10.0.0.1"'
@@ -148,7 +154,7 @@ if a_has_v6; then pass "the route of RIPng stays"; else fail "the route of RIPng
 
 echo "=== RIP is back, VRRP fails ==="
 config 1 ha >"$WORK/a.toml"
-a reload >/dev/null || fail "the reload failed"
+reload_says degraded
 within 40 "A has the route again" a_has
 within 40 "C has the route again" c_has
 within "$LIMIT" "the state is degraded" state degraded
@@ -156,15 +162,19 @@ a show reload | grep -E "^detail vrrp stopped: Read-only file system .*; reload 
   { fail "the failure is not named"; a show reload; }
 grep -q 'ERROR.*engine stopped.*protocol="vrrp".*remedy="reload or restart wren"' "$WORK/a.log" ||
   { fail "the log does not name it"; grep -i vrrp "$WORK/a.log" || true; }
-a reload >/dev/null || fail "a reload fails with VRRP down"
-within "$LIMIT" "tried again, and still degraded" state degraded
+reload_says degraded
 sleep 1
 state degraded || fail "the failure is forgotten"
 
+echo "=== VRRP is removed, and back ==="
+config 1 >"$WORK/a.toml"
+reload_says converged
+config 1 ha >"$WORK/a.toml"
+reload_says degraded
+
 echo "=== VRRP can start ==="
 mount -t tmpfs none /run
-a reload >/dev/null || fail "the reload failed"
-within "$LIMIT" "the state is converged" state converged
+reload_says converged
 sleep 1
 state converged || { fail "VRRP failed again"; a show reload; }
 a show vrrp | grep "10.0.1.100" || { fail "VRRP does not run"; a show vrrp; }

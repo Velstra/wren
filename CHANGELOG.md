@@ -18,7 +18,8 @@ follows [Semantic Versioning](https://semver.org/).
 - **The routes of a protocol that failed or was removed are withdrawn at once.** Until
   now they stayed in the kernel, and other protocols went on passing them on, until wren
   was restarted. If a protocol ends with an error, traffic now takes another route or
-  none. `wren show reload` is `degraded` then and names the protocol and the error, and
+  none. `wren show reload` is `degraded` then and names the protocol and the error, also
+  for a protocol that was not started because its settings were refused, and
   `wren reload` still succeeds, so monitor the state. The log line of a stopped protocol
   is now `engine stopped` with `protocol="ospf"`; it was `OSPF engine stopped`. Adapt
   filters that look for it.
@@ -344,6 +345,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 - **A reload starts a protocol that stopped with an error again.** A reload that did not
   change its settings left it down. BGP, IGMP, MLD and PIM still need a restart of wren.
+- **`wren reload` answers when the protocols follow the new configuration.** It did not
+  wait for them. If it starts a protocol, it waits another 0.3 seconds, so an error that
+  stops the protocol at once is in the answer.
+- **`wren reload` no longer reports a finished reload as `superseded`.** That happened if
+  the next one, for example by `SIGHUP`, began right after it, and `wren reload` failed.
 - **The routes of a stopped protocol no longer stay behind.** See *Breaking and behaviour
   changes*, and `docs/src/monitoring.md` for what a reload does not clear up yet.
 - **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the

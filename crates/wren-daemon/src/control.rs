@@ -13,11 +13,13 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 #[cfg(feature = "babel")]
@@ -978,11 +980,14 @@ pub async fn run_client(path: &Path, command: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long `wren reload` waits for an engine it has started to fail. Most of what stops
+/// one, such as a socket or a file, does so at once.
+const SETTLE: Duration = Duration::from_millis(300);
+
 async fn reload_response(
     requests: &mpsc::Sender<oneshot::Sender<crate::router::ReloadStatus>>,
     mut status: watch::Receiver<crate::router::ReloadStatus>,
 ) -> String {
-    use std::time::Duration;
     let (reply, accepted) = oneshot::channel();
     if requests.try_send(reply).is_err() {
         let mut rejected = status.borrow().clone();
@@ -1004,19 +1009,35 @@ async fn reload_response(
     }
     let generation = admitted.generation;
     let completion = async {
+        let mut done = None;
         loop {
-            let current = status.borrow_and_update().clone();
-            if current.generation != generation {
-                let mut superseded = admitted.clone();
-                superseded.state = "superseded";
-                superseded.detail = Some("a newer routing generation was admitted".into());
-                return superseded;
-            }
-            if current.state != "pending" {
-                return current;
-            }
-            if status.changed().await.is_err() {
-                return current;
+            let ours = status.borrow_and_update().of(generation);
+            let Some(ours) = ours.filter(|ours| done.is_none() || ours.is_done()) else {
+                return done.unwrap_or_else(|| {
+                    let mut superseded = admitted.clone();
+                    superseded.state = "superseded";
+                    superseded.detail = Some("a newer routing generation was admitted".into());
+                    superseded
+                });
+            };
+            let settled = ours.started_at.map(|started| started + SETTLE);
+            let left = settled.filter(|settled| *settled > Instant::now());
+            match left {
+                _ if !ours.is_done() => {
+                    if status.changed().await.is_err() {
+                        return ours;
+                    }
+                }
+                None => return ours,
+                Some(settled) => {
+                    done = Some(ours.clone());
+                    tokio::select! {
+                        () = tokio::time::sleep_until(settled) => {}
+                        changed = status.changed() => if changed.is_err() {
+                            return ours;
+                        }
+                    }
+                }
             }
         }
     };
@@ -1025,12 +1046,8 @@ async fn reload_response(
         Err(_) => {
             // The latest view of this generation, so the receipt names the
             // routes still refused rather than repeating the admission.
-            let current = status.borrow().clone();
-            let mut pending = if current.generation == generation {
-                current
-            } else {
-                admitted
-            };
+            let mut pending = status.borrow().of(generation).unwrap_or(admitted);
+            pending.state = "pending";
             pending.detail = Some("completion timeout; generation continues asynchronously".into());
             pending.render()
         }
@@ -1699,6 +1716,7 @@ mod tests {
         status.send_modify(|value| {
             value.state = "degraded";
             value.in_flight = false;
+            value.followed = 1;
             value.failed_routes = vec![crate::router::FailedRoute {
                 table: 254,
                 prefix: "2001:db8::/64".parse().unwrap(),
@@ -1738,6 +1756,7 @@ mod tests {
                 } else {
                     value.state = "converged";
                     value.in_flight = false;
+                    value.followed = 1;
                 }
             });
             let receipt = tokio::time::timeout(std::time::Duration::from_secs(1), client)
@@ -1750,6 +1769,89 @@ mod tests {
             } else {
                 "state converged\n"
             }));
+        }
+    }
+
+    /// A client whose generation 1 was just admitted, while VRRP is down.
+    async fn waiting_client() -> (
+        watch::Sender<crate::router::ReloadStatus>,
+        tokio::task::JoinHandle<String>,
+    ) {
+        let (requests, mut incoming) = mpsc::channel(1);
+        let (status, receiver) = watch::channel(crate::router::ReloadStatus::startup());
+        let client = tokio::spawn(async move { reload_response(&requests, receiver).await });
+        let reply = incoming.recv().await.unwrap();
+        status.send_modify(|status| {
+            status.failed_engines.insert("vrrp", "read-only".into());
+            status.admit(1, 0);
+        });
+        reply.send(status.borrow().clone()).unwrap();
+        (status, client)
+    }
+
+    /// The router has adopted the generation, but the engines did not follow it yet: what is
+    /// down now may be what this reload starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_tells_how_the_engines_are_after_the_reload() {
+        for (fails_after, state) in [(None, "converged"), (Some(SETTLE / 2), "degraded")] {
+            let (status, client) = waiting_client().await;
+            status.send_modify(|status| {
+                status.state = "converged";
+                status.in_flight = false;
+            });
+            tokio::time::sleep(SETTLE * 3).await;
+            assert!(!client.is_finished(), "the engines did not follow");
+
+            let started = Instant::now();
+            status.send_modify(|status| {
+                status.failed_engines.clear();
+                status.followed = 1;
+                status.started_at = Some(started);
+            });
+            if let Some(after) = fails_after {
+                tokio::time::sleep(after).await;
+                assert!(!client.is_finished(), "it may still fail");
+                status.send_modify(|status| {
+                    status
+                        .failed_engines
+                        .insert("vrrp", "still read-only".into());
+                });
+            }
+            let receipt = client.await.unwrap();
+            assert!(
+                receipt.contains(&format!("generation 1\nstate {state}\n")),
+                "{receipt}"
+            );
+            assert_eq!(receipt.contains("still read-only"), fails_after.is_some());
+            assert!(started.elapsed() <= SETTLE * 2);
+        }
+    }
+
+    /// The next generation can be admitted before the client has looked, or while it waits
+    /// for the engines to settle.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_that_is_done_is_not_superseded() {
+        for looks_in_between in [false, true] {
+            let (status, client) = waiting_client().await;
+            status.send_modify(|status| {
+                status.failed_engines.clear();
+                (status.state, status.in_flight) = ("converged", false);
+                status.followed = 1;
+                status.started_at = Some(Instant::now());
+            });
+            if looks_in_between {
+                tokio::time::sleep(SETTLE / 4).await;
+            }
+            status.send_modify(|status| status.admit(2, 0));
+            if looks_in_between {
+                tokio::time::sleep(SETTLE / 4).await;
+                status.send_modify(|status| status.admit(3, 0));
+            }
+            let receipt = client.await.unwrap();
+            assert!(
+                receipt.contains("generation 1\nstate converged\n"),
+                "{receipt}"
+            );
         }
     }
 

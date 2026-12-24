@@ -92,6 +92,8 @@ detail vrrp stopped: Read-only file system (os error 30); reload or restart wren
 
 The log has the same as `engine stopped`. Remove the cause, then run `wren reload`; the file does not have to change. BGP, IGMP, MLD and PIM only start again with Wren. `wren reload` succeeds while a protocol is down, so monitor the state.
 
+The answer of `wren reload` describes the state after the reload. If it starts a protocol, it waits 0.3 seconds for an error. Later errors are only in `wren show reload`.
+
 [Test](https://github.com/Velstra/wren/blob/main/scripts/stopped-protocol-smoke.sh)
 
 ## Subscribe to forwarding changes {#streaming-the-forwarding-table--wren-monitor-routes}
