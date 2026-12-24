@@ -979,8 +979,8 @@ follows [Semantic Versioning](https://semver.org/).
   now only those of its own interfaces, and a failed reading does not end the election.
 - **Timers are on time while thousands of addresses or links change.** Wren took in all
   queued notifications of the kernel without a pause, which held up the timers of the
-  protocols. A VRRP master sent its advertisements up to 1.5 seconds late, and the backup
-  took over for a moment again and again.
+  protocols. With an advertisement interval of 100 ms a VRRP master could send so late that
+  the backup took over for a moment, most of all on a slow machine.
 - **IS-IS announces a link-local address that appears after its start.** The kernel only
   has one a second or two after the link came up. IS-IS did not look again, so its
   neighbours had no IPv6 next hop over that link until it was restarted.
