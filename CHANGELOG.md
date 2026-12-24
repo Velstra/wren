@@ -100,6 +100,16 @@ follows [Semantic Versioning](https://semver.org/).
   peer and drops the working session, so the session and its routes came and
   went without end. Wren now opens no connection to a peer that is Established
   (RFC 4271 §8.2.2).
+- **Many IPv4 routes no longer hold up a restart or a change for minutes.** Before it
+  removed a route with metric 0, wren read all routes back from the kernel, once per
+  route. Static routes have this metric unless another is set, and so do iBGP routes
+  that come from the own AS. Wren removes its old routes when it starts: with 5,000 iBGP
+  routes in the kernel it answered only after a minute. A new gateway for 2,000 static
+  routes took 9 s, and most of them were missing meanwhile. Removals in a row now share
+  what was read, for 0.1 s or, with many routes, for about as long as reading takes. A
+  restart with 20,000 routes and a new gateway for 10,000 take about a second each. As
+  before, wren looks for the exact route first, so as not to remove one of the same
+  prefix with another metric.
 - **A reload by `SIGHUP` is no longer lost while wren is busy.** While routes were
   written to the kernel the signal was refused with a line in the log, and a changed
   file never took effect. It is now remembered: one reload follows, however many signals
