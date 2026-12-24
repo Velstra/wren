@@ -82,6 +82,11 @@ follows [Semantic Versioning](https://semver.org/).
   When both neighbours of a router came up at the same moment, each could miss routes of
   the other. Such LSAs are now sent, and repeated until they are acknowledged. A
   neighbour whose last missing LSA came from another router no longer stays in Loading.
+- **OSPFv2 and OSPFv3 store a flushed or re-originated LSA with its new checksum.**
+  The database kept the checksum of the instance before, so Database Descriptions
+  named another instance than the one wren then sent. After a redistributed route was
+  withdrawn, an adjacency that had to form again, for example after a link failure,
+  started its exchange over again and again and never reached Full.
 - **A BGP session with FRR is no longer dropped every few seconds.** When the
   peer's connection had become the session, Wren went on opening its own every
   5 s. FRR takes a new connection from an Established peer as a restart of that

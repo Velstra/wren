@@ -124,6 +124,20 @@ impl Lsdb {
         }
     }
 
+    /// Install an LSA this router originates, or originates again with a changed
+    /// header (a new sequence number, MaxAge), and return it as stored.
+    ///
+    /// Unlike [`install`](Self::install) this always computes the length and
+    /// checksum: an LSA taken from the database and changed still carries the values
+    /// of the instance before, and with a wrong checksum a neighbour takes the header
+    /// in a Database Description and the LSA itself for two different instances
+    /// (RFC 2328 §13.1).
+    pub fn originate(&mut self, mut lsa: Lsa) -> Lsa {
+        lsa.stamp();
+        self.install(lsa.clone());
+        lsa
+    }
+
     /// Remove an LSA outright (e.g. once a flushed MaxAge LSA has been
     /// acknowledged by all neighbours). Returns the removed LSA if present.
     pub fn remove(&mut self, key: &LsaKey) -> Option<Lsa> {
@@ -288,5 +302,25 @@ mod tests {
         assert!(db.remove(&k).is_some());
         assert!(db.is_empty());
         assert!(db.remove(&k).is_none());
+    }
+
+    /// An LSA that is changed after it was stored gets the checksum of what it now
+    /// is, while a neighbour's keeps the one it came with.
+    #[test]
+    fn originate_stamps_a_changed_lsa_again() {
+        let mut db = Lsdb::new();
+        let first = db.originate(router_lsa([1, 1, 1, 1], INITIAL_SEQUENCE_NUMBER, 0));
+        let mut changed = first.clone();
+        changed.header.ls_seq += 1;
+        changed.header.ls_age = MAX_AGE;
+        let changed = db.originate(changed);
+        assert_ne!(changed.header.ls_checksum, first.header.ls_checksum);
+        assert_eq!(db.header(&changed.key()), Some(&changed.header));
+        let wire = changed.encode();
+        assert_eq!(
+            wire[16..18],
+            changed.header.ls_checksum.to_be_bytes(),
+            "the database and the wire agree"
+        );
     }
 }

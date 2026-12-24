@@ -255,3 +255,45 @@ async fn routers_that_start_together_end_with_the_same_database() {
         }
     }
 }
+
+/// A withdrawn route leaves an LSA behind that is described in the next exchange. Its
+/// header has to name the instance that is sent, or the neighbour asks for it for ever.
+#[tokio::test]
+async fn an_adjacency_forms_again_after_a_redistributed_route_was_withdrawn() {
+    /// Far more than the exchange needs.
+    const PACKETS: usize = 200;
+    let mut net = Net::start(&[&[2], &[1]]).await;
+    let route = external_route();
+    let prefix = route.prefix;
+    for change in [
+        None,
+        Some(Redistribution::Announce(route)),
+        Some(Redistribution::Withdraw(prefix)),
+    ] {
+        net.now += RXMT_INTERVAL_SECS;
+        if let Some(change) = change {
+            net.at(2).apply_redistribution(change).await;
+            net.collect(2);
+        }
+        while !net.wire.is_empty() {
+            net.deliver(0, false).await;
+        }
+        assert!(net.wrong().is_empty(), "{:?}", net.wrong());
+    }
+
+    net.now += RXMT_INTERVAL_SECS;
+    for (n, peer) in [(1, 2), (2, 1)] {
+        let peer = Ipv4Addr::new(10, 0, 0, peer);
+        let neighbors = &mut net.at(n).ifaces[0].neighbors;
+        neighbors.get_mut(&peer).unwrap().fsm.state = NeighborState::ExStart;
+        net.at(n).start_dd_exchange(0, peer).await;
+        net.collect(n);
+    }
+    for _ in 0..PACKETS {
+        if !net.wire.is_empty() {
+            net.deliver(0, false).await;
+        }
+    }
+    assert!(net.wire.is_empty(), "the exchange does not end");
+    assert!(net.wrong().is_empty(), "{:?}", net.wrong());
+}

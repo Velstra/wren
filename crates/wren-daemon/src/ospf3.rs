@@ -1520,7 +1520,7 @@ impl Ospf {
             };
             let key = lsa.key();
             lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-            self.external_lsdb.install(lsa.clone());
+            let lsa = self.external_lsdb.originate(lsa);
             want.insert(key);
             changed.push(lsa);
             info!(prefix = %prefix, metric, "OSPFv3 redistributing external route");
@@ -1531,7 +1531,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(&key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 changed.push(lsa);
             }
         }
@@ -1583,8 +1583,7 @@ impl Ospf {
     fn install_area(&mut self, area: Ipv4Addr, mut lsa: Lsa) -> Lsa {
         let key = lsa.key();
         lsa.header.ls_seq = self.next_seq(area, key);
-        self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
-        lsa
+        self.areas.get_mut(&area).unwrap().lsdb.originate(lsa)
     }
 
     /// Re-originate all of this router's LSAs into every area and onto every link
@@ -1597,7 +1596,7 @@ impl Ospf {
             let mut lsa = self.build_link_lsa(idx);
             let key = lsa.key();
             lsa.header.ls_seq = self.next_seq(LINK_SCOPE, key);
-            self.ifaces[idx].link_lsdb.install(lsa.clone());
+            let lsa = self.ifaces[idx].link_lsdb.originate(lsa);
             self.flood_link_lsa(idx, &lsa).await;
         }
 

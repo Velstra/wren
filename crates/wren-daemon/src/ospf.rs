@@ -1780,7 +1780,7 @@ impl Ospf {
             };
             let key = lsa.key();
             lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-            self.external_lsdb.install(lsa.clone());
+            let lsa = self.external_lsdb.originate(lsa);
             want.insert(key);
             to_flood.push(lsa);
         }
@@ -1790,7 +1790,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, *key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 to_flood.push(lsa);
             }
         }
@@ -1856,7 +1856,7 @@ impl Ospf {
                 };
                 let key = lsa.key();
                 lsa.header.ls_seq = self.next_seq(area, key);
-                self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
+                let lsa = self.areas.get_mut(&area).unwrap().lsdb.originate(lsa);
                 want.insert(key);
                 to_flood.push(lsa);
             }
@@ -1866,7 +1866,7 @@ impl Ospf {
                 if let Some(mut lsa) = self.areas[&area].lsdb.get(key).cloned() {
                     lsa.header.ls_age = MAX_AGE;
                     lsa.header.ls_seq = self.next_seq(area, *key);
-                    self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
+                    let lsa = self.areas.get_mut(&area).unwrap().lsdb.originate(lsa);
                     to_flood.push(lsa);
                 }
             }
@@ -1994,8 +1994,7 @@ impl Ospf {
     fn install_originated(&mut self, area: Ipv4Addr, mut lsa: Lsa) -> Lsa {
         let key = lsa.key();
         lsa.header.ls_seq = self.next_seq(area, key);
-        self.areas.get_mut(&area).unwrap().lsdb.install(lsa.clone());
-        lsa
+        self.areas.get_mut(&area).unwrap().lsdb.originate(lsa)
     }
 
     /// Advance every LSDB's age by `secs` (RFC 2328 §14) and remove any LSA that
@@ -2206,7 +2205,7 @@ impl Ospf {
                 };
                 let key = lsa.key();
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 want.insert(key);
                 to_flood.push(lsa);
             }
@@ -2217,7 +2216,7 @@ impl Ospf {
             if let Some(mut lsa) = self.external_lsdb.get(key).cloned() {
                 lsa.header.ls_age = MAX_AGE;
                 lsa.header.ls_seq = self.next_seq(AS_SCOPE, *key);
-                self.external_lsdb.install(lsa.clone());
+                let lsa = self.external_lsdb.originate(lsa);
                 to_flood.push(lsa);
             }
         }
