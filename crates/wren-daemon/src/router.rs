@@ -519,12 +519,10 @@ pub struct RedistTarget {
     /// An optional export filter applied to each redistributed route (reusing the
     /// same `wren-filter` engine as import/kernel-export).
     pub filter: Option<Filter>,
-    /// Restrict the target to one VRF: only best-path changes in this kernel
-    /// table reach it, and changes in every other table are not even withdrawals.
-    /// `None` follows every table, keyed by prefix alone (see [`crate::redist`]).
-    /// A scoped target is what lets one prefix exist in two VRFs at once and be
-    /// redistributed from each without the two overwriting one another.
-    pub table: Option<u32>,
+    /// The kernel table the consuming instance runs in. It hears of the routes of
+    /// this table only; a change in another table is not even a withdrawal, as the
+    /// same prefix may exist in both.
+    pub table: u32,
     /// The channel to the consuming protocol's task.
     pub tx: mpsc::Sender<Redistribution>,
 }
@@ -1581,7 +1579,7 @@ impl Redistributor {
         }
     }
 
-    /// Fan a best-path change out to every redistribution target. For each target,
+    /// Fan a best-path change out to every redistribution target of its table. For each,
     /// a route whose origin protocol is one of the target's `sources` (and not the
     /// target's own protocol) is run through its filter and announced; any other
     /// best-path change (a non-source protocol now winning, or the prefix gone) sends
@@ -1611,9 +1609,9 @@ fn seed_redist_target(target: &RedistTarget, rib: &Rib) -> Relay {
 
 /// What one target is told about a best-path change: an announce for a route it
 /// redistributes and its filter accepts, a withdraw otherwise — or nothing at all
-/// when the target is scoped to another VRF's table.
+/// when it happened in another table than the target's.
 fn redistribution_for(t: &RedistTarget, event: &RedistEvent) -> Option<Redistribution> {
-    if t.table.is_some_and(|table| table != event.table()) {
+    if t.table != event.table() {
         return None;
     }
     Some(match event {
@@ -2759,7 +2757,7 @@ mod tests {
             protocol: Protocol::Bgp,
             sources,
             filter: None,
-            table: None,
+            table: wren_core::RT_TABLE_MAIN,
             tx,
         });
 
@@ -2825,7 +2823,7 @@ mod tests {
             protocol: Protocol::Ospf,
             sources: HashSet::from([Protocol::Babel]),
             filter: None,
-            table: None,
+            table: wren_core::RT_TABLE_MAIN,
             tx,
         };
         let message = redistribution_for(&target, &RedistEvent::Changed(hold_down));
@@ -2852,7 +2850,7 @@ mod tests {
             protocol: Protocol::Bgp,
             sources,
             filter: Some(filter),
-            table: None,
+            table: wren_core::RT_TABLE_MAIN,
             tx,
         });
 
@@ -2869,14 +2867,54 @@ mod tests {
         ));
     }
 
+    /// The instances of two tables with the same prefix in both: each is seeded with
+    /// the routes of its own table, static and learned ones.
     #[tokio::test]
-    async fn a_table_scoped_target_hears_only_its_own_vrf() {
+    async fn a_starting_instance_is_seeded_from_its_own_table() {
+        let mut rib = Rib::new();
+        for route in [
+            static_route("10.1.0.0/24"),
+            static_route("10.2.0.0/24"),
+            static_route("10.2.0.0/24").with_table(100),
+            bgp_route("10.3.0.0/24", 0).with_table(100),
+        ] {
+            rib.update(route);
+        }
+        for (table, expected) in [
+            (wren_core::RT_TABLE_MAIN, ["10.1.0.0/24", "10.2.0.0/24"]),
+            (100, ["10.2.0.0/24", "10.3.0.0/24"]),
+        ] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let target = RedistTarget {
+                protocol: Protocol::Ospf,
+                sources: HashSet::from([Protocol::Static, Protocol::Bgp]),
+                filter: None,
+                table,
+                tx,
+            };
+            let mut redistributor = Redistributor::default();
+            redistributor.follow(RedistTargets::from([("ospf", target)]), &rib);
+            for prefix in expected {
+                match next_redistribution(&mut rx).await {
+                    Redistribution::Announce(r) => {
+                        assert_eq!((r.table, r.prefix.to_string()), (table, prefix.to_string()))
+                    }
+                    other => panic!("expected an announce, got {other:?}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(rx.try_recv().is_err(), "a route of another table");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_hears_only_of_its_own_table() {
         let (tx, mut rx) = mpsc::channel(16);
         let targets = redistributor(RedistTarget {
             protocol: Protocol::Bgp,
             sources: HashSet::from([Protocol::Static]),
             filter: None,
-            table: Some(100),
+            table: 100,
             tx,
         });
         // The same prefix changes in the main table and in table 100: only the VRF's
@@ -4264,7 +4302,7 @@ mod tests {
             protocol: Protocol::Ospf,
             sources: HashSet::from([Protocol::Static]),
             filter: None,
-            table: None,
+            table: wren_core::RT_TABLE_MAIN,
             tx,
         };
         let (stuck_tx, mut stuck_rx) = mpsc::channel(1);
@@ -4430,7 +4468,7 @@ mod tests {
                 protocol: Protocol::Ospf,
                 sources: HashSet::from([Protocol::Static]),
                 filter: None,
-                table: None,
+                table: wren_core::RT_TABLE_MAIN,
                 tx: engine_tx,
             },
         )]);
@@ -4820,7 +4858,7 @@ mod tests {
             protocol: Protocol::Rip,
             sources: HashSet::from([Protocol::Static]),
             filter: None,
-            table: None,
+            table: wren_core::RT_TABLE_MAIN,
             tx: redist_tx,
         };
         let (_targets, targets) = watch::channel(RedistTargets::from([("rip", target)]));
@@ -5043,6 +5081,32 @@ mod tests {
             ends.lose_link("wan");
             ends.events.send(vec![KernelEvent::Address]).await.unwrap();
             assert!(ends.kernel.holds(&learned, PROMPT).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_route_of_another_table_changes_nothing_for_the_same_prefix() {
+        let [_, wan, _] = lan_wan_and_mistake();
+        let hop = NextHop::via_dev("198.51.100.1".parse().unwrap(), "blue");
+        let blue = Route::new(wan.prefix, Protocol::Static, vec![hop], 0).with_table(100);
+        let statics = [wan.clone(), blue.clone()];
+        with_router(without(&[]), &statics, |mut ends| async move {
+            // The protocol runs in the main table.
+            assert_eq!(ends.told(wan.prefix).await, [true]);
+            ends.lose_link("blue");
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert!(ends.told(wan.prefix).await.is_empty());
+            assert_eq!(
+                ends.reload(std::slice::from_ref(&wan)).await.state,
+                "converged"
+            );
+            assert!(ends.told(wan.prefix).await.is_empty());
+            // The other way round.
+            ends.kernel.with(|kernel| kernel.missing_links.clear());
+            ends.lose_link("wan");
+            assert_eq!(ends.reload(&[wan.clone(), blue]).await.state, "degraded");
+            assert_eq!(ends.told(wan.prefix).await, [false]);
         })
         .await;
     }
