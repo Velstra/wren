@@ -2218,10 +2218,7 @@ fn begin_reload(
         (receipt, None)
     };
     if receipt.in_flight {
-        return reject(
-            receipt,
-            "routing reconciliation busy; generation unchanged; retry later",
-        );
+        return reject(receipt, control::RELOAD_BUSY);
     }
     let reloaded = match reload_config(config_path) {
         Ok(config) => config,
