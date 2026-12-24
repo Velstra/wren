@@ -1,5 +1,24 @@
 //! What the OSPFv2 and OSPFv3 runners share of the database exchange (RFC 2328
-//! §10.6, which RFC 5340 takes over unchanged).
+//! §10, which RFC 5340 takes over unchanged).
+
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+/// When something that is repeated until it is answered was last sent.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LastSent(Option<Instant>);
+
+impl LastSent {
+    pub(crate) fn now() -> Self {
+        LastSent(Some(Instant::now()))
+    }
+
+    /// Whether to send it again: at least `interval` has passed since.
+    pub(crate) fn is_due(self, interval: Duration) -> bool {
+        self.0.is_none_or(|sent| sent.elapsed() >= interval)
+    }
+}
 
 /// Whether a Database Description received in an adjacency-forming state past
 /// ExStart is a SeqNumberMismatch per RFC 2328 §10.6: the Init bit is set (the

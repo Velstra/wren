@@ -15,6 +15,7 @@ thread_local! {
     pub(super) static SENT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
+const DESCRIPTION: u8 = 2;
 const REQUEST: u8 = 3;
 const UPDATE: u8 = 4;
 const ACK: u8 = 5;
@@ -31,6 +32,21 @@ pub(super) fn sent() -> Vec<Vec<u8>> {
 /// What the run loop does after every event.
 async fn settle(speaker: &mut Ospf) {
     speaker.advance_loading().await;
+}
+
+/// Let `time` pass, without waiting.
+pub(super) async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+const RXMT_INTERVAL: Duration = Duration::from_secs(RXMT_INTERVAL_SECS);
+
+/// What the run loop does every second about packets that are not answered.
+async fn repeat_unanswered(speaker: &mut Ospf) {
+    speaker.retransmit_init_dds().await;
+    speaker.retransmit_exchange().await;
 }
 
 /// Every LSA header a speaker holds, by database, without the age.
@@ -108,9 +124,10 @@ impl Link {
     /// The retransmission timers of both sides, RxmtInterval later.
     async fn tick(&mut self) {
         self.now += RXMT_INTERVAL_SECS;
+        pass(RXMT_INTERVAL).await;
         for side in 0..2 {
-            self.sides[side].retransmit_init_dds().await;
-            self.sides[side].retransmit_pending().await;
+            repeat_unanswered(&mut self.sides[side]).await;
+            self.sides[side].retransmit_lsas().await;
             settle(&mut self.sides[side]).await;
             self.collect(side);
         }
@@ -366,6 +383,132 @@ async fn a_dd_out_of_sequence_restarts_the_exchange() {
     sent();
 }
 
+/// A speaker with a Full neighbour gives `packet` to it. That is repeated only once the
+/// retransmission interval has passed since, and then every time it has passed again.
+async fn assert_repeated_in_time(speaker: &mut Ospf, packet: u8) {
+    let second = Duration::from_secs(1);
+    for round in 0..3 {
+        for time in [Duration::ZERO, RXMT_INTERVAL - second] {
+            pass(time).await;
+            repeat_unanswered(speaker).await;
+            let early = sent().len();
+            assert_eq!(early, 0, "type {packet}, round {round}, after {time:?}");
+        }
+        pass(second).await;
+        repeat_unanswered(speaker).await;
+        let kinds: Vec<u8> = sent().iter().map(|p| kind(p)).collect();
+        assert_eq!(kinds, [packet], "round {round}");
+    }
+}
+
+/// The timer looks at every packet by itself: one that was sent a moment ago is not lost
+/// yet (RFC 2328 §10.8, §10.9). Some routers do not get over the last Database
+/// Description of an exchange if it comes twice at once.
+#[tokio::test]
+async fn a_packet_is_not_repeated_before_the_interval_has_passed() {
+    // The master's Database Description.
+    let mut high = speaker(HIGH, LOW, 1500, 300).await;
+    high.ifaces[0].neighbors.get_mut(&LOW).unwrap().dd_seq = 5;
+    let answer = DatabaseDescription {
+        flags: DD_FLAG_MORE,
+        ..init_dd(1500, 5)
+    };
+    high.handle_dd(0, LOW, &answer).await;
+    assert_eq!(state(&high), NeighborState::Exchange);
+    assert_eq!(sent().len(), 1);
+    assert_repeated_in_time(&mut high, DESCRIPTION).await;
+
+    // The Link State Request.
+    let mut low = speaker(LOW, HIGH, 1500, 0).await;
+    let wanted = router_lsa([9, 9, 9, 9], [9, 9, 9, 9], 5);
+    let n = low.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+    n.fsm.state = NeighborState::Loading;
+    n.request_list.insert(wanted.key(), wanted.header);
+    settle(&mut low).await;
+    assert_eq!(sent().len(), 1);
+    assert_repeated_in_time(&mut low, REQUEST).await;
+}
+
+/// Each neighbour has a time of its own.
+#[tokio::test]
+async fn an_older_request_does_not_take_a_newer_one_along() {
+    const THIRD: Ipv4Addr = Ipv4Addr::new(3, 3, 3, 3);
+    let wanted = [1, 2].map(|id| router_lsa([9, 9, 9, id], [9, 9, 9, id], 5).header);
+    let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+    let n = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+    n.fsm.state = NeighborState::Loading;
+    n.request_list.insert(wanted[0].key(), wanted[0]);
+    settle(&mut speaker).await;
+    pass(Duration::from_secs(2)).await;
+    second_neighbor(&mut speaker, THIRD, &wanted);
+    settle(&mut speaker).await;
+    assert_eq!(sent().len(), 2);
+
+    let mut lengths = Vec::new();
+    for second in 3..=7 {
+        pass(Duration::from_secs(1)).await;
+        repeat_unanswered(&mut speaker).await;
+        lengths.extend(sent().iter().map(|p| (second, p.len())));
+    }
+    // The one for two LSAs is the longer one.
+    let [(5, first), (7, second)] = lengths[..] else {
+        panic!("{lengths:?}");
+    };
+    assert!(first < second);
+}
+
+/// The first Database Description is repeated every second, because the neighbour may not
+/// be ready for it yet, but not at once when the wait timer has just started the exchange.
+#[tokio::test]
+async fn the_first_dd_is_not_sent_twice_at_once() {
+    let mut speaker = speaker(LOW, HIGH, 1500, 3).await;
+    sent();
+    speaker.start_dd_exchange(0, HIGH).await;
+    let first = sent();
+    assert_eq!(first.len(), 1);
+    for _ in 0..3 {
+        repeat_unanswered(&mut speaker).await;
+        assert_eq!(sent().len(), 0);
+        pass(Duration::from_secs(1)).await;
+        repeat_unanswered(&mut speaker).await;
+        assert_eq!(sent(), first);
+    }
+}
+
+/// A Database Description that comes twice does no harm, whatever the state: the slave
+/// repeats its answer, the master drops it (§10.6, §10.8).
+#[tokio::test]
+async fn a_dd_that_comes_twice_does_no_harm() {
+    for lsas in [[0, 0], [150, 200], [0, 300], [300, 0]] {
+        let mut link = Link::new(1500, lsas).await;
+        let mut states = HashSet::new();
+        while let Some((to, packet)) = link.wire.front().cloned() {
+            link.step(1).await;
+            let before = state(&link.sides[to]);
+            if kind(&packet) != DESCRIPTION || before == NeighborState::ExStart {
+                continue;
+            }
+            let answer = neighbor(&link.sides[to]).last_dd.clone();
+            link.sides[to]
+                .handle_packet(&raw(&packet), link.now, false)
+                .await;
+            let kinds: Vec<u8> = sent().iter().map(|p| kind(p)).collect();
+            let expected: &[u8] = if to == 0 { &[DESCRIPTION] } else { &[] };
+            assert_eq!(kinds, expected, "side {to} in {before:?}, {lsas:?}");
+            assert_eq!(state(&link.sides[to]), before);
+            assert_eq!(neighbor(&link.sides[to]).last_dd, answer);
+            states.insert((to, format!("{before:?}")));
+        }
+        assert!(link.converged(), "{lsas:?}: {}", link.describe());
+        assert_eq!(link.restarts(), 0, "{lsas:?}");
+        assert!(states.len() >= 2, "{states:?}");
+    }
+    // Every packet twice.
+    let mut link = Link::new(1500, [150, 200]).await;
+    assert!(link.run(12, |_| 2).await, "{}", link.describe());
+    assert_eq!(link.restarts(), 0);
+}
+
 /// Only a router that hears us sends a Database Description, so it takes the place of the
 /// Hello that says so, and is answered itself (section 10.6). Otherwise the exchange waits
 /// until the neighbour repeats it.
@@ -510,7 +653,7 @@ async fn flooding_looks_at_the_request_list_first() {
         assert_eq!(sent().len(), usize::from(flooded), "{seq}");
 
         // It is repeated until acknowledged, not only once the adjacency is Full.
-        speaker.retransmit_pending().await;
+        speaker.retransmit_lsas().await;
         let updates = sent().iter().filter(|p| kind(p) == UPDATE).count();
         assert_eq!(updates, usize::from(flooded), "{seq}");
 
