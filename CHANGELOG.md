@@ -357,11 +357,10 @@ follows [Semantic Versioning](https://semver.org/).
   stops the protocol at once is in the answer.
 - **`wren reload` no longer reports a finished reload as `superseded`.** That happened if
   the next one, for example by `SIGHUP`, began right after it, and `wren reload` failed.
-- **Connected networks are no longer passed on after RIP, RIPng or IS-IS has left the
-  interface.** With `redistribute = ["connected"]` they stayed when a reload removed the
+- **Connected networks are no longer passed on after RIP, RIPng, Babel or IS-IS has left
+  the interface.** With `redistribute = ["connected"]` they stayed when a reload removed the
   protocol or took the interface out of its list, until wren was restarted. If two
-  protocols are on an interface, its network now stays until both have left. Babel does
-  not do this yet.
+  protocols are on an interface, its network now stays until both have left.
 - **The routes of a stopped protocol no longer stay behind.** See *Breaking and behaviour
   changes*, and `docs/src/monitoring.md` for what a reload does not clear up yet.
 - **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the
