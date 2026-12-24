@@ -331,6 +331,14 @@ impl Speaker {
             entry.retraction_due = now;
             self.flush_by(now);
         }
+        if is_ready {
+            // The neighbours use the link after two Hellos, so do not wait for the next round.
+            // But a link comes up at both ends at once: give the others time to listen.
+            let soon = now + BATCH_MS;
+            if !(now + 1..soon).contains(&self.hello_due) {
+                self.hello_due = soon;
+            }
+        }
         if is_new {
             self.enqueue(iface, None, Tlv::RouteRequest { prefix: None }, now);
         } else if next_hop_changed {
