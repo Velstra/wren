@@ -62,7 +62,7 @@ A static route of which Linux has no path is not passed on: protocols that redis
 
 A refused route makes neither a start nor a reload fail, because Wren cannot tell a mistyped gateway from an uplink without a link. The rest of the file takes effect, `wren reload` succeeds, and it prints `state degraded`, `detail applied; 2 routes pending` and the `failed-route` lines. A service manager sees success in both cases, so check `wren show reload` after a start or a reload if something depends on a particular route. A new static route behind a better route for the same prefix is not tried and not named. `show reload` names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
 
-It is a failure if Linux cannot write a static route for a reason that has nothing to do with its gateway or link, such as a lack of memory or a missing permission. The reload then stays `pending` until a retry succeeds, and `wren reload` fails after 30 s.
+It is a failure if Linux cannot write a static route for a reason that has nothing to do with its gateway or link, such as a lack of memory or a missing permission. The reload then stays `pending`, and the protocols keep their previous settings, until a retry succeeds. `wren reload` fails after 30 s.
 
 A protocol that [stopped with an error](monitoring.md#stopped-protocols) makes the state `degraded` as well.
 
