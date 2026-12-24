@@ -82,7 +82,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `isis-attached` | The attached bit (ISO/IEC 10589 section 7.2.9): the default route of a level-1 router towards Wren as level-1-2 router, gone while the other area is cut off, and the same with the roles swapped. | PASS | N/A |
 | `isis-auth` | A password and HMAC-MD5 (RFC 5304). A wrong key and no key keep the adjacency and the routes away. | PASS | N/A |
 | `link-down-rip`, `link-down-ripng`, `link-down-ospf`, `link-down-ospf3`, `link-down-bgp` | The link in use fails, and there is a second path over another router. The interface goes down at Wren, or loses its carrier while the router keeps it. Traffic has to move within a second. | PASS | PASS |
-| `link-down-babel` | The same for Babel. | XFAIL | XFAIL |
+| `link-down-babel` | The same for Babel. | PASS | PASS |
 | `link-down-isis` | The same for IS-IS. | PASS | N/A |
 | `link-down-ospf3-bfd` | The same for OSPFv3 with BFD at 200 ms × 3. | PASS | PASS |
 | `reinstall` | After the link was down for 3 s, a static route over it is back in the kernel within 3 s. No routing protocol runs, so nothing but the kernel's change brings it back. | PASS | PASS |
@@ -191,11 +191,7 @@ These limits come from what the matrix does, not from what Wren can do. Do not r
 
 ## Open defects {#open}
 
-These are the defects behind the XFAIL cells. The reason in `matrix.md` names the symptom.
-
-| Defect | Cases |
-| --- | --- |
-| Babel does not react when an interface goes down or loses its carrier. Traffic moves to a second path only when the neighbour times out, after about ten seconds. | `link-down-babel` |
+No cell is XFAIL at the moment. The defects behind such cells are listed here; the reason in `matrix.md` names the symptom.
 
 ## Defects the matrix found {#found}
 

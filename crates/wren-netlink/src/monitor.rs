@@ -58,6 +58,8 @@ const RECEIVE_BUFFER: libc::c_int = 4 * 1024 * 1024;
 const DATAGRAM: usize = 64 * 1024;
 /// Datagrams handled per [`KernelMonitor::read`], so a flood cannot hold its caller.
 const MAX_DATAGRAMS: usize = 256;
+/// How long one [`KernelMonitor::read`] may take. The caller has others to serve.
+const READING: Duration = Duration::from_millis(5);
 /// Listings of the links and addresses that may fail one after the other before there is a
 /// pause. On a host that creates and deletes links all the time each one may. Also how many
 /// disturbed ones in a row have to lack something for it to be gone.
@@ -503,9 +505,10 @@ impl KernelMonitor {
     }
 
     /// Take the queued changes. `WouldBlock` means there are none; any other error
-    /// means the subscription is unusable and has to be opened again.
+    /// means the subscription is unusable and has to be opened again. If there are too many
+    /// to take them within a few milliseconds, the rest is left for the next call.
     pub fn read(&mut self) -> io::Result<Vec<KernelEvent>> {
-        self.read_until(None)
+        self.read_until(Some(Instant::now() + READING))
     }
 
     /// [`Self::read`], but what is still queued at `limit` stays there.

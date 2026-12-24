@@ -15,6 +15,14 @@ follows [Semantic Versioning](https://semver.org/).
   characters used to connect and no longer do. A key of four characters or fewer was
   as good as none, because only its length counted. When the keys do not match, the
   kernel drops the segments: the session stays down, and wren's log does not say why.
+- **The routes of a protocol that failed or was removed are withdrawn at once.** Until
+  now they stayed in the kernel, and other protocols went on passing them on, until wren
+  was restarted. If a protocol ends with an error, traffic now takes another route or
+  none. `wren show reload` is `degraded` then and names the protocol and the error, also
+  for a protocol that was not started because its settings were refused, and
+  `wren reload` still succeeds, so monitor the state. The log line of a stopped protocol
+  is now `engine stopped` with `protocol="ospf"`; it was `OSPF engine stopped`. Adapt
+  filters that look for it.
 
 ### Added
 
@@ -213,6 +221,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **The log says which routes wren removes when it starts.** Wren takes every route with a
+  protocol number that it uses as its own, in every table, and removes them at the start.
+  That can be the route of another program, such as a gateway set in systemd-networkd or
+  NetworkManager, which is `proto static`. The log called all of them left over from a
+  previous instance. It now names the first ten with table and protocol number, and counts
+  the rest. The handbook says
+  [how to keep such a route](docs/src/getting-started.md#existing-routes).
 - **BGP: an export filter that adds `no-export` or `no-advertise` no longer holds the
   route back. Check your export filters.** For a route wren originates, such a filter
   used to keep it from the neighbor. The route is now sent with the community, also to
@@ -335,6 +350,15 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A reload starts a protocol that stopped with an error again.** A reload that did not
+  change its settings left it down. BGP, IGMP, MLD and PIM still need a restart of wren.
+- **`wren reload` answers when the protocols follow the new configuration.** It did not
+  wait for them. If it starts a protocol, it waits another 0.3 seconds, so an error that
+  stops the protocol at once is in the answer.
+- **`wren reload` no longer reports a finished reload as `superseded`.** That happened if
+  the next one, for example by `SIGHUP`, began right after it, and `wren reload` failed.
+- **The routes of a stopped protocol no longer stay behind.** See *Breaking and behaviour
+  changes*, and `docs/src/monitoring.md` for what a reload does not clear up yet.
 - **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the
   kernel's table back was limited to 8 MiB, and routes of other programs and tables
   count as well. Beyond that wren changed no route in the kernel any more, although its
@@ -961,22 +985,21 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
 - **An interface that is missing at startup no longer stops a protocol.** RIP,
-  RIPng, OSPFv2, OSPFv3 and IS-IS ended for all interfaces if one of them did not
+  RIPng, OSPFv2, OSPFv3, IS-IS and Babel ended for all interfaces if one of them did not
   exist, VRRP for all virtual routers, and IGMP, MLD and PIM-SM left it out for good.
   BGP did not start for any neighbour if one had a link-local address on such an
   interface (`fe80::1%wan0`). All of them now start on the others and pick the missing
   interface up when it appears. An interface that is deleted and created again is used
   again; before, all but VRRP stayed deaf on it until a restart. RIP, RIPng, OSPFv2,
-  OSPFv3 and IS-IS withdraw what depends on a deleted interface at once, and follow
-  addresses assigned or removed later, on loopbacks as well. Babel still needs its
-  interfaces at startup.
-- **RIP, RIPng, OSPFv2, OSPFv3, IS-IS, PIM-SM and BGP react to a link that goes down at
-  once.** They kept their neighbours, and the routes through them, until a dead, hold or
+  OSPFv3, IS-IS and Babel withdraw what depends on a deleted interface at once, and
+  follow addresses assigned or removed later, on loopbacks as well.
+- **RIP, RIPng, OSPFv2, OSPFv3, IS-IS, Babel, PIM-SM and BGP react to a link that goes
+  down at once.** They kept their neighbours, and the routes through them, until a dead, hold or
   route timeout: up to three minutes. Now they drop them as soon as the interface is set down or loses its
   carrier, also during a graceful restart, and start again when it is back. A link that
   keeps going down is held back for up to 30 seconds. The network of an interface without
   a carrier is no longer advertised, passive interfaces included. BGP does this for
-  neighbours that are directly connected. Babel still waits for missing Hellos.
+  neighbours that are directly connected.
 - **An OSPF router that is no area border router any more withdraws its summaries.** The
   other routers kept the routes through it for up to an hour.
 - **OSPFv2 and OSPFv3 withdraw what they announced for a network as its designated router,
@@ -988,8 +1011,12 @@ follows [Semantic Versioning](https://semver.org/).
   all the time**, as one with many containers does. They read the interface addresses with
   `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
   took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
-  the addresses as it follows the links, for BFD too. VRRP, which reads them ten times a
-  second, gives up a listing that is disturbed for the third time.
+  the addresses as it follows the links, for BFD too. VRRP reads them ten times a second,
+  now only those of its own interfaces, and a failed reading does not end the election.
+- **Timers are on time while thousands of addresses or links change.** Wren took in all
+  queued notifications of the kernel without a pause, which held up the timers of the
+  protocols. With an advertisement interval of 100 ms a VRRP master could send so late that
+  the backup took over for a moment, most of all on a slow machine.
 - **IS-IS announces a link-local address that appears after its start.** The kernel only
   has one a second or two after the link came up. IS-IS did not look again, so its
   neighbours had no IPv6 next hop over that link until it was restarted.

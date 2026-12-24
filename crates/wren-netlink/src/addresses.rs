@@ -21,6 +21,8 @@ use crate::{
 pub(crate) const RTM_GETADDR: u16 = 22;
 /// `struct ifaddrmsg`.
 pub(crate) const IFADDRMSG_LEN: usize = 8;
+/// Lets the kernel look at what a request asks for (`linux/netlink.h`).
+const NETLINK_GET_STRICT_CHK: libc::c_int = 12;
 /// Listings to try if something changes during each.
 const TRIES: u32 = 3;
 /// The kernel answers at once. This only keeps a caller from waiting forever.
@@ -47,7 +49,7 @@ pub struct InterfaceAddress {
 }
 
 /// An address of an interface, as in [`InterfaceAddress`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Address {
     /// The address itself.
     pub addr: IpAddr,
@@ -209,7 +211,7 @@ type Entry = (u32, Address);
 /// still be among them.
 pub fn interface_addresses() -> io::Result<Vec<InterfaceAddress>> {
     let socket = open()?;
-    let found = collect(|sequence| list(&socket, sequence))?;
+    let found = collect(|sequence| list(&socket, sequence, 0))?;
     let mut names = HashMap::new();
     let named = found.into_iter().filter_map(|(index, address)| {
         let name = names.entry(index).or_insert_with(|| interface_name(index));
@@ -220,11 +222,17 @@ pub fn interface_addresses() -> io::Result<Vec<InterfaceAddress>> {
 }
 
 /// The addresses of the interface with this index, as [`interface_addresses`] has them, but
-/// without a lookup of the names of all others.
+/// the kernel lists only these. That takes no longer on a host with thousands of others, and
+/// changes of the others hardly ever disturb it.
 pub fn addresses_on(index: u32) -> io::Result<Vec<Address>> {
     let socket = open()?;
-    let found = collect(|sequence| list(&socket, sequence))?.into_iter();
-    let here = found.filter(|(on, _)| *on == index);
+    // Before Linux 4.20 there is no such option, and the kernel lists all.
+    let _ = set_option(&socket, libc::SOL_NETLINK, NETLINK_GET_STRICT_CHK, &1i32);
+    let found = match collect(|sequence| list(&socket, sequence, index)) {
+        Err(error) if error.raw_os_error() == Some(libc::ENODEV) => Vec::new(),
+        found => found?,
+    };
+    let here = found.into_iter().filter(|(on, _)| *on == index);
     Ok(here.map(|(_, address)| address).collect())
 }
 
@@ -232,16 +240,14 @@ pub fn addresses_on(index: u32) -> io::Result<Vec<Address>> {
 /// lack addresses, but hardly the same ones each time.
 fn collect(mut list: impl FnMut(u32) -> io::Result<(Vec<Entry>, bool)>) -> io::Result<Vec<Entry>> {
     let mut found: Vec<Entry> = Vec::new();
+    let mut known = HashSet::new();
     for sequence in 1..=TRIES {
         let (listed, disturbed) = list(sequence)?;
         if !disturbed {
             return Ok(listed);
         }
-        for entry in listed {
-            if !found.contains(&entry) {
-                found.push(entry);
-            }
-        }
+        let new = |entry: &Entry| known.insert(entry.clone());
+        found.extend(listed.into_iter().filter(new));
     }
     Ok(found)
 }
@@ -260,30 +266,43 @@ fn open() -> io::Result<OwnedFd> {
     }
     // SAFETY: a fresh descriptor nobody else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: a timeval that outlives the call.
+    set_option(&fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &TIMEOUT)?;
+    Ok(fd)
+}
+
+/// Set a socket option that takes a plain C value.
+fn set_option<T: Copy>(
+    socket: &OwnedFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: &T,
+) -> io::Result<()> {
+    // SAFETY: the value is readable for its size and outlives the call.
     let set = unsafe {
         libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&TIMEOUT as *const libc::timeval).cast(),
-            mem::size_of::<libc::timeval>() as libc::socklen_t,
+            socket.as_raw_fd(),
+            level,
+            name,
+            (value as *const T).cast(),
+            mem::size_of::<T>() as libc::socklen_t,
         )
     };
     if set < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(fd)
+    Ok(())
 }
 
-/// List the addresses once: those, and whether something changed meanwhile.
-fn list(socket: &OwnedFd, sequence: u32) -> io::Result<(Vec<Entry>, bool)> {
+/// List the addresses once: those, and whether something changed meanwhile. The kernel may
+/// leave out all but those of the interface `index`, unless that is 0.
+fn list(socket: &OwnedFd, sequence: u32, index: u32) -> io::Result<(Vec<Entry>, bool)> {
     let mut request = [0u8; NLMSGHDR_LEN + IFADDRMSG_LEN];
     let length = request.len() as u32;
     request[0..4].copy_from_slice(&length.to_ne_bytes());
     request[4..6].copy_from_slice(&RTM_GETADDR.to_ne_bytes());
     request[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
     request[8..12].copy_from_slice(&sequence.to_ne_bytes());
+    request[NLMSGHDR_LEN + 4..].copy_from_slice(&index.to_ne_bytes());
     // SAFETY: the request is readable for its length; an unconnected netlink socket sends
     // to the kernel.
     let sent = unsafe {
@@ -622,5 +641,20 @@ mod tests {
         let same = found.iter().filter(|a| a.index == loopback.index);
         assert!(here.iter().map(|a| a.addr).eq(same.map(|a| a.addr)));
         assert!(addresses_on(u32::MAX).unwrap().is_empty());
+    }
+
+    /// Where the option exists the kernel itself leaves out the others, of which this
+    /// machine has none if it only has a loopback.
+    #[test]
+    fn the_kernel_lists_a_single_interface() {
+        let socket = open().unwrap();
+        if set_option(&socket, libc::SOL_NETLINK, NETLINK_GET_STRICT_CHK, &1i32).is_err() {
+            return;
+        }
+        let loopback = |a: &InterfaceAddress| a.addr.is_loopback();
+        let all = interface_addresses().unwrap();
+        let index = all.iter().find(|a| loopback(a)).unwrap().index;
+        let (found, _) = list(&socket, 1, index).unwrap();
+        assert!(!found.is_empty() && found.iter().all(|(on, _)| *on == index));
     }
 }

@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::router::{ReloadStatus, RouterReload};
@@ -71,18 +72,36 @@ impl ReloadQueue {
     }
 
     /// The router has published a new status. Returns the configuration that the protocols
-    /// are to follow now, if there is one.
+    /// are to follow now, if there is one. [`Self::on_followed`] has to be called then.
     pub fn on_progress(&mut self) -> Option<ReloadedConfig> {
         let progress = self.status.borrow().clone();
         let is_adopted = |(generation, _): &mut (u64, ReloadedConfig)| {
             progress.is_adopted() && *generation == progress.generation
         };
         let adopted = self.adopting.take_if(is_adopted);
-        if self.is_waiting && !progress.in_flight {
+        if adopted.is_none() {
+            self.serve_waiting();
+        }
+        adopted.map(|(_, config)| config)
+    }
+
+    /// The protocols follow the configuration from [`Self::on_progress`], which ends that
+    /// reload, and a waiting one can begin. `has_started` tells whether any were started.
+    pub fn on_followed(&mut self, has_started: bool) {
+        self.status.send_modify(|status| {
+            status.followed = status.generation;
+            if has_started {
+                status.started_at = Some(Instant::now());
+            }
+        });
+        self.serve_waiting();
+    }
+
+    fn serve_waiting(&mut self) {
+        if self.is_waiting && !self.is_busy() {
             info!("the routing pass is done; reloading configuration");
             self.reload_for_signal();
         }
-        adopted.map(|(_, config)| config)
     }
 
     fn is_busy(&self) -> bool {
@@ -184,6 +203,7 @@ mod tests {
         assert_eq!(b.admitted(), prefixes("203.0.113.0/24"));
         b.finish();
         assert!(b.queue.on_progress().is_some(), "the protocols follow");
+        b.queue.on_followed(false);
         assert!(b.queue.on_progress().is_none());
         assert_eq!(b.admitted(), None, "two signals, one reload");
     }
@@ -201,8 +221,15 @@ mod tests {
         b.finish();
         let first = b.queue.on_progress().expect("the first is adopted");
         assert_eq!(first.statics[0].prefix, "198.51.100.0/24".parse().unwrap());
+        assert_eq!(b.admitted(), None, "the protocols come first");
+        assert!(!b.status.borrow().is_done());
+        b.queue.on_followed(true);
         assert_eq!(b.admitted(), prefixes("192.0.2.0/24"));
-        assert_eq!(b.status.borrow().generation, 2);
+        let status = b.status.borrow();
+        assert_eq!(status.generation, 2);
+        // Whoever waits for the first one still gets to know.
+        let first = status.of(1).unwrap();
+        assert!(first.is_done() && first.started_at.is_some());
     }
 
     /// A bad file is refused once, not after every pass, and the next signal works again.
