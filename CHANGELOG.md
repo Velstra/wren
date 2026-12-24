@@ -910,9 +910,8 @@ follows [Semantic Versioning](https://semver.org/).
   Hello. A link that was not fully adjacent before the restart is not kept.
   **Upgrading:** after a crash and quick restart of a neighbor, or a short failure of the
   link, its routes are now gone until the exchange is complete. With the default Hello
-  interval of 10 seconds that took 8 to 11 seconds in our tests with OSPFv2 and 8 to 19
-  with OSPFv3. With OSPFv2 a graceful restart of the neighbor avoids it. For OSPFv3 Wren
-  has no helper.
+  interval of 10 seconds that took 8 to 16 seconds in our tests. With OSPFv2 a graceful
+  restart of the neighbor avoids it. For OSPFv3 Wren has no helper.
 - **OSPFv2 and OSPFv3 are adjacent sooner after a restart or a short link failure.** A
   neighbor that starts the database exchange has heard Wren, but Wren ignored that until
   the neighbor's next Hello said so too (RFC 2328 §10.6), and then waited for a repetition.
