@@ -62,6 +62,14 @@ const MAX_SHOWN_ERROR: usize = 160;
 /// The engines that ended with an error and were not started again, and their errors.
 pub type FailedEngines = BTreeMap<Run, String>;
 
+/// What brings an engine back. A reload does not start those that it cannot stop.
+fn remedy(engine: &str) -> &'static str {
+    match engine {
+        "bgp" | "igmp" | "mld" | "pim" => "restart wren",
+        _ => "reload or restart wren",
+    }
+}
+
 /// What the reload status says about `failed`. The other engines and the static routes
 /// follow the configuration, so the generation is `degraded`, unless it is worse.
 pub fn add_to_status(
@@ -74,17 +82,20 @@ pub fn add_to_status(
     }
     let engines = failed.iter().map(|(run, error)| {
         let error: String = error.chars().take(MAX_SHOWN_ERROR).collect();
-        format!("{} stopped: {error}; restart wren", run.engine)
+        let engine = run.engine;
+        format!("{engine} stopped: {error}; {}", remedy(engine))
     });
     let parts: Vec<_> = detail.into_iter().chain(engines).collect();
     ("degraded", Some(parts.join("; ")))
 }
 
-/// What the supervisor wants of a run.
+/// What the supervisor wants of a run, or what became of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fate {
     /// It goes on.
     Running,
+    /// It ended with an error.
+    Failed,
     /// It was told to stop. What becomes of its routes is decided next.
     Stopping,
     /// A successor runs, which takes over its routes.
@@ -111,8 +122,7 @@ impl Reporter {
         engine: &'static str,
         task: JoinHandle<anyhow::Result<()>>,
     ) -> JoinHandle<()> {
-        let (_, fate) = watch::channel(Fate::Running);
-        self.watch_supervised(engine, task, fate)
+        self.watch_supervised(engine, task, watch::Sender::new(Fate::Running))
     }
 
     /// Watch an engine that a reload can stop. The returned task ends after the engine,
@@ -121,7 +131,7 @@ impl Reporter {
         &self,
         engine: &'static str,
         task: JoinHandle<anyhow::Result<()>>,
-        fate: watch::Receiver<Fate>,
+        fate: watch::Sender<Fate>,
     ) -> JoinHandle<()> {
         let (reporter, run) = (self.clone(), Run::new(engine));
         tokio::spawn(async move {
@@ -134,10 +144,8 @@ impl Reporter {
                         error, "engine failed while it was stopping"
                     );
                 } else {
-                    error!(
-                        protocol = engine,
-                        error, "engine stopped; restart wren to start it again"
-                    );
+                    let remedy = remedy(engine);
+                    error!(protocol = engine, error, remedy, "engine stopped");
                 }
             }
             tokio::select! {
@@ -149,7 +157,8 @@ impl Reporter {
         })
     }
 
-    async fn report(&self, run: Run, error: Option<String>, mut fate: watch::Receiver<Fate>) {
+    async fn report(&self, run: Run, error: Option<String>, fate: watch::Sender<Fate>) {
+        let mut decision = fate.subscribe();
         // Everything the engine had to say is in the queue by now.
         let Ok(place) = self.updates.reserve().await else {
             return;
@@ -157,7 +166,7 @@ impl Reporter {
         let failed = {
             // The supervisor starts no successor while this is borrowed, so the routes
             // of the successor come after the message.
-            let Ok(fate) = fate.wait_for(|fate| *fate != Fate::Stopping).await else {
+            let Ok(fate) = decision.wait_for(|fate| *fate != Fate::Stopping).await else {
                 return;
             };
             if *fate == Fate::Replaced {
@@ -168,8 +177,19 @@ impl Reporter {
             place.send(RouteUpdate::Ended { run, error });
             failed
         };
+        if !failed {
+            return;
+        }
+        // A reload may have come in between.
+        fate.send_if_modified(|fate| {
+            let is_news = *fate == Fate::Running;
+            if is_news {
+                *fate = Fate::Failed;
+            }
+            is_news
+        });
         let is_over = |fate: &Fate| matches!(fate, Fate::Replaced | Fate::Removed);
-        if failed && fate.wait_for(is_over).await.is_ok() {
+        if decision.wait_for(is_over).await.is_ok() {
             let _ = self.updates.send(RouteUpdate::Forget(run)).await;
         }
     }
@@ -233,7 +253,7 @@ mod tests {
         fn ending_with(&self, end: anyhow::Result<()>) -> JoinHandle<()> {
             let task = tokio::spawn(async move { end });
             self.reporter
-                .watch_supervised("rip", task, self.fate.subscribe())
+                .watch_supervised("rip", task, self.fate.clone())
         }
 
         async fn next(&mut self) -> Option<RouteUpdate> {
@@ -261,6 +281,7 @@ mod tests {
             let watcher = bench.ending_with(Err(anyhow!("no socket").context("eth0")));
             assert!(is_error(&bench.next().await, "eth0: no socket"));
             assert!(bench.next().await.is_none());
+            assert_eq!(*bench.fate.borrow(), Fate::Failed);
             bench.fate.send_replace(Fate::Stopping);
             assert!(bench.next().await.is_none());
             bench.fate.send_replace(fate);

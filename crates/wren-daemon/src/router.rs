@@ -4730,7 +4730,7 @@ mod tests {
                 left.sort_by_key(|protocol| protocol.name());
                 assert_eq!(left, [Protocol::Bgp, Protocol::Static, Protocol::Static]);
                 let shown = "state degraded\npending-prefixes 0\n\
-                detail ospf3 stopped: no socket for eth0; restart wren\n";
+                detail ospf3 stopped: no socket for eth0; reload or restart wren\n";
                 assert!(ends.status.borrow().render().ends_with(shown));
 
                 // One that had no routes is shown as well.

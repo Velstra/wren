@@ -300,6 +300,13 @@ struct Slot {
     respawn: Respawn,
 }
 
+impl Slot {
+    fn has_failed(&self) -> bool {
+        let fate = self.fate.as_ref().map(|fate| *fate.borrow());
+        fate == Some(Fate::Failed)
+    }
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
         stop_slot(self);
@@ -451,13 +458,14 @@ impl Supervisor {
     ) -> JoinHandle<()> {
         let slot = self.slots.iter().find(|slot| slot.name == name);
         match slot.and_then(|slot| slot.fate.as_ref()) {
-            Some(fate) => self.reporter.watch_supervised(name, task, fate.subscribe()),
+            Some(fate) => self.reporter.watch_supervised(name, task, fate.clone()),
             None => self.reporter.watch(name, task),
         }
     }
 
     /// Apply a freshly-read configuration to every managed engine: start newly-enabled
-    /// ones, stop newly-disabled ones, and restart ones whose effective settings changed.
+    /// ones, stop newly-disabled ones, and restart ones whose effective settings changed
+    /// or that ended with an error.
     /// Non-blocking — it only signals and spawns; a restarted engine reconverges on its
     /// own. Unaffected engines are left completely untouched.
     pub fn apply(&mut self, cfg: &wren_config::Config) {
@@ -466,7 +474,12 @@ impl Supervisor {
         let global = self.global.clone();
         for slot in &mut self.slots {
             let new_sig = (slot.sig_of)(cfg);
-            match plan_action(slot.running.as_ref(), &new_sig) {
+            let action = match plan_action(slot.running.as_ref(), &new_sig) {
+                // Nothing changed, but this one ended with an error.
+                Action::None if slot.has_failed() => Action::Restart,
+                action => action,
+            };
+            match action {
                 Action::None => {}
                 Action::Stop => {
                     stop_slot(slot);
@@ -550,11 +563,11 @@ fn spawn_generation(
     }
     match spawned {
         Some(out) => {
-            let (fate_tx, fate_rx) = watch::channel(Fate::Running);
+            let fate = watch::Sender::new(Fate::Running);
             slot.relay = Some(spawn_shutdown_relay(global, stop_tx.clone()));
             slot.stop = Some(stop_tx);
-            slot.fate = Some(fate_tx);
-            slot.join = Some(reporter.watch_supervised(slot.name, out.join, fate_rx));
+            slot.fate = Some(fate.clone());
+            slot.join = Some(reporter.watch_supervised(slot.name, out.join, fate));
             slot.parked = out.parked;
             true
         }
@@ -877,6 +890,76 @@ mod tests {
         assert!(tokio::time::timeout(quiet, updates.recv()).await.is_err());
         end.add_permits(1);
         assert_eq!(next(&mut updates).await, None);
+    }
+
+    /// A reload starts an engine that ended with an error again, whether or not its
+    /// settings changed, and leaves one that is well alone.
+    #[tokio::test]
+    async fn a_reload_starts_a_failed_engine_again() {
+        let (global, _) = watch::channel(false);
+        let (updates_tx, mut updates) = mpsc::channel(8);
+        let mut supervisor =
+            Supervisor::new(global.clone(), Reporter::new(updates_tx, global.clone()));
+        let cfg = router_id(Some("192.0.2.1"));
+        // The startup engine fails, and so does the first one after it.
+        supervisor.mark_started("rip", router_id_sig(&cfg), Vec::new());
+        let failure = || async { anyhow::bail!("no socket") };
+        drop(supervisor.watch("rip", tokio::spawn(failure())));
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = started.clone();
+        supervisor.register(
+            "rip",
+            Box::new(router_id_sig),
+            Box::new(move |_, mut stop| {
+                let is_first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let join = tokio::spawn(async move {
+                    if is_first {
+                        anyhow::bail!("no socket");
+                    }
+                    let _ = stop.wait_for(|stopped| *stopped).await;
+                    Ok(())
+                });
+                Some(SpawnOut {
+                    join,
+                    parked: Vec::new(),
+                })
+            }),
+        );
+        let started = || started.load(std::sync::atomic::Ordering::SeqCst);
+        // What the router hears, with the names of the runs in the order they came up.
+        let mut runs = Vec::new();
+        let mut heard = async |messages: usize| {
+            let mut heard = Vec::new();
+            for _ in 0..messages {
+                let update = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await;
+                match update.expect("a message").unwrap() {
+                    RouteUpdate::Ended { run, error } => {
+                        assert_eq!(error.as_deref(), Some("no socket"));
+                        runs.push(run);
+                        heard.push(format!("{} failed", runs.len()));
+                    }
+                    RouteUpdate::Forget(run) => {
+                        let number = runs.iter().position(|known| *known == run).unwrap();
+                        heard.push(format!("{} over", number + 1));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            // Until the watcher has marked it as failed.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            heard.sort();
+            heard
+        };
+
+        assert_eq!(heard(1).await, ["1 failed"]);
+        supervisor.apply(&cfg);
+        assert_eq!(started(), 1);
+        assert_eq!(heard(2).await, ["1 over", "2 failed"]);
+        supervisor.apply(&cfg);
+        assert_eq!(started(), 2);
+        assert_eq!(heard(1).await, ["2 over"]);
+        supervisor.apply(&cfg);
+        assert_eq!(started(), 2);
     }
 
     // --- protocol enable/disable/restart planning -------------------------------
