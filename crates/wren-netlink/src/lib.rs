@@ -111,7 +111,7 @@ const RTMSG_LEN: usize = 12;
 
 /// Map a [`Protocol`] to its conventional rtnetlink route-origin id, so kernel
 /// route dumps attribute each route to the daemon that produced it.
-fn rtprot(p: Protocol) -> u8 {
+pub fn rtprot(p: Protocol) -> u8 {
     match p {
         Protocol::Connected | Protocol::Kernel => RTPROT_KERNEL,
         Protocol::Static => RTPROT_STATIC,

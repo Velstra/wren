@@ -221,6 +221,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **The log says which routes wren removes when it starts.** Wren takes every route with a
+  protocol number that it uses as its own, in every table, and removes them at the start.
+  That can be the route of another program, such as a gateway set in systemd-networkd or
+  NetworkManager, which is `proto static`. The log called all of them left over from a
+  previous instance. It now names the first ten with table and protocol number, and counts
+  the rest. The handbook says
+  [how to keep such a route](docs/src/getting-started.md#existing-routes).
 - **BGP: an export filter that adds `no-export` or `no-advertise` no longer holds the
   route back. Check your export filters.** For a route wren originates, such a filter
   used to keep it from the neighbor. The route is now sent with the community, also to

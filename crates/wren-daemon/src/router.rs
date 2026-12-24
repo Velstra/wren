@@ -395,7 +395,8 @@ const STARTUP_ATTEMPTS: usize = 5;
 /// candidate-only routes remain live. So every exact owned identity is removed before
 /// anything is installed: keeping routes by prefix could retain an old metric/protocol
 /// sibling or an export-denied route. Unchanged owned routes briefly withdraw across a
-/// restart; foreign and connected routes are never part of this.
+/// restart; connected routes, and those of a protocol number that is not one of ours,
+/// are never part of this.
 ///
 /// The kernel's routes cannot be read while they change, and at boot they often do; or
 /// someone adds one that looks like ours in between. Both steps are then repeated. An
@@ -408,10 +409,7 @@ pub async fn start(
     fib_export: Option<&Filter>,
 ) -> anyhow::Result<StartupRoutes> {
     let mut attempt = async || {
-        let removed = reconcile_startup(fib).await?;
-        if removed > 0 {
-            info!(removed, "reconciled stale routes from a previous instance");
-        }
+        reconcile_startup(fib).await?;
         seed_startup_routes(rib, fib, statics, vrf_exports, fib_export).await
     };
     let mut pause = STARTUP_RETRY;
@@ -1830,10 +1828,14 @@ pub async fn reconcile_startup(fib: &FibHandle) -> anyhow::Result<usize> {
     reconcile_owned(fib, owned).await
 }
 
+/// How many of the routes removed at the start are named in the log; the rest are counted.
+const NAMED_REMOVALS: usize = 10;
+
 /// Reconcile leftover routes at startup: remove every forwarding-plane route this
 /// daemon owns (read back via [`Fib::owned_routes`]), even when a new static uses
 /// the same prefix: metric/protocol siblings and export-denied routes must not
-/// survive by prefix coincidence. Exact owned removal preserves foreign routes.
+/// survive by prefix coincidence. The protocol number alone says what is owned, so the
+/// log names what goes: it can be a route that another program added with that number.
 /// Static routes are synchronously reinstalled before readiness; dynamic routes
 /// return as protocols reconverge. Unchanged owned routes briefly withdraw on
 /// restart, a deliberate fail-closed tradeoff rather than stale preservation. Returns
@@ -1849,12 +1851,22 @@ pub async fn reconcile_owned(fib: &FibHandle, owned: Vec<Route>) -> anyhow::Resu
                 route.prefix, route.table
             )
         })?;
-        info!(
-            prefix = %route.prefix,
-            protocol = route.protocol.name(),
-            "removed stale route left by a previous instance",
-        );
+        let (prefix, table) = (route.prefix, route.table);
+        let protocol = route.protocol.name();
+        let number = wren_netlink::rtprot(route.protocol);
+        if removed < NAMED_REMOVALS {
+            info!(%prefix, table, protocol, number, "removed a route at the start");
+        } else {
+            debug!(%prefix, table, protocol, number, "removed a route at the start");
+        }
         removed += 1;
+    }
+    if removed > 0 {
+        info!(
+            removed,
+            not_named = removed.saturating_sub(NAMED_REMOVALS),
+            "removed every route with a protocol number of wren, also those of other programs",
+        );
     }
     Ok(removed)
 }
@@ -2199,6 +2211,47 @@ mod tests {
             vec![NextHop::via("192.0.2.1".parse().unwrap())],
             0,
         )
+    }
+
+    #[tokio::test]
+    async fn the_log_names_the_first_routes_removed_at_the_start_and_counts_the_rest() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(part)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let fib = crate::fib::spawn(Box::new(MemoryFib::default()));
+        for i in 0..NAMED_REMOVALS + 3 {
+            let mut route = static_route(&format!("10.60.{i}.0/24"));
+            route.table = 100;
+            fib.apply(FibChange::Install(route)).await.unwrap();
+        }
+
+        reconcile_startup(&fib).await.unwrap();
+        reconcile_startup(&fib).await.unwrap();
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let named = log.matches("removed a route at the start").count();
+        assert_eq!(named, NAMED_REMOVALS, "{log}");
+        assert!(
+            log.contains("prefix=10.60.0.0/24 table=100 protocol=\"static\" number=4"),
+            "{log}"
+        );
+        // Nothing to remove, nothing to say: the second start adds no line.
+        assert_eq!(log.matches("removed=13 not_named=3").count(), 1, "{log}");
+        assert_eq!(log.lines().count(), NAMED_REMOVALS + 1, "{log}");
     }
 
     #[tokio::test]

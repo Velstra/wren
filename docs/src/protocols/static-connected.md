@@ -16,6 +16,8 @@ Save as `fallback.toml` and run `wren check -c fallback.toml`. With the kernel b
 
 When the link to the gateway fails, Linux removes the route. Wren installs it again [as soon as the link and its address are back](../architecture.md#kernel-reconciliation).
 
+Wren takes all routes with `proto static` as its own and removes those of other programs when it starts; see [routes that exist already](../getting-started.md#existing-routes).
+
 ## Destinations that are never learned {#never-learned}
 
 Wren keeps a route out of its table if a routing protocol (RIP, OSPF, IS-IS, Babel or BGP) learned it and its destination is one of these:
