@@ -462,7 +462,7 @@ async fn main() -> Result<()> {
     // this task must continue polling. Completion remains separately readable.
     let (reload_tx, reload_rx) = mpsc::channel::<router::RouterReload>(1);
     let (reload_requests_tx, mut reload_requests_rx) =
-        mpsc::channel::<tokio::sync::oneshot::Sender<router::ReloadStatus>>(1);
+        mpsc::channel::<tokio::sync::oneshot::Sender<router::ReloadStatus>>(QUERY_QUEUE);
     let (reload_status, mut reload_progress) = tokio::sync::watch::channel(startup.status());
     // SIGHUP BGP neighbour hot-reload → the BGP task. On SIGHUP the reload task diffs the
     // re-read neighbour set against the running one and sends the add/remove delta here;
