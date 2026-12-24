@@ -965,22 +965,21 @@ follows [Semantic Versioning](https://semver.org/).
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
 - **An interface that is missing at startup no longer stops a protocol.** RIP,
-  RIPng, OSPFv2, OSPFv3 and IS-IS ended for all interfaces if one of them did not
+  RIPng, OSPFv2, OSPFv3, IS-IS and Babel ended for all interfaces if one of them did not
   exist, VRRP for all virtual routers, and IGMP, MLD and PIM-SM left it out for good.
   BGP did not start for any neighbour if one had a link-local address on such an
   interface (`fe80::1%wan0`). All of them now start on the others and pick the missing
   interface up when it appears. An interface that is deleted and created again is used
   again; before, all but VRRP stayed deaf on it until a restart. RIP, RIPng, OSPFv2,
-  OSPFv3 and IS-IS withdraw what depends on a deleted interface at once, and follow
-  addresses assigned or removed later, on loopbacks as well. Babel still needs its
-  interfaces at startup.
-- **RIP, RIPng, OSPFv2, OSPFv3, IS-IS, PIM-SM and BGP react to a link that goes down at
-  once.** They kept their neighbours, and the routes through them, until a dead, hold or
+  OSPFv3, IS-IS and Babel withdraw what depends on a deleted interface at once, and
+  follow addresses assigned or removed later, on loopbacks as well.
+- **RIP, RIPng, OSPFv2, OSPFv3, IS-IS, Babel, PIM-SM and BGP react to a link that goes
+  down at once.** They kept their neighbours, and the routes through them, until a dead, hold or
   route timeout: up to three minutes. Now they drop them as soon as the interface is set down or loses its
   carrier, also during a graceful restart, and start again when it is back. A link that
   keeps going down is held back for up to 30 seconds. The network of an interface without
   a carrier is no longer advertised, passive interfaces included. BGP does this for
-  neighbours that are directly connected. Babel still waits for missing Hellos.
+  neighbours that are directly connected.
 - **An OSPF router that is no area border router any more withdraws its summaries.** The
   other routers kept the routes through it for up to an hour.
 - **OSPFv2 and OSPFv3 withdraw what they announced for a network as its designated router,
@@ -992,8 +991,12 @@ follows [Semantic Versioning](https://semver.org/).
   all the time**, as one with many containers does. They read the interface addresses with
   `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
   took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
-  the addresses as it follows the links, for BFD too. VRRP, which reads them ten times a
-  second, gives up a listing that is disturbed for the third time.
+  the addresses as it follows the links, for BFD too. VRRP reads them ten times a second,
+  now only those of its own interfaces, and a failed reading does not end the election.
+- **Timers are on time while thousands of addresses or links change.** Wren took in all
+  queued notifications of the kernel without a pause, which held up the timers of the
+  protocols. With an advertisement interval of 100 ms a VRRP master could send so late that
+  the backup took over for a moment, most of all on a slow machine.
 - **IS-IS announces a link-local address that appears after its start.** The kernel only
   has one a second or two after the link came up. IS-IS did not look again, so its
   neighbours had no IPv6 next hop over that link until it was restarted.

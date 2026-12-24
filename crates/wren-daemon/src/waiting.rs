@@ -350,9 +350,6 @@ fn of<'a>(
     names.map(move |name| (section, name.as_str()))
 }
 
-/// The sections whose protocol stops if one of its interfaces does not exist at startup.
-const NEEDED_AT_START: [&str; 1] = ["babel"];
-
 /// What `wren check` says about the interfaces of enabled protocols that do not exist
 /// here, one line per protocol and interface. The file is valid all the same.
 pub(crate) fn missing(cfg: &wren_config::Config, exists: impl Fn(&str) -> bool) -> Vec<String> {
@@ -398,13 +395,8 @@ pub(crate) fn missing(cfg: &wren_config::Config, exists: impl Fn(&str) -> bool) 
         }
     };
     for (section, name) in used.into_iter().filter(|(_, name)| !exists(name)) {
-        let effect = if NEEDED_AT_START.contains(&section) {
-            "the protocol does not run without it"
-        } else {
-            "the protocol starts on it once it appears"
-        };
         push(format!(
-            "[{section}] interface {name:?} does not exist; {effect}"
+            "[{section}] interface {name:?} does not exist; the protocol starts on it once it appears"
         ));
     }
     for name in cfg.vrrp.iter().map(|v| v.interface.as_str()) {
