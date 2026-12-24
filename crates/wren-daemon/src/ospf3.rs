@@ -1777,7 +1777,7 @@ impl Ospf {
             .flat_map(|(idx, i)| {
                 i.neighbors
                     .iter()
-                    .filter(|(_, n)| n.fsm.state == NeighborState::Full && n.addr != except)
+                    .filter(|(_, n)| n.fsm.state >= NeighborState::Exchange && n.addr != except)
                     .map(move |(rid, n)| (idx, *rid, n.addr))
             })
             .collect();
@@ -1806,7 +1806,7 @@ impl Ospf {
             .flat_map(|(idx, i)| {
                 i.neighbors
                     .iter()
-                    .filter(|(_, n)| n.fsm.state == NeighborState::Full && n.addr != except)
+                    .filter(|(_, n)| n.fsm.state >= NeighborState::Exchange && n.addr != except)
                     .map(move |(rid, n)| (idx, *rid, n.addr))
             })
             .collect();
@@ -2121,7 +2121,7 @@ impl Ospf {
         let mut out = Vec::new();
         for iface in &self.ifaces {
             for n in iface.neighbors.values() {
-                if n.fsm.state == NeighborState::Full && !n.retransmit_list.is_empty() {
+                if n.fsm.state >= NeighborState::Exchange && !n.retransmit_list.is_empty() {
                     let lsas: Vec<Lsa> = n.retransmit_list.values().cloned().collect();
                     let bytes = self.encode(
                         iface,

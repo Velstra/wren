@@ -2329,7 +2329,7 @@ impl Ospf {
         let key = lsa.key();
         for iface in self.ifaces.iter_mut().filter(|i| i.area == area) {
             for n in iface.neighbors.values_mut() {
-                if n.fsm.state == NeighborState::Full && n.addr != except {
+                if n.fsm.state >= NeighborState::Exchange && n.addr != except {
                     send(&iface.sock, n.addr, &bytes).await;
                     n.retransmit_list.insert(key, lsa.clone());
                 }
@@ -2366,7 +2366,7 @@ impl Ospf {
                 continue;
             };
             for n in iface.neighbors.values_mut() {
-                if n.fsm.state == NeighborState::Full && n.addr != except {
+                if n.fsm.state >= NeighborState::Exchange && n.addr != except {
                     send(&iface.sock, n.addr, &bytes).await;
                     n.retransmit_list.insert(key, lsa.clone());
                 }
@@ -2680,7 +2680,7 @@ impl Ospf {
         let mut out = Vec::new();
         for iface in &self.ifaces {
             for n in iface.neighbors.values() {
-                if n.fsm.state == NeighborState::Full && !n.retransmit_list.is_empty() {
+                if n.fsm.state >= NeighborState::Exchange && !n.retransmit_list.is_empty() {
                     let lsas: Vec<Lsa> = n.retransmit_list.values().cloned().collect();
                     let bytes =
                         self.packet(iface.area, Body::LinkStateUpdate(LinkStateUpdate { lsas }));
