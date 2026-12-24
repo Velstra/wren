@@ -200,6 +200,8 @@ struct OspfNeighbor {
     /// the neighbour's database diverges permanently (there is no other repair path
     /// on a stable adjacency).
     retransmit_list: HashMap<LsaKey, Lsa>,
+    /// It has announced a graceful restart (RFC 3623) and not said yet that it is over.
+    restarting: bool,
 }
 
 impl OspfNeighbor {
@@ -213,6 +215,7 @@ impl OspfNeighbor {
             summary_sent: false,
             request_list: Vec::new(),
             retransmit_list: HashMap::new(),
+            restarting: false,
         }
     }
 
@@ -1028,7 +1031,8 @@ impl Ospf {
         // A router that could have a role and names nobody is still waiting, for example
         // after a graceful restart. It has not given its role up yet.
         let undecided = !reveals_dr && hello.router_priority > 0;
-        if !(undecided && two_way && before.is_some()) {
+        let restarting = entry.restarting;
+        if !(undecided && (restarting || two_way && before.is_some())) {
             entry.fsm.priority = hello.router_priority;
             entry.fsm.declared_dr = declared_dr;
             entry.fsm.declared_bdr = declared_bdr;
@@ -1055,7 +1059,7 @@ impl Ospf {
         let waiting = iface.fsm.state == InterfaceState::Waiting;
         let election_changed = if waiting && reveals_dr {
             self.run_interface_event(idx, InterfaceEvent::BackupSeen)
-        } else if before != after {
+        } else if before != after && !(restarting && after.is_none()) {
             self.run_interface_event(idx, InterfaceEvent::NeighborChange)
         } else {
             false
@@ -1499,6 +1503,10 @@ impl Ospf {
                         == wren_ospf::grace::OPAQUE_TYPE_GRACE
                 {
                     self.handle_grace_lsa(nbr_id, &lsa, now);
+                    let neighbor = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
+                    if lsa.header.advertising_router == neighbor.fsm.router_id {
+                        neighbor.restarting = lsa.header.ls_age < MAX_AGE;
+                    }
                 }
                 ack_headers.push(lsa.header);
                 continue;

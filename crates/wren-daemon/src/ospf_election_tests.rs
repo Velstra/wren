@@ -215,6 +215,67 @@ async fn nobody_is_elected_before_the_end_of_the_wait() {
     assert_eq!(elected(&router).0, 2);
 }
 
+/// A Grace-LSA of router `of` that arrives from router `from`.
+async fn grace_lsa(router: &mut Ospf, from: u8, of: u8, age: u16) {
+    let grace = wren_ospf::grace::GraceLsa {
+        grace_period: 60,
+        reason: wren_ospf::grace::RestartReason::SoftwareRestart,
+        interface_address: address(of),
+    };
+    let mut lsa = Lsa {
+        header: LsaHeader {
+            ls_age: age,
+            ls_type: LsType::OpaqueLink,
+            link_state_id: Ipv4Addr::new(wren_ospf::grace::OPAQUE_TYPE_GRACE, 0, 0, 0),
+            ..router.self_header(LsType::OpaqueLink, id(of), OPT_E)
+        },
+        body: LsaBody::Opaque(OpaqueLsa {
+            data: grace.encode(),
+        }),
+    };
+    lsa.header.advertising_router = id(of);
+    let update = LinkStateUpdate { lsas: vec![lsa] };
+    router.handle_lsu(0, address(from), update, 1).await;
+}
+
+/// The first Hello of a designated router that restarts gracefully lists nobody. It keeps
+/// the role until it is back, and our LSAs stay: a changed one would also end the help of
+/// the other routers (RFC 3623 §3.2).
+#[tokio::test]
+async fn an_announced_restart_changes_nothing() {
+    let mut router = settled().await;
+    let before = router_lsa(&router).clone();
+    grace_lsa(&mut router, 3, 3, 1).await;
+    SENT.take();
+    hello(&mut router, says(3, 5, 0, 0), &[], 1).await;
+    assert_eq!(elected(&router), (3, 2));
+    // It hears us again, and does not know its role yet.
+    for dr in [0, 3] {
+        hear(&mut router, says(3, 5, dr, 0)).await;
+        assert_eq!(elected(&router), (3, 2));
+    }
+    assert_eq!(*router_lsa(&router), before);
+    let sent = SENT.take();
+    assert!(sent.iter().all(|(_, packet)| packet[1] == 2), "no LSA");
+}
+
+/// Without a Grace-LSA of its own the router may have lost everything: the others go on
+/// without it at once.
+#[tokio::test]
+async fn a_restart_that_was_not_announced_costs_the_role() {
+    // None at all, that of another router, and one that is over.
+    for (of, age) in [(0, 1), (2, 1), (3, MAX_AGE)] {
+        let mut router = settled().await;
+        if of > 0 {
+            grace_lsa(&mut router, 3, 3, if of == 3 { 1 } else { MAX_AGE }).await;
+            grace_lsa(&mut router, 3, of, age).await;
+        }
+        hello(&mut router, says(3, 5, 0, 0), &[], 1).await;
+        assert_eq!(elected(&router).0, 2, "Grace-LSA of {of}, age {age}");
+        assert_eq!(transit(&router), Some(2));
+    }
+}
+
 /// The designated router restarts, and its Hello lists us before it knows any role. While it
 /// names nobody it keeps the one it had, whether or not we help it (RFC 3623 §3).
 #[tokio::test]
