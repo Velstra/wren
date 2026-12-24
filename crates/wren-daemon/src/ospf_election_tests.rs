@@ -217,8 +217,12 @@ async fn nobody_is_elected_before_the_end_of_the_wait() {
 
 /// A Grace-LSA of router `of` that arrives from router `from`.
 async fn grace_lsa(router: &mut Ospf, from: u8, of: u8, age: u16) {
+    announce(router, from, of, age, 60, 1).await;
+}
+
+async fn announce(router: &mut Ospf, from: u8, of: u8, age: u16, grace_period: u32, now: u64) {
     let grace = wren_ospf::grace::GraceLsa {
-        grace_period: 60,
+        grace_period,
         reason: wren_ospf::grace::RestartReason::SoftwareRestart,
         interface_address: address(of),
     };
@@ -235,7 +239,7 @@ async fn grace_lsa(router: &mut Ospf, from: u8, of: u8, age: u16) {
     };
     lsa.header.advertising_router = id(of);
     let update = LinkStateUpdate { lsas: vec![lsa] };
-    router.handle_lsu(0, address(from), update, 1).await;
+    router.handle_lsu(0, address(from), update, now).await;
 }
 
 /// The first Hello of a designated router that restarts gracefully lists nobody. It keeps
@@ -274,6 +278,60 @@ async fn a_restart_that_was_not_announced_costs_the_role() {
         assert_eq!(elected(&router).0, 2, "Grace-LSA of {of}, age {age}");
         assert_eq!(transit(&router), Some(2));
     }
+}
+
+/// A router that announces a restart and never hears us again keeps the role for the time it
+/// asked for, but not for more than two minutes, however often it announces it.
+#[tokio::test]
+async fn an_announced_restart_does_not_last_for_ever() {
+    for (grace_period, end) in [(60, 61), (u32::MAX, 121)] {
+        let mut router = settled().await;
+        for now in 1..end {
+            if now % 10 == 1 {
+                announce(&mut router, 3, 3, 1, grace_period, now).await;
+                hello(&mut router, says(3, 5, 0, 0), &[], now).await;
+                hello(&mut router, says(2, 5, 3, 2), &[id(1)], now).await;
+            }
+            router.age_neighbors(now).await;
+            assert_eq!(elected(&router), (3, 2), "{grace_period} s, after {now} s");
+        }
+        router.age_neighbors(end).await;
+        assert_eq!(elected(&router).0, 2, "{grace_period} s");
+        assert_eq!(transit(&router), Some(2));
+    }
+}
+
+/// It withdraws the announcement, or is silent for the dead interval.
+#[tokio::test]
+async fn an_announced_restart_can_end_early() {
+    for (withdrawn, end) in [(true, 6), (false, 41)] {
+        let mut router = settled().await;
+        announce(&mut router, 3, 3, 1, 120, 1).await;
+        hello(&mut router, says(3, 5, 0, 0), &[], 1).await;
+        if withdrawn {
+            announce(&mut router, 3, 3, MAX_AGE, 120, 5).await;
+        }
+        hello(&mut router, says(2, 5, 3, 2), &[id(1)], 5).await;
+        router.age_neighbors(end).await;
+        assert_eq!(elected(&router).0, 2, "withdrawn: {withdrawn}");
+        assert_eq!(transit(&router), Some(2));
+    }
+}
+
+/// Once it is over, a later restart is one that was not announced.
+#[tokio::test]
+async fn an_old_announcement_counts_for_nothing() {
+    let mut router = settled().await;
+    announce(&mut router, 3, 3, 1, 60, 1).await;
+    for said in [says(2, 5, 3, 2), says(3, 5, 3, 0)] {
+        hello(&mut router, said, &[id(1)], 60).await;
+    }
+    router.age_neighbors(61).await;
+    let state = router.ifaces[0].neighbors[&address(3)].fsm.state;
+    assert_eq!(state, NeighborState::Full, "it did not restart at all");
+    hello(&mut router, says(3, 5, 3, 0), &[id(1)], 70).await;
+    hello(&mut router, says(3, 5, 0, 0), &[], 80).await;
+    assert_eq!(elected(&router).0, 2);
 }
 
 /// The designated router restarts, and its Hello lists us before it knows any role. While it

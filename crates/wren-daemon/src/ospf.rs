@@ -77,6 +77,9 @@ const OSPF_IFACE_MTU: u16 = 1500;
 /// up to the 32-bit maximum of ~136 years — would otherwise pin our adjacency
 /// against both inactivity and BFD-down teardown for that long.
 const MAX_GRACE_PERIOD: u64 = 1800;
+
+/// The longest time a neighbour keeps its role on a LAN because it has announced a restart.
+const MAX_ROLE_HOLD: u64 = 120;
 /// Receive buffer: the raw socket delivers the IP header too, and an LSU can be
 /// link-MTU sized.
 const RECV_BUF: usize = 9000;
@@ -200,8 +203,8 @@ struct OspfNeighbor {
     /// the neighbour's database diverges permanently (there is no other repair path
     /// on a stable adjacency).
     retransmit_list: HashMap<LsaKey, Lsa>,
-    /// It has announced a graceful restart (RFC 3623) and not said yet that it is over.
-    restarting: bool,
+    /// It has announced a graceful restart (RFC 3623) that is over by then; 0 if it has not.
+    restarting_until: u64,
 }
 
 impl OspfNeighbor {
@@ -215,7 +218,7 @@ impl OspfNeighbor {
             summary_sent: false,
             request_list: Vec::new(),
             retransmit_list: HashMap::new(),
-            restarting: false,
+            restarting_until: 0,
         }
     }
 
@@ -1031,7 +1034,7 @@ impl Ospf {
         // A router that could have a role and names nobody is still waiting, for example
         // after a graceful restart. It has not given its role up yet.
         let undecided = !reveals_dr && hello.router_priority > 0;
-        let restarting = entry.restarting;
+        let restarting = now < entry.restarting_until;
         if !(undecided && (restarting || two_way && before.is_some())) {
             entry.fsm.priority = hello.router_priority;
             entry.fsm.declared_dr = declared_dr;
@@ -1504,8 +1507,18 @@ impl Ospf {
                 {
                     self.handle_grace_lsa(nbr_id, &lsa, now);
                     let neighbor = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
-                    if lsa.header.advertising_router == neighbor.fsm.router_id {
-                        neighbor.restarting = lsa.header.ls_age < MAX_AGE;
+                    let hold = match &lsa.body {
+                        LsaBody::Opaque(o) if lsa.header.ls_age < MAX_AGE => {
+                            wren_ospf::grace::GraceLsa::decode(&o.data)
+                                .map_or(0, |g| u64::from(g.grace_period).min(MAX_ROLE_HOLD))
+                        }
+                        _ => 0,
+                    };
+                    // Once it does not hear us any more it can only withdraw it.
+                    if lsa.header.advertising_router == neighbor.fsm.router_id
+                        && (hold == 0 || neighbor.fsm.is_bidirectional())
+                    {
+                        neighbor.restarting_until = now + hold;
                     }
                 }
                 ack_headers.push(lsa.header);
@@ -2579,7 +2592,10 @@ impl Ospf {
                     // `helping` is keyed by Router ID (a Grace-LSA names its
                     // originator), and the neighbour map by its key — so the
                     // exemption is looked up by what the neighbour is called.
-                    now.saturating_sub(n.last_seen) >= dead_interval
+                    // One that does not hear us when its restart should be over is gone too.
+                    let overdue = (1..=now).contains(&n.restarting_until);
+                    (now.saturating_sub(n.last_seen) >= dead_interval
+                        || overdue && !n.fsm.is_bidirectional())
                         && !self.helping.contains_key(&n.fsm.router_id)
                 })
                 .map(|(id, _)| *id)
