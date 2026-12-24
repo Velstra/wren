@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
@@ -2375,11 +2375,18 @@ fn to_v3_prefix(prefix: Prefix) -> Option<V3Prefix> {
 
 /// Send `bytes` to `dst` out `ifindex` (link-local needs the scope), warning on
 /// error.
+#[cfg(not(test))]
 async fn send(sock: &UdpSocket, dst: Ipv6Addr, ifindex: u32, bytes: &[u8]) {
-    let target = SocketAddrV6::new(dst, 0, 0, ifindex);
+    let target = std::net::SocketAddrV6::new(dst, 0, 0, ifindex);
     if let Err(e) = sock.send_to(bytes, SocketAddr::V6(target)).await {
         warn!(%dst, error = %e, "sending OSPFv3 packet");
     }
+}
+
+/// In the tests the packets are kept for them to deliver.
+#[cfg(test)]
+async fn send(_: &UdpSocket, dst: Ipv6Addr, _: u32, bytes: &[u8]) {
+    exchange_tests::SENT.with_borrow_mut(|sent| sent.push((dst.into(), bytes.to_vec())));
 }
 
 /// Spawn a task reading raw OSPFv3 datagrams from one interface into `pkt_tx`.
@@ -2607,6 +2614,12 @@ fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Op
     Some(retired)
 }
 
+// Shared with the OSPFv2 runner on purpose: the same tests against its own types.
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "ospf_exchange_tests.rs"]
+mod exchange_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2707,7 +2720,7 @@ mod tests {
         assert_eq!(lsas[1], foreign);
     }
 
-    fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
+    pub(super) fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
         Lsa {
             header: LsaHeader {
                 ls_age: 0,
@@ -2762,5 +2775,118 @@ mod tests {
         assert!(to_v3_prefix(v6).is_some());
         let v4: Prefix = "10.0.0.0/8".parse().unwrap();
         assert!(to_v3_prefix(v4).is_none());
+    }
+
+    /// Router `n` of a test network, on one point-to-point interface with a neighbour in
+    /// ExStart for each of `peers`. What it sends is kept in `exchange_tests::SENT`.
+    pub(super) async fn router(n: u8, peers: &[u8]) -> Ospf {
+        let id = |n| Ipv4Addr::new(10, 0, 0, n);
+        let cfg = Ospf3Config {
+            router_id: id(n),
+            iface_type: InterfaceType::PointToPoint,
+            priority: 1,
+            cost: 10,
+            hello_interval: 10,
+            dead_interval: 40,
+            instance_id: 0,
+            interfaces: Vec::new(),
+            redistribute: Vec::new(),
+            redistribute_metric: 20,
+            bfd: false,
+            auth: Auth::None,
+            auth_replay_protection: true,
+        };
+        let sock = UdpSocket::bind("[::1]:0").await.unwrap();
+        let neighbors = peers.iter().map(|p| {
+            let mut neighbor = Ospf3Neighbor::new(id(*p), address(*p), 0);
+            neighbor.fsm.state = NeighborState::ExStart;
+            (id(*p), neighbor)
+        });
+        let iface = Iface {
+            name: "test0".into(),
+            ifindex: 1,
+            interface_id: 1,
+            link_local: address(n),
+            prefixes: Vec::new(),
+            area: BACKBONE,
+            sock: Arc::new(sock),
+            fsm: Interface::new(id(n), 1, InterfaceType::PointToPoint),
+            neighbors: neighbors.collect(),
+            wait_deadline: None,
+            link_lsdb: Lsdb::new(),
+        };
+        Ospf {
+            cfg,
+            ifaces: vec![iface],
+            areas: BTreeMap::from([(BACKBONE, Area::new())]),
+            external_lsdb: Lsdb::new(),
+            originated_externals: HashSet::new(),
+            lsa_seqs: HashMap::new(),
+            lsa_installed_at: HashMap::new(),
+            summary_ids: HashMap::new(),
+            external_ids: HashMap::new(),
+            next_lsid: 1,
+            next_dd_seq: 0,
+            announced: HashSet::new(),
+            updates: mpsc::channel(1).0,
+            bfd_register: mpsc::channel(1).0,
+            bfd_notify: mpsc::channel(1).0,
+            bfd_registered: HashSet::new(),
+            crypto_seqs: HashMap::new(),
+            next_crypto_seq: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn address(n: u8) -> Ipv6Addr {
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n.into())
+    }
+
+    /// A route to redistribute.
+    pub(super) fn external_route() -> wren_core::Route {
+        v6_static("2001:db8:11::/64")
+    }
+
+    /// The router that has `address` in such a network.
+    pub(super) fn router_at(address: IpAddr) -> u8 {
+        let IpAddr::V6(address) = address else {
+            unreachable!()
+        };
+        address.octets()[15]
+    }
+
+    /// A Link-LSA is not flooded on, but every neighbour on the link describes it, and the
+    /// first copy answers what we asked all of them. A request left over would make the
+    /// next copy a BadLSReq and start that exchange over.
+    #[tokio::test]
+    async fn a_link_lsa_answers_the_requests_to_all_neighbours_on_the_link() {
+        let mut lsa = router_lsa([0, 0, 0, 7], [10, 0, 0, 3], 5);
+        lsa.header.ls_type = LsType::Link;
+        lsa.body = LsaBody::Link(wren_ospfv3::lsa::LinkLsa {
+            router_priority: 1,
+            options: SELF_OPTIONS,
+            link_local_address: address(3),
+            prefixes: Vec::new(),
+        });
+        lsa.stamp();
+        let mut router = router(1, &[2, 3]).await;
+        for n in router.ifaces[0].neighbors.values_mut() {
+            n.fsm.state = NeighborState::Loading;
+            n.request_list.push(lsa.key());
+        }
+        for from in [2, 3] {
+            let update = LinkStateUpdate {
+                lsas: vec![lsa.clone()],
+            };
+            let from = Ipv4Addr::new(10, 0, 0, from);
+            router.handle_lsu(0, from, update, 100).await;
+            for n in router.ifaces[0].neighbors.values() {
+                assert!(n.request_list.is_empty() && n.fsm.state >= NeighborState::Loading);
+                assert!(!n.retransmit_list.contains_key(&lsa.key()), "sent on");
+            }
+        }
+        for n in router.ifaces[0].neighbors.values() {
+            assert_eq!(n.fsm.state, NeighborState::Full);
+        }
+        assert!(router.ifaces[0].link_lsdb.get(&lsa.key()).is_some());
     }
 }

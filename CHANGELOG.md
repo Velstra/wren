@@ -76,6 +76,11 @@ follows [Semantic Versioning](https://semver.org/).
   Description packets had length and checksum 0 for its own LSAs. FRR rejects
   such a packet as malformed, so no OSPFv3 adjacency with it reached Full. Both
   now have their real values.
+- **OSPFv2 and OSPFv3 flood to neighbours that are still exchanging databases (RFC
+  2328 §13.3).** An LSA that arrived while a neighbour was in Exchange or Loading was
+  not sent to it, and its database stayed behind although the adjacency reached Full.
+  When both neighbours of a router came up at the same moment, each could miss routes of
+  the other. Such LSAs are now sent, and repeated until they are acknowledged.
 - **A BGP session with FRR is no longer dropped every few seconds.** When the
   peer's connection had become the session, Wren went on opening its own every
   5 s. FRR takes a new connection from an Established peer as a restart of that

@@ -2980,10 +2980,17 @@ fn candidates(iface: &Iface) -> Vec<Candidate> {
 }
 
 /// Send `bytes` to `dst` (port-less raw IP), warning on error.
+#[cfg(not(test))]
 async fn send(sock: &UdpSocket, dst: Ipv4Addr, bytes: &[u8]) {
     if let Err(e) = sock.send_to(bytes, (dst, 0)).await {
         warn!(%dst, error = %e, "sending OSPF packet");
     }
+}
+
+/// In the tests the packets are kept for them to deliver.
+#[cfg(test)]
+async fn send(_: &UdpSocket, dst: Ipv4Addr, bytes: &[u8]) {
+    exchange_tests::SENT.with_borrow_mut(|sent| sent.push((dst.into(), bytes.to_vec())));
 }
 
 /// Spawn a task reading raw OSPF datagrams from one interface into `pkt_tx`.
@@ -3182,6 +3189,12 @@ fn retired_self_external(router_id: Ipv4Addr, originated: bool, lsa: &Lsa) -> Op
     Some(retired)
 }
 
+// Shared with the OSPFv3 runner on purpose: the same tests against its own types.
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "ospf_exchange_tests.rs"]
+mod exchange_tests;
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3329,7 +3342,7 @@ mod tests {
         assert_eq!(strip_ip_header(&[0x45; 10]), None);
     }
 
-    fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
+    pub(super) fn router_lsa(id: [u8; 4], adv: [u8; 4], seq: i32) -> Lsa {
         Lsa {
             header: LsaHeader {
                 ls_age: 0,
@@ -3339,7 +3352,7 @@ mod tests {
                 advertising_router: Ipv4Addr::from(adv),
                 ls_seq: seq,
                 ls_checksum: 0,
-                length: wren_ospf::lsa::LSA_HEADER_LEN as u16,
+                length: 0,
             },
             body: LsaBody::Router(wren_ospf::lsa::RouterLsa {
                 flags: 0,
@@ -3400,7 +3413,8 @@ mod tests {
                 NeighborState::ExStart,
             ),
         ] {
-            let mut speaker = speaker(router_id, peer, address).await;
+            let mut speaker =
+                speaker(router_id, InterfaceType::Broadcast, &[(address, peer)]).await;
             let init = DatabaseDescription {
                 interface_mtu: OSPF_IFACE_MTU,
                 options: OPT_E,
@@ -3413,12 +3427,47 @@ mod tests {
         }
     }
 
-    /// A speaker with one neighbour, `peer` at `address`, in ExStart on a broadcast
-    /// link. What it sends goes nowhere.
-    async fn speaker(router_id: Ipv4Addr, peer: Ipv4Addr, address: Ipv4Addr) -> Ospf {
+    /// Router `n` of a test network, on one point-to-point interface with a neighbour in
+    /// ExStart for each of `peers`.
+    pub(super) async fn router(n: u8, peers: &[u8]) -> Ospf {
+        let id = |n| Ipv4Addr::new(10, 0, 0, n);
+        let peers: Vec<_> = peers.iter().map(|p| (id(*p), id(*p))).collect();
+        let mut router = speaker(id(n), InterfaceType::PointToPoint, &peers).await;
+        router.ifaces[0].addr = Ipv4Addr::new(127, 0, 0, n);
+        for (id, neighbor) in &mut router.ifaces[0].neighbors {
+            neighbor.addr = Ipv4Addr::new(127, 0, 0, id.octets()[3]);
+        }
+        router
+    }
+
+    /// A route to redistribute.
+    pub(super) fn external_route() -> wren_core::Route {
+        wren_core::Route::new(
+            "198.51.100.0/24".parse().unwrap(),
+            wren_core::Protocol::Static,
+            vec![wren_core::NextHop::via("192.0.2.1".parse().unwrap())],
+            0,
+        )
+    }
+
+    /// The router that has `address` in such a network.
+    pub(super) fn router_at(address: IpAddr) -> u8 {
+        let IpAddr::V4(address) = address else {
+            unreachable!()
+        };
+        address.octets()[3]
+    }
+
+    /// A speaker with neighbours in ExStart, each given by its key and its Router ID.
+    /// What it sends is kept in `exchange_tests::SENT`.
+    async fn speaker(
+        router_id: Ipv4Addr,
+        iface_type: InterfaceType,
+        neighbors: &[(Ipv4Addr, Ipv4Addr)],
+    ) -> Ospf {
         let cfg = OspfConfig {
             router_id,
-            iface_type: InterfaceType::Broadcast,
+            iface_type,
             priority: 1,
             cost: 10,
             hello_interval: 10,
@@ -3441,8 +3490,11 @@ mod tests {
             vrf_table: wren_core::RT_TABLE_MAIN,
         };
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut neighbor = OspfNeighbor::new(peer, Ipv4Addr::LOCALHOST, 0);
-        neighbor.fsm.state = NeighborState::ExStart;
+        let neighbors = neighbors.iter().map(|(key, router_id)| {
+            let mut neighbor = OspfNeighbor::new(*router_id, Ipv4Addr::LOCALHOST, 0);
+            neighbor.fsm.state = NeighborState::ExStart;
+            (*key, neighbor)
+        });
         let iface = Iface {
             name: "test0".into(),
             ifindex: 1,
@@ -3450,8 +3502,8 @@ mod tests {
             mask_len: 24,
             area: BACKBONE,
             sock: Arc::new(sock),
-            fsm: Interface::new(router_id, 1, InterfaceType::Broadcast),
-            neighbors: HashMap::from([(address, neighbor)]),
+            fsm: Interface::new(router_id, 1, iface_type),
+            neighbors: neighbors.collect(),
             wait_deadline: None,
             passive: false,
         };
