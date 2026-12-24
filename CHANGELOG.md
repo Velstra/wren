@@ -820,6 +820,13 @@ follows [Semantic Versioning](https://semver.org/).
   are at least 50 ms apart; the first one still starts at once. A request for an
   LSA that wren no longer has restarts the exchange (§10.7) instead of leaving the
   neighbour in Loading.
+- **OSPFv2 and OSPFv3 repeat a Database Description only when its answer is overdue.**
+  One timer repeated everything that was not answered every 5 seconds, also what had
+  been sent a moment before. FRR did not get over the last Database Description of an
+  exchange arriving twice at once: when all routers of a LAN started together, it
+  sometimes stayed in ExChange while Wren was Full, and Wren got no routes. A Database
+  Description or Link State Request is now repeated when at least 5 seconds have passed
+  since it was last sent to that neighbour (RFC 2328 §10.8, §10.9).
 - **`127.0.0.0/8` and `::1` are never advertised.** With `lo` among its interfaces,
   OSPFv2 used only the first address, `127.0.0.1/8`: neighbours got a route to
   `127.0.0.0/8` and none to the router's loopback address, so iBGP between
