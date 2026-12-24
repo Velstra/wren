@@ -12,14 +12,13 @@
 //!   neighbour (a link-local gateway is only installable with one);
 //! * the BFD sessions to its neighbours.
 
-use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::raw::c_void;
 use std::os::unix::io::FromRawFd;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,8 +28,6 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use wren_babel::speaker::Origin;
@@ -39,12 +36,14 @@ use wren_babel::{
 };
 use wren_core::{NextHop, Prefix, Protocol, Route};
 
-use crate::connected;
+use crate::connected::{self, IfaceAddrs};
+use crate::links::Housekeeping;
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
+use crate::waiting::{with_link_local, Receiver, Waiting};
 
-/// Look for changed interface addresses this often.
-const ADDRESS_CHECK: Duration = Duration::from_secs(4);
+/// Look at the interfaces and their addresses this often, and whenever a link changes.
+const HOUSEKEEPING: Duration = Duration::from_secs(1);
 
 /// Receive buffer. A neighbour may fill its link's MTU (RFC 8966 §4), and a datagram
 /// that does not fit the buffer is cut and lost, so take the largest there is.
@@ -90,6 +89,9 @@ struct Iface {
     name: String,
     ifindex: u32,
     sock: Arc<UdpSocket>,
+    receiver: Receiver,
+    /// Whether its link-local address could be used once: duplicate address detection is over.
+    can_send: bool,
     /// Whether the last packet could not be sent.
     is_failing: AtomicBool,
 }
@@ -196,19 +198,18 @@ pub async fn run(
     mut bfd_down: mpsc::Receiver<crate::bfd_path::Target>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let ifaces = open_interfaces(&cfg.interfaces)?;
-    if ifaces.is_empty() {
+    // Also if there are none at all.
+    if cfg
+        .interfaces
+        .iter()
+        .all(|name| connected::is_loopback(name))
+    {
         warn!("Babel is enabled but no interface with neighbours is configured — nothing to do");
         return Ok(());
     }
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Datagram>(256);
-    // Dropped when we return, which ends them: another engine may follow on the same port.
-    let mut receivers = JoinSet::new();
-    for iface in &ifaces {
-        receivers.spawn(receive(iface.sock.clone(), iface.ifindex, pkt_tx.clone()));
-    }
-    drop(pkt_tx);
+    let mut interfaces = Interfaces::new(&cfg, pkt_tx);
 
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
@@ -218,30 +219,26 @@ pub async fn run(
         cfg.limits,
         now(),
     );
-    for iface in &ifaces {
-        if let Some(rxcost) = cfg.rxcosts.get(&iface.name) {
-            speaker.set_rxcost(iface.ifindex, *rxcost);
-        }
+    for prefix in &cfg.originate {
+        info!(%prefix, "Babel originating configured network");
+        speaker.originate(*prefix, Origin::Local, 0, now());
     }
-    update_addresses(&mut speaker, &ifaces, now());
     let rib = RibSink {
         updates,
         vrf_table: cfg.vrf_table,
     };
-    originate_own_networks(&mut speaker, &cfg, &rib, now()).await?;
 
-    let mut addresses = tokio::time::interval(ADDRESS_CHECK);
-    addresses.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    addresses.tick().await;
+    // The first tick, which is immediate, starts on the interfaces that are there.
+    let housekeeping = tokio::time::interval(HOUSEKEEPING);
+    let mut housekeeping = Housekeeping::new(housekeeping, &cfg.interfaces);
 
     // The neighbours we currently run a BFD session to, keyed by address and the
     // interface index that scopes their link-local. Empty when BFD is off.
-    let mut bfd_registered: std::collections::HashSet<(IpAddr, u32)> =
-        std::collections::HashSet::new();
+    let mut bfd_registered: HashSet<(IpAddr, u32)> = HashSet::new();
     let mut bfd_seen = None;
 
     loop {
-        carry_out(&mut speaker, &ifaces, &rib, now()).await;
+        carry_out(&mut speaker, &interfaces.open, &rib, now()).await;
         SEQNO.store(speaker.seqno(), Ordering::Relaxed);
         if cfg.bfd {
             let neighbours = speaker.neighbours();
@@ -265,14 +262,10 @@ pub async fn run(
             _ = shutdown.changed() => {
                 info!("Babel shutting down; retracting and withdrawing routes");
                 speaker.goodbye(now());
-                carry_out(&mut speaker, &ifaces, &rib, now()).await;
+                carry_out(&mut speaker, &interfaces.open, &rib, now()).await;
                 return Ok(());
             }
-            received = pkt_rx.recv() => {
-                let Some(dg) = received else {
-                    warn!("all Babel receivers stopped");
-                    break;
-                };
+            Some(dg) = pkt_rx.recv() => {
                 if !is_babel_source(&dg.src) {
                     debug!(src = %dg.src, "ignoring a datagram that is not from a Babel neighbour");
                 } else if let Err(e) = speaker.receive(dg.ifindex, *dg.src.ip(), &dg.data, now()) {
@@ -283,7 +276,7 @@ pub async fn run(
             // now and flush its routes, rather than waiting for missed Hellos.
             Some(down) = bfd_down.recv() => on_bfd_down(&mut speaker, down, now()),
             _ = tokio::time::sleep_until(wakeup.into()) => speaker.tick(now()),
-            _ = addresses.tick() => update_addresses(&mut speaker, &ifaces, now()),
+            _ = housekeeping.tick() => interfaces.follow(&mut speaker, &rib, now()).await,
             Some(r) = redist.recv() => match r {
                 Redistribution::Announce(route) => {
                     let metric = cfg.redistribute_metric;
@@ -306,69 +299,170 @@ pub async fn run(
             }
         }
     }
-    Ok(())
 }
 
-/// Open a socket on every configured interface that can have neighbours.
-fn open_interfaces(names: &[String]) -> Result<Vec<Iface>> {
-    let mut ifaces = Vec::with_capacity(names.len());
-    for name in names {
-        // A loopback has no neighbours; its addresses are advertised all the same.
-        if connected::is_loopback(name) {
-            continue;
+/// The configured interfaces: those in use, and those that cannot be used yet.
+struct Interfaces<'a> {
+    cfg: &'a BabelConfig,
+    open: Vec<Iface>,
+    /// They have no neighbours; their addresses are advertised all the same.
+    loopbacks: Vec<String>,
+    waiting: Waiting<()>,
+    /// The networks they attach us to, each with its interface.
+    networks: BTreeMap<Prefix, String>,
+    pkt_tx: mpsc::Sender<Datagram>,
+}
+
+impl<'a> Interfaces<'a> {
+    fn new(cfg: &'a BabelConfig, pkt_tx: mpsc::Sender<Datagram>) -> Self {
+        let mut waiting = Waiting::new("Babel");
+        for name in &cfg.interfaces {
+            waiting.add(name, ());
         }
-        let (ifindex, std_sock) =
-            open_babel_socket(name).with_context(|| format!("opening Babel socket on {name:?}"))?;
-        let sock =
-            Arc::new(UdpSocket::from_std(std_sock).context("registering Babel socket with tokio")?);
-        info!(interface = %name, ifindex, "Babel listening on [ff02::1:6]:6696");
-        ifaces.push(Iface {
-            name: name.clone(),
-            ifindex,
-            sock,
-            is_failing: AtomicBool::new(false),
+        Interfaces {
+            cfg,
+            open: Vec::new(),
+            loopbacks: Vec::new(),
+            waiting,
+            networks: BTreeMap::new(),
+            pkt_tx,
+        }
+    }
+
+    /// Let go of the interfaces that are gone or down, start on those that can be used now,
+    /// and follow the addresses.
+    async fn follow(&mut self, speaker: &mut Speaker, rib: &RibSink, now: u64) {
+        self.let_go(speaker, rib, now).await;
+        self.start(speaker);
+        let addrs = match IfaceAddrs::read() {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                debug!(error = %e, "reading the interface addresses; keeping what we know");
+                return;
+            }
+        };
+        let usable = match self.open.iter().all(|i| i.can_send) {
+            true => HashSet::new(),
+            false => with_link_local(),
+        };
+        for iface in &mut self.open {
+            iface.can_send |= usable.contains(&iface.name);
+            let (link_local, ipv4) = own_addresses(addrs.of(&iface.name));
+            let link_local = link_local.filter(|_| iface.can_send);
+            speaker.set_interface(iface.ifindex, link_local, ipv4, now);
+        }
+        let names = self.open.iter().map(|i| &i.name).chain(&self.loopbacks);
+        let mut networks = BTreeMap::new();
+        for net in addrs.attached(names) {
+            networks.entry(net.prefix).or_insert(net.ifname);
+        }
+        for update in self.replace_networks(networks, speaker, now) {
+            let _ = rib.updates.send(update).await; // router gone → daemon is shutting down
+        }
+    }
+
+    async fn let_go(&mut self, speaker: &mut Speaker, rib: &RibSink, now: u64) {
+        let is_lost = |i: &&Iface| i.receiver.is_lost("Babel", &i.name, i.ifindex);
+        let lost = self.open.iter().filter(is_lost).map(|i| i.ifindex);
+        let lost: Vec<u32> = lost.collect();
+        if lost.is_empty() {
+            return;
+        }
+        for ifindex in &lost {
+            speaker.remove_interface(*ifindex, now);
+        }
+        // While the interfaces are still here: the log names those of the lost neighbours.
+        carry_out(speaker, &self.open, rib, now).await;
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition(|i| lost.contains(&i.ifindex));
+        self.open = kept;
+        for iface in gone {
+            self.waiting.add(iface.name, ());
+        }
+    }
+
+    fn start(&mut self, speaker: &mut Speaker) {
+        let opened = self.waiting.poll(|name, ()| {
+            if connected::is_loopback(name) {
+                return Ok(None);
+            }
+            let (ifindex, sock) = open_babel_socket(name)?;
+            Ok(Some((ifindex, Arc::new(UdpSocket::from_std(sock)?))))
         });
-    }
-    Ok(ifaces)
-}
-
-/// Originate our directly-connected networks (announced to the RIB as connected, which
-/// the router tracks but lets the kernel own) plus any configured ones.
-async fn originate_own_networks(
-    speaker: &mut Speaker,
-    cfg: &BabelConfig,
-    rib: &RibSink,
-    now: u64,
-) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
-    let networks =
-        connected::discover(&cfg.interfaces).context("reading the interface addresses")?;
-    for net in networks {
-        if !seen.insert(net.prefix) {
-            continue;
+        for (name, (), opened) in opened {
+            let Some((ifindex, sock)) = opened else {
+                self.loopbacks.push(name);
+                continue;
+            };
+            info!(interface = %name, ifindex, "Babel listening on [ff02::1:6]:6696");
+            // Before the first packet, which the speaker sends once it knows the addresses.
+            if let Some(rxcost) = self.cfg.rxcosts.get(&name) {
+                speaker.set_rxcost(ifindex, *rxcost);
+            }
+            let receiver = tokio::spawn(receive(sock.clone(), ifindex, self.pkt_tx.clone()));
+            self.open.push(Iface {
+                name,
+                ifindex,
+                sock,
+                receiver: Receiver::new(receiver),
+                can_send: false,
+                is_failing: AtomicBool::new(false),
+            });
         }
-        info!(prefix = %net.prefix, interface = %net.ifname, "Babel originating connected network");
-        speaker.originate(net.prefix, Origin::Local, 0, now);
-        let nexthops = vec![NextHop::dev(net.ifname)];
-        let route = Route::new(net.prefix, Protocol::Connected, nexthops, 0);
-        let route = route.with_table(rib.vrf_table);
-        let _ = rib.updates.send(RouteUpdate::Announce(route)).await;
     }
-    for prefix in &cfg.originate {
-        if seen.insert(*prefix) {
-            info!(%prefix, "Babel originating configured network");
+
+    /// Originate the networks we are attached to now, and no longer those we were. Returns
+    /// the changes for the RIB, which tracks them as connected but lets the kernel own them.
+    fn replace_networks(
+        &mut self,
+        networks: BTreeMap<Prefix, String>,
+        speaker: &mut Speaker,
+        now: u64,
+    ) -> Vec<RouteUpdate> {
+        let mut updates = Vec::new();
+        for (prefix, ifname) in &self.networks {
+            if networks.contains_key(prefix) {
+                continue;
+            }
+            info!(%prefix, interface = %ifname, "Babel no longer originating connected network");
+            // A configured network is originated whether we are attached to it or not.
+            if !self.cfg.originate.contains(prefix) {
+                speaker.stop_originating(*prefix, Origin::Local, now);
+            }
+            updates.push(RouteUpdate::Withdraw {
+                table: self.cfg.vrf_table,
+                prefix: *prefix,
+                protocol: Protocol::Connected,
+                source: 0,
+            });
+        }
+        for (prefix, ifname) in &networks {
+            if self.networks.get(prefix) == Some(ifname) {
+                continue;
+            }
+            info!(%prefix, interface = %ifname, "Babel originating connected network");
             speaker.originate(*prefix, Origin::Local, 0, now);
+            let nexthops = vec![NextHop::dev(ifname.clone())];
+            let route = Route::new(*prefix, Protocol::Connected, nexthops, 0);
+            updates.push(RouteUpdate::Announce(route.with_table(self.cfg.vrf_table)));
         }
+        self.networks = networks;
+        updates
     }
-    Ok(())
 }
 
-/// Tell the speaker the addresses the interfaces have now.
-fn update_addresses(speaker: &mut Speaker, ifaces: &[Iface], now: u64) {
-    for iface in ifaces {
-        let (link_local, ipv4) = addresses_of(&iface.name);
-        speaker.set_interface(iface.ifindex, link_local, ipv4, now);
-    }
+/// The first IPv6 link-local and the first IPv4 address among those of an interface.
+fn own_addresses(addrs: &[connected::IfaceAddr]) -> (Option<Ipv6Addr>, Option<Ipv4Addr>) {
+    let link_local = addrs.iter().find_map(|a| match a.addr {
+        IpAddr::V6(addr) if a.is_link_local() => Some(addr),
+        _ => None,
+    });
+    let ipv4 = addrs.iter().find_map(|a| match a.addr {
+        IpAddr::V4(addr) => Some(addr),
+        IpAddr::V6(_) => None,
+    });
+    (link_local, ipv4)
 }
 
 /// Whether a datagram may be a Babel packet: from a link-local address and the Babel
@@ -453,7 +547,7 @@ async fn carry_out(speaker: &mut Speaker, ifaces: &[Iface], rib: &RibSink, now: 
     }
 }
 
-/// Receive on one interface and pass the datagrams on, until the engine stops.
+/// Receive on one interface and pass the datagrams on.
 async fn receive(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Datagram>) {
     let mut buf = vec![0u8; RECV_BUF];
     loop {
@@ -485,13 +579,13 @@ async fn receive(sock: Arc<UdpSocket>, ifindex: u32, pkt_tx: mpsc::Sender<Datagr
 /// engine reports a session going down on `bfd_notify`, which the run loop turns
 /// into an immediate forget + route flush.
 async fn reconcile_bfd(
-    registered: &mut std::collections::HashSet<(IpAddr, u32)>,
+    registered: &mut HashSet<(IpAddr, u32)>,
     neighbours: &NeighbourTable,
     table: u32,
     bfd_register: &mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: &mpsc::Sender<crate::bfd_path::Target>,
 ) {
-    let active: std::collections::HashSet<(IpAddr, u32)> = neighbours
+    let active: HashSet<(IpAddr, u32)> = neighbours
         .two_way()
         .map(|n| (IpAddr::V6(n.addr), n.iface))
         .collect();
@@ -544,52 +638,6 @@ async fn send_raw(iface: &Iface, to: Option<Ipv6Addr>, data: &[u8]) -> bool {
         Ok(_) => {}
     }
     result.is_ok()
-}
-
-/// The first link-local IPv6 (`fe80::/10`) and the first IPv4 address of `ifname`, via
-/// `getifaddrs(3)`.
-fn addresses_of(ifname: &str) -> (Option<Ipv6Addr>, Option<Ipv4Addr>) {
-    let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // SAFETY: getifaddrs allocates a list into `head`; checked and freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return (None, None);
-    }
-    let mut link_local = None;
-    let mut ipv4 = None;
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node in the kernel-provided list.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() {
-            continue;
-        }
-        // SAFETY: `ifa_name` is a valid NUL-terminated C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        if name != ifname {
-            continue;
-        }
-        // SAFETY: reading sa_family is valid for any sockaddr.
-        match unsafe { (*ifa.ifa_addr).sa_family } as i32 {
-            libc::AF_INET => {
-                // SAFETY: family is AF_INET, so the sockaddr is a sockaddr_in.
-                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                ipv4 = ipv4.or(Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))));
-            }
-            libc::AF_INET6 => {
-                // SAFETY: family is AF_INET6, so the sockaddr is a sockaddr_in6.
-                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                let a = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                if a.is_unicast_link_local() {
-                    link_local = link_local.or(Some(a));
-                }
-            }
-            _ => {}
-        }
-    }
-    // SAFETY: freeing exactly the list getifaddrs allocated above.
-    unsafe { libc::freeifaddrs(head) };
-    (link_local, ipv4)
 }
 
 /// Open a non-blocking IPv6 UDP socket for Babel on `ifname`: reuse-port +
@@ -718,12 +766,111 @@ mod tests {
         assert!(!is_babel_source(&from("2001:db8::1", PORT)));
     }
 
+    fn config(originate: &[&str]) -> BabelConfig {
+        BabelConfig {
+            router_id: [1; 8],
+            interfaces: vec!["wren-absent0".into()],
+            rxcosts: BTreeMap::new(),
+            originate: originate.iter().map(|p| p.parse().unwrap()).collect(),
+            redistribute_metric: 0,
+            bfd: false,
+            vrf_table: 100,
+            limits: Limits::default(),
+        }
+    }
+
     #[test]
-    fn the_loopback_interface_has_an_ipv4_address_and_no_link_local() {
-        let (link_local, ipv4) = addresses_of("lo");
-        assert_eq!(link_local, None);
-        assert_eq!(ipv4, Some(Ipv4Addr::LOCALHOST));
-        assert_eq!(addresses_of("no-such-interface"), (None, None));
+    fn an_interface_sends_from_its_first_addresses() {
+        let addrs = [
+            "2001:db8::1",
+            "192.0.2.1",
+            "fe80::1",
+            "fe80::2",
+            "192.0.2.2",
+        ];
+        let addrs = addrs.map(|addr| connected::IfaceAddr {
+            addr: addr.parse().unwrap(),
+            len: 24,
+            other_end: None,
+            loopback: false,
+        });
+        let link_local = Some("fe80::1".parse().unwrap());
+        let ipv4 = Some(Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(own_addresses(&addrs), (link_local, ipv4));
+        assert_eq!(own_addresses(&[]), (None, None));
+    }
+
+    /// Our own networks come and go with their interfaces, for the neighbours and in the
+    /// RIB. What is configured stays, and a network on two links moves to the other one.
+    #[test]
+    fn own_networks_follow_the_interfaces() {
+        let cfg = config(&["10.3.0.0/24"]);
+        let mut interfaces = Interfaces::new(&cfg, mpsc::channel(1).0);
+        let mut speaker = Speaker::new([1; 8], 1, Limits::default(), 0);
+        speaker.originate(cfg.originate[0], Origin::Local, 0, 0);
+        let prefix = |p: &str| p.parse::<Prefix>().unwrap();
+        let mut replace = |networks: &[(&str, &str)]| {
+            let networks = networks.iter().map(|(p, i)| (prefix(p), i.to_string()));
+            let updates = interfaces.replace_networks(networks.collect(), &mut speaker, 0);
+            let updates = updates.into_iter().map(|update| match update {
+                RouteUpdate::Announce(r) => {
+                    assert_eq!((r.protocol, r.table), (Protocol::Connected, 100));
+                    format!("+{} {}", r.prefix, r.nexthops[0].iface.as_ref().unwrap())
+                }
+                RouteUpdate::Withdraw { prefix, table, .. } => {
+                    assert_eq!(table, 100);
+                    format!("-{prefix}")
+                }
+            });
+            let updates = updates.collect::<Vec<_>>().join(" ");
+            let originated = ["10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24"];
+            (updates, originated.map(|p| speaker.originates(prefix(p))))
+        };
+
+        let all = [
+            ("10.1.0.0/24", "eth0"),
+            ("10.2.0.0/24", "eth0"),
+            ("10.3.0.0/24", "eth0"),
+        ];
+        let added = "+10.1.0.0/24 eth0 +10.2.0.0/24 eth0 +10.3.0.0/24 eth0";
+        assert_eq!(replace(&all), (added.into(), [true, true, true]));
+        assert_eq!(replace(&all), (String::new(), [true, true, true]));
+        let changes = "-10.1.0.0/24 -10.3.0.0/24 +10.2.0.0/24 eth1";
+        let moved = replace(&[("10.2.0.0/24", "eth1")]);
+        assert_eq!(moved, (changes.into(), [false, true, true]));
+        assert_eq!(replace(&[]), ("-10.2.0.0/24".into(), [false, false, true]));
+    }
+
+    /// A missing interface neither ends the engine nor keeps it from answering, and it
+    /// still ends when it is told to.
+    #[tokio::test]
+    async fn the_engine_waits_for_a_missing_interface() {
+        let (updates, _routes) = mpsc::channel(8);
+        let (_redist, redist) = mpsc::channel(1);
+        let (ask, queries) = mpsc::channel(1);
+        let (register, _commands) = mpsc::channel(1);
+        let (notify, downs) = mpsc::channel(1);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let engine = tokio::spawn(run(
+            config(&[]),
+            updates,
+            redist,
+            queries,
+            register,
+            notify,
+            downs,
+            shutdown,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        let query = BabelQueryRequest {
+            query: BabelQuery::Neighbors,
+            respond,
+        };
+        assert!(ask.send(query).await.is_ok(), "the engine has ended");
+        assert_eq!(answer.await.unwrap(), "no babel neighbours\n");
+        stop.send_replace(true);
+        engine.await.unwrap().unwrap();
     }
 
     /// The engine hears of it when a packet was not sent, so an interface that cannot send
@@ -736,6 +883,8 @@ mod tests {
             name: "gone0".into(),
             ifindex: NO_SUCH_INTERFACE,
             sock: Arc::new(sock),
+            receiver: Receiver::new(tokio::spawn(async {})),
+            can_send: true,
             is_failing: AtomicBool::new(false),
         }];
         let (updates, _rx) = mpsc::channel(8);
