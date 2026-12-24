@@ -88,7 +88,9 @@ sleep 0.3
 setup 1; in_b bash -c "setup 2"; in_c bash -c "setup 3"
 in_switch ip link add br0 type bridge
 in_switch ip link set br0 up
-ip link add ab type veth peer name porta netns "$SPID"
+# With its own number: the kernel can take up to a second to report the loss of the carrier on
+# a veth that has the same number as its peer in the other namespace.
+ip link add ab index 100 type veth peer name porta netns "$SPID"
 in_b ip link add ba type veth peer name portb netns "$SPID"
 for port in porta portb; do in_switch ip link set "$port" master br0 up; done
 ip link add ac type veth peer name ca netns "$CPID"
@@ -105,9 +107,9 @@ node=1; start "$WREN" -c "$WORK/1.toml" --backend kernel --socket "$WORK/1.sock"
 node=2; start nsenter -t "$BPID" -n "$WREN" -c "$WORK/2.toml" --backend kernel --socket "$WORK/2.sock"
 node=3; start in_c "$WREN" -c "$WORK/3.toml" --backend kernel --socket "$WORK/3.sock"
 await "the direct path is used and the other is ready" 90 ready
-# Full is not enough for the other path: a router refuses the LSA with the new link if it
-# follows the one before within a second (MinLSArrival), and has it when it is sent again
-# after 5 seconds.
+# Full is not enough for the other path. A router gets the old Router-LSA of its neighbour in
+# the exchange and the one with the new link right after it. It refuses the second one within
+# a second of the first (MinLSArrival), and has it when it is sent again after 5 seconds.
 sleep 7
 
 pinging 5
