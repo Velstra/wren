@@ -1474,26 +1474,23 @@ impl Ospf {
         let mut reflood_ext = Vec::new();
         for lsa in upd.lsas {
             let scope = lsa.header.ls_type.scope();
-            // MinLSArrival (RFC 2328 §13 step 5a, RFC 5340) protects the flooded
-            // scopes: an install-time slot keyed exactly like `lsa_seqs`
-            // (`(area, key)` / `(AS_SCOPE, key)`). Link-local LSAs are single-hop
-            // and never reflooded, so they are not a storm vector and are left
-            // unthrottled.
+            // MinLSArrival (RFC 2328 §13 step 5a, RFC 5340): when we installed what we
+            // hold, by scope. For a Link-LSA that is the link, by our Interface ID, since we
+            // can have two interfaces on the same one.
             let arrival_scope = match scope {
-                wren_ospfv3::lsa::Scope::As => Some(AS_SCOPE),
-                wren_ospfv3::lsa::Scope::LinkLocal => None,
-                _ => Some(area),
+                wren_ospfv3::lsa::Scope::As => AS_SCOPE,
+                wren_ospfv3::lsa::Scope::LinkLocal => Ipv4Addr::from(self.ifaces[idx].interface_id),
+                _ => area,
             };
             let on_request_list = self.ifaces[idx]
                 .neighbors
                 .get(&nbr_id)
                 .map(|n| n.request_list.contains_key(&lsa.key()))
                 .unwrap_or(false);
-            let db_copy_age_since_install = arrival_scope.and_then(|s| {
-                self.lsa_installed_at
-                    .get(&(s, lsa.key()))
-                    .map(|&at| now.saturating_sub(at).min(u16::MAX as u64) as u16)
-            });
+            let db_copy_age_since_install = self
+                .lsa_installed_at
+                .get(&(arrival_scope, lsa.key()))
+                .map(|&at| now.saturating_sub(at).min(u16::MAX as u64) as u16);
             // A duplicate the neighbour floods back while we are retransmitting it
             // is an implied acknowledgment (§13 step 7a, RFC 5340).
             let on_retransmit_list = self.ifaces[idx]
@@ -1541,13 +1538,11 @@ impl Ospf {
                                 reclaim_self = true;
                                 continue;
                             }
-                            // Link-LSAs are single-hop: install, ack, never reflood.
-                            // But the others on the link have described it as well, and
-                            // this answers what we asked them (§13.3 step 1b).
-                            for n in self.ifaces[idx].neighbors.values_mut() {
-                                n.takes_flooded(&lsa.header);
-                            }
+                            // Never to another link. On this one the routers without an
+                            // adjacency with each other have it from us only.
+                            self.flood_out(&lsa, src_addr, |i, _| i == idx).await;
                             self.ifaces[idx].link_lsdb.install(lsa);
+                            self.lsa_installed_at.insert((arrival_scope, key), now);
                         }
                         wren_ospfv3::lsa::Scope::As => {
                             if !third_party {
@@ -2490,6 +2485,12 @@ impl Ospf {
             let maxaged = self.areas.get_mut(&area).unwrap().lsdb.age(secs);
             for key in maxaged {
                 self.areas.get_mut(&area).unwrap().lsdb.remove(&key);
+                changed = true;
+            }
+        }
+        for iface in &mut self.ifaces {
+            for key in iface.link_lsdb.age(secs) {
+                iface.link_lsdb.remove(&key);
                 changed = true;
             }
         }
@@ -4251,9 +4252,93 @@ mod tests {
         assert_eq!(last_dd(&low).interface_mtu, 1500);
     }
 
-    /// A Link-LSA is not flooded on, but every neighbour on the link describes it, and
-    /// the first copy answers all of them (§13.3 step 1b). A request left over would
-    /// make the next copy a BadLSReq and start that exchange over.
+    fn link_lsa(router: Ipv4Addr, seq: i32, age: u16) -> Lsa {
+        let mut lsa = router_lsa([0, 0, 0, 7], router.octets(), 1);
+        lsa.header.ls_type = LsType::Link;
+        lsa.header.ls_seq = seq;
+        lsa.header.ls_age = age;
+        lsa.body = LsaBody::Link(LinkLsa {
+            router_priority: 0,
+            options: SELF_OPTIONS,
+            link_local_address: "fe80::3".parse().unwrap(),
+            prefixes: Vec::new(),
+        });
+        lsa.stamp();
+        lsa
+    }
+
+    /// Two routers that are neither the designated router nor the backup have no adjacency
+    /// with each other, and get the Link-LSA with the next hop from those (RFC 5340 §4.5.2).
+    #[tokio::test]
+    async fn a_link_lsa_is_flooded_to_the_others_on_its_link_only() {
+        const THIRD: Ipv4Addr = Ipv4Addr::new(3, 3, 3, 3);
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let full = |iface: &mut Iface, id| {
+            let mut n = Ospf3Neighbor::new(id, "::2".parse().unwrap(), 0);
+            n.fsm.state = NeighborState::Full;
+            iface.neighbors.insert(id, n);
+        };
+        attach(&mut speaker, BACKBONE, 2);
+        full(&mut speaker.ifaces[0], THIRD);
+        full(&mut speaker.ifaces[1], THIRD);
+        let from = speaker.ifaces[0].neighbors.get_mut(&HIGH).unwrap();
+        from.fsm.state = NeighborState::Full;
+        from.addr = "::1".parse().unwrap();
+        // What is sent again until it is acknowledged.
+        let pending = |speaker: &Ospf, idx: usize, id| {
+            let list = &speaker.ifaces[idx].neighbors[&id].retransmit_list;
+            let lsas = list.values().filter(|l| l.header.ls_type == LsType::Link);
+            lsas.map(|l| (l.header.ls_seq, l.header.ls_age))
+                .collect::<Vec<_>>()
+        };
+
+        // The second one comes sooner than MinLSArrival (RFC 2328 §13 step 5a), and the last
+        // one withdraws the LSA.
+        for (at, seq, age, sent) in [
+            (100, 5, 1, (5, 1)),
+            (100, 6, 1, (5, 1)),
+            (105, 6, 1, (6, 1)),
+            (110, 6, MAX_AGE, (6, MAX_AGE)),
+        ] {
+            let lsa = link_lsa(HIGH, seq, age);
+            let key = lsa.key();
+            let update = LinkStateUpdate { lsas: vec![lsa] };
+            speaker.handle_lsu(0, HIGH, update, at).await;
+            assert_eq!(pending(&speaker, 0, THIRD), [sent]);
+            assert_eq!(pending(&speaker, 0, HIGH), [], "back to the sender");
+            assert_eq!(pending(&speaker, 1, THIRD), [], "to another link");
+            assert!(speaker.ifaces[1].link_lsdb.get(&key).is_none());
+        }
+
+        let key = link_lsa(HIGH, 6, MAX_AGE).key();
+        speaker.remove_withdrawn();
+        assert!(speaker.ifaces[0].link_lsdb.get(&key).is_some());
+        let ack = LinkStateAck {
+            lsa_headers: vec![link_lsa(HIGH, 6, MAX_AGE).header],
+        };
+        speaker.handle_lsack(0, THIRD, &ack);
+        speaker.remove_withdrawn();
+        assert!(speaker.ifaces[0].link_lsdb.get(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_link_lsa_of_a_router_that_is_gone_ages_out() {
+        let mut speaker = speaker(LOW, HIGH, 1500, 0).await;
+        let lsa = link_lsa(HIGH, 5, 10);
+        speaker.ifaces[0].link_lsdb.install(lsa.clone());
+        let age = |speaker: &Ospf| {
+            let lsa = speaker.ifaces[0].link_lsdb.get(&lsa.key());
+            lsa.map(|l| l.header.ls_age)
+        };
+        speaker.age_lsdbs(100).await;
+        assert_eq!(age(&speaker), Some(110));
+        speaker.age_lsdbs(MAX_AGE - 110).await;
+        assert_eq!(age(&speaker), None);
+    }
+
+    /// Every neighbour on the link describes a Link-LSA, and the first copy answers all of
+    /// them (§13.3 step 1b). A request left over would make the next copy a BadLSReq and
+    /// start that exchange over.
     #[tokio::test]
     async fn a_link_lsa_answers_the_requests_to_all_neighbours_on_the_link() {
         const LOW: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
