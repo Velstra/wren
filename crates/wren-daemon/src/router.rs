@@ -20,6 +20,7 @@ use wren_filter::{Decision, Filter};
 use wren_netlink::KernelEvent;
 
 use crate::ecmp::{self, installed_paths, Installed, PathStates};
+use crate::ended::{self, FailedEngines};
 use crate::fib::FibHandle;
 use crate::fibwatch::{calls_for_pass, Throttle, Trigger};
 use crate::monitor::{fanout, Feed, Subscriber};
@@ -68,6 +69,17 @@ pub struct ReloadStatus {
     pub failed_routes: Vec<FailedRoute>,
     /// Internal admission barrier; not part of the public receipt grammar.
     pub in_flight: bool,
+    /// The engines that are configured but down. [`Self::shown`] adds them to `state` and
+    /// `detail`, which describe the routes only.
+    pub failed_engines: FailedEngines,
+    /// The latest generation that the engines were told to follow. That comes after the
+    /// router has adopted it.
+    pub followed: u64,
+    /// When engines were started for a reload the last time.
+    pub started_at: Option<Instant>,
+    /// The generation before this one, if it was done when this one was admitted: whoever
+    /// waits for it may not have looked in time.
+    pub previous: Option<Box<ReloadStatus>>,
 }
 
 /// A prefix the kernel FIB did not take in a completed reconciliation pass:
@@ -95,7 +107,56 @@ impl ReloadStatus {
             detail: None,
             failed_routes: Vec::new(),
             in_flight: false,
+            failed_engines: FailedEngines::new(),
+            followed: 0,
+            started_at: None,
+            previous: None,
         }
+    }
+
+    /// Admit the next generation.
+    pub fn admit(&mut self, generation: u64, pending_prefixes: usize) {
+        self.previous = self.is_done().then(|| {
+            Box::new(ReloadStatus {
+                previous: None,
+                ..self.clone()
+            })
+        });
+        self.generation = generation;
+        self.state = "pending";
+        self.pending_prefixes = pending_prefixes;
+        self.detail = None;
+        self.in_flight = true;
+    }
+
+    /// Whether everything that belongs to this generation has been applied, which only
+    /// leaves out what is named.
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, "converged" | "degraded") && self.followed == self.generation
+    }
+
+    /// The status of `generation`, unless that was replaced before it was done.
+    pub fn of(&self, generation: u64) -> Option<Self> {
+        if self.generation == generation {
+            return Some(self.clone());
+        }
+        let previous = self.previous.as_ref();
+        let done = previous.filter(|done| done.generation == generation)?;
+        Some(Self {
+            // Its engines run on.
+            failed_engines: self.failed_engines.clone(),
+            ..(**done).clone()
+        })
+    }
+
+    /// State and detail as users see them.
+    fn shown(&self) -> (&'static str, Option<String>) {
+        let is_applied = matches!(self.state, "converged" | "degraded");
+        // What failed before may be started right now.
+        if is_applied && !self.is_done() {
+            return ("pending", self.detail.clone());
+        }
+        ended::add_to_status(&self.failed_engines, self.state, self.detail.clone())
     }
 
     /// This generation after a pass. A static route the kernel refuses keeps it
@@ -134,12 +195,12 @@ impl ReloadStatus {
             ),
         };
         Self {
-            generation: self.generation,
             state,
             pending_prefixes: failed.len(),
             detail,
             failed_routes,
             in_flight: false,
+            ..self.clone()
         }
     }
 
@@ -160,16 +221,17 @@ impl ReloadStatus {
     pub fn is_adopted(&self) -> bool {
         // Only a pass that could not be completed names no route.
         let known = self.state != "pending" || !self.failed_routes.is_empty();
-        known && self.state != "rejected" && !self.in_flight
+        known && !self.in_flight
     }
 
     pub fn render(&self) -> String {
+        let (state, detail) = self.shown();
         let mut text = format!(
-            "scope routing\ngeneration {}\nstate {}\npending-prefixes {}\n",
-            self.generation, self.state, self.pending_prefixes
+            "scope routing\ngeneration {}\nstate {state}\npending-prefixes {}\n",
+            self.generation, self.pending_prefixes
         );
-        if let Some(detail) = &self.detail {
-            // Details are fixed diagnostics, never configuration contents.
+        if let Some(detail) = detail {
+            // Fixed diagnostics and the errors of engines, never configuration contents.
             let _ = writeln!(text, "detail {}", detail.replace(['\n', '\r'], " "));
         }
         for failed in self.failed_routes.iter().take(MAX_REPORTED_FAILURES) {
@@ -477,6 +539,8 @@ pub enum RouteUpdate {
         /// The source discriminator within that protocol.
         source: u64,
     },
+    /// The engine with this name ended and nothing takes its place: withdraw its routes.
+    Ended(&'static str),
 }
 
 /// A read-only question for the router about its current state, posed over the
@@ -625,17 +689,13 @@ pub async fn run(
                     // steady state `try_recv` returns empty immediately, so a lone
                     // update behaves exactly as before with no added latency.
                     let mut coalesced: BTreeMap<(u32, Prefix), FibChange> = BTreeMap::new();
-                    if let Some(change) = ingest(rib, first, &imports, &mut refusals) {
-                        coalesced.insert(fib_key(&change), change);
-                    }
+                    fold(rib, first, &imports, &mut refusals, &mut coalesced);
                     let mut drained = 0;
                     while drained < MAX_COALESCE_BATCH {
                         match updates.try_recv() {
                             Ok(u) => {
                                 drained += 1;
-                                if let Some(change) = ingest(rib, u, &imports, &mut refusals) {
-                                    coalesced.insert(fib_key(&change), change);
-                                }
+                                fold(rib, u, &imports, &mut refusals, &mut coalesced);
                             }
                             Err(_) => break, // channel empty (or closed — recv() catches close)
                         }
@@ -723,6 +783,7 @@ pub async fn run(
                 publish_completion(&status, generation, &failed, &pass, &mut statics);
                 trigger.finish(Instant::now(), log.settled(&pass));
                 managed.retain(|key| failed.contains(key) || exported.contains_key(key));
+                let_a_reload_in().await;
             }
             Some(mut events) = kernel_events.recv() => {
                 // Take everything queued: a bulk update announces more routes per
@@ -876,7 +937,7 @@ impl Pass {
 
 /// No reload is admitted during a pass, and with enough updates one pass follows another at
 /// once. The daemon runs the router and admits reloads in the same task, so it sees the end
-/// of a pass only if the router pauses there.
+/// of a pass only if the router pauses there. The engines follow a reload then, too.
 async fn let_a_reload_in() {
     tokio::task::yield_now().await;
 }
@@ -901,7 +962,7 @@ fn publish_completion(
     let mut complete = false;
     status.send_modify(|current| {
         // An older in-flight generation must not overwrite a newer admission.
-        if current.generation == generation && current.state != "rejected" {
+        if current.generation == generation {
             *current = current.after(failed, pass, statics);
             complete = current.state != "pending";
         }
@@ -1591,6 +1652,30 @@ pub fn render_routes(
     }
 }
 
+/// Fold one update into the RIB and its best-path changes into `changes`.
+fn fold(
+    rib: &mut Rib,
+    update: RouteUpdate,
+    imports: &ImportFilters,
+    refusals: &mut Refusals,
+    changes: &mut BTreeMap<(u32, Prefix), FibChange>,
+) {
+    let keyed = |change: FibChange| (fib_key(&change), change);
+    let RouteUpdate::Ended(engine) = update else {
+        changes.extend(ingest(rib, update, imports, refusals).map(keyed));
+        return;
+    };
+    let withdrawn = ended::withdraw_routes(engine, rib);
+    if !withdrawn.is_empty() {
+        info!(
+            protocol = engine,
+            routes = withdrawn.len(),
+            "routes of the stopped engine withdrawn"
+        );
+    }
+    changes.extend(withdrawn.into_iter().map(keyed));
+}
+
 /// Fold one protocol update into the RIB and, if the best path changed, program
 /// the forwarding plane. An announced route is first run through its protocol's
 /// import filter (if any): a rejected route is dropped — and any prior candidate
@@ -1631,6 +1716,8 @@ fn ingest(
             protocol,
             source,
         } => rib.withdraw(table, prefix, protocol, source),
+        // For `fold`: these are not about one route.
+        RouteUpdate::Ended(_) => None,
     }
 }
 
@@ -3721,7 +3808,7 @@ mod tests {
             pending_prefixes: 0,
             detail: None,
             failed_routes: Vec::new(),
-            in_flight: false,
+            ..ReloadStatus::startup()
         });
         publish_completion(
             &status,
@@ -4600,6 +4687,7 @@ mod tests {
     /// The ends of a running router loop that a test drives.
     struct Driver {
         kernel: SharedKernel,
+        updates: mpsc::Sender<RouteUpdate>,
         events: mpsc::Sender<Vec<KernelEvent>>,
         queries: mpsc::Sender<QueryRequest>,
         reloads: mpsc::Sender<RouterReload>,
@@ -4611,8 +4699,7 @@ mod tests {
         /// Reload with `statics` configured, up to the state after the first pass.
         async fn reload(&mut self, statics: &[Route]) -> ReloadStatus {
             let mut receipt = self.status.borrow().clone();
-            receipt.generation += 1;
-            (receipt.state, receipt.in_flight) = ("pending", true);
+            receipt.admit(receipt.generation + 1, statics.len());
             let reload = RouterReload {
                 generation: receipt.generation,
                 statics: statics.to_vec(),
@@ -4690,6 +4777,7 @@ mod tests {
         let driver = async {
             driver(Driver {
                 kernel,
+                updates: updates.clone(),
                 events,
                 queries,
                 reloads,
@@ -4700,6 +4788,95 @@ mod tests {
             drop(updates);
         };
         tokio::join!(router, driver);
+    }
+
+    /// The routes of an engine that ends go, those of others stay. Its failure is shown as
+    /// long as it is down, whatever else happens to the routes.
+    #[tokio::test]
+    async fn an_ended_engine_leaves_no_routes_and_its_failure_is_shown() {
+        with_router(
+            SharedKernel::default(),
+            &installed_routes(),
+            |mut ends| async move {
+                let kernel = ends.kernel.clone();
+                let protocols = || {
+                    kernel.with(|kernel| {
+                        let installed = kernel.inner.installed.values();
+                        installed.map(|route| route.protocol).collect::<Vec<_>>()
+                    })
+                };
+                let reporter = ended::Reporter::new(
+                    ends.updates.clone(),
+                    ends.admission.clone(),
+                    watch::Sender::new(false),
+                );
+                let end = |engine, result| reporter.watch(engine, tokio::spawn(async { result }));
+
+                // OSPF for IPv4 has no routes here, the ones of OSPFv3 are not its own.
+                end("ospf", Ok(())).await.unwrap();
+                ends.show_routes().await;
+                assert!(protocols().contains(&Protocol::Ospf));
+                assert!(ends.status.borrow().render().contains("state converged\n"));
+
+                let no_socket = Err(anyhow::anyhow!("no socket\nfor eth0"));
+                end("ospf3", no_socket).await.unwrap();
+                let shown = "state degraded\npending-prefixes 0\n\
+                detail ospf3 stopped: no socket for eth0; reload or restart wren\n";
+                assert!(ends.status.borrow().render().ends_with(shown));
+                let left = [Protocol::Bgp, Protocol::Static, Protocol::Static];
+                let gone = async {
+                    loop {
+                        let mut installed = protocols();
+                        installed.sort_by_key(|protocol| protocol.name());
+                        if installed == left {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(PROMPT, gone).await.unwrap();
+
+                // One that had no routes is shown as well.
+                end("pim", Err(anyhow::anyhow!("no"))).await.unwrap();
+                let both = "for eth0; reload or restart wren; pim stopped: no; restart wren\n";
+                assert!(ends.status.borrow().render().ends_with(both));
+
+                // While a reload is under way as well, which is not done before the engines
+                // follow it.
+                let mut status = ends.reload(&installed_routes()[..1]).await;
+                assert!(status.is_adopted() && !status.is_done());
+                assert!(status.render().contains("state pending\n"));
+                status.followed = status.generation;
+                assert!(status.render().contains("state degraded\n"));
+                assert!(status.render().ends_with(both));
+            },
+        )
+        .await;
+    }
+
+    /// A later generation does not hide how the one before it ended.
+    #[test]
+    fn a_finished_generation_is_known_until_the_next_but_one() {
+        let mut status = ReloadStatus::startup();
+        status.admit(1, 0);
+        assert_eq!(status.of(0).unwrap().state, "converged");
+        status.state = "converged";
+        status.failed_engines.insert("rip", "no socket".into());
+        // The engines did not follow it.
+        let mut unfinished = status.clone();
+        unfinished.admit(2, 0);
+        assert_eq!(unfinished.of(1), None);
+
+        status.followed = 1;
+        status.admit(2, 0);
+        // Its failure is repaired by now.
+        status.failed_engines.clear();
+        let first = status.of(1).unwrap();
+        assert!(first.is_done());
+        assert!(first.render().contains("generation 1\nstate converged\n"));
+        assert_eq!(status.of(2).unwrap().state, "pending");
+        status.admit(3, 0);
+        assert_eq!((status.of(1), status.of(2)), (None, None));
     }
 
     /// [`with_router`] with `installed_routes` in RIB and kernel.

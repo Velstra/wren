@@ -65,6 +65,8 @@ What `show reload` reports, and whether `wren reload` succeeds, depends on what 
 | Learned, or static and unchanged | `degraded`, `detail applied; 2 routes pending` | succeeds |
 | Static, and added or changed by this reload | `pending` | fails after 30 s |
 
+A protocol that [stopped with an error](monitoring.md#stopped-protocols) makes the state `degraded` as well.
+
 A new static route Linux refuses may be a mistake; an old one has usually lost its link. The comparison is with the last configuration that was applied completely, so repeating a failed reload fails again until the route is installed or Wren restarts. A new static route behind a better route for the same prefix is not tried, and counts as applied. In both cases the rest of the file takes effect, changed protocol settings included; put the previous file back and reload to undo it.
 
 At startup there is nothing to compare with. Refused routes leave the state `degraded`, and a later reload that does not change them succeeds. A service manager sees a running daemon, so check `wren show reload` after a start if something depends on a particular route. It names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
