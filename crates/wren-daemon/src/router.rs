@@ -99,7 +99,8 @@ impl ReloadStatus {
     }
 
     /// This generation after a pass. Routes the kernel refuses leave it `degraded`, which
-    /// ends the reload; the status names them, static ones first.
+    /// ends the reload; the status names them, static ones first. A static route that could
+    /// not be written is a failure instead: a reload that waits goes on waiting.
     fn after(&self, failed: &BTreeSet<(u32, Prefix)>, pass: &Pass, statics: &Statics) -> Self {
         let pending = statics.missing(failed).len();
         let is_static = |route: &FailedRoute| route.protocol == Protocol::Static;
@@ -115,7 +116,12 @@ impl ReloadStatus {
                 Some("forwarding-plane reconciliation incomplete; retry scheduled".into()),
                 Vec::new(),
             ),
-            Pass::Refused(routes) => (
+            Pass::Failed(routes) if self.state == "pending" => (
+                "pending",
+                Some("a static route could not be written; retry scheduled".into()),
+                statics_first(routes),
+            ),
+            Pass::Refused(routes) | Pass::Failed(routes) => (
                 "degraded",
                 Some(match pending {
                     1 => "applied; 1 route pending".into(),
@@ -184,8 +190,9 @@ impl ReloadStatus {
 struct Statics {
     /// Those of the running configuration.
     current: BTreeMap<(u32, Prefix), Route>,
-    /// Those of `current` that the kernel refuses. They are not in the RIB, so that no
-    /// protocol passes them on and a learned route can stand in. Every pass tries them.
+    /// Those of `current` that the kernel refuses or was not asked about yet. They are not
+    /// in the RIB, so that no protocol passes them on and a learned route can stand in.
+    /// Every pass tries them.
     held_back: BTreeMap<(u32, Prefix), Route>,
 }
 
@@ -254,7 +261,10 @@ impl Statics {
         let mut replaced = BTreeSet::new();
         for refused in routes {
             let key = (refused.table, refused.prefix);
-            if !log.turned_down(&key) || exported.contains_key(&key) {
+            // A route that is out of place without an error was changed by someone else
+            // during the pass.
+            let has_path = |route: &Route| route.protocol == Protocol::Static;
+            if !log.errors.contains_key(&key) || exported.get(&key).is_some_and(has_path) {
                 continue;
             }
             let best = rib.best_in(key.0, &key.1);
@@ -274,11 +284,11 @@ impl Statics {
     }
 
     /// `pass` with the routes held back among the refused ones.
-    fn with_held_back(&self, pass: Pass) -> Pass {
+    fn with_held_back(&self, pass: Pass, log: &PassLog) -> Pass {
         let mut routes = match pass {
             Pass::Unknown => return Pass::Unknown,
             Pass::Converged => Vec::new(),
-            Pass::Refused(routes) => routes,
+            Pass::Refused(routes) | Pass::Failed(routes) => routes,
         };
         let is_held = |r: &FailedRoute| {
             r.protocol == Protocol::Static && self.held_back.contains_key(&(r.table, r.prefix))
@@ -290,8 +300,15 @@ impl Statics {
             protocol: route.protocol,
         }));
         routes.sort_by_key(|route| (route.table, route.prefix));
+        let is_failure = |route: &FailedRoute| {
+            let error = log.errors.get(&(route.table, route.prefix));
+            route.protocol == Protocol::Static
+                && error.is_some_and(|error| error.kind == FibErrorKind::Failed)
+        };
         if routes.is_empty() {
             Pass::Converged
+        } else if routes.iter().any(is_failure) {
+            Pass::Failed(routes)
         } else {
             Pass::Refused(routes)
         }
@@ -786,10 +803,10 @@ pub async fn run(
                     }
                 }
                 for (key, route) in &next {
+                    // The pass asks the kernel first, so that a learned route keeps
+                    // its place if this one is refused.
                     if statics.current.get(key) != Some(route) {
-                        if let Some(change) = staged.update(route.clone()) {
-                            changes.insert(*key, change);
-                        }
+                        statics.held_back.insert(*key, route.clone());
                     }
                 }
                 *rib = staged;
@@ -935,7 +952,7 @@ impl PassLog {
         match pass {
             Pass::Converged => true,
             Pass::Unknown => false,
-            Pass::Refused(routes) => routes
+            Pass::Refused(routes) | Pass::Failed(routes) => routes
                 .iter()
                 .all(|route| self.turned_down(&(route.table, route.prefix))),
         }
@@ -951,6 +968,9 @@ enum Pass {
     /// The pass completed — every write was followed by a readback — and the
     /// kernel did not take these routes. They stay in the failed set.
     Refused(Vec<FailedRoute>),
+    /// The same, but a static route is missing for a reason other than its gateway or
+    /// link: the kernel had no memory, or the daemon lacks a permission.
+    Failed(Vec<FailedRoute>),
     /// An inventory or readback failed, or a write failed in a way the
     /// readback did not settle: the state of the selected prefixes is unknown.
     Unknown,
@@ -1149,7 +1169,7 @@ async fn reconcile_with_statics(
         .await;
     }
     log.end();
-    statics.with_held_back(pass)
+    statics.with_held_back(pass, log)
 }
 
 /// Reconcile against actual owned identities, not the success cache. An install
@@ -4114,7 +4134,7 @@ mod tests {
         let configured = static_route("198.51.100.0/24");
         let fib = RefusingFib {
             inner: MemoryFib::default(),
-            kind: FibErrorKind::Failed,
+            kind: FibErrorKind::Unreachable,
             refuse: vec![configured.prefix],
         };
         let (outcome, installed) = reload_outcome(fib, vec![], vec![configured]).await;
@@ -4568,6 +4588,8 @@ mod tests {
         added_meanwhile: Option<Route>,
         /// Links that are gone: a route with a path over one of them is refused.
         missing_links: Vec<&'static str>,
+        /// Wren may not write routes, whatever they are.
+        denied: bool,
         dumps: usize,
         installs: usize,
         removals: usize,
@@ -4579,6 +4601,9 @@ mod tests {
 
     impl Kernel {
         fn reachable(&self, route: &Route) -> Result<(), wren_core::FibError> {
+            if self.denied {
+                return Err(wren_core::FibError::new("Operation not permitted"));
+            }
             let missing = |hop: &NextHop| {
                 let link = hop.iface.as_deref().unwrap_or_default();
                 self.missing_links.contains(&link)
@@ -4709,18 +4734,23 @@ mod tests {
         /// Whether the static route is announced to the other protocol now, and whether
         /// it ever was since the last call. Every message says how the prefix stands.
         async fn announced(&mut self, prefix: Prefix) -> (bool, bool) {
-            let (mut now, mut ever) = (false, false);
+            let told = self.told(prefix).await;
+            (told.last() == Some(&true), told.contains(&true))
+        }
+
+        /// What the other protocol is told about `prefix` since the last call: whether it
+        /// is announced or withdrawn, message by message.
+        async fn told(&mut self, prefix: Prefix) -> Vec<bool> {
+            let mut told = Vec::new();
             let quiet = Duration::from_millis(100);
             while let Ok(message) = tokio::time::timeout(quiet, self.redistributed.recv()).await {
                 match message.expect("the router runs") {
-                    Redistribution::Announce(route) if route.prefix == prefix => {
-                        (now, ever) = (true, true);
-                    }
-                    Redistribution::Withdraw(gone) if gone == prefix => now = false,
+                    Redistribution::Announce(route) if route.prefix == prefix => told.push(true),
+                    Redistribution::Withdraw(gone) if gone == prefix => told.push(false),
                     _ => {}
                 }
             }
-            (now, ever)
+            told
         }
 
         /// Reload with `statics` configured, up to the state after the first pass.
@@ -5013,6 +5043,57 @@ mod tests {
             ends.lose_link("wan");
             ends.events.send(vec![KernelEvent::Address]).await.unwrap();
             assert!(ends.kernel.holds(&learned, PROMPT).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_static_route_that_is_refused_leaves_the_learned_one() {
+        let [lan, _, typo] = lan_wan_and_mistake();
+        let hop = NextHop::via_dev("192.0.2.7".parse().unwrap(), "lan");
+        let learned = Route::new(typo.prefix, Protocol::Bgp, vec![hop], 10);
+        for denied in [false, true] {
+            let (learned, statics) = ([learned.clone()], [lan.clone(), typo.clone()]);
+            with_router(
+                without(&["typo"]),
+                std::slice::from_ref(&lan),
+                |mut ends| async move {
+                    let update = RouteUpdate::Announce(learned[0].clone());
+                    ends.updates.send(update).await.unwrap();
+                    assert!(ends.kernel.holds(&learned, PROMPT).await);
+                    ends.kernel.with(|kernel| kernel.denied = denied);
+                    let status = ends.reload(&statics).await;
+                    assert_eq!(refused(&status), [typo.prefix]);
+                    assert_eq!(ends.announced(typo.prefix).await, (false, false));
+                    assert!(ends.kernel.holds(&learned, PROMPT).await);
+                },
+            )
+            .await;
+        }
+    }
+
+    /// A gateway or link that is missing now can come. Anything else is a failure.
+    #[tokio::test]
+    async fn a_reload_whose_static_route_could_not_be_written_is_not_done() {
+        let [lan, wan, _] = lan_wan_and_mistake();
+        let both = [lan.clone(), wan.clone()];
+        with_router(without(&[]), &[lan], |mut ends| async move {
+            ends.kernel.with(|kernel| kernel.denied = true);
+            let status = ends.reload(&both).await;
+            assert_eq!(
+                (status.state, refused(&status)),
+                ("pending", vec![wan.prefix])
+            );
+            assert!(!status.is_adopted());
+            assert_eq!(ends.announced(wan.prefix).await, (false, false));
+            ends.kernel.with(|kernel| kernel.denied = false);
+            assert!(ends.reaches("converged").await);
+            assert_eq!(ends.announced(wan.prefix).await, (true, true));
+            // What fails later does not take a reload back.
+            ends.kernel.with(|kernel| kernel.denied = true);
+            ends.lose_link("wan");
+            ends.events.send(vec![KernelEvent::Address]).await.unwrap();
+            assert!(ends.reaches("degraded").await);
         })
         .await;
     }

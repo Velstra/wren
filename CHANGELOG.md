@@ -341,7 +341,8 @@ follows [Semantic Versioning](https://semver.org/).
   routers therefore do not send traffic that this one cannot forward. A learned route
   for the same prefix is used until the static one can be installed. This includes
   `redistribute-static` of OSPFv2 and OSPFv3, and a reload that changes static routes
-  does not restart OSPFv2.
+  does not restart OSPFv2. A static route that the kernel cannot write for another
+  reason, such as a lack of memory, is not passed on either, and `wren reload` fails.
 - **Wren keeps the kernel up to date with more than about 120,000 routes.** Reading the
   kernel's table back was limited to 8 MiB, and routes of other programs and tables
   count as well. Beyond that wren changed no route in the kernel any more, although its

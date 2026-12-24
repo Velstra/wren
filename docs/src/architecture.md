@@ -62,6 +62,10 @@ A static route of which Linux has no path is not passed on: protocols that redis
 
 A refused route makes neither a start nor a reload fail, because Wren cannot tell a mistyped gateway from an uplink without a link. The rest of the file takes effect, `wren reload` succeeds, and it prints `state degraded`, `detail applied; 2 routes pending` and the `failed-route` lines. A service manager sees success in both cases, so check `wren show reload` after a start or a reload if something depends on a particular route. A new static route behind a better route for the same prefix is not tried and not named. `show reload` names at most 16 routes, static ones first; `wren show routes static` shows all of them with the reason.
 
+It is a failure if Linux cannot write a static route for a reason that has nothing to do with its gateway or link, such as a lack of memory or a missing permission. The reload then stays `pending` until a retry succeeds, and `wren reload` fails after 30 s.
+
+Every comparison asks Linux again about each static route that is missing. That takes about 20 ms for 1,000 routes with different gateways, and 0.2 s for 10,000.
+
 [Startup and reload test](https://github.com/Velstra/wren/blob/main/scripts/startup-unreachable-smoke.sh), [multipath test](https://github.com/Velstra/wren/blob/main/scripts/ecmp-partial-smoke.sh)
 
 ## Interfaces that appear later {#late-interfaces}

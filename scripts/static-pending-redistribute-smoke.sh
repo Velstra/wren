@@ -68,6 +68,8 @@ expect() { # expect WHAT A-ROUTES B-ROUTES
 ip link set lo up
 setsid unshare -n -- sleep 180 & BPID=$!
 sleep 0.3
+no_dad='echo 0 >/proc/sys/net/ipv6/conf/default/accept_dad'
+sh -c "$no_dad"; in_b sh -c "$no_dad"
 ip link add ab type veth peer name ab netns "$BPID"
 ip link add wan0 type veth peer name wan0p
 ip link set wan0p up
@@ -77,13 +79,16 @@ for i in ab wan0; do in_b ip link set "$i" up; done
 ip addr add 10.0.12.1/24 dev ab; in_b ip addr add 10.0.12.2/24 dev ab
 in_b ip addr add 198.51.100.2/24 dev wan0
 ip link set ab up
+# OSPFv3 leaves out a link that has no usable link-local address when it starts.
+usable() { "$@" ip -6 -o addr show dev ab scope link -tentative | grep -q inet6; }
+for _ in $(seq 1 100); do usable env && usable in_b && break; sleep 0.1; done
 
 "$WREN" --config "$WORK/a.toml" --backend kernel --socket "$WORK/a.sock" >"$WORK/a.log" 2>&1 &
 in_b "$WREN" --config "$WORK/b.toml" --backend kernel --socket "$WORK/b.sock" >"$WORK/b.log" 2>&1 &
 
 expect "wan0 has no address" "10.77.0.0/16 ospf" "10.77.0.0/16 static"
 ip link set wan0 up
-ip addr add 192.0.2.2/24 dev wan0; ip addr add 2001:db8:1::2/64 dev wan0 nodad
+ip addr add 192.0.2.2/24 dev wan0; ip addr add 2001:db8:1::2/64 dev wan0
 expect "wan0 has its addresses" \
   "10.70.0.0/16 static,10.77.0.0/16 static,2001:db8:70::/48 static" \
   "10.70.0.0/16 ospf,10.77.0.0/16 static,2001:db8:70::/48 ospf"
