@@ -947,11 +947,7 @@ fn observed_exports(
     exported: &mut ExportedRoutes,
     subscribers: &mut Vec<Subscriber<RouteEvent>>,
 ) -> bool {
-    let mut confirmed: ExportedRoutes = exported
-        .iter()
-        .filter(|(key, _)| !keys.contains(key))
-        .map(|(key, route)| (*key, route.clone()))
-        .collect();
+    let mut confirmed = ExportedRoutes::new();
     let index = inventory_index(observed);
     for key in keys {
         if let Some(routes) = index.get(key) {
@@ -974,21 +970,18 @@ fn observed_exports(
             confirmed.insert(*key, route.clone());
         }
     }
-    for key in exported.keys().filter(|key| !confirmed.contains_key(key)) {
-        fanout(
-            subscribers,
-            RouteEvent::Withdraw {
-                table: key.0,
-                prefix: key.1,
-            },
-        );
-    }
-    for (key, route) in &confirmed {
-        if exported.get(key) != Some(route) {
-            fanout(subscribers, RouteEvent::Update(route.clone()));
+    for key in keys.iter().filter(|key| !confirmed.contains_key(key)) {
+        if exported.remove(key).is_some() {
+            let (table, prefix) = *key;
+            fanout(subscribers, RouteEvent::Withdraw { table, prefix });
         }
     }
-    *exported = confirmed;
+    for (key, route) in confirmed {
+        if exported.get(&key) != Some(&route) {
+            fanout(subscribers, RouteEvent::Update(route.clone()));
+            exported.insert(key, route);
+        }
+    }
     true
 }
 
@@ -3480,6 +3473,81 @@ mod tests {
         .await
         .converged());
         assert!(valid && exported.is_empty());
+    }
+
+    #[test]
+    fn a_batch_reports_withdrawals_then_changes_and_leaves_other_prefixes_alone() {
+        let with_metric = |prefix: &str, metric| {
+            let mut route = static_route(prefix);
+            route.metric = metric;
+            ((route.table, route.prefix), route)
+        };
+        let gone = with_metric("10.0.2.0/24", 1);
+        let same = with_metric("10.0.3.0/24", 1);
+        let changed = with_metric("10.0.1.0/24", 2);
+        let new = with_metric("10.0.4.0/24", 1);
+        let other = with_metric("10.0.0.0/24", 1);
+        let old = with_metric("10.0.1.0/24", 1);
+        let mut exported = ExportedRoutes::from([old, gone.clone(), same.clone(), other.clone()]);
+        let desired = ExportedRoutes::from([changed.clone(), same.clone(), new.clone()]);
+        let keys = BTreeSet::from([changed.0, gone.0, same.0, new.0]);
+        // The kernel lost the prefix that is not in this batch. That is for its own pass.
+        let observed: Vec<_> = desired.values().cloned().collect();
+        let (tx, mut rx) = mpsc::channel(10);
+        let mut subs = vec![Subscriber::direct(tx)];
+
+        assert!(observed_exports(
+            &desired,
+            &observed,
+            &keys,
+            &mut exported,
+            &mut subs
+        ));
+
+        let mut messages = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            use crate::monitor::Feed;
+            messages.push(match event {
+                Feed::Event(RouteEvent::Withdraw { prefix, .. }) => format!("- {prefix}"),
+                Feed::Event(RouteEvent::Update(route)) => {
+                    format!("+ {} {}", route.prefix, route.metric)
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        assert_eq!(
+            messages,
+            ["- 10.0.2.0/24", "+ 10.0.1.0/24 2", "+ 10.0.4.0/24 1"]
+        );
+        assert_eq!(exported, ExportedRoutes::from([changed, same, new, other]));
+    }
+
+    #[test]
+    fn a_prefix_with_two_routes_leaves_the_exports_of_the_whole_batch_untouched() {
+        let gone = static_route("10.0.1.0/24");
+        let twice = static_route("10.0.2.0/24");
+        let mut sibling = twice.clone();
+        sibling.metric = 99;
+        let key = |route: &Route| (route.table, route.prefix);
+        let before = ExportedRoutes::from([(key(&gone), gone.clone())]);
+        let mut exported = before.clone();
+        let desired = ExportedRoutes::from([(key(&twice), twice.clone())]);
+        let keys = BTreeSet::from([key(&gone), key(&twice)]);
+        let (tx, mut rx) = mpsc::channel(10);
+        let mut subs = vec![Subscriber::direct(tx)];
+        let observed = [twice, sibling];
+
+        assert!(!observed_exports(
+            &desired,
+            &observed,
+            &keys,
+            &mut exported,
+            &mut subs
+        ));
+
+        assert_eq!(exported, before);
+        assert!(subs.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
