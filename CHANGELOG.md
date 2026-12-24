@@ -947,27 +947,36 @@ follows [Semantic Versioning](https://semver.org/).
   was restarted.
 - **OSPFv2 translates one type-7 LSA per network,** the best one, when several ASBRs of
   an NSSA announce it. The translations of all of them replaced each other.
-- **An interface that is missing at startup no longer stops a protocol.** RIP and
-  RIPng ended for all interfaces if one of them did not exist, VRRP for all virtual
-  routers, and IGMP, MLD and PIM-SM left it out for good. BGP did not start for any
-  neighbour if one had a link-local address on such an interface (`fe80::1%wan0`).
-  All of them now start on the others and pick the missing interface up when it
-  appears. An interface that is deleted and created again is used again; before, all
-  but VRRP stayed deaf on it until a restart. RIP and RIPng withdraw the routes and
-  networks of a deleted interface at once, and follow addresses assigned or removed
-  later. OSPFv2, OSPFv3, IS-IS and Babel still need their interfaces at startup.
-- **RIP, RIPng, PIM-SM and BGP react to a link that goes down at once.** They kept
-  their neighbours, and the routes through them, until a hold or route timeout: up to
-  three minutes. Now they drop them as soon as the interface is set down or loses its
+- **An interface that is missing at startup no longer stops a protocol.** RIP,
+  RIPng, OSPFv2, OSPFv3 and IS-IS ended for all interfaces if one of them did not
+  exist, VRRP for all virtual routers, and IGMP, MLD and PIM-SM left it out for good.
+  BGP did not start for any neighbour if one had a link-local address on such an
+  interface (`fe80::1%wan0`). All of them now start on the others and pick the missing
+  interface up when it appears. An interface that is deleted and created again is used
+  again; before, all but VRRP stayed deaf on it until a restart. RIP, RIPng, OSPFv2,
+  OSPFv3 and IS-IS withdraw what depends on a deleted interface at once, and follow
+  addresses assigned or removed later, on loopbacks as well. Babel still needs its
+  interfaces at startup.
+- **RIP, RIPng, OSPFv2, OSPFv3, IS-IS, PIM-SM and BGP react to a link that goes down at
+  once.** They kept their neighbours, and the routes through them, until a dead, hold or
+  route timeout: up to three minutes. Now they drop them as soon as the interface is set down or loses its
   carrier, also during a graceful restart, and start again when it is back. A link that
-  keeps going down is held back for up to 30 seconds. RIP and RIPng no longer advertise
-  the network of an interface without a carrier. BGP does this for neighbours that are
-  directly connected. OSPFv2, OSPFv3, IS-IS and Babel still wait for missing Hellos.
-- **RIP, RIPng, BGP and multicast no longer stall on a host that creates and deletes links
+  keeps going down is held back for up to 30 seconds. The network of an interface without
+  a carrier is no longer advertised, passive interfaces included. BGP does this for
+  neighbours that are directly connected. Babel still waits for missing Hellos.
+- **An OSPF router that is no area border router any more withdraws its summaries.** The
+  other routers kept the routes through it for up to an hour.
+- **OSPFv2 and OSPFv3 withdraw what they announced for a network as its designated router,
+  also if the link was down at that moment.** When the router came back and another one had
+  the role, its neighbours kept the old Network-LSA for up to an hour, in OSPFv3 the LSA
+  with the prefixes of the network too. No route used them. Wren now ages them out 10
+  seconds after a neighbour returned them, after a restart as well.
+- **RIP, RIPng, OSPF, IS-IS, BGP and multicast no longer stall on a host that creates and deletes links
   all the time**, as one with many containers does. They read the interface addresses with
   `getifaddrs(3)`, which starts again whenever something changes: with 3000 links that
   took seconds to minutes, and the protocol did nothing else meanwhile. Wren now follows
-  the addresses as it follows the links, for BFD too.
+  the addresses as it follows the links, for BFD too. VRRP, which reads them ten times a
+  second, gives up a listing that is disturbed for the third time.
 - **IS-IS announces a link-local address that appears after its start.** The kernel only
   has one a second or two after the link came up. IS-IS did not look again, so its
   neighbours had no IPv6 next hop over that link until it was restarted.

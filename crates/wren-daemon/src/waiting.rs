@@ -14,7 +14,7 @@
 //!    exists and the engine's `open` succeeded. `open` also decides whether the addresses
 //!    the engine needs are there; an error keeps the interface waiting.
 //! 3. Read the addresses of the open interfaces and compare them with those in use
-//!    (`connected::addresses`). A failure to read them is an error, never an empty list,
+//!    (`connected::IfaceAddrs`, one reading for all). A failure to read them is an error, never an empty list,
 //!    so an engine keeps what it has.
 //!
 //! These are states, not events: a change is seen one tick later at most, and none is
@@ -76,7 +76,7 @@ impl<T> Waiting<T> {
     }
 
     /// What is still waited for.
-    #[cfg(feature = "vrrp")]
+    #[cfg(any(feature = "vrrp", test))]
     pub(crate) fn items(&self) -> impl Iterator<Item = &T> {
         self.entries.iter().map(|entry| &entry.item)
     }
@@ -130,13 +130,24 @@ impl<T> Waiting<T> {
 /// The task that receives on an interface's socket. It ends with this handle, so that it
 /// does not keep the socket of an interface the engine has let go.
 pub(crate) struct Receiver {
-    task: JoinHandle<()>,
+    /// `None` for an interface that nothing is received on.
+    task: Option<JoinHandle<()>>,
     /// Since when the interface is in use.
     since: Instant,
 }
 
 impl Receiver {
     pub(crate) fn new(task: JoinHandle<()>) -> Self {
+        Self::with(Some(task))
+    }
+
+    /// For an interface that nothing is received on.
+    #[cfg(any(feature = "ospf", test))]
+    pub(crate) fn none() -> Self {
+        Self::with(None)
+    }
+
+    fn with(task: Option<JoinHandle<()>>) -> Self {
         Receiver {
             task,
             since: Instant::now(),
@@ -145,7 +156,8 @@ impl Receiver {
 
     /// Whether the interface `name`, opened as `ifindex`, has to be opened again; logs why.
     pub(crate) fn is_lost(&self, engine: &str, name: &str, ifindex: u32) -> bool {
-        let stale = link_stale(self.task.is_finished(), ifindex, index_or(name, ifindex));
+        let ended = self.task.as_ref().is_some_and(JoinHandle::is_finished);
+        let stale = link_stale(ended, ifindex, index_or(name, ifindex));
         let down = links::went_down(name, self.since).then_some("the link went down");
         let Some(why) = stale.or(down) else {
             return false;
@@ -157,7 +169,9 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -337,7 +351,7 @@ fn of<'a>(
 }
 
 /// The sections whose protocol stops if one of its interfaces does not exist at startup.
-const NEEDED_AT_START: [&str; 4] = ["ospf", "ospf3", "isis", "babel"];
+const NEEDED_AT_START: [&str; 1] = ["babel"];
 
 /// What `wren check` says about the interfaces of enabled protocols that do not exist
 /// here, one line per protocol and interface. The file is valid all the same.
@@ -608,12 +622,6 @@ mod tests {
             "#,
         )
         .unwrap();
-        let needed = |section: &str, name: &str| {
-            format!(
-                "[{section}] interface \"{name}\" does not exist; \
-                 the protocol does not run without it"
-            )
-        };
         let starts = |section: &str, name: &str| {
             format!(
                 "[{section}] interface \"{name}\" does not exist; \
@@ -624,8 +632,8 @@ mod tests {
             missing(&cfg, |name| name == "lan0"),
             [
                 starts("rip", "wan0"),
-                needed("ospf", "wan0"),
-                needed("ospf", "tun0"),
+                starts("ospf", "wan0"),
+                starts("ospf", "tun0"),
                 starts("bgp", "wan0"),
                 "[[vrrp]] interface \"wan0\" does not exist; \
                  the virtual router starts on it once it appears"

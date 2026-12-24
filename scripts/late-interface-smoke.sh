@@ -17,10 +17,11 @@
 #   * the link appears, then gets IPv4 addresses 3 s later: the protocol finds its
 #     neighbour and learns B's route within LIMIT seconds;
 #   * the routes are gone once the link is deleted, and learned again after it was created
-#     again (with another ifindex); for BGP the BFD session has to come up as well.
+#     again (with another ifindex); for BGP the BFD session has to come up as well;
+#   * the daemon starts again while the link is down: once it is up, the route is learned.
 #
 # Usage:  bash scripts/late-interface-smoke.sh [PROTOCOL...]
-#         (default: rip ripng bgp)
+#         (default: rip ripng ospf ospf3 isis bgp)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +34,7 @@ if [[ ! -x "$WREN" ]]; then
   (cd "$REPO" && cargo build -p wren-daemon)
 fi
 
-PROTOCOLS="${*:-rip ripng bgp}"
+PROTOCOLS="${*:-rip ripng ospf ospf3 isis bgp}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -165,6 +166,23 @@ sleep 2
 for p in $PROTOCOLS; do
   learned "$p" >/dev/null 2>&1 || fail "$p lost the route again"
 done
+
+echo "=== the link is down at the start ==="
+kill -INT "$daemon"
+wait "$daemon" || fail "the daemon did not end cleanly"
+ip link set late0 down
+cp "$WORK/a.log" "$WORK/a1.log"
+"$WREN" -c "$WORK/a.toml" --backend kernel --socket "$WORK/a.sock" >"$WORK/a.log" 2>&1 &
+daemon=$!
+sleep 4
+kill -0 "$daemon" 2>/dev/null || { fail "the daemon exited at startup"; cat "$WORK/a.log"; exit 1; }
+for p in $PROTOCOLS; do
+  if learned "$p" >/dev/null 2>&1; then fail "$p has a route over a link that is down"; fi
+done
+ip link set late0 up
+# The kernel removed it with the link.
+ip addr add fe80::1/64 dev late0
+await_all "link down at the start"
 kill -0 "$daemon" 2>/dev/null || fail "the daemon exited"
 if ((bad)); then
   for p in $PROTOCOLS; do case $p in ospf | isis) a show "$p"; a show "$p" database ;; ospf3 | rip | ripng) a show "$p" ;; bgp) a show bgp neighbors; a show bgp paths ;; esac; done
