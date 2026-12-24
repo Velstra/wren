@@ -103,7 +103,7 @@ kill -INT "$daemon"
 wait "$daemon" || true
 if holds lan0 192.0.2.254 || holds wan0 198.51.100.254; then fail "an address is left"
 else pass "both addresses are released"; fi
-if grep "VRRP engine stopped" "$WORK/a.log"; then fail "the engine gave up"; fi
+if grep "engine stopped" "$WORK/a.log"; then fail "the engine gave up"; fi
 if ((bad)); then tail -n 60 "$WORK/a.log"; fi
 exit "$bad"
 INNER

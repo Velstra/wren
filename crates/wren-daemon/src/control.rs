@@ -1060,7 +1060,8 @@ pub async fn run_reload_client(path: &Path) -> Result<()> {
 
 /// Whether a reload receipt reports a finished generation: `converged`, or
 /// `degraded` (configuration applied; only learned routes were refused by the
-/// kernel, named on `failed-route` lines and retried in the background).
+/// kernel, named on `failed-route` lines and retried in the background, or an engine
+/// stopped with an error, named in `detail`).
 fn receipt_reports_completion(receipt: &str) -> bool {
     receipt
         .lines()

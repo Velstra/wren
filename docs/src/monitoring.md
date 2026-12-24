@@ -61,6 +61,39 @@ A signal that arrives while Wren starts or writes routes to the kernel is kept. 
 
 A rejected reload leaves the running configuration active. Check the daemon log for parsing or resolution errors. For a TOML error it does not have the line, which may hold a key; `wren check` on a terminal shows it. [Complete test and expected conditions](https://github.com/Velstra/wren/blob/main/scripts/bgp-hot-reload-smoke.sh).
 
+## What a reload does to the routes of a protocol {#reload-routes}
+
+| The reload | Protocol | Its routes |
+| --- | --- | --- |
+| does not change the protocol | keeps running | stay |
+| changes a setting | restarts and finds its neighbors again | stay in use until they are learned again |
+| removes the protocol | ends | are withdrawn at once, from the kernel and from the protocols that pass them on |
+| finds it stopped by an error | starts again | come back as they are learned |
+
+When Wren itself stops, the routes stay in the kernel for the next start.
+
+A reload does not clear up everything yet. A restart of Wren does:
+
+- After a changed setting, a route that is not learned again stays.
+- BGP takes over added and removed neighbors only. If `[bgp]` is removed, it goes on with its sessions and routes; the log says that a restart is needed.
+- The networks of the interfaces of a removed RIP, RIPng, Babel or IS-IS are still passed on as `connected` routes.
+
+The neighbors of a removed OSPF, OSPFv3 or IS-IS are not told. They send traffic to this router until their dead or hold time has passed.
+
+## A protocol that stopped with an error {#stopped-protocols}
+
+Its routes are withdrawn at once and the other protocols go on. As long as it is down, `wren show reload` has `state degraded` and names it with the error:
+
+```text
+state degraded
+pending-prefixes 0
+detail vrrp stopped: Read-only file system (os error 30); reload or restart wren
+```
+
+The log has the same as `engine stopped`. Remove the cause, then run `wren reload`; the file does not have to change. BGP, IGMP, MLD and PIM only start again with Wren. `wren reload` succeeds while a protocol is down, so monitor the state.
+
+[Test](https://github.com/Velstra/wren/blob/main/scripts/stopped-protocol-smoke.sh)
+
 ## Subscribe to forwarding changes {#streaming-the-forwarding-table--wren-monitor-routes}
 
 ```sh
