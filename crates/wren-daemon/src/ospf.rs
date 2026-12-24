@@ -21,6 +21,7 @@
 //! the other runners grants it.
 
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
@@ -68,7 +69,7 @@ use crate::connected::{self, IfaceAddrs};
 use crate::links::Housekeeping;
 use crate::local_addrs::LocalAddrs;
 
-use crate::ospf_exchange::dd_seqnum_mismatch;
+use crate::ospf_exchange::{dd_seqnum_mismatch, LastSent};
 use crate::ospf_mtu::{Family, LinkMtu, MtuCheck, RECV_BUF};
 use crate::router::{Redistribution, RouteUpdate};
 use crate::sockopt::{setsockopt_int, setsockopt_struct};
@@ -91,6 +92,9 @@ const LEFTOVER_SECS: u64 = 10;
 /// the standard default; kept well above the sub-millisecond ack latency of a
 /// healthy adjacency so only genuinely lost packets are retransmitted.
 const RXMT_INTERVAL_SECS: u64 = 5;
+/// The first Database Description is repeated with every housekeeping, unless it went out
+/// less than this before.
+const INIT_DD_SPACING: Duration = Duration::from_millis(500);
 /// The longest graceful-restart grace period we will honour as a helper (RFC 3623
 /// §3 lets the helper cap the requested value). A neighbour asking for more —
 /// up to the 32-bit maximum of ~136 years — would otherwise pin our adjacency
@@ -237,6 +241,8 @@ struct OspfNeighbor {
     summary_list: VecDeque<LsaHeader>,
     /// The last Database Description sent in Exchange, for retransmission.
     last_dd: Option<DatabaseDescription>,
+    /// When a Database Description was last sent, the first one included.
+    dd_sent: LastSent,
     /// The last Database Description accepted from the neighbour, to tell a repeated
     /// one from the next (§10.6).
     last_received_dd: Option<DdIdentity>,
@@ -249,14 +255,16 @@ struct OspfNeighbor {
     has_old_copies: bool,
     /// The LSAs our last Link State Request asked for.
     requested: Vec<LsaKey>,
+    /// When it was sent.
+    request_sent: LastSent,
     /// The link-state retransmission list (RFC 2328 §13.5 / §10): every LSA we
     /// have flooded to this neighbour that it has not yet acknowledged, keyed by
-    /// LSA identity and holding the exact instance we sent. The [`RXMT_INTERVAL_SECS`]
-    /// timer resends everything on this list; a matching Link State Acknowledgment
+    /// LSA identity and holding the exact instance we sent, and when we last did. Each is
+    /// resent every [`RXMT_INTERVAL_SECS`]; a matching Link State Acknowledgment
     /// removes an entry. Without it a single lost flooded LSU is never re-sent, so
     /// the neighbour's database diverges permanently (there is no other repair path
     /// on a stable adjacency).
-    retransmit_list: HashMap<LsaKey, Lsa>,
+    retransmit_list: HashMap<LsaKey, (Lsa, LastSent)>,
     /// The cryptographic sequence number of the last packet accepted from this
     /// neighbour (RFC 2328 §D.3): one with a lower number is a replay. It goes with the
     /// neighbour, so one that lost its numbers is accepted again after the dead interval.
@@ -306,11 +314,13 @@ impl OspfNeighbor {
             master: false,
             summary_list: VecDeque::new(),
             last_dd: None,
+            dd_sent: LastSent::default(),
             last_received_dd: None,
             mtu_check: MtuCheck::default(),
             request_list: BTreeMap::new(),
             has_old_copies: false,
             requested: Vec::new(),
+            request_sent: LastSent::default(),
             retransmit_list: HashMap::new(),
             crypto_seq: None,
             helper: None,
@@ -876,13 +886,6 @@ pub async fn run(
     let mut refresh = tokio::time::interval(Duration::from_secs(LS_REFRESH_TIME as u64));
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
     refresh.tick().await;
-    // Retransmission (RFC 2328 §13.5): resend any LSA still on a neighbour's
-    // retransmission list, and any unanswered Link State Request, every
-    // RxmtInterval until it is acknowledged — the self-healing path for a lost
-    // flooded LSU or LSR.
-    let mut rxmt = tokio::time::interval(Duration::from_secs(RXMT_INTERVAL_SECS));
-    rxmt.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    rxmt.tick().await;
     // The wall-clock second at which the LSDBs were last aged, so a delayed or
     // coalesced housekeeping tick advances age by the true elapsed time.
     let mut last_aged: u64 = 0;
@@ -903,13 +906,14 @@ pub async fn run(
                     ospf.withdraw_self_originated().await;
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                     let mut retry = tokio::time::interval(Duration::from_millis(200));
+                    retry.tick().await;
                     while ospf.ifaces.iter().any(|i| i.neighbors.values().any(|n| !n.retransmit_list.is_empty())) {
                         tokio::select! {
                             _ = tokio::time::sleep_until(deadline) => {
                                 warn!("OSPF shutdown withdrawal acknowledgments timed out");
                                 break;
                             }
-                            _ = retry.tick() => ospf.retransmit_pending().await,
+                            _ = retry.tick() => ospf.retransmit_pending(Duration::ZERO).await,
                             Some(pkt) = pkt_rx.recv() => ospf.handle_packet(&pkt, start.elapsed().as_secs(), true).await,
                         }
                     }
@@ -932,6 +936,7 @@ pub async fn run(
                 ospf.age_neighbors(now).await;
                 ospf.fire_wait_timers(now).await;
                 ospf.retransmit_init_dds().await;
+                ospf.retransmit_pending(Duration::from_secs(RXMT_INTERVAL_SECS)).await;
                 ospf.flush_leftovers(now).await;
                 // Advance LSDB age by the true elapsed seconds and reap any LSA
                 // that has reached MaxAge (a dead neighbour's LSAs, or ones we
@@ -946,9 +951,6 @@ pub async fn run(
                 ospf.scheduled_spf().await;
             }
             _ = refresh.tick() => ospf.refresh_own_lsas().await,
-            _ = rxmt.tick() => {
-                ospf.retransmit_pending().await;
-            }
             Some(r) = redist.recv() => {
                 ospf.apply_redistribution(r).await;
             }
@@ -1547,6 +1549,7 @@ impl Ospf {
             return;
         };
         n.dd_seq = seq;
+        n.dd_sent = LastSent::now();
         n.master = true; // tentatively, until negotiation
         n.summary_list.clear();
         n.last_dd = None;
@@ -1733,19 +1736,22 @@ impl Ospf {
     /// in between, the neighbour would reject every repeat. Its size stays (the
     /// neighbour may have the first copy, and a duplicate has to be one), so in that
     /// one case IP fragments it.
-    async fn resend_dd(&self, idx: usize, nbr_id: Ipv4Addr) {
-        let iface = &self.ifaces[idx];
-        let Some(n) = iface.neighbors.get(&nbr_id) else {
+    async fn resend_dd(&mut self, idx: usize, nbr_id: Ipv4Addr) {
+        let Some(n) = self.ifaces[idx].neighbors.get_mut(&nbr_id) else {
             return;
         };
-        if let Some(dd) = &n.last_dd {
-            let dd = DatabaseDescription {
-                interface_mtu: iface.mtu.get(),
-                ..dd.clone()
-            };
-            let bytes = self.dd_packet(iface, dd);
-            send(&iface.sock, n.addr, &bytes).await;
-        }
+        let Some(dd) = n.last_dd.clone() else {
+            return;
+        };
+        n.dd_sent = LastSent::now();
+        let addr = n.addr;
+        let iface = &self.ifaces[idx];
+        let dd = DatabaseDescription {
+            interface_mtu: iface.mtu.get(),
+            ..dd
+        };
+        let bytes = self.dd_packet(iface, dd);
+        send(&iface.sock, addr, &bytes).await;
     }
 
     /// Whether a Database Description lists AS-external LSAs in an area that has none
@@ -1801,6 +1807,7 @@ impl Ospf {
             return;
         };
         n.requested = n.request_list.keys().take(count).copied().collect();
+        n.request_sent = LastSent::now();
         let entries = n
             .requested
             .iter()
@@ -3023,7 +3030,16 @@ impl Ospf {
         // What was just flooded to it is on the list already.
         let lsas: Vec<Lsa> = lsas
             .into_iter()
-            .filter(|lsa| n.retransmit_list.insert(lsa.key(), lsa.clone()).is_none())
+            .filter(|lsa| match n.retransmit_list.entry(lsa.key()) {
+                Entry::Occupied(mut listed) => {
+                    listed.get_mut().0 = lsa.clone();
+                    false
+                }
+                Entry::Vacant(place) => {
+                    place.insert((lsa.clone(), LastSent::now()));
+                    true
+                }
+            })
             .collect();
         let iface = &self.ifaces[idx];
         let packets = self.update_packets(iface, lsas);
@@ -3135,7 +3151,8 @@ impl Ospf {
         let mut targets = Vec::new();
         for n in self.ifaces[idx].neighbors.values_mut() {
             if n.takes_flooded(&lsa.header) && n.addr != except {
-                n.retransmit_list.insert(lsa.key(), lsa.clone());
+                let entry = (lsa.clone(), LastSent::now());
+                n.retransmit_list.insert(lsa.key(), entry);
                 targets.push(n.addr);
             }
         }
@@ -3531,48 +3548,60 @@ impl Ospf {
     /// Resend the initial (I/M/MS) Database Description to any neighbour still in
     /// ExStart, so a lost or crossed init does not deadlock the negotiation.
     async fn retransmit_init_dds(&mut self) {
-        let mut out = Vec::new();
-        for iface in &self.ifaces {
-            for n in iface.neighbors.values() {
-                if n.fsm.state == NeighborState::ExStart {
-                    let dd = DatabaseDescription {
-                        interface_mtu: iface.mtu.get(),
-                        options: self.dd_options(iface.area),
-                        flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
-                        dd_sequence: n.dd_seq,
-                        lsa_headers: vec![],
-                    };
-                    out.push((iface.sock.clone(), n.addr, self.dd_packet(iface, dd)));
+        for idx in 0..self.ifaces.len() {
+            let mut due = Vec::new();
+            for n in self.ifaces[idx].neighbors.values_mut() {
+                if n.fsm.state == NeighborState::ExStart && n.dd_sent.is_due(INIT_DD_SPACING) {
+                    n.dd_sent = LastSent::now();
+                    due.push((n.addr, n.dd_seq));
                 }
             }
-        }
-        for (sock, dst, bytes) in out {
-            send(&sock, dst, &bytes).await;
+            let iface = &self.ifaces[idx];
+            for (addr, dd_sequence) in due {
+                let dd = DatabaseDescription {
+                    interface_mtu: iface.mtu.get(),
+                    options: self.dd_options(iface.area),
+                    flags: DD_FLAG_INIT | DD_FLAG_MORE | DD_FLAG_MASTER,
+                    dd_sequence,
+                    lsa_headers: vec![],
+                };
+                let bytes = self.dd_packet(iface, dd);
+                send(&iface.sock, addr, &bytes).await;
+            }
         }
     }
 
     /// Retransmit everything a neighbour has not acknowledged (RFC 2328 §13.5,
     /// §10.8, §10.9): every LSA still on its link-state retransmission list, and —
     /// while it is still synchronising — its outstanding Link State Request list and,
-    /// if we are the master of the exchange, our last Database Description. Runs every
-    /// RxmtInterval; a matching LSAck empties the retransmission list and a received
-    /// LSU empties the request list, so a converged, lossless adjacency retransmits
-    /// nothing.
-    async fn retransmit_pending(&mut self) {
+    /// if we are the master of the exchange, our last Database Description. Each of them
+    /// only if at least `interval` has passed since it was last sent: the answer to one
+    /// that has just gone out is still to come. A matching LSAck empties the
+    /// retransmission list and a received LSU empties the request list, so a converged,
+    /// lossless adjacency retransmits nothing.
+    async fn retransmit_pending(&mut self, interval: Duration) {
         for idx in 0..self.ifaces.len() {
             let nbr_ids: Vec<Ipv4Addr> = self.ifaces[idx].neighbors.keys().copied().collect();
             for nbr_id in nbr_ids {
-                let iface = &self.ifaces[idx];
-                let n = &iface.neighbors[&nbr_id];
+                let n = self.ifaces[idx].neighbors.get_mut(&nbr_id).unwrap();
                 let state = n.fsm.state;
                 if state < NeighborState::Exchange {
                     continue;
                 }
-                let resend_dd = state == NeighborState::Exchange && n.master;
-                let resend_request = !n.request_list.is_empty();
-                let lsas = n.retransmit_list.values().cloned().collect();
+                let resend_dd =
+                    state == NeighborState::Exchange && n.master && n.dd_sent.is_due(interval);
+                let resend_request = !n.request_list.is_empty() && n.request_sent.is_due(interval);
+                let mut lsas = Vec::new();
+                for (lsa, last_sent) in n.retransmit_list.values_mut() {
+                    if last_sent.is_due(interval) {
+                        *last_sent = LastSent::now();
+                        lsas.push(lsa.clone());
+                    }
+                }
+                let addr = n.addr;
+                let iface = &self.ifaces[idx];
                 let packets = self.update_packets(iface, lsas);
-                send_all(&iface.sock, n.addr, &packets).await;
+                send_all(&iface.sock, addr, &packets).await;
                 if resend_request {
                     self.send_lsr(idx, nbr_id).await;
                 }
@@ -4140,10 +4169,10 @@ fn more_subnets(addrs: &[(Ipv4Addr, connected::IfaceAddr)], wanted: bool) -> Vec
 /// the same or a newer instance than the one we hold pending — an ack for a stale
 /// instance leaves the newer copy on the list so it keeps being retransmitted. The
 /// withdrawal of an LSA is newer than the live one with the same number (§13.1).
-fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, Lsa>, acked: &[LsaHeader]) {
+fn clear_acked_lsas(retransmit_list: &mut HashMap<LsaKey, (Lsa, LastSent)>, acked: &[LsaHeader]) {
     for hdr in acked {
         let key = (hdr.ls_type, hdr.link_state_id, hdr.advertising_router);
-        if let Some(pending) = retransmit_list.get(&key) {
+        if let Some((pending, _)) = retransmit_list.get(&key) {
             if hdr.compare_recency(&pending.header).is_ge() {
                 retransmit_list.remove(&key);
             }
@@ -4215,8 +4244,8 @@ mod tests {
     }
 
     use super::exchange_tests::{
-        announced_into, asbrs_announced_into, links_announced, sent, told_about, two_full_links,
-        Link,
+        announced_into, asbrs_announced_into, links_announced, pass, sent, told_about,
+        two_full_links, Link,
     };
     use super::*;
 
@@ -4357,9 +4386,9 @@ mod tests {
         // A neighbour has two LSAs pending on its retransmission list.
         let a = router_lsa([1, 1, 1, 1], [1, 1, 1, 1], 5);
         let b = router_lsa([2, 2, 2, 2], [2, 2, 2, 2], 9);
-        let mut rxmt: HashMap<LsaKey, Lsa> = HashMap::new();
-        rxmt.insert(a.key(), a.clone());
-        rxmt.insert(b.key(), b.clone());
+        let mut rxmt = HashMap::new();
+        rxmt.insert(a.key(), (a.clone(), LastSent::now()));
+        rxmt.insert(b.key(), (b.clone(), LastSent::now()));
 
         // An ack for A's current instance clears it; a *stale* ack for B (an
         // earlier sequence than the one we flooded) must NOT clear B.
@@ -5136,6 +5165,7 @@ mod tests {
         let mut speaker = speaker(LOW, HIGH, 1500, 1).await;
         sent();
         speaker.start_dd_exchange(0, HIGH).await;
+        pass(Duration::from_secs(1)).await;
         speaker.retransmit_init_dds().await;
         speaker.negotiation_done(0, HIGH, true, 5).await;
         let options: Vec<u8> = sent()
