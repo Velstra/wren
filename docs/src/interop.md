@@ -65,7 +65,7 @@ Each side has a network behind it, and in most cases a redistributed static rout
 | `ospf-areas-ring`, `ospf3-areas-ring` | Wren and the peer are both border routers between the backbone and area 1. One of them loses its link in area 1, and its traffic runs over the backbone. Then the router in area 1 crashes: its networks go and do not come back. | PASS | PASS |
 | `ospf-areas-nssa` | Wren is the border router of an NSSA with an ASBR in it. The peer in the backbone installs and uses the external route that Wren translates to type 5. | PASS | PASS |
 | `ospf-same-address` | Two external networks with the same address and different masks (RFC 2328 appendix E), in both directions; each is withdrawn alone. | PASS | PASS |
-| `ospf3-p2p`, `ospf3-broadcast` | OSPFv3: as for OSPFv2. | PASS | PASS |
+| `ospf3-p2p`, `ospf3-broadcast`, `ospf3-broadcast-peer` | OSPFv3: as for OSPFv2. With the peer as designated router the broadcast link is a case of its own. | PASS | PASS |
 | `ospf3-lan`, `ospf3-lan-split` | OSPFv3 with three routers on one LAN: the crash and return of the designated router, and the LAN with two of them. | PASS | PASS |
 | `ospf3-mtu9000` | OSPFv3 at MTU 9000. | PASS | PASS |
 | `ospf3-auth` | OSPFv3 with the authentication trailer (RFC 7166, HMAC-SHA-256), right and wrong key. | PASS | PASS |
