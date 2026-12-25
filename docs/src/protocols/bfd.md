@@ -117,7 +117,7 @@ Both ends must run the same kind of session, or neither comes up. BGP does not w
 
 - **BIRD** runs multihop BFD for every iBGP session unless the protocol says `direct`, and for every session with `multihop`. If such a neighbor is on a connected network, set `bfd-multihop = true` in Wren, or `direct` in BIRD.
 - **FRR** decides as Wren does for iBGP. For eBGP it runs multihop BFD whenever `ebgp-multihop` or `ttl-security hops` allows more than one hop, even on a connected network. Set `bfd-multihop = true` for such a neighbor.
-- **Wren before this version** had single-hop BFD only. Between loopback addresses at the two ends of one link that worked. Upgrade both ends, or set `bfd-multihop = false` until the other one follows.
+- **Wren 0.6 and older** has single-hop BFD only. Upgrade both ends together. Between loopback addresses at the two ends of one link, `bfd-multihop = false` on the upgraded router keeps BFD up until the other one follows, but only if the routes to these addresses have a preferred source (`src`). Routes from Wren have none. For a neighbor behind another router the setting does not help.
 
 While a session is Up it keeps its kind, whatever happens to routes and addresses. Once it is not, Wren looks again with every packet it sends. Without a route or a local address for a multihop session it tries again after one, two, and then every four seconds.
 

@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-28
+
 ### Breaking and behaviour changes
 
 - **BGP with TCP-AO: update both ends together.** Between a wren with the `ao-key`
@@ -15,6 +17,9 @@ follows [Semantic Versioning](https://semver.org/).
   characters used to connect and no longer do. A key of four characters or fewer was
   as good as none, because only its length counted. When the keys do not match, the
   kernel drops the segments: the session stays down, and wren's log does not say why.
+- **BGP with `add-path` and `extended-nexthop` on one session: update both ends
+  together.** Between this release and Wren 0.6 or older, such a session does not carry
+  IPv4 routes correctly (see *Fixed*).
 - **The routes of a protocol that failed or was removed are withdrawn at once.** Until
   now they stayed in the kernel, and other protocols went on passing them on, until wren
   was restarted. If a protocol ends with an error, traffic now takes another route or
@@ -56,169 +61,148 @@ follows [Semantic Versioning](https://semver.org/).
   connected external neighbour, or one with a link-local address, ends as soon as its
   link goes down. `false` lets it survive a short interruption.
 - **The interoperability matrix covers the interior protocols, and runs in CI.**
-  `scripts/interop-matrix.sh` has 50 new cases for OSPFv2, OSPFv3, RIPv2, RIPng,
-  Babel, IS-IS and BFD against FRR and BIRD: exchange, withdrawal, link flaps
-  and restarts, judged by the kernel's routes and by packets in both directions.
-  `--jobs N` runs cells in parallel. A new workflow runs the matrix every night
-  with FRR, BIRD 3 and BIRD 2 and keeps the evidence. The Wren defects it found
-  are declared in the cases and listed in `docs/src/interop.md`.
-- **IS-IS codec for Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM and
-  SPBV.** `wren-isis` reads and writes NLPID `0xC1`, the Multi-Topology TLV
-  (229) and MT IS Reachability TLV (222) of RFC 5120, the MT-Port-Cap TLV (143)
-  of RFC 6165 with the SPB-MCID, SPB-Digest and SPB-B-VID sub-TLVs, and the
-  MT-Capability TLV (144) with the SPB-Inst (CIST root, bridge priority,
-  SPSourceID, ECT-ALGORITHM/Base VID/SPVID tuples), SPB-I-OALG, SPBM-SI (B-MAC,
-  Base VID, I-SIDs with T/R bits) and SPBV-ADDR sub-TLVs. The SPB-Metric and
-  SPB-A-OALG sub-TLVs are read from, and built for, the sub-TLV block of TLV 22
-  and 222 entries. Unknown and malformed sub-TLVs are kept verbatim, and every
-  typed TLV re-encodes byte for byte, so LSPs wren floods on are unchanged.
-  TLVs 222 and 229, which other routers send for multi-topology IS-IS, were
-  passed through raw before and never make a PDU fail now either. Codec only:
-  nothing computes SPB paths or forwards frames yet. A new fuzz target
-  (`isis_spb`) asserts the byte-exact re-encode, and
-  `scripts/isis-spb-wireshark-check.sh` has Wireshark dissect an SPB IIH and
-  LSP written by wren and checks 48 decoded fields.
-- **Shortest Path Bridging computation (IEEE 802.1aq, SPBM and SPBV).** A new
-  crate, `wren-spb`, reads one SPB instance (an MT ID) out of a level-1 IS-IS
-  database and computes the forwarding state of a bridge: SPBM unicast
-  (B-VID, B-MAC) next hops, SPBM source-specific multicast trees per
-  (B-VID, I-SID, transmitter) with their group B-DA, SPBV per-SPVID trees, and
-  SPBV group and unicast MACs. Trees are computed with the sixteen standard
-  ECT-ALGORITHMs (`00-80-C2-01` to `00-80-C2-10`): lowest cost, then fewest
-  hops, then the lowest PATH ID after XOR-ing every Bridge ID byte with the
-  algorithm's mask. Links count only when both ends advertise an SPB-Metric,
-  at the larger of the two metrics; pseudonodes and overloaded bridges are not
-  transited. A diff turns two states into ordered add / replace / remove
-  updates. The tests reproduce the FDB tables of RFC 6329 §5 and §6, compare
-  every tree against a brute-force enumeration of all paths, and forward
-  frames hop by hop through every bridge's own state to check symmetry, the
-  ingress check and one copy per multicast receiver. Computation only: no
-  runner, configuration or data plane uses it yet.
-- **Shortest Path Bridging in the daemon (`[spb]`, SPBM and SPBV).** A new
-  `[spb]` section runs SPB as its own level-1 IS-IS instance on the listed NNI
-  ports, beside and independent of `[isis]`: point-to-point adjacencies with
-  the RFC 5303 three-way handshake only, NLPID `0xC1`, the nodal B-MAC as
-  System ID. Hellos carry the MT-Port-Cap TLV with the bridge's ECT-VID
-  tuples (see the SPT Region entry below for when a link carries SPB
-  traffic). LSPs carry
-  SPB-Inst, SPBM-SI, SPBV-ADDR and one SPB-Metric per adjacency, split over
-  sub-TLVs, TLVs and up to 256 fragments, never cut. Every change is
-  recomputed with `wren-spb` at most once a second. `show spb`,
-  `show spb adjacency`, `show spb database`, `show spb fdb
-  [unicast|multicast|spbv]` and `show spb path <system-id> [ect <n>]` show the
-  instance; `monitor spb` streams the forwarding database (ports resolved) as a
-  snapshot and then changes, for a data plane to program. Nothing is
-  programmed into the kernel. The configuration is validated up front
-  (duplicate VIDs and I-SIDs, ECT range, SPVID and VID ranges, the reserved
-  I-SID `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). Hellos
-  carry the SPB-Digest of the agreement protocol (see the entry below).
-  `scripts/spb-smoke.sh` runs four bridges in a square, rootless:
-  every FDB must equal the expectation computed offline from the same
-  configuration files, the two B-VIDs must take different equal-cost paths,
-  `monitor spb` must follow two link flaps, and Wireshark must dissect the
-  captured Hellos and LSPs as configured. Cargo feature `spb`, on by default.
-  The instance authenticates its PDUs like `[isis]` (`auth-type`, `auth-key`,
-  `auth-key-id`), bounds its database (`max-lsps`, default 4096; its own
-  fragments always fit), never wraps an LSP sequence number (a fragment at
-  `0xFFFFFFFF` is purged and withdrawn for MaxAge + ZeroAgeLifetime, ISO 10589
-  §7.3.16.1), computes off the protocol task within fixed limits, answers
-  CSNP and PSNP requests at a bounded rate, and opens a port that is missing at
-  start once it appears. `monitor spb` queues one computation's changes as a
-  single item, so a large recompute cannot disconnect a client that keeps
-  reading; the line format is unchanged. At most 262 144 events may wait for
-  one client before it is disconnected to resynchronise. Only bridges with a
-  two-way path count towards the computation limits, a refused snapshot still
-  withdraws entries through ports that went down, a failed computation is
-  retried with a backoff, and a port whose interface is replaced is reopened.
-- **SPB: the SPT Region (MCID) and SPB use of a link (IEEE 802.1Q-2022
-  §13.8, §27.4, §28.2).** Hellos carry the bridge's real MCID, computed from
-  the B-VIDs (`0xFFC`), SPBV Base VIDs (`0xFFD`) and a region-wide SPVID pool
-  (`0xFFF`), as MCID and as Aux MCID, in the MT-Port-Cap TLV of MTID 0 whatever
-  the instance's `mt-id`. New `[spb]` keys: `mcid-name` (default
-  `"IEEE802.1 SPB Default"`), `mcid-revision` (default 0), `spvid-pool`
-  (default `"3600-3999"` when SPBV is configured, else empty; it must contain
-  every configured `spvid`, and an existing configuration whose `spvid` lies
-  outside the default still loads, with a warning) and `mcid-check`
-  (`"strict"`, the default, or `"ignore"`, which is not conformant). The IS-IS
-  adjacency now forms by the IS-IS rules alone. A link whose neighbour has
-  another MCID, or assigns a Base VID in use to another ECT algorithm or mode,
-  or changes one while in use, stays "SPB operationally down": it is
-  advertised with SPB-Metric 2^24-1, so no bridge's computation uses it, where
-  before the adjacency was refused. The Hello Use-Flag is the OR of the U bits
-  in the database instead of always set. `show spb adjacency` shows
-  `spb-oper up` or `spb-oper down "<reason>"`; `show spb` shows the MCID, the
-  pool and how many links are in SPB use. The golden vectors of IEEE 802.1Q
-  Table 13-2 and the §13.8 SPB default configuration are unit tests, and the
-  smoke runs a bridge with a mismatched ECT algorithm whose link must be
-  adjacency-up but unused, visible as SPB-Metric `0xffffff` in Wireshark.
-  A link held down for a change in use comes back once the neighbour undoes
-  it, the VID is unused on both ends, or the adjacency goes down; a reload
-  that moves a Base VID in use is applied, with a warning.
-  **Upgrading:** earlier releases sent an all-zero MCID, so under the default
-  strict check a rolling upgrade partitions the region. Upgrade all bridges
-  together, or set `mcid-check = "ignore"` on each upgraded bridge until the
-  last one is done, then remove it. Likewise, adding or removing a
-  `[[spb.bvid]]`, changing its mode, or changing `spvid-pool` changes the MCID
-  and isolates each bridge until its neighbours have the same change: there is
-  no migration through the Aux MCID (§27.4.1, §27.10). Make such changes on
-  all bridges of a region at once.
-- **SPB SPSourceID and SPVID auto-allocation (`[spb]`).** `sp-source-id =
-  "auto"` and `spvid = "auto"` have the bridge allocate the value as IEEE
-  802.1Q-2022 §27.10 describes and advertise it with the V bit (SPB-Inst) or
-  the A bit (VLAN-ID tuple). Nothing is allocated before the database is
-  acquired (every up neighbour's CSNPs describe its whole database and every
-  LSP they list as newer has arrived, or, as a bounded fallback, the adjacency
-  has been up for 30 s and no LSP of a new ID has arrived through it for
-  10 s, and in any case after 90 s; a bridge without adjacencies waits one
-  holding time); until then SPSourceID 0 and SPVID 0 are advertised, and a
-  value already held is kept. The
-  candidate is the §27.10 one, Bridge ID modulo the number of free values,
-  from `1`–`0xfffff` and from the region's `spvid-pool` (by default the 400
-  VIDs `3600`–`3999` of §13.8); `spvid = "auto"` needs a non-empty pool.
-  Once the database is acquired, a value lost to another bridge is replaced at
-  once, without a hold-down, and values held by a purged or aged-out LSP are
-  free again. An auto-allocated
-  value also gives way to a configured one with a greater Bridge ID, so such
-  a clash ends whichever rule the other bridge follows. Configured values
-  stay the default. `show spb` marks auto-allocated values and says why one is
-  missing; `scripts/spb-smoke.sh` runs one bridge with `sp-source-id = "auto"`.
+  `scripts/interop-matrix.sh` has 76 new cases for OSPFv2, OSPFv3, RIPv2, RIPng, Babel,
+  IS-IS, BGP and BFD against FRR and BIRD: exchange, withdrawal, link flaps and
+  restarts, judged by the kernel's routes and by packets in both directions. `--jobs N`
+  runs cells in parallel. A new workflow runs the matrix every night with FRR, BIRD 3
+  and BIRD 2 and keeps the evidence. The defects it found in Wren are fixed and listed
+  in `docs/src/interop.md`.
+- **IS-IS codec for Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM and SPBV.**
+  `wren-isis` reads and writes NLPID `0xC1`, the Multi-Topology TLV (229) and MT IS
+  Reachability TLV (222) of RFC 5120, the MT-Port-Cap TLV (143) of RFC 6165 with the
+  SPB-MCID, SPB-Digest and SPB-B-VID sub-TLVs, and the MT-Capability TLV (144) with the
+  SPB-Inst (CIST root, bridge priority, SPSourceID, ECT-ALGORITHM/Base VID/SPVID
+  tuples), SPB-I-OALG, SPBM-SI (B-MAC, Base VID, I-SIDs with T/R bits) and SPBV-ADDR
+  sub-TLVs. The SPB-Metric and SPB-A-OALG sub-TLVs are read from, and built for, the
+  sub-TLV block of TLV 22 and 222 entries. Unknown and malformed sub-TLVs are kept
+  verbatim, and every typed TLV re-encodes byte for byte, so LSPs wren floods on are
+  unchanged. TLVs 222 and 229, which other routers send for multi-topology IS-IS, never
+  make a PDU fail. A new fuzz target (`isis_spb`) asserts the byte-exact re-encode, and
+  `scripts/isis-spb-wireshark-check.sh` has Wireshark dissect an SPB IIH and LSP written
+  by wren and checks 48 decoded fields.
+- **Shortest Path Bridging computation (IEEE 802.1aq, SPBM and SPBV).** A new crate,
+  `wren-spb`, reads one SPB instance (an MT ID) out of a level-1 IS-IS database and
+  computes the forwarding state of a bridge: SPBM unicast (B-VID, B-MAC) next hops, SPBM
+  source-specific multicast trees per (B-VID, I-SID, transmitter) with their group B-DA,
+  SPBV per-SPVID trees, and SPBV group and unicast MACs. Trees are computed with the
+  sixteen standard ECT-ALGORITHMs (`00-80-C2-01` to `00-80-C2-10`): lowest cost, then
+  fewest hops, then the lowest PATH ID after XOR-ing every Bridge ID byte with the
+  algorithm's mask. Links count only when both ends advertise an SPB-Metric, at the
+  larger of the two metrics; pseudonodes and overloaded bridges are not transited. A
+  diff turns two states into ordered add / replace / remove updates. The tests reproduce
+  the FDB tables of RFC 6329 §5 and §6, compare every tree against a brute-force
+  enumeration of all paths, and forward frames hop by hop through every bridge's own
+  state to check symmetry, the ingress check and one copy per multicast receiver.
+- **Shortest Path Bridging in the daemon (`[spb]`, SPBM and SPBV).** A new `[spb]`
+  section runs SPB as its own level-1 IS-IS instance on the listed NNI ports, beside and
+  independent of `[isis]`: point-to-point adjacencies with the RFC 5303 three-way
+  handshake only, NLPID `0xC1`, the nodal B-MAC as System ID. Hellos carry the
+  MT-Port-Cap TLV with the bridge's ECT-VID tuples (see the SPT Region entry below for
+  when a link carries SPB traffic). LSPs carry SPB-Inst, SPBM-SI, SPBV-ADDR and one
+  SPB-Metric per adjacency, split over sub-TLVs, TLVs and up to 256 fragments, never
+  cut. Every change is recomputed with `wren-spb` at most once a second. `show spb`,
+  `show spb adjacency`, `show spb database`, `show spb fdb [unicast|multicast|spbv]` and
+  `show spb path <system-id> [ect <n>]` show the instance; `monitor spb` streams the
+  forwarding database (ports resolved) as a snapshot and then changes, for a data plane
+  to program. Nothing is programmed into the kernel. The configuration is validated up
+  front (duplicate VIDs and I-SIDs, ECT range, SPVID and VID ranges, the reserved I-SID
+  `0x0000ff` of erratum 3503, ports shared with `[isis]`, …). Hellos carry the
+  SPB-Digest of the agreement protocol (see the entry below). `scripts/spb-smoke.sh`
+  runs four bridges in a square, rootless: every FDB must equal the expectation computed
+  offline from the same configuration files, the two B-VIDs must take different
+  equal-cost paths, `monitor spb` must follow two link flaps, and Wireshark must dissect
+  the captured Hellos and LSPs as configured. Cargo feature `spb`, on by default. The
+  instance authenticates its PDUs like `[isis]` (`auth-type`, `auth-key`,
+  `auth-key-id`), bounds its database (`max-lsps`, default 4096; its own fragments
+  always fit), never wraps an LSP sequence number (a fragment at `0xFFFFFFFF` is purged
+  and withdrawn for MaxAge + ZeroAgeLifetime, ISO 10589 §7.3.16.1), computes off the
+  protocol task within fixed limits, answers CSNP and PSNP requests at a bounded rate,
+  and opens a port that is missing at start once it appears. `monitor spb` queues one
+  computation's changes as a single item, so a large recompute cannot disconnect a
+  client that keeps reading. When the SPSourceID changes, the `+ spb local` line is sent
+  again, first in the batch that replaces the trees. At most 262 144 events may wait for
+  one client before it is disconnected to resynchronise. Only bridges with a two-way
+  path count towards the computation limits, a refused snapshot still withdraws entries
+  through ports that went down, a failed computation is retried with a backoff, and a
+  port whose interface is replaced is reopened.
+- **SPB: the SPT Region (MCID) and SPB use of a link (IEEE 802.1Q-2022 §13.8, §27.4,
+  §28.2).** Hellos carry the bridge's real MCID, computed from the B-VIDs (`0xFFC`),
+  SPBV Base VIDs (`0xFFD`) and a region-wide SPVID pool (`0xFFF`), as MCID and as Aux
+  MCID, in the MT-Port-Cap TLV of MTID 0 whatever the instance's `mt-id`. New `[spb]`
+  keys: `mcid-name` (default `"IEEE802.1 SPB Default"`), `mcid-revision` (default 0),
+  `spvid-pool` (default `"3600-3999"` when SPBV is configured, else empty; it must
+  contain every configured `spvid`, and a configuration whose `spvid` lies outside the
+  default loads with a warning) and `mcid-check` (`"strict"`, the default, or
+  `"ignore"`, which is not conformant). The IS-IS adjacency now forms by the IS-IS rules
+  alone. A link whose neighbour has another MCID, or assigns a Base VID in use to
+  another ECT algorithm or mode, or changes one while in use, stays "SPB operationally
+  down": it is advertised with SPB-Metric 2^24-1, so no bridge's computation uses it.
+  The Hello Use-Flag is the OR of the U bits in the database. `show spb adjacency` shows
+  `spb-oper up` or `spb-oper down "<reason>"`; `show spb` shows the MCID, the pool and
+  how many links are in SPB use. The golden vectors of IEEE 802.1Q Table 13-2 and the
+  §13.8 SPB default configuration are unit tests, and the smoke runs a bridge with a
+  mismatched ECT algorithm whose link must be adjacency-up but unused, visible as
+  SPB-Metric `0xffffff` in Wireshark. A link held down for a change in use comes back
+  once the neighbour undoes it, the VID is unused on both ends, or the adjacency goes
+  down; a reload that moves a Base VID in use is applied, with a warning. Adding or
+  removing a `[[spb.bvid]]`, changing its mode, or changing `spvid-pool` changes the
+  MCID and isolates each bridge until its neighbours have the same change: there is no
+  migration through the Aux MCID (§27.4.1, §27.10). Make such changes on all bridges of
+  a region at once.
+- **SPB SPSourceID and SPVID auto-allocation (`[spb]`).** `sp-source-id = "auto"` and
+  `spvid = "auto"` have the bridge allocate the value as IEEE 802.1Q-2022 §27.10
+  describes and advertise it with the V bit (SPB-Inst) or the A bit (VLAN-ID tuple).
+  Nothing is allocated before the database is acquired (every up neighbour's CSNPs
+  describe its whole database and every LSP they list as newer has arrived, or, as a
+  bounded fallback, the adjacency has been up for 30 s and no LSP of a new ID has
+  arrived through it for 10 s, and in any case after 90 s; a bridge without adjacencies
+  waits one holding time); until then SPSourceID 0 and SPVID 0 are advertised, and a
+  value already held is kept. The candidate is the §27.10 one, Bridge ID modulo the
+  number of free values, from `1`–`0xfffff` and from the region's `spvid-pool` (by
+  default the 400 VIDs `3600`–`3999` of §13.8); `spvid = "auto"` needs a non-empty pool.
+  Once the database is acquired, a value lost to another bridge is replaced at once,
+  without a hold-down, and values held by a purged or aged-out LSP are free again. An
+  SPVID or SPSourceID that two bridges advertise belongs to the one with the least
+  Bridge ID, and every bridge's SPSourceID counts, not only those of SPBM bridges. An
+  auto-allocated value also gives way to a configured one with a greater Bridge ID.
+  `show spb` names the bridge that keeps the value and says when two configured values
+  need the operator. A bridge that advertises SPSourceID 0 with the V bit set, or with
+  SPBM VLANs, is still acquiring the database and is left out of the computation
+  (§28.12.5 g); one with only SPBV VLANs may advertise SPSourceID 0 with the V bit clear
+  and is a normal bridge. Configured values stay the default. `show spb` marks
+  auto-allocated values and says why one is missing; `scripts/spb-smoke.sh` runs one
+  bridge with `sp-source-id = "auto"`.
 
 - **SPB loop prevention: the Agreement Digest and the agreement protocol (IEEE
-  802.1Q-2022 §13.17, §28.4).** Every Hello carries the SPB-Digest sub-TLV
-  again, now with a real Agreement Digest (an MD5 signature of every
-  SPB-Metric in the database, summed) and each port's Agreement Number,
-  Discarded Agreement Number and V bit. After every computation a port that
-  speaks the protocol forwards only what its neighbour has agreed to: a
-  multicast tree whose ingress port has not agreed is published without
-  replicate-to ports or local delivery (an SPVID tree is withheld), a
-  replicate-to port that has not agreed is left out, and a unicast entry
-  through it is withheld, until the digests match (or the tree positions are
-  as safe as before). Gating runs off the protocol task, after every
-  computation and at most once per 100 ms after Hellos. Within one batch,
-  multicast changes now precede unicast ones (§27.14.1 b). New `[spb]` key
-  `digest-convention`: `"loop-free-both"` (the default),
-  `"loop-free-mcast-only"` (unicast is not held back) or `"off"` (nothing is
-  held back; the digest is still sent and answered). `show spb` shows the
-  digest, its edge count and how many entries are withheld; `show spb
-  adjacency` each port's sent and received fields and whether they match, and
-  `digest mismatch since N s` (with one warning in the log) when the digests
-  have differed for more than three Hello intervals. Parallel links count as
-  two edges each (§28.4.5). Changes that move trees without changing an
-  SPB-Metric (overload, a bridge without or newly with an SPSourceID, I-SID
-  membership) are not held back. The digest computation is checked against
-  nine hand-computed vectors; a property test drives the handshake through
-  random loss, duplication and reordering of Hellos with different Agreement
-  Numbers and never sees a false match. **Upgrading:** a neighbour whose
-  Hellos carry no SPB-Digest (an older wren) is never held back, as RFC 6329
-  §13.2 requires, so a rolling upgrade keeps forwarding on every link. Once
-  both ends of a link run this release, a change in the topology holds back
-  the affected entries on that link for the few Hellos the handshake takes;
-  each is sent within 100 ms of the change that calls for it. One deviation: a
-  Hello whose Agreement Number is three behind the last one agreed is taken as
-  reordered and ignored, unless three such Hellos arrive in a row; see
-  `docs/src/protocols/spb.md`. The no-false-match guarantee holds between wren
-  bridges; against a bridge that follows the standard's procedure literally, a
-  false match stays possible, rarely, when Hellos are reordered.
+  802.1Q-2022 §13.17, §28.4).** Every Hello carries the SPB-Digest sub-TLV with an
+  Agreement Digest (an MD5 signature of every SPB-Metric in the database, summed) and
+  each port's Agreement Number, Discarded Agreement Number and V bit. After every
+  computation a port that speaks the protocol forwards only what its neighbour has
+  agreed to: a multicast tree whose ingress port has not agreed is published without
+  replicate-to ports or local delivery (an SPVID tree is withheld), a replicate-to port
+  that has not agreed is left out, and a unicast entry through it is withheld, until the
+  digests match (or the tree positions are as safe as before). Gating runs off the
+  protocol task, after every computation and at most once per 100 ms after Hellos.
+  Within one batch, multicast changes precede unicast ones (§27.14.1 b). New `[spb]` key
+  `digest-convention`: `"loop-free-both"` (the default), `"loop-free-mcast-only"`
+  (unicast is not held back) or `"off"` (nothing is held back; the digest is still sent
+  and answered). `show spb` shows the digest, its edge count and how many entries are
+  withheld; `show spb adjacency` each port's sent and received fields and whether they
+  match, and `digest mismatch since N s` (with one warning in the log) when the digests
+  have differed for more than three Hello intervals. Parallel links count as two edges
+  each (§28.4.5). Changes that move trees without changing an SPB-Metric (overload, a
+  bridge without or newly with an SPSourceID, I-SID membership) are not held back. The
+  digest computation is checked against nine hand-computed vectors; a property test
+  drives the handshake through random loss, duplication and reordering of Hellos with
+  different Agreement Numbers and never sees a false match. A neighbour whose Hellos
+  carry no SPB-Digest is never held back, as RFC 6329 §13.2 requires. Otherwise a change
+  in the topology holds back the affected entries on that link for the few Hellos the
+  handshake takes; each is sent within 100 ms of the change that calls for it. One
+  deviation: a Hello whose Agreement Number is three behind the last one agreed is taken
+  as reordered and ignored, unless three such Hellos arrive in a row; see
+  `docs/src/protocols/spb.md`. The no-false-match guarantee holds between wren bridges;
+  against a bridge that follows the standard's procedure literally, a false match stays
+  possible, rarely, when Hellos are reordered.
 - **`mtu-ignore` for OSPFv2 and OSPFv3.** With `mtu-ignore = true` in `[ospf]` or
   `[ospf3]`, a neighbour whose Database Description names a larger MTU than the
   interface has is accepted. Off by default.
@@ -316,6 +300,13 @@ follows [Semantic Versioning](https://semver.org/).
   every level-2 adjacency. To keep a default route, redistribute one into IS-IS on the
   router that leads out (a static `0.0.0.0/0` or `::/0` and
   `redistribute = ["static"]`), or give the backbone routers an `area` of their own.
+- **Upgrading IS-IS: a level-1 router may prefer the default route from IS-IS to one
+  from DHCP or a router advertisement.** If its area has a router on both levels, it
+  installs a default route through that router with the IS-IS metric, 10 on one link.
+  systemd-networkd gives those from DHCP and router advertisements the metric 1024. To
+  keep the other default route, give the one from DHCP a metric below that of IS-IS
+  (IPv4 only), or set `metric` in `[isis]` above 1024, which the router then also
+  announces for its links.
 - **IS-IS prefers level 1 to level 2, whatever the metric.** A level-1-2 router took
   the lower metric of the two. Now a level-1 path comes first, then level 2, then a
   prefix that another router leaked down from level 2; only between equals does the
@@ -349,26 +340,14 @@ follows [Semantic Versioning](https://semver.org/).
   Before, a neighbour that announced `127.0.0.1/32` got it into the routing table.
   FlowSpec rules are not checked. Static routes to them stay possible, and
   `169.254.0.0/16` is learned as before.
-- **SPB identifier clashes follow IEEE 802.1Q-2022 §27.10.** An SPVID that
-  two bridges advertise now belongs to the bridge with the *least* Bridge ID;
-  wren used to give it to the highest, after RFC 6329 §14.1. This is a
-  behaviour change: on an existing SPVID clash, the other bridge's tree is now
-  the one built. A clashing SPSourceID, which used to give no bridge SPBM
-  multicast trees, now belongs to the least Bridge ID as well, and every
-  bridge's SPSourceID counts, not only those of SPBM bridges. `show spb` names
-  the bridge that keeps the value and says when two configured values need
-  the operator.
-- **SPB bridges still allocating their SPSourceID are left out of SPF.** A
-  bridge advertising SPSourceID 0 with the V bit set, or with SPBM VLANs, is
-  still acquiring the database (§27.10, §28.12.5 g). wren used to keep it as
-  transit and only skipped its multicast trees; it now leaves it out of the
-  computation entirely. A bridge with only SPBV VLANs may advertise
-  SPSourceID 0 with the V bit clear (§28.12.5 g) and stays a normal bridge.
-- **iBGP between loopback addresses uses multihop BFD.** Such a session worked
-  before if the two routers shared a link, as a single-hop one on port 3784. With only
-  one end upgraded BFD stays Down and BGP keeps running on its hold timer alone, so a
-  failure is noticed later. Upgrade both ends together, or set `bfd-multihop = false`
-  until the other one follows. FRR and BIRD expect port 4784 here.
+- **Upgrade both ends of a BGP session with multihop BFD together.** That is iBGP
+  between loopback addresses and any neighbour behind another router. With only one end
+  upgraded BFD stays Down and BGP keeps running on its hold timer alone, so a failure is
+  noticed later. If the two routers share a link and their routes to the loopback
+  addresses have a preferred source (`src`), `bfd-multihop = false` on the upgraded one
+  keeps BFD up until the other one follows. Routes from wren have no preferred source,
+  and for a neighbour behind another router the setting does not help. FRR and BIRD
+  expect port 4784 here.
 - **A reload applies the BFD settings of BGP neighbours.** They were read at start
   only, so a neighbour added by a reload had no BFD. Sessions of neighbours whose
   settings did not change are not touched.
@@ -415,9 +394,9 @@ follows [Semantic Versioning](https://semver.org/).
   slowly, and a full Internet table is not tested.
 - **A reload says which BGP changes it does not take over.** A reload adds and removes
   neighbors. Every other change to BGP takes a restart of wren, and the log says so at
-  each reload: a change to a neighbor that stays, with its filters, to the rest of
-  `[bgp]`, the router ID, the VPNv4 settings of a `[[vrf]]` or the filter of
-  `[export] bgp`.
+  each reload: a change to a neighbor that stays, with its filters but not its BFD
+  settings, to the rest of `[bgp]`, the router ID, the VPNv4 settings of a `[[vrf]]` or
+  the filter of `[export] bgp`.
 - **BGP: a reload also counts for the neighbors that connect to wren.** The part that
   accepts connections follows the configuration: a neighbor that a reload adds can
   connect, also with `passive = true` and with a password or TCP-AO key, and one that a
@@ -730,14 +709,13 @@ follows [Semantic Versioning](https://semver.org/).
   empty peer, which cannot take over, nobody forwarded until an agent was
   restarted. The owner is now granted its new policy as long as it holds the
   state of the current term.
-- **IS-IS and SPB: neighbours no longer keep an LSP from before a restart.**
-  After a restart the sequence numbers begin again and soon meet the ones the
-  neighbours still hold. At an equal number they keep the copy with the larger
-  checksum, and the restarted router ignored that copy when it came back, so
-  its old content could stay in the domain until the next refresh (up to 15
-  minutes). It now originates a newer LSP. `[isis]` does the same for the
-  pseudonode LSP of a LAN on which it is the designated router, which it never
-  reclaimed before.
+- **IS-IS: neighbours no longer keep an LSP from before a restart.** After a restart the
+  sequence numbers begin again and soon meet the ones the neighbours still hold. At an
+  equal number they keep the copy with the larger checksum, and the restarted router
+  ignored that copy when it came back, so its old content could stay in the domain until
+  the next refresh (up to 15 minutes). It now originates a newer LSP, also for the
+  pseudonode LSP of a LAN on which it is the designated router, which it never reclaimed
+  before.
 - **HA witness: a healthy member no longer stays fenced because the other one
   is broken but still talks.** After a double fault (one member without its
   data links or its agent, the other restarted and therefore empty) nobody
@@ -799,28 +777,19 @@ follows [Semantic Versioning](https://semver.org/).
   took them.** Linux changes two flags in the request while it adds the paths,
   and wren rejected the acknowledgement because it no longer matched what was
   sent.
-- **`monitor spb` says when the SPSourceID changes.** The `+ spb local` line
-  was sent in the snapshot only. With `sp-source-id = "auto"`, a subscriber
-  from before the allocation kept `0x00000`, and a data plane that builds the
-  group B-DA of its own trees from it found no tree for them. The line is now
-  sent again when the value changes, first in the batch that replaces the
-  trees. With a configured `sp-source-id` the stream is unchanged.
-- **A PSNP that acknowledges an LSP no longer makes wren resend it.** Both the
-  IS-IS and the SPB runner treated every entry of a received PSNP as a request
-  and sent the listed LSP back, even when the entry was equal to the stored
-  copy. Against a neighbour that acknowledges each received LSP on a
-  point-to-point link (ISO 10589 §7.3.15.1), the two sides resent the same
-  LSPs to each other without end. PSNP entries are now classified as ISO 10589
-  §7.3.15.2 says: an entry equal to the stored copy is an acknowledgement and
-  needs nothing, an older one (a request carries sequence number 0) gets the
-  stored copy, and a newer one is requested with a PSNP. `wren-isis` gains
-  `Lsdb::evaluate_psnp` for this; unlike `evaluate_csnp` it covers no range.
-- **IS-IS CSNP ranges no longer overlap.** A database described in several
-  CSNPs had each fragment start at the previous one's last LSP ID, so two
-  fragments shared it and the second described an LSP it did not list. Each
-  fragment now starts right after the previous one ends; the ranges still
-  cover the whole LSP ID space without a gap. This applies to `[isis]` and
-  `[spb]`.
+- **A PSNP that acknowledges an LSP no longer makes wren resend it.** Wren treated every
+  entry of a received PSNP as a request and sent the listed LSP back, even when the
+  entry was equal to the stored copy. Against a neighbour that acknowledges each
+  received LSP on a point-to-point link (ISO 10589 §7.3.15.1), the two sides resent the
+  same LSPs to each other without end. PSNP entries are now classified as ISO 10589
+  §7.3.15.2 says: an entry equal to the stored copy is an acknowledgement and needs
+  nothing, an older one (a request carries sequence number 0) gets the stored copy, and
+  a newer one is requested with a PSNP. `wren-isis` gains `Lsdb::evaluate_psnp` for
+  this; unlike `evaluate_csnp` it covers no range.
+- **IS-IS CSNP ranges no longer overlap.** A database described in several CSNPs had
+  each fragment start at the previous one's last LSP ID, so two fragments shared it and
+  the second described an LSP it did not list. Each fragment now starts right after the
+  previous one ends; the ranges still cover the whole LSP ID space without a gap.
 - **IS-IS kept receiving after a link went down.** When an interface goes
   down, the kernel reports `ENETDOWN` once on the `AF_PACKET` socket bound to
   it. If the receive side saw it first, the receiver task ended and the
@@ -829,9 +798,9 @@ follows [Semantic Versioning](https://semver.org/).
   instance (on disable or reload) instead of lingering, and gives up after 100
   consecutive errors instead of spinning; a link going down never counts
   towards those.
-- **`[isis]` and `[spb]` keys no longer appear in Debug output.** The
-  password and `auth-key` are `wren_config::Secret` values, printed as
-  `"<redacted>"`; a changed key still restarts the protocol on reload.
+- **`[isis]` keys no longer appear in Debug output.** The password and `auth-key` are
+  `wren_config::Secret` values, printed as `"<redacted>"`; a changed key still restarts
+  the protocol on reload.
 - **IS-IS no longer requests purged LSPs it does not hold.** A CSNP entry for
   an unknown LSP with zero lifetime, checksum or sequence number was answered
   with a PSNP request (ISO 10589 §7.3.15.2 b) 5 says not to), which brought the
@@ -867,12 +836,16 @@ follows [Semantic Versioning](https://semver.org/).
   same answer again, and a stale one was taken for the next, which skipped part of
   the database. A repeated Database Description now names the current MTU, so an
   MTU lowered on both ends during an exchange no longer stops it.
-- **OSPFv2 and OSPFv3 flood to neighbours that are still exchanging databases (RFC
-  2328 §13.3).** An LSA that arrived while a neighbour was in Exchange or Loading
-  was not sent to it, and its database stayed behind although the adjacency reached
-  Full. Such LSAs are now sent and retransmitted from Exchange on, and an update
-  from a neighbour that is not in Exchange yet is dropped. A neighbour whose last
-  missing LSA arrived from another router no longer stays in Loading.
+- **OSPFv2 and OSPFv3 flood to neighbours that are still exchanging databases (RFC 2328
+  §13.3).** An LSA that arrived while a neighbour was in Exchange or Loading was not
+  sent to it, and its database stayed behind although the adjacency reached Full. Such
+  LSAs are now sent and retransmitted from Exchange on, and an update from a neighbour
+  that is not in Exchange yet is dropped. A neighbour whose last missing LSA arrived
+  from another router no longer stays in Loading. **Upgrading:** while a router with
+  Wren 0.6 or older is between two upgraded ones, a route can be missing on one of them
+  after several routers started at the same time, although all neighbours are Full. It
+  comes back within about 30 minutes, or with a restart of Wren on the router that lacks
+  it. Upgrade neighbouring routers soon after each other.
 - **OSPFv2 and OSPFv3 load a large database step by step.** All Link State Requests
   went out at once, and every packet of the answers started an SPF run. One request
   is now outstanding at a time (RFC 2328 §10.9), and SPF runs for received changes
