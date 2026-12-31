@@ -30,6 +30,9 @@ follows [Semantic Versioning](https://semver.org/).
   which is enough for about 180 IPv4 /24 or 100 IPv6 /64 prefixes. A router with more now
   sends up to 256 fragments. When a prefix or a neighbour changes, it sends only the
   fragments that the change affects.
+- **IS-IS: two routers with the same system ID no longer flood the network.** They answered
+  each other's LSPs without a pause. Now each LSP is answered at most once per second, and
+  the log has a warning.
 
 ## [0.7.0] — 2026-12-28
 

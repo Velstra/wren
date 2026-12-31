@@ -361,6 +361,10 @@ struct Iface {
     lan_pending: [bool; 2],
     /// The pseudonode LSP sequence number we have originated, per level.
     pn_seq: [u32; 2],
+    /// As [`OwnFragment::settled`] and [`OwnFragment::is_disputed`], for the pseudonode
+    /// LSP, per level.
+    pn_settled: [Option<Instant>; 2],
+    pn_disputed: [bool; 2],
     /// When our next Hello is due, per level. A point-to-point link has one for all
     /// levels, under the first.
     next_hello: [Instant; 2],
@@ -974,7 +978,7 @@ impl Isis {
             for level in self.active_levels() {
                 if self.dbs[lidx(level)].contains(&pn_id) {
                     // The purge takes a sequence number that the next instance has to beat.
-                    pn_seq[lidx(level)] += 1;
+                    pn_seq[lidx(level)] = pn_seq[lidx(level)].saturating_add(1);
                     self.flush_lsp(level, pn_id).await;
                 }
             }
@@ -1025,6 +1029,8 @@ impl Isis {
                 lan_settled: [Instant::now(); 2],
                 lan_pending: [false, false],
                 pn_seq: circuit.pn_seq,
+                pn_settled: [None, None],
+                pn_disputed: [false, false],
                 next_hello: [Instant::now(); 2],
                 hello_changed: [false, false],
                 hello_settled: [Instant::now(); 2],
@@ -1453,8 +1459,21 @@ impl Isis {
                 .filter(|lan| self.originates_pseudonode(*lan, li))
             {
                 if outrun(self.ifaces[lan].pn_seq[li]) {
-                    self.ifaces[lan].pn_seq[li] = lsp.sequence_number;
-                    self.reoriginate_pseudonode(lan, level).await;
+                    let iface = &mut self.ifaces[lan];
+                    let is_newer = lsp.sequence_number > iface.pn_seq[li];
+                    let is_settled = iface.pn_settled[li].is_none_or(|s| s <= Instant::now());
+                    iface.pn_seq[li] = lsp.sequence_number;
+                    iface.pn_disputed[li] = true;
+                    if is_newer {
+                        self.warn_disputed(&lsp, is_settled);
+                    }
+                    if is_settled {
+                        self.answer_disputed_pseudonode(lan, level).await;
+                    }
+                    return;
+                }
+                if ours.is_some() {
+                    // While an answer waits, the stored LSP is older than our number.
                     return;
                 }
             }
@@ -1830,20 +1849,38 @@ impl Isis {
         let is_settled = fragment.settled.is_none_or(|settled| settled <= now);
         fragment.is_disputed = true;
 
-        let is_contested = is_newer && (!is_settled || lsp.sequence_number == u32::MAX);
-        let may_warn = own.warned.is_none_or(|at| now - at >= WARN_INTERVAL);
-        if is_contested && may_warn {
-            own.warned = Some(now);
-            warn!(
-                level = level_name(level),
-                fragment = n,
-                sequence_number = lsp.sequence_number,
-                "received a newer IS-IS LSP with our own system ID: another router may use the same ID, or someone forges our LSPs"
-            );
+        if is_newer {
+            self.warn_disputed(&lsp, is_settled);
         }
         if is_settled {
             self.answer_disputed(level, n).await;
         }
+    }
+
+    /// Warn that a neighbour sent a newer copy of our LSP, if it is not only one from
+    /// before a restart: another one came shortly before, or it has the largest number.
+    fn warn_disputed(&mut self, lsp: &Lsp, is_settled: bool) {
+        let now = Instant::now();
+        let warned = &mut self.own[lidx(lsp.level)].warned;
+        if (is_settled && lsp.sequence_number != u32::MAX)
+            || warned.is_some_and(|at| now - at < WARN_INTERVAL)
+        {
+            return;
+        }
+        *warned = Some(now);
+        warn!(
+            level = level_name(lsp.level),
+            pseudonode = lsp.lsp_id.pseudonode,
+            fragment = lsp.lsp_id.fragment,
+            sequence_number = lsp.sequence_number,
+            "received a newer IS-IS LSP with our own system ID: another router may use the same ID, or someone forges our LSPs"
+        );
+    }
+
+    /// Outrun the copy of our pseudonode LSP for `(idx, level)` that a neighbour sent.
+    async fn answer_disputed_pseudonode(&mut self, idx: usize, level: IsLevel) {
+        self.ifaces[idx].pn_settled[lidx(level)] = Some(Instant::now() + MIN_CHANGE_INTERVAL);
+        self.reoriginate_pseudonode(idx, level).await;
     }
 
     /// Outrun the copy of fragment `n` that a neighbour sent, or purge it if we do not
@@ -1872,6 +1909,12 @@ impl Isis {
                 .collect();
             for n in due {
                 self.answer_disputed(level, n).await;
+            }
+            for idx in 0..self.ifaces.len() {
+                let (iface, li) = (&self.ifaces[idx], lidx(level));
+                if iface.pn_disputed[li] && iface.pn_settled[li].is_none_or(|s| s <= now) {
+                    self.answer_disputed_pseudonode(idx, level).await;
+                }
             }
         }
     }
@@ -1910,9 +1953,11 @@ impl Isis {
         let li = lidx(level);
         let pn = self.ifaces[idx].local_circuit_id;
         let pn_id = LspId::new(self.cfg.system_id, pn, 0);
+        self.ifaces[idx].pn_disputed[li] = false;
         if self.originates_pseudonode(idx, li) {
             let reach = self.lan_members(idx, li);
-            self.ifaces[idx].pn_seq[li] += 1;
+            let seq = &mut self.ifaces[idx].pn_seq[li];
+            *seq = seq.saturating_add(1);
             let lsp = Lsp {
                 level,
                 remaining_lifetime: LSP_LIFETIME,
@@ -1932,7 +1977,8 @@ impl Isis {
             self.store_and_flood(level, lsp).await;
         } else if self.dbs[li].contains(&pn_id) {
             // The purge takes a sequence number that the next instance has to beat.
-            self.ifaces[idx].pn_seq[li] += 1;
+            let seq = &mut self.ifaces[idx].pn_seq[li];
+            *seq = seq.saturating_add(1);
             self.flush_lsp(level, pn_id).await;
         }
     }
@@ -2121,7 +2167,7 @@ impl Isis {
             return;
         };
         lsp.remaining_lifetime = 0;
-        lsp.sequence_number += 1;
+        lsp.sequence_number = lsp.sequence_number.saturating_add(1);
         let bytes = self.encode_pdu(Pdu {
             max_area_addresses: 0,
             body: PduBody::Lsp(lsp),
@@ -3308,6 +3354,8 @@ mod tests {
             lan_settled: [Instant::now(); 2],
             lan_pending: [false, false],
             pn_seq: [0, 0],
+            pn_settled: [None, None],
+            pn_disputed: [false, false],
             next_hello: [Instant::now() + Duration::from_secs(3600); 2],
             hello_changed: [false, false],
             hello_settled: [Instant::now(); 2],
@@ -4226,21 +4274,47 @@ mod tests {
 
     #[tokio::test]
     async fn two_routers_with_our_system_id_do_not_answer_each_other_without_a_pause() {
-        let (mut a, mut b) = (dis_instance(), dis_instance());
+        // Each is the DIS of a LAN, and their LANs have other routers.
+        let (mut a, mut b) = (lan_instance(IsLevel::L2), lan_instance(IsLevel::L2));
+        hears(&mut a, IsLevel::L2, 2, 0, None).await;
+        hears(&mut b, IsLevel::L2, 3, 0, None).await;
+        assert!(has_our_pseudonode(&a, IsLevel::L2) && has_our_pseudonode(&b, IsLevel::L2));
         redistributes(&mut a, 1000).await;
         redistributes(&mut b, 0).await;
         talk(&mut a, &mut b).await;
         assert!(a.own[1].warned.is_some() || b.own[1].warned.is_some());
 
         // An answer that waits goes out when a second has passed.
-        let waits = |isis: &Isis| isis.own[1].fragments.values().any(|f| f.is_disputed);
-        assert!(waits(&a) || waits(&b));
+        let waits = |isis: &Isis| {
+            let mut fragments = isis.own[1].fragments.values();
+            (
+                fragments.any(|f| f.is_disputed),
+                isis.ifaces[0].pn_disputed[1],
+            )
+        };
+        assert!(waits(&a).0 || waits(&b).0);
+        assert!(waits(&a).1 || waits(&b).1);
         for isis in [&mut a, &mut b] {
             long_after(isis);
             isis.housekeeping(1).await;
-            assert!(!waits(isis));
+            assert_eq!(waits(isis), (false, false));
         }
         assert!(talk(&mut a, &mut b).await > 0);
+    }
+
+    #[tokio::test]
+    async fn a_forged_pseudonode_lsp_with_the_largest_number_does_no_harm() {
+        let mut isis = dis_instance();
+        isis.reoriginate_pseudonode(0, IsLevel::L2).await;
+        let id = LspId::new(isis.cfg.system_id, 1, 0);
+        let ours = isis.dbs[1].get(&id).unwrap().clone();
+        isis.process_lsp(0, pre_restart(&ours, u32::MAX, 7), &[])
+            .await;
+        assert!(isis.own[1].warned.is_some());
+        let now = isis.dbs[1].get(&id).unwrap();
+        assert_eq!((now.sequence_number, &now.tlvs), (u32::MAX, &ours.tlvs));
+        isis.reoriginate_pseudonode(0, IsLevel::L2).await;
+        assert_eq!(isis.ifaces[0].pn_seq[1], u32::MAX);
     }
 
     #[tokio::test]
@@ -4604,6 +4678,7 @@ mod tests {
         for fragment in isis.own[1].fragments.values_mut() {
             fragment.settled = None;
         }
+        isis.ifaces[0].pn_settled = [None, None];
     }
 
     #[tokio::test]
