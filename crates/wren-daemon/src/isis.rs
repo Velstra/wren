@@ -1401,6 +1401,12 @@ impl Isis {
                 }
             }
         }
+        // ISO 10589 §7.3.16.4: a purge of an LSP that we do not have is acknowledged and
+        // not stored. Otherwise two routers could give it back to each other for ever.
+        if lsp.remaining_lifetime == 0 && !self.dbs[li].contains(&lsp.lsp_id) {
+            self.acknowledge(idx, &lsp).await;
+            return;
+        }
         if self.dbs[li].install(lsp).changed() {
             // Flood the new LSP out of every other interface running this level.
             self.flood(level, raw, Some(idx)).await;
@@ -2121,22 +2127,39 @@ impl Isis {
 
     /// Build a PSNP requesting `ids` (the fields we don't know are left zero).
     fn build_psnp(&self, level: IsLevel, ids: &[LspId]) -> Vec<u8> {
-        let entries: Vec<LspEntry> = ids
-            .iter()
-            .map(|id| LspEntry {
-                remaining_lifetime: 0,
-                lsp_id: *id,
-                sequence_number: 0,
-                checksum: 0,
-            })
-            .collect();
+        let request = |id: &LspId| LspEntry {
+            remaining_lifetime: 0,
+            lsp_id: *id,
+            sequence_number: 0,
+            checksum: 0,
+        };
+        self.psnp_of(level, &ids.iter().map(request).collect::<Vec<_>>())
+    }
+
+    /// Acknowledge a purge that we do not store, or the neighbour sends it again. Only on
+    /// a point-to-point link: on a LAN, LSPs are not acknowledged.
+    async fn acknowledge(&self, idx: usize, purge: &Lsp) {
+        if self.ifaces[idx].iface_type != IfaceType::PointToPoint {
+            return;
+        }
+        let entry = LspEntry {
+            remaining_lifetime: purge.remaining_lifetime,
+            lsp_id: purge.lsp_id,
+            sequence_number: purge.sequence_number,
+            checksum: purge.checksum,
+        };
+        let psnp = self.psnp_of(purge.level, &[entry]);
+        self.send_on(idx, purge.level, &psnp).await;
+    }
+
+    fn psnp_of(&self, level: IsLevel, entries: &[LspEntry]) -> Vec<u8> {
         self.encode_pdu(Pdu {
             max_area_addresses: 0,
             body: PduBody::Psnp(Psnp {
                 level,
                 source_id: (self.cfg.system_id, 0),
                 tlvs: {
-                    let mut tlvs = Tlv::lsp_entries(&entries);
+                    let mut tlvs = Tlv::lsp_entries(entries);
                     self.push_auth(&mut tlvs);
                     tlvs
                 },
@@ -2190,6 +2213,7 @@ impl Isis {
         for level in self.active_levels() {
             let li = lidx(level);
             self.dbs[li].age(HOUSEKEEPING_SECS as u16);
+            self.dbs[li].sweep_purged(HOUSEKEEPING_SECS as u16);
             let low = self.dbs[li]
                 .get(&LspId::new(self.cfg.system_id, 0, 0))
                 .is_some_and(|l| l.remaining_lifetime < LSP_REFRESH_BELOW);
@@ -2639,10 +2663,13 @@ impl Drop for RawSock {
 /// A non-blocking AF_PACKET socket registered with tokio's reactor.
 pub(crate) struct PacketSock {
     fd: AsyncFd<RawSock>,
+    /// What was to be sent.
+    #[cfg(test)]
+    sent: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 impl PacketSock {
-    /// A datagram socket that is not a packet socket: every send fails.
+    /// A datagram socket that is not a packet socket: every send fails, but is recorded.
     #[cfg(test)]
     fn for_tests() -> Self {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a local socket");
@@ -2651,6 +2678,7 @@ impl PacketSock {
         Self {
             // SAFETY: as in `open_isis_socket`: RawSock owns the open descriptor.
             fd: unsafe { AsyncFd::register(raw) }.expect("a reactor"),
+            sent: Default::default(),
         }
     }
 
@@ -2670,6 +2698,8 @@ impl PacketSock {
     /// (DSAP = SSAP = `0xFE`, control = `0x03` UI). The kernel prepends the 802.3
     /// MAC header; the receiver strips this LLC header with [`strip_llc`].
     pub(crate) async fn send(&self, pdu: &[u8], dst: [u8; 6], ifindex: u32) -> io::Result<()> {
+        #[cfg(test)]
+        self.sent.lock().unwrap().push(pdu.to_vec());
         let mut frame = Vec::with_capacity(3 + pdu.len());
         frame.extend_from_slice(&[LLC_SAP, LLC_SAP, LLC_CONTROL]);
         frame.extend_from_slice(pdu);
@@ -2819,6 +2849,8 @@ pub(crate) fn open_isis_socket(ifname: &str) -> Result<(u32, [u8; 6], PacketSock
         // unchanged until AsyncFd deregisters it and drops the owner.
         fd: unsafe { AsyncFd::register(guard) }
             .context("registering AF_PACKET socket with tokio")?,
+        #[cfg(test)]
+        sent: Default::default(),
     };
     Ok((ifindex, snpa, sock))
 }
@@ -4083,6 +4115,49 @@ mod tests {
             assert_ne!(now.remaining_lifetime, 0);
             assert_eq!(now.tlvs, ours.tlvs);
         }
+    }
+
+    /// What went out of the first interface since the last call.
+    fn sent(isis: &Isis) -> Vec<PduBody> {
+        let pdus = mem::take(&mut *isis.ifaces[0].sock.sent.lock().unwrap());
+        let decode = |pdu: Vec<u8>| Pdu::decode(&pdu).expect("a valid PDU").body;
+        pdus.into_iter().map(decode).collect()
+    }
+
+    #[tokio::test]
+    async fn a_purge_of_an_unknown_lsp_is_not_stored() {
+        let mut isis = dis_instance();
+        isis.reoriginate(IsLevel::L2).await;
+        let mut lsp = isis.dbs[1].iter().next().unwrap().clone();
+        lsp.lsp_id = LspId::new(SystemId([9; 6]), 0, 3);
+        let mut purge = lsp.clone();
+        purge.remaining_lifetime = 0;
+        purge.sequence_number += 1;
+
+        sent(&isis);
+        isis.process_lsp(0, purge.clone(), &[]).await;
+        assert!(!isis.dbs[1].contains(&lsp.lsp_id));
+        assert!(sent(&isis).is_empty());
+        isis.ifaces[0].iface_type = IfaceType::PointToPoint;
+        isis.process_lsp(0, purge.clone(), &[]).await;
+        assert!(!isis.dbs[1].contains(&lsp.lsp_id));
+        let [PduBody::Psnp(ack)] = &sent(&isis)[..] else {
+            panic!("no acknowledgement");
+        };
+        let entry = lsp_entries(&ack.tlvs)[0];
+        assert_eq!(entry.lsp_id, purge.lsp_id);
+        assert_eq!(entry.sequence_number, purge.sequence_number);
+        assert_eq!(
+            (entry.remaining_lifetime, entry.checksum),
+            (0, purge.checksum)
+        );
+        isis.process_lsp(0, lsp.clone(), &[]).await;
+        isis.process_lsp(0, purge.clone(), &[]).await;
+        assert_eq!(isis.dbs[1].get(&lsp.lsp_id), Some(&purge));
+        for _ in 0..=60 {
+            isis.housekeeping(1).await;
+        }
+        assert!(!isis.dbs[1].contains(&lsp.lsp_id));
     }
 
     /// What one call of a scripted receive source returns.

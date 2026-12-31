@@ -18,6 +18,8 @@ follows [Semantic Versioning](https://semver.org/).
   had no routes to that router, or outdated ones. FRR installed only some of the prefixes.
   The LSP for a LAN with more than 23 routers had the same fault, and so did the Hellos
   on a LAN with more than 43 routers. On such a LAN, update all wren routers.
+- **IS-IS: purged LSPs leave the database after one minute.** Before, a router kept them
+  until it was restarted, and sent them again and again on point-to-point links.
 
 ## [0.7.0] — 2026-12-28
 
