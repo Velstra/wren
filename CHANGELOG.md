@@ -23,6 +23,9 @@ follows [Semantic Versioning](https://semver.org/).
 - **IS-IS: the SPF ignores a router whose LSP fragment zero is missing.** That fragment has
   the overload bit. Before, a router that must not carry transit traffic could get some
   until the fragment arrived.
+- **IS-IS: redistributed routes that change in quick succession are announced together**,
+  once per second. Before, the router sent a new LSP for each of them. A single change is
+  still announced at once.
 
 ## [0.7.0] — 2026-12-28
 

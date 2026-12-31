@@ -84,7 +84,8 @@ const LSP_REFRESH_BELOW: u16 = 300;
 const DIS_HELLO_FACTOR: u64 = 3;
 /// The least time between two Hellos, or two changes of the LAN ID, that a neighbour
 /// sets off on one interface. Without it one that keeps changing its mind has us send a
-/// Hello and an LSP for each of its frames.
+/// Hello and an LSP for each of its frames. Also the least time between two changes of
+/// our LSPs for redistributed routes.
 const MIN_CHANGE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often (seconds) the housekeeping timer ages the database and the holding
 /// timers, and re-runs the SPF.
@@ -495,6 +496,10 @@ struct Isis {
     dbs: [Lsdb; 2],
     /// The sequence number of our own (non-pseudonode) LSP, per level.
     own_seq: [u32; 2],
+    /// Whether redistributed routes changed that our LSPs do not have yet, and when they
+    /// may be originated for that again.
+    redist_changed: bool,
+    redist_settled: Instant,
     /// Our connected IPv4/IPv6 prefixes (advertised as IP reachability; also
     /// announced to the RIB as `Connected`, so they are filtered from SPF output).
     v4_reach: Vec<Prefix>,
@@ -772,7 +777,7 @@ pub fn render_isis_database(lsps: &[IsisLspInfo]) -> String {
 /// `redist` carries RIB best-path routes the central router pushes for
 /// redistribution; IS-IS advertises each (as Extended-IP / IPv6 reachability in
 /// its own LSP, at `cfg.redistribute_metric`) and removes it again when its best
-/// path goes away, re-originating and flooding the LSP on each change. `queries`
+/// path goes away, at once or together with other changes within a second. `queries`
 /// carries the operator's `show isis …` requests, answered out of the live state.
 #[allow(clippy::too_many_arguments)] // engine entry point: config + every I/O channel, incl. the shutdown signal
 pub async fn run(
@@ -812,6 +817,8 @@ pub async fn run(
         waiting,
         dbs: [Lsdb::new(), Lsdb::new()],
         own_seq: [0, 0],
+        redist_changed: false,
+        redist_settled: Instant::now(),
         v4_reach: Vec::new(),
         v6_reach: Vec::new(),
         connected: BTreeMap::new(),
@@ -1592,9 +1599,9 @@ impl Isis {
     /// Fold a redistribution change from the central router into our originated
     /// reachability: an announced route is advertised in our LSP (Extended-IP for
     /// IPv4, IPv6-Reachability with the external bit for IPv6) at
-    /// `cfg.redistribute_metric`; a withdrawal removes it. On any change we
-    /// re-originate and flood our LSP for every active level. A prefix we already
-    /// advertise as a connected network takes precedence and is left untouched.
+    /// `cfg.redistribute_metric`; a withdrawal removes it. A change is
+    /// announced at once, or together with others after [`MIN_CHANGE_INTERVAL`]. A prefix
+    /// we already advertise as a connected network takes precedence and is left untouched.
     async fn apply_redistribution(&mut self, r: Redistribution) {
         let metric = self.cfg.redistribute_metric;
         let changed = match r {
@@ -1616,11 +1623,21 @@ impl Isis {
                 }
             }
         };
-        if changed {
-            for level in self.active_levels() {
-                self.reoriginate(level).await;
-            }
+        self.redist_changed |= changed;
+        self.originate_redistributed().await;
+    }
+
+    /// Originate our LSPs for the redistributed routes that changed: at once for a single
+    /// change, and once per second while they go on. Thousands of routes come one by one.
+    async fn originate_redistributed(&mut self) {
+        if !self.redist_changed || Instant::now() < self.redist_settled {
+            return;
         }
+        for level in self.active_levels() {
+            self.reoriginate(level).await;
+        }
+        self.redist_changed = false;
+        self.redist_settled = Instant::now() + MIN_CHANGE_INTERVAL;
     }
 
     // --- origination & flooding -------------------------------------------
@@ -2206,6 +2223,8 @@ impl Isis {
         for level in dead_levels {
             self.reoriginate(level).await;
         }
+
+        self.originate_redistributed().await;
 
         // Age the databases and refresh our own LSPs before they expire.
         let mut refresh: Vec<IsLevel> = Vec::new();
@@ -3072,6 +3091,8 @@ mod tests {
             waiting: Waiting::new("IS-IS"),
             dbs: [Lsdb::new(), Lsdb::new()],
             own_seq: [0, 0],
+            redist_changed: false,
+            redist_settled: Instant::now(),
             v4_reach: vec![],
             v6_reach: vec![],
             connected: BTreeMap::new(),
@@ -3814,6 +3835,44 @@ mod tests {
             got_v6,
             v6.iter().map(|p| as_v6(p.addr())).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn redistributed_routes_that_come_together_go_out_together() {
+        let mut isis = dis_instance();
+        isis.reoriginate(IsLevel::L2).await;
+        let announced = |isis: &Isis| -> usize {
+            let ours = isis.dbs[1].iter().filter(|l| l.lsp_id.pseudonode == 0);
+            ours.flat_map(|l| &l.tlvs)
+                .map(|t| match t {
+                    Tlv::ExtendedIpReachability(r) => r.len(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let nets: Vec<Prefix> = (0..100u32)
+            .map(|i| Prefix::new(Ipv4Addr::from(0x0b00_0000 + i * 256).into(), 24).unwrap())
+            .collect();
+        for net in &nets {
+            let route = Route::new(*net, Protocol::Static, vec![], 0);
+            isis.apply_redistribution(Redistribution::Announce(route))
+                .await;
+        }
+        // The first goes out at once, and the others when a second has passed.
+        assert_eq!(announced(&isis), 1);
+        isis.housekeeping(1).await;
+        assert_eq!(announced(&isis), 1);
+        isis.redist_settled = Instant::now();
+        isis.housekeeping(1).await;
+        assert_eq!(announced(&isis), 100);
+
+        for net in &nets {
+            isis.apply_redistribution(Redistribution::Withdraw(*net))
+                .await;
+        }
+        isis.redist_settled = Instant::now();
+        isis.housekeeping(1).await;
+        assert_eq!(announced(&isis), 0);
     }
 
     #[tokio::test]
