@@ -52,6 +52,10 @@ pub struct LspEntry {
     pub checksum: u16,
 }
 
+/// The most LSP Entries that fit in one TLV: 16 bytes each, in a value of at
+/// most 255 bytes.
+const MAX_ENTRIES_PER_TLV: usize = u8::MAX as usize / 16;
+
 /// One neighbour of an Extended IS Reachability TLV (type 22, RFC 5305): a link to
 /// another IS (or a pseudonode) with a 24-bit wide metric and optional sub-TLVs
 /// (carrying interface addresses, link identifiers, traffic-engineering data …).
@@ -186,6 +190,16 @@ impl Tlv {
             Tlv::P2pThreeWay { .. } => T_P2P_THREE_WAY,
             Tlv::Unknown { typ, .. } => *typ,
         }
+    }
+
+    /// Split `entries` into LSP Entries TLVs of at most 15 entries each, in the
+    /// same order. An empty list gives no TLV. For CSNPs and PSNPs (ISO 10589
+    /// §9.10 to §9.13).
+    pub fn lsp_entries(entries: &[LspEntry]) -> Vec<Tlv> {
+        entries
+            .chunks(MAX_ENTRIES_PER_TLV)
+            .map(|c| Tlv::LspEntries(c.to_vec()))
+            .collect()
     }
 
     /// Serialize the TLV (type, length, value) onto `out`. The value is built into
@@ -870,6 +884,33 @@ mod tests {
             checksum: 0xbeef,
         }]);
         assert_eq!(roundtrip(&t), t);
+    }
+
+    #[test]
+    fn lsp_entries_split_into_tlvs_that_fit() {
+        for (n, tlvs) in [(0u8, 0), (1, 1), (15, 1), (16, 2), (64, 5)] {
+            let entries: Vec<LspEntry> = (0..n)
+                .map(|i| LspEntry {
+                    remaining_lifetime: 1199,
+                    lsp_id: LspId::new(SystemId::new([i; 6]), 0, 0),
+                    sequence_number: 42,
+                    checksum: 0xbeef,
+                })
+                .collect();
+            let split = Tlv::lsp_entries(&entries);
+            assert_eq!(split.len(), tlvs, "{n} entries");
+            let mut wire = Vec::new();
+            encode_all(&split, &mut wire);
+            let back: Vec<LspEntry> = decode_all(&wire)
+                .expect("well-formed")
+                .into_iter()
+                .flat_map(|t| match t {
+                    Tlv::LspEntries(e) => e,
+                    _ => panic!("wrong TLV back"),
+                })
+                .collect();
+            assert_eq!(back, entries);
+        }
     }
 
     #[test]
