@@ -20,6 +20,9 @@ follows [Semantic Versioning](https://semver.org/).
   on a LAN with more than 43 routers. On such a LAN, update all wren routers.
 - **IS-IS: purged LSPs leave the database after one minute.** Before, a router kept them
   until it was restarted, and sent them again and again on point-to-point links.
+- **IS-IS: the SPF ignores a router whose LSP fragment zero is missing.** That fragment has
+  the overload bit. Before, a router that must not carry transit traffic could get some
+  until the fragment arrived.
 
 ## [0.7.0] — 2026-12-28
 
