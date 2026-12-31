@@ -30,8 +30,9 @@
 //! ([`adjacency`], §8.2 with the RFC 5303 three-way handshake) and the **DIS
 //! election** ([`dis`], §8.4.5) are in place too, as is the **SPF** ([`spf`],
 //! §7.2): a Dijkstra over one level's database with the L1/L2 hierarchy and the
-//! attached-bit default route. The `AF_PACKET` runner follows, RFC-section by
-//! RFC-section, as it did for OSPF.
+//! attached-bit default route. [`fragments`] distributes what a router announces
+//! over the fragments of its LSP (§7.3.7). The `AF_PACKET` runner follows,
+//! RFC-section by RFC-section, as it did for OSPF.
 //!
 //! The codec also reads and writes the multi-topology TLVs ([`mt`]: RFC 5120's
 //! 222 and 229, RFC 6165's MT-Port-Cap 143, RFC 6329's MT-Capability 144) and
@@ -46,6 +47,7 @@ use std::fmt;
 pub mod adjacency;
 pub mod auth;
 pub mod dis;
+pub mod fragments;
 pub mod lsdb;
 pub mod mt;
 pub mod pdu;

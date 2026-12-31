@@ -13,7 +13,7 @@
 # it:
 #   * phase 1 — A has NO `redistribute`: B must NOT learn 2001:db8:99::/64;
 #   * phase 2 — A has `redistribute = ["static"]`: B must learn 2001:db8:99::/64
-#     over IS-IS and install it `proto isis`.
+#     over IS-IS and install it `proto isis`. It must also install 400 more prefixes.
 #
 # (An IPv6 static is used so B installs it via the neighbour's global IPv6 next
 # hop. IS-IS carries IPv4 reachability too, but a v4 route via a v6 next hop needs
@@ -74,6 +74,11 @@ network-type = "point-to-point"
 hello-interval = 3
 redistribute = ["static"]
 EOF
+# One TLV holds 18 of these prefixes and one LSP about 100, so 400 prefixes need
+# several fragments of the LSP.
+for i in $(seq 1 400); do
+  printf '[[static]]\nprefix = "2001:db8:a%03d::/64"\nvia = "2001:db8::2"\n' "$i"
+done >>"$WORK/a2.toml"
 
 export WREN WORK
 smoke_ns bash -c '
@@ -119,6 +124,9 @@ smoke_ns bash -c '
   cat "$WORK/p2.out"
   grep -q "2001:db8:99::/64" "$WORK/p2.out"                 || { echo "FAIL: B missing redistributed route"; ok=0; }
   grep -q "2001:db8:99::/64 via fe80::[0-9a-f:]* dev" "$WORK/p2.out" || { echo "FAIL: route not installed proto isis on B"; ok=0; }
+  # Count only the kernel routes. The output of wren has "proto isis" before the metric.
+  n=$(grep -c "2001:db8:a[0-9]*::/64 via fe80::[0-9a-f:]* dev veth1 metric" "$WORK/p2.out" || true)
+  [[ "$n" == 400 ]] || { echo "FAIL: B installed $n of the 400 other prefixes"; ok=0; }
 
   if [[ $ok -ne 1 ]]; then echo "--- A log ---"; cat "$WORK/a.log"; echo "--- B log ---"; cat "$WORK/b.log"; fi
   kill $BPID 2>/dev/null || true

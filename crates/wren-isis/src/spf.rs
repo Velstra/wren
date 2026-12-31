@@ -373,9 +373,10 @@ impl Spf<'_> {
         })
     }
 
-    /// Whether `node` has any alive LSP fragment.
+    /// Whether `node` has an alive fragment zero. Without it, the others do not count
+    /// (ISO 10589 §7.2.5): the overload bit is not known.
     fn node_alive(&self, node: NodeId) -> bool {
-        self.fragments(node).next().is_some()
+        self.fragment_zero(node).is_some()
     }
 
     /// `node`'s Extended IS Reachability edges: `(neighbour node ID, metric)`.
@@ -974,6 +975,22 @@ mod tests {
 
         let res = compute(&db, sid(1), IsLevel::L1, &[hop(2, None, "eth0")]);
         assert_eq!(res.nodes.get(&nid(2, 0)), None);
+    }
+
+    #[test]
+    fn a_router_without_fragment_zero_is_ignored() {
+        let mut r2 = router(2, &[(nid(1, 0), 10)]);
+        r2.lsp_id.fragment = 1;
+        let mut db = database(vec![router(1, &[(nid(2, 0), 10)]), r2]);
+        let hops = [hop(2, None, "eth0")];
+        let reaches = |db: &Lsdb| {
+            let res = compute(db, sid(1), IsLevel::L2, &hops);
+            has(&res, "192.168.2.0/24")
+        };
+        assert!(!reaches(&db));
+        // Only fragment one has the link back to us.
+        db.install(router(2, &[]));
+        assert!(reaches(&db));
     }
 
     #[test]

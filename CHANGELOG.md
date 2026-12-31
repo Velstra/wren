@@ -6,6 +6,34 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **IS-IS and SPB: CSNPs and PSNPs with more than 15 LSP entries are valid.** Before,
+  such a PDU was malformed, and wren and FRR refused it. Two parts of a network that
+  were joined could miss each other's LSPs until the next refresh. A lost LSP was not
+  repaired, and FRR sent its LSPs repeatedly on point-to-point links. Update the routers
+  at both ends of a link, because the fault is in the router that sends the PDU.
+- **IS-IS: a router can announce more than 31 IPv4 or 18 IPv6 prefixes.** Before, its LSP
+  was malformed with more /24 or /64 prefixes than that. Wren neighbours refused it and
+  had no routes to that router, or outdated ones. FRR installed only some of the prefixes.
+  The LSP for a LAN with more than 23 routers had the same fault, and so did the Hellos
+  on a LAN with more than 43 routers. On such a LAN, update all wren routers.
+- **IS-IS: purged LSPs leave the database after one minute.** Before, a router kept them
+  until it was restarted, and sent them again and again on point-to-point links.
+- **IS-IS: the SPF ignores a router whose LSP fragment zero is missing.** That fragment has
+  the overload bit. Before, a router that must not carry transit traffic could get some
+  until the fragment arrived.
+- **IS-IS: redistributed routes that change in quick succession are announced together**,
+  once per second. Before, the router sent a new LSP for each of them. A single change is
+  still announced at once.
+- **IS-IS: a router divides its LSP into fragments.** An LSP has to fit in one packet,
+  which is enough for about 180 IPv4 /24 or 100 IPv6 /64 prefixes. A router with more now
+  sends up to 256 fragments. When a prefix or a neighbour changes, it sends only the
+  fragments that the change affects.
+- **IS-IS: two routers with the same system ID no longer flood the network.** They answered
+  each other's LSPs without a pause. Now each LSP is answered at most once per second, and
+  the log has a warning.
+
 ## [0.7.0] — 2026-12-28
 
 ### Breaking and behaviour changes

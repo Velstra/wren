@@ -52,6 +52,10 @@ pub struct LspEntry {
     pub checksum: u16,
 }
 
+/// The most LSP Entries that fit in one TLV: 16 bytes each, in a value of at
+/// most 255 bytes.
+const MAX_ENTRIES_PER_TLV: usize = u8::MAX as usize / 16;
+
 /// One neighbour of an Extended IS Reachability TLV (type 22, RFC 5305): a link to
 /// another IS (or a pseudonode) with a 24-bit wide metric and optional sub-TLVs
 /// (carrying interface addresses, link identifiers, traffic-engineering data …).
@@ -188,6 +192,16 @@ impl Tlv {
         }
     }
 
+    /// Split `entries` into LSP Entries TLVs of at most 15 entries each, in the
+    /// same order. An empty list gives no TLV. For CSNPs and PSNPs (ISO 10589
+    /// §9.10 to §9.13).
+    pub fn lsp_entries(entries: &[LspEntry]) -> Vec<Tlv> {
+        entries
+            .chunks(MAX_ENTRIES_PER_TLV)
+            .map(|c| Tlv::LspEntries(c.to_vec()))
+            .collect()
+    }
+
     /// Serialize the TLV (type, length, value) onto `out`. The value is built into
     /// a scratch buffer first so the 1-byte length is exact; a value longer than
     /// 255 bytes is truncated to the length byte's range (callers split instead).
@@ -208,6 +222,21 @@ impl Tlv {
         out.push(self.type_code());
         out.push(len as u8);
         out.extend_from_slice(&value[..len]);
+    }
+
+    /// Split a list that is too long for one TLV into several TLVs of the same type.
+    /// The order stays the same. Only lists of neighbours, addresses and prefixes are
+    /// split. Any other TLV is returned unchanged.
+    pub fn split(self) -> Vec<Tlv> {
+        match self {
+            Tlv::LanNeighbors(l) => split_list(l, Tlv::LanNeighbors),
+            Tlv::ExtendedIsReachability(l) => split_list(l, Tlv::ExtendedIsReachability),
+            Tlv::Ipv4InterfaceAddresses(l) => split_list(l, Tlv::Ipv4InterfaceAddresses),
+            Tlv::ExtendedIpReachability(l) => split_list(l, Tlv::ExtendedIpReachability),
+            Tlv::Ipv6InterfaceAddresses(l) => split_list(l, Tlv::Ipv6InterfaceAddresses),
+            Tlv::Ipv6Reachability(l) => split_list(l, Tlv::Ipv6Reachability),
+            other => vec![other],
+        }
     }
 
     fn encode_value(&self, v: &mut Vec<u8>) {
@@ -588,6 +617,24 @@ pub fn decode_all(buf: &[u8]) -> Option<Vec<Tlv>> {
     Some(tlvs)
 }
 
+/// Put `items` into as few TLVs as possible, with at most 255 bytes of value each.
+fn split_list<T: Clone>(items: Vec<T>, tlv: fn(Vec<T>) -> Tlv) -> Vec<Tlv> {
+    let mut lists: Vec<Vec<T>> = vec![Vec::new()];
+    let mut used = 0;
+    for item in items {
+        // Entries can differ in length, so measure each one.
+        let mut value = Vec::new();
+        tlv(vec![item.clone()]).encode_value(&mut value);
+        if used > 0 && used + value.len() > u8::MAX as usize {
+            lists.push(Vec::new());
+            used = 0;
+        }
+        used += value.len();
+        lists.last_mut().expect("never empty").push(item);
+    }
+    lists.into_iter().map(tlv).collect()
+}
+
 /// Decode `v` with `typed`, keeping the result only if it re-encodes to exactly
 /// `v`; otherwise keep the TLV as [`Tlv::Unknown`]. Used for the TLVs that were
 /// passed through raw before they were typed, so typing them can neither drop a
@@ -873,6 +920,33 @@ mod tests {
     }
 
     #[test]
+    fn lsp_entries_split_into_tlvs_that_fit() {
+        for (n, tlvs) in [(0u8, 0), (1, 1), (15, 1), (16, 2), (64, 5)] {
+            let entries: Vec<LspEntry> = (0..n)
+                .map(|i| LspEntry {
+                    remaining_lifetime: 1199,
+                    lsp_id: LspId::new(SystemId::new([i; 6]), 0, 0),
+                    sequence_number: 42,
+                    checksum: 0xbeef,
+                })
+                .collect();
+            let split = Tlv::lsp_entries(&entries);
+            assert_eq!(split.len(), tlvs, "{n} entries");
+            let mut wire = Vec::new();
+            encode_all(&split, &mut wire);
+            let back: Vec<LspEntry> = decode_all(&wire)
+                .expect("well-formed")
+                .into_iter()
+                .flat_map(|t| match t {
+                    Tlv::LspEntries(e) => e,
+                    _ => panic!("wrong TLV back"),
+                })
+                .collect();
+            assert_eq!(back, entries);
+        }
+    }
+
+    #[test]
     fn unknown_tlv_is_preserved() {
         let raw = Tlv::Unknown {
             typ: 222,
@@ -887,6 +961,80 @@ mod tests {
         assert_eq!(roundtrip(&pad), pad);
         let nbrs = Tlv::LanNeighbors(vec![[0, 1, 2, 3, 4, 5], [10, 11, 12, 13, 14, 15]]);
         assert_eq!(roundtrip(&nbrs), nbrs);
+    }
+
+    #[test]
+    fn long_lists_split_into_tlvs_that_fit() {
+        let v4 = |i: u8| ExtIpReach {
+            metric: 10,
+            up_down: false,
+            // Entries of 5 to 9 bytes.
+            prefix_len: i % 33,
+            prefix: Ipv4Addr::UNSPECIFIED,
+            sub_tlvs: None,
+        };
+        let v6 = |i: u8| Ipv6Reach {
+            metric: 10,
+            up_down: false,
+            external: true,
+            prefix_len: i % 129,
+            prefix: Ipv6Addr::UNSPECIFIED,
+            sub_tlvs: None,
+        };
+        let is = |i: u8| ExtIsReach {
+            neighbor_id: [i; 7],
+            metric: 10,
+            sub_tlvs: vec![],
+        };
+        for n in [0u8, 1, 15, 16, 23, 24, 42, 43, 63, 64, 200] {
+            let lists = [
+                Tlv::LanNeighbors((0..n).map(|i| [i; 6]).collect()),
+                Tlv::ExtendedIsReachability((0..n).map(is).collect()),
+                Tlv::Ipv4InterfaceAddresses((0..n).map(|i| [i; 4].into()).collect()),
+                Tlv::ExtendedIpReachability((0..n).map(v4).collect()),
+                Tlv::Ipv6InterfaceAddresses((0..n).map(|i| [i; 16].into()).collect()),
+                Tlv::Ipv6Reachability((0..n).map(v6).collect()),
+            ];
+            for list in lists {
+                let mut whole = Vec::new();
+                list.encode_value(&mut whole);
+                let tlvs = list.clone().split();
+                let mut joined = Vec::new();
+                for t in &tlvs {
+                    let mut value = Vec::new();
+                    t.encode_value(&mut value);
+                    assert!(value.len() <= 255, "{n} entries: {t:?}");
+                    joined.extend(value);
+                }
+                assert_eq!(joined, whole, "{n} entries");
+                // No TLV has room for the first entry of the next one.
+                let mut rest = whole.as_slice();
+                for pair in tlvs.windows(2) {
+                    let len = |t: &Tlv| {
+                        let mut value = Vec::new();
+                        t.encode_value(&mut value);
+                        value.len()
+                    };
+                    rest = &rest[len(&pair[0])..];
+                    let first = match &pair[1] {
+                        Tlv::LanNeighbors(_) => 6,
+                        Tlv::ExtendedIsReachability(_) => 11,
+                        Tlv::Ipv4InterfaceAddresses(_) => 4,
+                        Tlv::Ipv6InterfaceAddresses(_) => 16,
+                        Tlv::ExtendedIpReachability(_) => 5 + (rest[4] as usize).div_ceil(8),
+                        Tlv::Ipv6Reachability(_) => 6 + (rest[5] as usize).div_ceil(8),
+                        t => panic!("not a list: {t:?}"),
+                    };
+                    assert!(len(&pair[0]) + first > 255, "{n} entries: {pair:?}");
+                }
+                let mut wire = Vec::new();
+                encode_all(&tlvs, &mut wire);
+                assert_eq!(decode_all(&wire), Some(tlvs), "{n} entries");
+                if whole.len() <= 255 {
+                    assert_eq!(list.clone().split(), vec![list]);
+                }
+            }
+        }
     }
 
     #[test]

@@ -134,24 +134,29 @@ impl Runner {
         if ids.is_empty() {
             return;
         }
-        let psnp = self.encode(Pdu {
+        let psnp = self.request_psnp(ids);
+        self.send_on(idx, &psnp).await;
+    }
+
+    /// Build and encode a PSNP that requests `ids`.
+    pub(super) fn request_psnp(&self, ids: &[LspId]) -> Vec<u8> {
+        let entries: Vec<LspEntry> = ids
+            .iter()
+            .map(|id| LspEntry {
+                remaining_lifetime: 0,
+                lsp_id: *id,
+                sequence_number: 0,
+                checksum: 0,
+            })
+            .collect();
+        self.encode(Pdu {
             max_area_addresses: 0,
             body: PduBody::Psnp(Psnp {
                 level: IsLevel::L1,
                 source_id: (self.me, 0),
-                tlvs: vec![Tlv::LspEntries(
-                    ids.iter()
-                        .map(|id| LspEntry {
-                            remaining_lifetime: 0,
-                            lsp_id: *id,
-                            sequence_number: 0,
-                            checksum: 0,
-                        })
-                        .collect(),
-                )],
+                tlvs: Tlv::lsp_entries(&entries),
             }),
-        });
-        self.send_on(idx, &psnp).await;
+        })
     }
 
     /// Handle a PSNP per ISO 10589 §7.3.15.2: an entry equal to our copy
@@ -399,26 +404,35 @@ impl Runner {
         }
     }
 
-    /// Describe the database in CSNPs on `only`, or on every port with an up
-    /// adjacency.
-    pub(super) async fn send_csnps(&mut self, only: Option<usize>) {
-        let frags = csnp_fragments(self.db.summary(), MAX_CSNP_LSP_ENTRIES);
-        for idx in 0..self.ports.len() {
-            if only.is_some_and(|o| o != idx) || !self.ports[idx].up() {
-                continue;
-            }
-            for (start, end, chunk) in &frags {
-                let bytes = self.encode(Pdu {
+    /// Build and encode the CSNPs that together describe the whole database.
+    pub(super) fn csnps(&self) -> Vec<Vec<u8>> {
+        csnp_fragments(self.db.summary(), MAX_CSNP_LSP_ENTRIES)
+            .into_iter()
+            .map(|(start, end, chunk)| {
+                self.encode(Pdu {
                     max_area_addresses: 0,
                     body: PduBody::Csnp(Csnp {
                         level: IsLevel::L1,
                         source_id: (self.me, 0),
-                        start_lsp_id: *start,
-                        end_lsp_id: *end,
-                        tlvs: vec![Tlv::LspEntries(chunk.clone())],
+                        start_lsp_id: start,
+                        end_lsp_id: end,
+                        tlvs: Tlv::lsp_entries(&chunk),
                     }),
-                });
-                self.send_on(idx, &bytes).await;
+                })
+            })
+            .collect()
+    }
+
+    /// Describe the database in CSNPs on `only`, or on every port with an up
+    /// adjacency.
+    pub(super) async fn send_csnps(&mut self, only: Option<usize>) {
+        let csnps = self.csnps();
+        for idx in 0..self.ports.len() {
+            if only.is_some_and(|o| o != idx) || !self.ports[idx].up() {
+                continue;
+            }
+            for bytes in &csnps {
+                self.send_on(idx, bytes).await;
             }
         }
     }
@@ -485,7 +499,7 @@ impl Runner {
 }
 
 /// The LSP entries of an SNP.
-fn lsp_entries(tlvs: &[Tlv]) -> Vec<LspEntry> {
+pub(super) fn lsp_entries(tlvs: &[Tlv]) -> Vec<LspEntry> {
     tlvs.iter()
         .filter_map(|t| match t {
             Tlv::LspEntries(e) => Some(e.clone()),

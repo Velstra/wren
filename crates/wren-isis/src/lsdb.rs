@@ -83,18 +83,23 @@ pub struct CsnpSync {
 /// count so it only ever bounds abuse.
 const MAX_LSPS: usize = 65_536;
 
+/// How long a purged LSP stays in the database, in seconds, so that the purge reaches
+/// every neighbour (ISO 10589 §7.3.16.4, ZeroAgeLifetime).
+const ZERO_AGE_LIFETIME: u16 = 60;
+
 /// An IS-IS link-state database for one level.
 #[derive(Clone, Default)]
 pub struct Lsdb {
     entries: BTreeMap<LspId, Lsp>,
+    /// The sequence number of each purge, and how long we have had it, in seconds, for
+    /// [`sweep_purged`](Self::sweep_purged).
+    purged: BTreeMap<LspId, (u32, u16)>,
 }
 
 impl Lsdb {
     /// An empty database.
     pub fn new() -> Self {
-        Lsdb {
-            entries: BTreeMap::new(),
-        }
+        Lsdb::default()
     }
 
     /// The database copy of an LSP, if held.
@@ -150,6 +155,13 @@ impl Lsdb {
         }
     }
 
+    /// Store an LSP that this router originates, in place of any instance held. The limit
+    /// of the database does not apply: there are few of them, and no other router can
+    /// replace them.
+    pub fn store_own(&mut self, lsp: Lsp) {
+        self.entries.insert(lsp.lsp_id, lsp);
+    }
+
     /// Remove an LSP outright (e.g. once a purged zero-lifetime LSP has been
     /// acknowledged). Returns the removed LSP if present.
     pub fn remove(&mut self, id: &LspId) -> Option<Lsp> {
@@ -172,6 +184,27 @@ impl Lsdb {
             }
         }
         expired
+    }
+
+    /// Remove the LSPs that have been at zero lifetime for [`ZERO_AGE_LIFETIME`]. `secs`
+    /// is the time since the last call.
+    pub fn sweep_purged(&mut self, secs: u16) {
+        let mut purged = BTreeMap::new();
+        self.entries.retain(|id, lsp| {
+            if lsp.remaining_lifetime != 0 {
+                return true;
+            }
+            // The time starts again for a newer purge.
+            let age = match self.purged.get(id) {
+                Some((seq, age)) if *seq == lsp.sequence_number => age.saturating_add(secs),
+                _ => 0,
+            };
+            if age < ZERO_AGE_LIFETIME {
+                purged.insert(*id, (lsp.sequence_number, age));
+            }
+            age < ZERO_AGE_LIFETIME
+        });
+        self.purged = purged;
     }
 
     /// Describe the whole database as LSP Entries (lifetime, ID, sequence number,
@@ -236,9 +269,10 @@ impl Lsdb {
             }
         }
         // LSPs we hold in the covered range but the CSNP never mentioned: the
-        // sender is missing them, so offer them.
-        for (id, _) in self.entries.range(start..=end) {
-            if !listed.contains(id) {
+        // sender is missing them, so offer them. A purge is of no use to a sender
+        // that does not have the LSP.
+        for (id, lsp) in self.entries.range(start..=end) {
+            if !listed.contains(id) && lsp.remaining_lifetime != 0 {
                 sync.send.push(*id);
             }
         }
@@ -561,6 +595,60 @@ mod tests {
         assert_eq!(sync.request, vec![id(3)]);
         // 2 (newer ours) then the unlisted-in-range 4.
         assert_eq!(sync.send, vec![id(2), id(4)]);
+    }
+
+    #[test]
+    fn a_purge_is_sent_only_to_a_neighbour_that_has_the_lsp() {
+        let mut db = Lsdb::new();
+        db.install(lsp(1, 5, 0, 0));
+        assert!(db.evaluate_csnp(&[], id(0), id(9)).send.is_empty());
+        let sync = db.evaluate_csnp(&[entry(1, 5, 900, 7)], id(0), id(9));
+        assert_eq!(sync.send, [id(1)]);
+    }
+
+    #[test]
+    fn a_full_database_still_takes_our_own_lsps() {
+        let mut db = Lsdb::new();
+        let numbered = |n: u32| {
+            let mut l = lsp(1, 5, 1000, 0xaa);
+            let [_, a, b, c] = n.to_be_bytes();
+            l.lsp_id = LspId::new(crate::SystemId([9, 0, 0, a, b, c]), 0, 0);
+            l
+        };
+        for n in 0..=MAX_LSPS as u32 {
+            db.install(numbered(n));
+        }
+        assert_eq!(db.len(), MAX_LSPS);
+        db.store_own(lsp(1, 5, 1000, 0xaa));
+        assert!(db.contains(&id(1)));
+        db.store_own(lsp(1, 6, 900, 0xbb));
+        assert_eq!(db.get(&id(1)).unwrap().sequence_number, 6);
+    }
+
+    #[test]
+    fn a_purged_lsp_is_removed_after_a_minute() {
+        let mut db = Lsdb::new();
+        db.install(lsp(1, 5, 0, 0));
+        db.install(lsp(2, 5, 1000, 0xaa));
+        for _ in 0..ZERO_AGE_LIFETIME {
+            db.sweep_purged(1);
+            assert!(db.contains(&id(1)));
+        }
+        db.sweep_purged(1);
+        assert!(!db.contains(&id(1)) && db.contains(&id(2)));
+
+        // The time starts again for an LSP that came back.
+        db.install(lsp(2, 6, 0, 0));
+        db.sweep_purged(50);
+        db.sweep_purged(50);
+        assert!(db.contains(&id(2)));
+        db.install(lsp(2, 7, 1000, 0xaa));
+        db.install(lsp(2, 8, 0, 0));
+        db.sweep_purged(50);
+        db.sweep_purged(50);
+        assert!(db.contains(&id(2)));
+        db.sweep_purged(50);
+        assert!(!db.contains(&id(2)));
     }
 
     #[test]
