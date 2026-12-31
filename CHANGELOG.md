@@ -26,6 +26,10 @@ follows [Semantic Versioning](https://semver.org/).
 - **IS-IS: redistributed routes that change in quick succession are announced together**,
   once per second. Before, the router sent a new LSP for each of them. A single change is
   still announced at once.
+- **IS-IS: a router divides its LSP into fragments.** An LSP has to fit in one packet,
+  which is enough for about 180 IPv4 /24 or 100 IPv6 /64 prefixes. A router with more now
+  sends up to 256 fragments. When a prefix or a neighbour changes, it sends only the
+  fragments that the change affects.
 
 ## [0.7.0] — 2026-12-28
 

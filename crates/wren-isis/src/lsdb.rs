@@ -155,6 +155,13 @@ impl Lsdb {
         }
     }
 
+    /// Store an LSP that this router originates, in place of any instance held. The limit
+    /// of the database does not apply: there are few of them, and no other router can
+    /// replace them.
+    pub fn store_own(&mut self, lsp: Lsp) {
+        self.entries.insert(lsp.lsp_id, lsp);
+    }
+
     /// Remove an LSP outright (e.g. once a purged zero-lifetime LSP has been
     /// acknowledged). Returns the removed LSP if present.
     pub fn remove(&mut self, id: &LspId) -> Option<Lsp> {
@@ -597,6 +604,25 @@ mod tests {
         assert!(db.evaluate_csnp(&[], id(0), id(9)).send.is_empty());
         let sync = db.evaluate_csnp(&[entry(1, 5, 900, 7)], id(0), id(9));
         assert_eq!(sync.send, [id(1)]);
+    }
+
+    #[test]
+    fn a_full_database_still_takes_our_own_lsps() {
+        let mut db = Lsdb::new();
+        let numbered = |n: u32| {
+            let mut l = lsp(1, 5, 1000, 0xaa);
+            let [_, a, b, c] = n.to_be_bytes();
+            l.lsp_id = LspId::new(crate::SystemId([9, 0, 0, a, b, c]), 0, 0);
+            l
+        };
+        for n in 0..=MAX_LSPS as u32 {
+            db.install(numbered(n));
+        }
+        assert_eq!(db.len(), MAX_LSPS);
+        db.store_own(lsp(1, 5, 1000, 0xaa));
+        assert!(db.contains(&id(1)));
+        db.store_own(lsp(1, 6, 900, 0xbb));
+        assert_eq!(db.get(&id(1)).unwrap().sequence_number, 6);
     }
 
     #[test]

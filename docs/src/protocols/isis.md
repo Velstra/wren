@@ -45,6 +45,14 @@ The lab checks that `0000.0000.0002` reaches `Up` at level 1 and that `veth0` is
 
 Use the [three-way handshake test](https://github.com/Velstra/wren/blob/main/scripts/isis-threeway-smoke.sh) for point-to-point adjacency and the [L1/L2 leak test](https://github.com/Velstra/wren/blob/main/scripts/isis-l1l2-leak-smoke.sh) for cross-level prefix policy. The [redistribution](https://github.com/Velstra/wren/blob/main/scripts/isis-redistribute-smoke.sh) and [authentication](https://github.com/Velstra/wren/blob/main/scripts/isis-auth-smoke.sh) fixtures include both endpoints.
 
+### Number of prefixes {#fragments}
+
+One LSP has at most 1492 bytes, which is enough for about 180 IPv4 /24 or 100 IPv6 /64 prefixes. A router with more divides its LSP into up to 256 fragments. `wren show isis database` lists each of them; the last two hexadecimal digits of the LSP ID are the number of the fragment. If all fragments are full, Wren leaves out some prefixes and logs an error.
+
+A prefix stays in its fragment, so Wren sends only the fragments that a change affects. Wren announces a single change of the redistributed routes at once. If more changes follow, it announces them together, once per second.
+
+Every IS-IS interface in the network needs an MTU of at least 1495 bytes for an LSP of this size.
+
 ### Leak prefixes between the levels {#leaking}
 
 A level-1-2 router advertises the level-1 prefixes of its area in level 2. With `l2-to-l1-leaking = true` it also advertises the level-2 prefixes in its area, marked as coming from above, so that no router sends them up again. It leaks a prefix only while it uses that route itself.

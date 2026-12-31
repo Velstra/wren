@@ -29,7 +29,8 @@
 //! point-to-point, L1/L2). Deliberately left for later, all without reshaping this
 //! code: the point-to-point three-way-handshake TLV (p2p adjacencies come up
 //! classic two-way here), SRM/SSN retransmit lists (flooding is reflood-on-change
-//! plus periodic CSNP reconciliation) and LSP fragmentation (one fragment per node).
+//! plus periodic CSNP reconciliation) and fragments of a pseudonode LSP, which has
+//! room for about 130 routers.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
@@ -45,13 +46,14 @@ use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use wren_core::{NextHop, Prefix, Protocol, Route};
 use wren_isis::adjacency::AdjEvent;
 use wren_isis::adjacency::{AdjState, Adjacency};
 use wren_isis::auth::IsisAuth;
 use wren_isis::dis::{elect_dis, DisCandidate};
+use wren_isis::fragments::{LinkState, LspPacker, LSP_HEADER_LEN, LSP_MAX_LEN};
 use wren_isis::lsdb::{must_outrun, CsnpSync, Lsdb};
 use wren_isis::pdu::{Csnp, LanHello, Lsp, P2pHello, Pdu, PduBody, Psnp};
 use wren_isis::spf;
@@ -87,6 +89,8 @@ const DIS_HELLO_FACTOR: u64 = 3;
 /// Hello and an LSP for each of its frames. Also the least time between two changes of
 /// our LSPs for redistributed routes.
 const MIN_CHANGE_INTERVAL: Duration = Duration::from_secs(1);
+/// The least time between two warnings that another router originates our LSP.
+const WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// How often (seconds) the housekeeping timer ages the database and the holding
 /// timers, and re-runs the SPF.
 const HOUSEKEEPING_SECS: u64 = 1;
@@ -364,6 +368,10 @@ struct Iface {
     /// the earliest time to send that one.
     hello_changed: [bool; 2],
     hello_settled: [Instant; 2],
+    /// Whether to send our own LSP to a new neighbour, per level, and the earliest time
+    /// for that.
+    own_lsp_due: [bool; 2],
+    own_lsp_settled: [Instant; 2],
 }
 
 /// What an interface that is waited for is started with.
@@ -494,8 +502,8 @@ struct Isis {
     waiting: Waiting<Circuit>,
     /// The link-state database per level (`[L1, L2]`).
     dbs: [Lsdb; 2],
-    /// The sequence number of our own (non-pseudonode) LSP, per level.
-    own_seq: [u32; 2],
+    /// Our own (non-pseudonode) LSP, per level.
+    own: [OwnLsp; 2],
     /// Whether redistributed routes changed that our LSPs do not have yet, and when they
     /// may be originated for that again.
     redist_changed: bool,
@@ -535,6 +543,32 @@ struct Isis {
     bfd_register: mpsc::Sender<crate::bfd::BfdCommand>,
     bfd_notify: mpsc::Sender<crate::bfd_path::Target>,
     bfd_registered: HashSet<(IpAddr, u32)>,
+}
+
+/// Our own LSP at one level: a set of fragments that change independently.
+#[derive(Default)]
+struct OwnLsp {
+    packer: LspPacker,
+    /// The fragments that we have originated, by their number.
+    fragments: BTreeMap<u8, OwnFragment>,
+    /// How many entries found no room in any fragment.
+    left_out: usize,
+    /// When we last logged that another router originates our LSP.
+    warned: Option<Instant>,
+}
+
+/// One fragment of our own LSP.
+#[derive(Default)]
+struct OwnFragment {
+    /// The sequence number of its last instance.
+    seq: u32,
+    /// Its content and attached bit, or `None` if we have purged it.
+    content: Option<(Vec<Tlv>, u8)>,
+    /// Until when we do not answer a neighbour's copy again, and whether one waits for an
+    /// answer. Two routers with the same System ID would otherwise answer each other
+    /// without a pause.
+    settled: Option<Instant>,
+    is_disputed: bool,
 }
 
 /// A frame received on one interface, handed to the central task. Shared
@@ -816,9 +850,9 @@ pub async fn run(
         loopbacks: Vec::new(),
         waiting,
         dbs: [Lsdb::new(), Lsdb::new()],
-        own_seq: [0, 0],
-        redist_changed: false,
+        own: Default::default(),
         redist_settled: Instant::now(),
+        redist_changed: false,
         v4_reach: Vec::new(),
         v6_reach: Vec::new(),
         connected: BTreeMap::new(),
@@ -994,6 +1028,8 @@ impl Isis {
                 next_hello: [Instant::now(); 2],
                 hello_changed: [false, false],
                 hello_settled: [Instant::now(); 2],
+                own_lsp_due: [false, false],
+                own_lsp_settled: [Instant::now(); 2],
             });
         }
         any
@@ -1312,6 +1348,18 @@ impl Isis {
         if up_changed || dis_changed {
             self.reoriginate(level).await;
         }
+        if up_changed && self.is_up(idx, &h.source_id, li) {
+            self.ifaces[idx].own_lsp_due[li] = true;
+            self.send_own_lsps().await;
+        }
+    }
+
+    /// Whether the adjacency with `sys` on interface `idx` is up.
+    fn is_up(&self, idx: usize, sys: &SystemId, li: usize) -> bool {
+        self.ifaces[idx]
+            .neighbors
+            .get(sys)
+            .is_some_and(|n| n.up(li))
     }
 
     async fn process_p2p_hello(&mut self, idx: usize, h: P2pHello, src: [u8; 6], now: u64) {
@@ -1369,6 +1417,10 @@ impl Isis {
         }
         for level in changed_levels {
             self.reoriginate(level).await;
+            if self.is_up(idx, &h.source_id, lidx(level)) {
+                self.ifaces[idx].own_lsp_due[lidx(level)] = true;
+                self.send_own_lsps().await;
+            }
         }
     }
 
@@ -1381,21 +1433,20 @@ impl Isis {
         // ISO 10589 §7.3.16.1: reclaim our own LSP rather than let a foreign
         // instance displace it. A stale pre-restart copy, or a forged
         // high-sequence purge of our own LSP-ID, would otherwise erase us from the
-        // topology — our next refresh at `own_seq + 1` could not beat it. Adopt the
+        // topology — our next refresh, one number higher, could not beat it. Adopt the
         // higher sequence and re-originate so our real LSP (a fresh, full-lifetime
         // instance) supersedes the foreign one. The same holds for the pseudonode
         // LSP of every LAN on which we are the DIS.
+        // A fragment that we do not originate is purged.
+        if lsp.lsp_id.system_id == self.cfg.system_id && lsp.lsp_id.pseudonode == 0 {
+            self.process_own_fragment(idx, lsp).await;
+            return;
+        }
         if lsp.lsp_id.system_id == self.cfg.system_id && lsp.lsp_id.fragment == 0 {
             let pn = lsp.lsp_id.pseudonode;
             let ours = self.dbs[li].get(&lsp.lsp_id);
             let outrun = |own_seq| ours.is_some_and(|current| must_outrun(&lsp, own_seq, current));
-            if pn == 0 {
-                if outrun(self.own_seq[li]) {
-                    self.own_seq[li] = lsp.sequence_number;
-                    self.reoriginate(level).await;
-                    return;
-                }
-            } else if let Some(lan) = self
+            if let Some(lan) = self
                 .ifaces
                 .iter()
                 .position(|i| i.local_circuit_id == pn)
@@ -1642,12 +1693,215 @@ impl Isis {
 
     // --- origination & flooding -------------------------------------------
 
-    /// Re-originate this router's own LSP for `level` and flood it.
+    /// Bring our own LSP for `level` up to date: originate the fragments that changed, and
+    /// purge those that are empty now.
     async fn reoriginate(&mut self, level: IsLevel) {
         let li = lidx(level);
-        self.own_seq[li] += 1;
-        let lsp = self.build_our_lsp(level, self.own_seq[li]);
+        let state = self.link_state(level);
+        // The attached bit and these TLVs count in fragment zero only.
+        let attached = u8::from(level == IsLevel::L1 && self.attached);
+        let head = [
+            Tlv::AreaAddresses(vec![self.cfg.area.clone()]),
+            Tlv::ProtocolsSupported(vec![NLPID_IPV4, NLPID_IPV6]),
+        ];
+        let mut auth = Vec::new();
+        if let Some(a) = &self.cfg.auth {
+            auth_tlv(a).encode(&mut auth);
+        }
+        let room = LSP_MAX_LEN - LSP_HEADER_LEN - auth.len();
+        let own = &mut self.own[li];
+        let packed = own.packer.pack(&head, &state, room);
+        let was_full = own.left_out > 0;
+        own.left_out = packed.left_out;
+        if own.left_out > 0 && !was_full {
+            error!(
+                level = level_name(level),
+                left_out = own.left_out,
+                "all 256 IS-IS LSP fragments are full: this router does not announce all its prefixes"
+            );
+        } else if was_full && own.left_out == 0 {
+            info!(
+                level = level_name(level),
+                "the IS-IS LSP has room for all prefixes again"
+            );
+        }
+
+        let is_empty = |(n, f): (&u8, &OwnFragment)| {
+            (f.content.is_some() && !packed.fragments.contains_key(n)).then_some(*n)
+        };
+        let empty: Vec<u8> = own.fragments.iter().filter_map(is_empty).collect();
+        let mut changed = Vec::new();
+        for (n, tlvs) in packed.fragments {
+            let content = Some((tlvs, if n == 0 { attached } else { 0 }));
+            let fragment = own.fragments.entry(n).or_default();
+            if fragment.content != content {
+                fragment.content = content;
+                changed.push(n);
+            }
+        }
+        for n in changed {
+            self.originate_fragment(level, n).await;
+        }
+        for n in empty {
+            if let Some(fragment) = self.own[li].fragments.get_mut(&n) {
+                fragment.content = None;
+            }
+            self.purge_fragment(level, n).await;
+        }
+    }
+
+    /// Originate the next instance of fragment `n` of our own LSP and flood it.
+    async fn originate_fragment(&mut self, level: IsLevel, n: u8) {
+        let Some(fragment) = self.own[lidx(level)].fragments.get_mut(&n) else {
+            return;
+        };
+        let Some((mut tlvs, attached)) = fragment.content.clone() else {
+            return;
+        };
+        fragment.seq = fragment.seq.saturating_add(1);
+        fragment.is_disputed = false;
+        let sequence_number = fragment.seq;
+        self.push_auth(&mut tlvs);
+        let lsp = Lsp {
+            level,
+            remaining_lifetime: LSP_LIFETIME,
+            lsp_id: LspId::new(self.cfg.system_id, 0, n),
+            sequence_number,
+            checksum: 0,
+            partition: false,
+            attached,
+            overload: false,
+            is_type: self.cfg.level,
+            tlvs,
+        };
         self.store_and_flood(level, lsp).await;
+    }
+
+    /// Purge fragment `n` of our own LSP from the domain: flood its header with a lifetime
+    /// of zero (ISO 10589 §7.3.16.4). A purge wins at an equal sequence number.
+    async fn purge_fragment(&mut self, level: IsLevel, n: u8) {
+        let li = lidx(level);
+        let lsp_id = LspId::new(self.cfg.system_id, 0, n);
+        let fragment = self.own[li].fragments.entry(n).or_default();
+        fragment.is_disputed = false;
+        let mut lsp = Lsp {
+            level,
+            remaining_lifetime: 0,
+            lsp_id,
+            sequence_number: fragment.seq,
+            checksum: 0,
+            partition: false,
+            attached: 0,
+            overload: false,
+            is_type: self.cfg.level,
+            tlvs: vec![],
+        };
+        self.push_auth(&mut lsp.tlvs);
+        self.dbs[li].remove(&lsp_id);
+        let bytes = self.encode_pdu(Pdu {
+            max_area_addresses: 0,
+            body: PduBody::Lsp(lsp),
+        });
+        self.flood(level, &bytes, None).await;
+    }
+
+    /// Handle a copy of a fragment of our own LSP that a neighbour sent.
+    async fn process_own_fragment(&mut self, idx: usize, lsp: Lsp) {
+        let (level, n) = (lsp.level, lsp.lsp_id.fragment);
+        let li = lidx(level);
+        let own = &mut self.own[li];
+        let fragment = own.fragments.entry(n).or_default();
+        let must_answer = if fragment.content.is_none() {
+            // From before a restart, or the neighbour missed the purge.
+            lsp.remaining_lifetime != 0
+        } else {
+            let stored = self.dbs[li].get(&lsp.lsp_id);
+            stored.is_none_or(|current| must_outrun(&lsp, fragment.seq, current))
+        };
+        let is_newer = lsp.sequence_number > fragment.seq;
+        fragment.seq = fragment.seq.max(lsp.sequence_number);
+        if !must_answer {
+            if fragment.content.is_none() {
+                self.acknowledge(idx, &lsp).await;
+            }
+            return;
+        }
+        let now = Instant::now();
+        let is_settled = fragment.settled.is_none_or(|settled| settled <= now);
+        fragment.is_disputed = true;
+
+        let is_contested = is_newer && (!is_settled || lsp.sequence_number == u32::MAX);
+        let may_warn = own.warned.is_none_or(|at| now - at >= WARN_INTERVAL);
+        if is_contested && may_warn {
+            own.warned = Some(now);
+            warn!(
+                level = level_name(level),
+                fragment = n,
+                sequence_number = lsp.sequence_number,
+                "received a newer IS-IS LSP with our own system ID: another router may use the same ID, or someone forges our LSPs"
+            );
+        }
+        if is_settled {
+            self.answer_disputed(level, n).await;
+        }
+    }
+
+    /// Outrun the copy of fragment `n` that a neighbour sent, or purge it if we do not
+    /// use that fragment.
+    async fn answer_disputed(&mut self, level: IsLevel, n: u8) {
+        let Some(fragment) = self.own[lidx(level)].fragments.get_mut(&n) else {
+            return;
+        };
+        fragment.settled = Some(Instant::now() + MIN_CHANGE_INTERVAL);
+        if fragment.content.is_some() {
+            self.originate_fragment(level, n).await;
+        } else {
+            self.purge_fragment(level, n).await;
+        }
+    }
+
+    /// Answer the copies that had to wait.
+    async fn answer_all_disputed(&mut self) {
+        let now = Instant::now();
+        for level in self.active_levels() {
+            let is_due = |f: &OwnFragment| f.is_disputed && f.settled.is_none_or(|s| s <= now);
+            let fragments = self.own[lidx(level)].fragments.iter();
+            let due: Vec<u8> = fragments
+                .filter(|(_, f)| is_due(f))
+                .map(|(n, _)| *n)
+                .collect();
+            for n in due {
+                self.answer_disputed(level, n).await;
+            }
+        }
+    }
+
+    /// Send the fragments of our own LSP on the interfaces where an adjacency came up, at
+    /// most once per [`MIN_CHANGE_INTERVAL`] on each. A new neighbour would otherwise wait
+    /// for the next CSNP to get those that did not change.
+    async fn send_own_lsps(&mut self) {
+        let now = Instant::now();
+        for idx in 0..self.ifaces.len() {
+            for level in self.active_levels() {
+                let li = lidx(level);
+                let iface = &mut self.ifaces[idx];
+                if !iface.own_lsp_due[li] || now < iface.own_lsp_settled[li] {
+                    continue;
+                }
+                iface.own_lsp_due[li] = false;
+                iface.own_lsp_settled[li] = now + MIN_CHANGE_INTERVAL;
+                for n in self.own[li].fragments.keys() {
+                    let id = LspId::new(self.cfg.system_id, 0, *n);
+                    if let Some(lsp) = self.dbs[li].get(&id) {
+                        let bytes = self.encode_pdu(Pdu {
+                            max_area_addresses: 0,
+                            body: PduBody::Lsp(lsp.clone()),
+                        });
+                        self.send_on(idx, level, &bytes).await;
+                    }
+                }
+            }
+        }
     }
 
     /// Re-originate our pseudonode LSP for `(idx, level)` if we are the DIS, or were it
@@ -1721,27 +1975,16 @@ impl Isis {
         iface.is_dis[li] || iface.lans(li).any(|(sys, _)| sys == self.cfg.system_id)
     }
 
-    /// Build this router's own LSP for `level` with sequence number `seq`.
-    fn build_our_lsp(&self, level: IsLevel, seq: u32) -> Lsp {
+    /// What this router announces at `level`.
+    fn link_state(&self, level: IsLevel) -> LinkState {
         let li = lidx(level);
-        let mut tlvs = vec![
-            Tlv::AreaAddresses(vec![self.cfg.area.clone()]),
-            Tlv::ProtocolsSupported(vec![NLPID_IPV4, NLPID_IPV6]),
-        ];
-
-        let v4: Vec<Ipv4Addr> = self.ifaces.iter().flat_map(|f| f.v4.clone()).collect();
+        let v4_addrs = self.ifaces.iter().flat_map(|f| f.v4.clone()).collect();
         // Link-local addresses are for Hellos only (RFC 5308 §3).
-        let v6: Vec<Ipv6Addr> = self
+        let v6_addrs = self
             .ifaces
             .iter()
             .flat_map(|f| f.v6.iter().copied().filter(|a| !is_link_local(a)))
             .collect();
-        if !v4.is_empty() {
-            tlvs.push(Tlv::Ipv4InterfaceAddresses(v4));
-        }
-        if !v6.is_empty() {
-            tlvs.push(Tlv::Ipv6InterfaceAddresses(v6));
-        }
 
         // IS reachability: on a LAN point at the pseudonode; on p2p at the neighbour.
         let mut reach = Vec::new();
@@ -1755,22 +1998,18 @@ impl Isis {
                     }));
                 }
                 IfaceType::PointToPoint => {
-                    for (sys, nbr) in &iface.neighbors {
-                        if nbr.up(li) {
-                            reach.push(ExtIsReach {
-                                neighbor_id: node_id(*sys, 0),
-                                metric: self.cfg.metric,
-                                sub_tlvs: vec![],
-                            });
-                        }
-                    }
+                    let up = iface.neighbors.iter().filter(|(_, nbr)| nbr.up(li));
+                    let mut up: Vec<SystemId> = up.map(|(sys, _)| *sys).collect();
+                    // In a fixed order, for another one would count as a change.
+                    up.sort_by_key(|sys| sys.0);
+                    reach.extend(up.into_iter().map(|sys| ExtIsReach {
+                        neighbor_id: node_id(sys, 0),
+                        metric: self.cfg.metric,
+                        sub_tlvs: vec![],
+                    }));
                 }
             }
         }
-        if !reach.is_empty() {
-            tlvs.push(Tlv::ExtendedIsReachability(reach));
-        }
-
         // IP reachability: our connected prefixes, then any redistributed (external)
         // ones. Redistributed IPv6 prefixes set the external bit (RFC 5308).
         let mut v4r: Vec<ExtIpReach> = self
@@ -1821,6 +2060,10 @@ impl Isis {
             &self.leaked_into_l1
         };
         let up_down = level == IsLevel::L1;
+        // Until the next SPF, a prefix can be redistributed and still be leaked too.
+        let leaked = leaked
+            .iter()
+            .filter(|(p, _)| !self.ext_v4.contains_key(p) && !self.ext_v6.contains_key(p));
         for (p, metric) in leaked {
             if p.addr().is_ipv4() {
                 v4r.push(ExtIpReach {
@@ -1842,31 +2085,12 @@ impl Isis {
             }
         }
 
-        if !v4r.is_empty() {
-            tlvs.push(Tlv::ExtendedIpReachability(v4r));
-        }
-        if !v6r.is_empty() {
-            tlvs.push(Tlv::Ipv6Reachability(v6r));
-        }
-
-        // An L1L2 router with backbone reach sets the attached bit in its L1 LSP.
-        let attached = u8::from(level == IsLevel::L1 && self.attached);
-
-        Lsp {
-            level,
-            remaining_lifetime: LSP_LIFETIME,
-            lsp_id: LspId::new(self.cfg.system_id, 0, 0),
-            sequence_number: seq,
-            checksum: 0,
-            partition: false,
-            attached,
-            overload: false,
-            is_type: self.cfg.level,
-            tlvs: {
-                let mut tlvs = tlvs;
-                self.push_auth(&mut tlvs);
-                tlvs
-            },
+        LinkState {
+            neighbors: reach,
+            v4_addrs,
+            v6_addrs,
+            v4_reach: v4r,
+            v6_reach: v6r,
         }
     }
 
@@ -1884,7 +2108,7 @@ impl Isis {
             ..
         }) = Pdu::decode(&bytes)
         {
-            self.dbs[li].install(stored);
+            self.dbs[li].store_own(stored);
         }
         self.flood(level, &bytes, None).await;
     }
@@ -2225,19 +2449,23 @@ impl Isis {
         }
 
         self.originate_redistributed().await;
+        self.answer_all_disputed().await;
+        self.send_own_lsps().await;
 
         // Age the databases and refresh our own LSPs before they expire.
-        let mut refresh: Vec<IsLevel> = Vec::new();
+        let mut refresh: Vec<(IsLevel, u8)> = Vec::new();
         let mut refresh_pn: Vec<(usize, IsLevel)> = Vec::new();
         for level in self.active_levels() {
             let li = lidx(level);
             self.dbs[li].age(HOUSEKEEPING_SECS as u16);
             self.dbs[li].sweep_purged(HOUSEKEEPING_SECS as u16);
-            let low = self.dbs[li]
-                .get(&LspId::new(self.cfg.system_id, 0, 0))
-                .is_some_and(|l| l.remaining_lifetime < LSP_REFRESH_BELOW);
-            if low {
-                refresh.push(level);
+            for n in self.own[li].fragments.keys() {
+                let low = self.dbs[li]
+                    .get(&LspId::new(self.cfg.system_id, 0, *n))
+                    .is_some_and(|l| l.remaining_lifetime < LSP_REFRESH_BELOW);
+                if low {
+                    refresh.push((level, *n));
+                }
             }
             // Every pseudonode LSP we originate (one per LAN where we are DIS) must
             // be refreshed on the same schedule as our own LSP. Otherwise the
@@ -2258,8 +2486,8 @@ impl Isis {
                 }
             }
         }
-        for level in refresh {
-            self.reoriginate(level).await;
+        for (level, n) in refresh {
+            self.originate_fragment(level, n).await;
         }
         for (idx, level) in refresh_pn {
             self.reoriginate_pseudonode(idx, level).await;
@@ -3083,6 +3311,8 @@ mod tests {
             next_hello: [Instant::now() + Duration::from_secs(3600); 2],
             hello_changed: [false, false],
             hello_settled: [Instant::now(); 2],
+            own_lsp_due: [false, false],
+            own_lsp_settled: [Instant::now(); 2],
         };
         Isis {
             cfg,
@@ -3090,9 +3320,9 @@ mod tests {
             loopbacks: vec![],
             waiting: Waiting::new("IS-IS"),
             dbs: [Lsdb::new(), Lsdb::new()],
-            own_seq: [0, 0],
-            redist_changed: false,
+            own: Default::default(),
             redist_settled: Instant::now(),
+            redist_changed: false,
             v4_reach: vec![],
             v6_reach: vec![],
             connected: BTreeMap::new(),
@@ -3648,7 +3878,9 @@ mod tests {
         ] {
             isis.ifaces[0].v6 = have.iter().map(|a| a.parse().unwrap()).collect();
             assert_eq!(listed(&isis.hello_tlvs(&isis.ifaces[0])), hello);
-            assert_eq!(listed(&isis.build_our_lsp(IsLevel::L2, 1).tlvs), lsp);
+            isis.reoriginate(IsLevel::L2).await;
+            let id = LspId::new(isis.cfg.system_id, 0, 0);
+            assert_eq!(listed(&isis.dbs[1].get(&id).unwrap().tlvs), lsp);
         }
     }
 
@@ -3837,6 +4069,233 @@ mod tests {
         );
     }
 
+    /// The fragments of our own LSP among these PDUs.
+    fn own_lsps(pdus: Vec<PduBody>) -> Vec<Lsp> {
+        let own = |pdu| match pdu {
+            PduBody::Lsp(lsp) if lsp.lsp_id.pseudonode == 0 => Some(lsp),
+            _ => None,
+        };
+        pdus.into_iter().filter_map(own).collect()
+    }
+
+    /// Redistribute `n` IPv4 networks, and originate our LSP for that.
+    async fn redistributes(isis: &mut Isis, n: u32) {
+        let net = |i: u32| Prefix::new(Ipv4Addr::from(0x0b00_0000 + i * 256).into(), 24);
+        isis.ext_v4 = (0..n).map(|i| (net(i).unwrap(), 10)).collect();
+        isis.reoriginate(IsLevel::L2).await;
+    }
+
+    /// The sequence numbers of the fragments of our level-2 LSP, and how many prefixes are
+    /// in them.
+    fn our_fragments(isis: &Isis) -> (BTreeMap<u8, u32>, usize) {
+        let (mut seqs, mut prefixes) = (BTreeMap::new(), 0);
+        let me = (isis.cfg.system_id, 0);
+        for lsp in isis.dbs[1].iter() {
+            if (lsp.lsp_id.system_id, lsp.lsp_id.pseudonode) != me {
+                continue;
+            }
+            let bytes = Pdu {
+                max_area_addresses: 0,
+                body: PduBody::Lsp(lsp.clone()),
+            }
+            .encode();
+            assert!(bytes.len() <= LSP_MAX_LEN, "{} bytes", bytes.len());
+            assert!(verify_pdu_auth(isis.cfg.auth.as_ref(), &bytes));
+            seqs.insert(lsp.lsp_id.fragment, lsp.sequence_number);
+            for t in &lsp.tlvs {
+                if let Tlv::ExtendedIpReachability(r) = t {
+                    prefixes += r.len();
+                }
+            }
+        }
+        (seqs, prefixes)
+    }
+
+    #[tokio::test]
+    async fn our_lsp_grows_and_shrinks_by_fragments() {
+        let (key, key_id) = (b"key".to_vec(), 1);
+        let hmac = IsisAuth::HmacSha256 { key, key_id };
+        for auth in [
+            None,
+            Some(IsisAuth::Cleartext(b"password".to_vec())),
+            Some(hmac),
+        ] {
+            let mut isis = dis_instance();
+            isis.cfg.auth = auth;
+            redistributes(&mut isis, 1000).await;
+            let (full, prefixes) = our_fragments(&isis);
+            assert_eq!(prefixes, 1000);
+            assert_eq!(full, (0..6).map(|n| (n, 1)).collect());
+
+            // Without a change, nothing is originated.
+            isis.reoriginate(IsLevel::L2).await;
+            assert_eq!(our_fragments(&isis), (full.clone(), 1000));
+
+            // One prefix less is one new instance.
+            redistributes(&mut isis, 999).await;
+            let (seqs, prefixes) = our_fragments(&isis);
+            assert_eq!(prefixes, 999);
+            assert_eq!(
+                seqs,
+                (0..6).map(|n| (n, if n == 5 { 2 } else { 1 })).collect()
+            );
+
+            // The fragments that are empty are purged.
+            sent(&isis);
+            redistributes(&mut isis, 200).await;
+            let (seqs, prefixes) = our_fragments(&isis);
+            assert_eq!((prefixes, seqs.len()), (200, 2));
+            let mut purged = own_lsps(sent(&isis));
+            purged.retain(|lsp| lsp.remaining_lifetime == 0);
+            let numbers: Vec<u8> = purged.iter().map(|lsp| lsp.lsp_id.fragment).collect();
+            assert_eq!(numbers, [2, 3, 4, 5]);
+            let is_auth = |t: &Tlv| matches!(t, Tlv::Authentication { .. });
+            assert!(purged.iter().all(|lsp| lsp.tlvs.iter().all(is_auth)));
+
+            // The next instance beats the purge.
+            redistributes(&mut isis, 1000).await;
+            let (seqs, prefixes) = our_fragments(&isis);
+            assert_eq!((prefixes, seqs[&2], seqs[&5]), (1000, 2, 3));
+        }
+    }
+
+    #[tokio::test]
+    async fn fragments_from_before_a_restart_are_replaced_or_purged() {
+        let mut old = dis_instance();
+        redistributes(&mut old, 1000).await;
+        let copy = |n: u8, seq: u32| {
+            let id = LspId::new(old.cfg.system_id, 0, n);
+            let mut lsp = old.dbs[1].get(&id).unwrap().clone();
+            lsp.sequence_number = seq;
+            lsp
+        };
+        let mut isis = dis_instance();
+        redistributes(&mut isis, 300).await;
+        assert_eq!(our_fragments(&isis).0, BTreeMap::from([(0, 1), (1, 1)]));
+
+        // One that we still have.
+        isis.process_lsp(0, copy(1, 40), &[]).await;
+        assert_eq!(
+            our_fragments(&isis),
+            (BTreeMap::from([(0, 1), (1, 41)]), 300)
+        );
+        // One that we do not have any more: it does not get into our database.
+        sent(&isis);
+        isis.process_lsp(0, copy(4, 50), &[]).await;
+        let [purge] = &own_lsps(sent(&isis))[..] else {
+            panic!("no purge");
+        };
+        assert_eq!(purge.lsp_id, copy(4, 50).lsp_id);
+        assert_eq!((purge.remaining_lifetime, purge.sequence_number), (0, 50));
+        assert_eq!(
+            our_fragments(&isis),
+            (BTreeMap::from([(0, 1), (1, 41)]), 300)
+        );
+        assert_eq!(isis.own[1].fragments[&4].seq, 50);
+        // Our purge coming back needs no other.
+        let mut purge = copy(4, 50);
+        purge.remaining_lifetime = 0;
+        isis.process_lsp(0, purge, &[]).await;
+        assert!(!isis.own[1].fragments[&4].is_disputed);
+        // If the fragment is needed again, it beats the purge.
+        redistributes(&mut isis, 1000).await;
+        assert_eq!(our_fragments(&isis).0[&4], 51);
+    }
+
+    /// Pass what each of two routers sends to the other until both are quiet. Returns
+    /// how many LSPs that were.
+    async fn talk(a: &mut Isis, b: &mut Isis) -> usize {
+        let mut count = 0;
+        loop {
+            let before = count;
+            for swap in [false, true] {
+                let (from, to) = if swap { (&*b, &mut *a) } else { (&*a, &mut *b) };
+                for pdu in sent(from) {
+                    if let PduBody::Lsp(lsp) = pdu {
+                        count += 1;
+                        to.process_lsp(0, lsp, &[]).await;
+                    }
+                }
+            }
+            assert!(count < 1000, "they answer each other without a pause");
+            if count == before {
+                return count;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_routers_with_our_system_id_do_not_answer_each_other_without_a_pause() {
+        let (mut a, mut b) = (dis_instance(), dis_instance());
+        redistributes(&mut a, 1000).await;
+        redistributes(&mut b, 0).await;
+        talk(&mut a, &mut b).await;
+        assert!(a.own[1].warned.is_some() || b.own[1].warned.is_some());
+
+        // An answer that waits goes out when a second has passed.
+        let waits = |isis: &Isis| isis.own[1].fragments.values().any(|f| f.is_disputed);
+        assert!(waits(&a) || waits(&b));
+        for isis in [&mut a, &mut b] {
+            long_after(isis);
+            isis.housekeeping(1).await;
+            assert!(!waits(isis));
+        }
+        assert!(talk(&mut a, &mut b).await > 0);
+    }
+
+    #[tokio::test]
+    async fn neighbours_that_come_up_get_our_lsp_once_per_second() {
+        let mut isis = lan_instance(IsLevel::L2);
+        redistributes(&mut isis, 1000).await;
+        // Fragment 3 does not change when a neighbour comes up.
+        let copies = |isis: &Isis| {
+            let sent = own_lsps(sent(isis));
+            sent.iter().filter(|lsp| lsp.lsp_id.fragment == 3).count()
+        };
+        assert_eq!(copies(&isis), 1);
+        hears(&mut isis, IsLevel::L2, 2, 0, None).await;
+        assert_eq!(copies(&isis), 1);
+        // The next one waits, and is not forgotten.
+        hears(&mut isis, IsLevel::L2, 3, 0, None).await;
+        isis.housekeeping(1).await;
+        assert_eq!(copies(&isis), 0);
+        isis.ifaces[0].own_lsp_settled[1] = Instant::now();
+        isis.housekeeping(1).await;
+        isis.housekeeping(1).await;
+        assert_eq!(copies(&isis), 1);
+    }
+
+    #[tokio::test]
+    async fn only_fragment_zero_has_the_attached_bit() {
+        let mut isis = dis_instance();
+        isis.cfg.level = IsLevel::L1L2;
+        isis.attached = true;
+        redistributes(&mut isis, 1000).await;
+        isis.reoriginate(IsLevel::L1).await;
+        let attached = isis.dbs[0].iter().map(|l| (l.lsp_id.fragment, l.attached));
+        let expected = (0..6).map(|n| (n, u8::from(n == 0)));
+        assert_eq!(attached.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn every_fragment_is_refreshed() {
+        let mut isis = dis_instance();
+        redistributes(&mut isis, 1000).await;
+        // Fragment 3 is younger than the others.
+        for _ in 0..(LSP_LIFETIME - LSP_REFRESH_BELOW) {
+            isis.dbs[1].age(1);
+        }
+        isis.originate_fragment(IsLevel::L2, 3).await;
+        isis.housekeeping(1).await;
+        assert_eq!(
+            our_fragments(&isis),
+            ((0..6).map(|n| (n, 2)).collect(), 1000)
+        );
+        for lsp in isis.dbs[1].iter() {
+            assert!(lsp.remaining_lifetime >= LSP_LIFETIME - 1);
+        }
+    }
+
     #[tokio::test]
     async fn redistributed_routes_that_come_together_go_out_together() {
         let mut isis = dis_instance();
@@ -4006,15 +4465,15 @@ mod tests {
         hears(&mut isis, level, 3, 100, Some((3, 1))).await;
         hears(&mut isis, level, 3, 100, Some((3, 2))).await;
         isis.send_due_hellos(Instant::now()).await;
-        let seq = isis.own_seq[1];
+        let seq = isis.own[1].fragments[&0].seq;
         for pn in 3..=99 {
             hears_now(&mut isis, level, 3, 100, Some((3, pn))).await;
             isis.send_due_hellos(Instant::now()).await;
         }
-        assert_eq!(isis.own_seq[1], seq);
+        assert_eq!(isis.own[1].fragments[&0].seq, seq);
         assert!(!isis.ifaces[0].lans(1).any(|(_, pn)| pn == 99));
         isis.housekeeping(1).await;
-        assert_eq!(isis.own_seq[1], seq, "not yet");
+        assert_eq!(isis.own[1].fragments[&0].seq, seq, "not yet");
         isis.ifaces[0].lan_settled[1] = Instant::now();
         isis.housekeeping(1).await;
         assert_eq!(lans_in_our_lsp(&isis, level), [(3, 99)]);
@@ -4140,6 +4599,13 @@ mod tests {
         old
     }
 
+    /// Long after the last answer to a copy of our LSP.
+    fn long_after(isis: &mut Isis) {
+        for fragment in isis.own[1].fragments.values_mut() {
+            fragment.settled = None;
+        }
+    }
+
     #[tokio::test]
     async fn pre_restart_copies_of_our_lsps_are_outrun() {
         for pseudonode in [0, 1] {
@@ -4157,6 +4623,7 @@ mod tests {
             // At our sequence number, whichever checksum is larger.
             for (seq, flip) in [(1, 0x0001), (2, 0x8000)] {
                 let old = pre_restart(&ours, seq, ours.checksum ^ flip);
+                long_after(&mut isis);
                 isis.process_lsp(0, old, &[]).await;
                 let now = isis.dbs[1].get(&id).unwrap();
                 assert_eq!(now.sequence_number, seq + 1, "pseudonode {pseudonode}");
@@ -4164,10 +4631,12 @@ mod tests {
             }
 
             // Above it, and a purge at it.
+            long_after(&mut isis);
             isis.process_lsp(0, pre_restart(&ours, 40, 7), &[]).await;
             assert_eq!(isis.dbs[1].get(&id).unwrap().sequence_number, 41);
             let mut purge = pre_restart(&ours, 41, 0);
             purge.remaining_lifetime = 0;
+            long_after(&mut isis);
             isis.process_lsp(0, purge, &[]).await;
             let now = isis.dbs[1].get(&id).unwrap();
             assert_eq!(now.sequence_number, 42);
