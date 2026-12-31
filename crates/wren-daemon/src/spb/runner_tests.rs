@@ -11,7 +11,7 @@ use wren_isis::{IsLevel, LspId, SystemId};
 use wren_spb::diff::Change;
 
 use super::compute::ComputeOutput;
-use super::lsdb::{REQUEST_BURST, SEQ_HOLD_SECS};
+use super::lsdb::{lsp_entries, REQUEST_BURST, SEQ_HOLD_SECS};
 use super::port::Nbr;
 use super::*;
 use crate::isis::verify_pdu_auth;
@@ -384,6 +384,86 @@ async fn a_psnp_requesting_or_holding_an_older_copy_gets_ours() {
     r.process_psnp(0, psnp(vec![request, older])).await;
     let queued: Vec<LspId> = r.ports[0].requested.iter().copied().collect();
     assert_eq!(queued, vec![held.lsp_id, other.lsp_id]);
+}
+
+/// Wrap `pdu` in a frame received from the neighbour on port 0.
+fn from_peer(pdu: &[u8]) -> RxFrame {
+    let mut data = vec![0xfe, 0xfe, 0x03];
+    data.extend_from_slice(pdu);
+    RxFrame {
+        idx: 0,
+        src: PEER_SNPA,
+        data,
+    }
+}
+
+/// An LSP with a checksum: an entry without one is never requested.
+fn live_lsp(n: u32) -> Lsp {
+    Lsp {
+        checksum: 1,
+        ..lsp(remote(n), 1, 1200)
+    }
+}
+
+fn ids(r: &Runner) -> Vec<LspId> {
+    r.db.summary().iter().map(|e| e.lsp_id).collect()
+}
+
+fn decode_csnp(pdu: &[u8]) -> Csnp {
+    match Pdu::decode(pdu).expect("a valid PDU").body {
+        PduBody::Csnp(c) => c,
+        _ => panic!("not a CSNP"),
+    }
+}
+
+#[tokio::test]
+async fn csnps_and_psnps_with_more_entries_than_one_tlv_holds_are_read() {
+    // Each runner has `n` LSPs that the other does not have. Their IDs
+    // alternate, so that every CSNP covers LSPs of both. The limits are 15
+    // entries in a TLV and 64 in a CSNP.
+    for n in [15, 16, 64, 65, 200] {
+        let (mut a, mut b) = (runner(settings()), runner(settings()));
+        for i in 0..n {
+            a.db.install(live_lsp(2 * i));
+            b.db.install(live_lsp(2 * i + 1));
+        }
+
+        // `b` queues all its LSPs, because the CSNPs of `a` list none of them.
+        for csnp in a.csnps() {
+            b.handle_frame(from_peer(&csnp)).await;
+        }
+        let queued: Vec<LspId> = b.ports[0].requested.iter().copied().collect();
+        assert_eq!(queued, ids(&b), "{n} LSPs each");
+
+        // `b` requests all LSPs of `a`, and `a` queues them.
+        let mut wanted = Vec::new();
+        for csnp in a.csnps() {
+            let c = decode_csnp(&csnp);
+            let sync =
+                b.db.evaluate_csnp(&lsp_entries(&c.tlvs), c.start_lsp_id, c.end_lsp_id);
+            wanted.extend(sync.request);
+        }
+        assert_eq!(wanted, ids(&a), "{n} LSPs each");
+        a.handle_frame(from_peer(&b.request_psnp(&wanted))).await;
+        let queued: Vec<LspId> = a.ports[0].requested.iter().copied().collect();
+        assert_eq!(queued, wanted, "{n} LSPs each");
+    }
+}
+
+#[tokio::test]
+async fn csnps_of_an_equal_database_queue_nothing() {
+    let (mut a, mut b) = (runner(settings()), runner(settings()));
+    for i in 0..100 {
+        a.db.install(live_lsp(i));
+        b.db.install(live_lsp(i));
+    }
+    let mut listed = Vec::new();
+    for csnp in a.csnps() {
+        listed.extend(lsp_entries(&decode_csnp(&csnp).tlvs));
+        b.handle_frame(from_peer(&csnp)).await;
+    }
+    assert_eq!(listed, a.db.summary());
+    assert!(b.ports[0].requested.is_empty());
 }
 
 // --- Hellos ---------------------------------------------------------------------

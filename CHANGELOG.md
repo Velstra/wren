@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **IS-IS and SPB: CSNPs and PSNPs with more than 15 LSP entries are valid.** Before,
+  such a PDU was malformed, and wren and FRR refused it. Two parts of a network that
+  were joined could miss each other's LSPs until the next refresh. A lost LSP was not
+  repaired, and FRR sent its LSPs repeatedly on point-to-point links. Update the routers
+  at both ends of a link, because the fault is in the router that sends the PDU.
+
 ## [0.7.0] — 2026-12-28
 
 ### Breaking and behaviour changes

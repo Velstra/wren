@@ -90,10 +90,10 @@ const HOUSEKEEPING_SECS: u64 = 1;
 /// How often the DIS sends a CSNP describing its database (seconds).
 const CSNP_SECS: u64 = 10;
 /// The most LSP Entries to place in one CSNP before starting a new fragment
-/// (ISO 10589 §9.10). Each entry is 16 bytes; at 64 that is ~1 KB of entries plus
-/// the PDU header and an optional authentication TLV — comfortably inside a
-/// 1492-byte 802.2 LLC MTU, with margin so a large database is described across
-/// several CSNPs instead of one oversized (dropped) frame.
+/// (ISO 10589 §9.10). Each entry is 16 bytes, so 64 entries are ~1 KB, in five
+/// TLVs of up to 15 entries. With the PDU header and an optional authentication
+/// TLV, this fits a 1492-byte 802.2 LLC MTU with margin. A larger database is
+/// described in several CSNPs instead of one oversized (dropped) frame.
 const MAX_CSNP_LSP_ENTRIES: usize = 64;
 /// Receive buffer; an IS-IS PDU fits comfortably in a link MTU.
 const RECV_BUF: usize = 9000;
@@ -2065,29 +2065,8 @@ impl Isis {
                 if !send {
                     continue;
                 }
-                // A single CSNP cannot describe a large database — the PDU would
-                // exceed the link MTU (ISO 10589 §9.10). Split the summary into
-                // MTU-sized fragments, each covering a contiguous LSP-ID range; the
-                // ranges tile the whole ID space so a neighbour still detects any
-                // LSP it holds that we have purged.
-                for (start, end, chunk) in
-                    csnp_fragments(self.dbs[li].summary(), MAX_CSNP_LSP_ENTRIES)
-                {
-                    let pdu = Pdu {
-                        max_area_addresses: 0,
-                        body: PduBody::Csnp(Csnp {
-                            level,
-                            source_id: (self.cfg.system_id, iface.local_circuit_id),
-                            start_lsp_id: start,
-                            end_lsp_id: end,
-                            tlvs: {
-                                let mut tlvs = vec![Tlv::LspEntries(chunk)];
-                                self.push_auth(&mut tlvs);
-                                tlvs
-                            },
-                        }),
-                    };
-                    to_send.push((idx, level_mac(level), self.encode_pdu(pdu)));
+                for bytes in self.build_csnps(level, iface.local_circuit_id) {
+                    to_send.push((idx, level_mac(level), bytes));
                 }
             }
         }
@@ -2100,9 +2079,35 @@ impl Isis {
         }
     }
 
+    /// Build the CSNPs that together describe the `level` database.
+    ///
+    /// A single CSNP cannot describe a large database — the PDU would exceed the
+    /// link MTU (ISO 10589 §9.10). Split the summary into MTU-sized fragments,
+    /// each covering a contiguous LSP-ID range; the ranges tile the whole ID
+    /// space so a neighbour still detects any LSP it holds that we have purged.
+    fn build_csnps(&self, level: IsLevel, local_circuit_id: u8) -> Vec<Vec<u8>> {
+        csnp_fragments(self.dbs[lidx(level)].summary(), MAX_CSNP_LSP_ENTRIES)
+            .into_iter()
+            .map(|(start, end, chunk)| {
+                let mut tlvs = Tlv::lsp_entries(&chunk);
+                self.push_auth(&mut tlvs);
+                self.encode_pdu(Pdu {
+                    max_area_addresses: 0,
+                    body: PduBody::Csnp(Csnp {
+                        level,
+                        source_id: (self.cfg.system_id, local_circuit_id),
+                        start_lsp_id: start,
+                        end_lsp_id: end,
+                        tlvs,
+                    }),
+                })
+            })
+            .collect()
+    }
+
     /// Build a PSNP requesting `ids` (the fields we don't know are left zero).
     fn build_psnp(&self, level: IsLevel, ids: &[LspId]) -> Vec<u8> {
-        let entries = ids
+        let entries: Vec<LspEntry> = ids
             .iter()
             .map(|id| LspEntry {
                 remaining_lifetime: 0,
@@ -2117,7 +2122,7 @@ impl Isis {
                 level,
                 source_id: (self.cfg.system_id, 0),
                 tlvs: {
-                    let mut tlvs = vec![Tlv::LspEntries(entries)];
+                    let mut tlvs = Tlv::lsp_entries(&entries);
                     self.push_auth(&mut tlvs);
                     tlvs
                 },
@@ -4065,6 +4070,51 @@ mod tests {
             lsp_id: LspId::new(SystemId::new([sys, sys, sys, sys, sys, sys]), 0, 0),
             sequence_number: 1,
             checksum: 0,
+        }
+    }
+
+    /// Decode a CSNP or PSNP and return its LSP entries.
+    fn received_entries(pdu: &[u8]) -> Vec<LspEntry> {
+        match Pdu::decode(pdu).expect("the neighbour can decode it").body {
+            PduBody::Csnp(c) => lsp_entries(&c.tlvs),
+            PduBody::Psnp(p) => lsp_entries(&p.tlvs),
+            _ => panic!("not an SNP"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_reads_every_entry_of_a_csnp_and_a_psnp() {
+        // The limits are 15 entries in a TLV and 64 in a CSNP.
+        for n in [1u8, 15, 16, 64, 65, 200] {
+            let mut isis = dis_instance();
+            for sys in 1..=n {
+                isis.dbs[1].install(Lsp {
+                    level: IsLevel::L2,
+                    remaining_lifetime: 1000,
+                    lsp_id: lsp_entry(sys).lsp_id,
+                    sequence_number: 1,
+                    checksum: 0,
+                    partition: false,
+                    attached: 0,
+                    overload: false,
+                    is_type: IsLevel::L2,
+                    tlvs: vec![],
+                });
+            }
+            let summary = isis.dbs[1].summary();
+            assert_eq!(summary.len(), usize::from(n));
+
+            let csnps = isis.build_csnps(IsLevel::L2, 1);
+            assert_eq!(csnps.len(), summary.len().div_ceil(MAX_CSNP_LSP_ENTRIES));
+            let read: Vec<LspEntry> = csnps.iter().flat_map(|c| received_entries(c)).collect();
+            assert_eq!(read, summary, "CSNPs for {n} LSPs");
+
+            let ids: Vec<LspId> = summary.iter().map(|e| e.lsp_id).collect();
+            let asked: Vec<LspId> = received_entries(&isis.build_psnp(IsLevel::L2, &ids))
+                .iter()
+                .map(|e| e.lsp_id)
+                .collect();
+            assert_eq!(asked, ids, "PSNP for {n} LSPs");
         }
     }
 
