@@ -75,6 +75,8 @@ const LSP_LIFETIME: u16 = 1200;
 /// could otherwise grow the neighbour table without bound (OOM). A real LAN has far
 /// fewer than this.
 const MAX_NEIGHBORS_PER_IFACE: usize = 1024;
+/// The most neighbours to list in a LAN Hello, which has to fit in one packet.
+const MAX_HELLO_NEIGHBORS: usize = 200;
 /// Re-originate our LSPs once their remaining lifetime drops below this.
 const LSP_REFRESH_BELOW: u16 = 300;
 /// The DIS sends its Hellos this many times as often as the others, with a holding time
@@ -1221,7 +1223,18 @@ impl Isis {
     /// an Apad placeholder where the digest belongs. (Re-flooding a *received* LSP
     /// is different: those bytes carry the originator's digest and are forwarded
     /// verbatim.)
-    fn encode_pdu(&self, pdu: Pdu) -> Vec<u8> {
+    ///
+    /// Lists of neighbours, addresses and prefixes that do not fit in one TLV are split
+    /// here (see [`Tlv::split`]).
+    fn encode_pdu(&self, mut pdu: Pdu) -> Vec<u8> {
+        let tlvs = match &mut pdu.body {
+            PduBody::LanHello(h) => &mut h.tlvs,
+            PduBody::P2pHello(h) => &mut h.tlvs,
+            PduBody::Lsp(l) => &mut l.tlvs,
+            PduBody::Csnp(c) => &mut c.tlvs,
+            PduBody::Psnp(p) => &mut p.tlvs,
+        };
+        *tlvs = mem::take(tlvs).into_iter().flat_map(Tlv::split).collect();
         let mut bytes = pdu.encode();
         if let Some(auth) = &self.cfg.auth {
             auth.seal(&mut bytes);
@@ -1666,15 +1679,16 @@ impl Isis {
     fn pseudonode_outdated(&self, idx: usize, li: usize) -> bool {
         let pn_id = LspId::new(self.cfg.system_id, self.ifaces[idx].local_circuit_id, 0);
         let listed = self.dbs[li].get(&pn_id).map(|lsp| {
-            lsp.tlvs.iter().find_map(|t| match t {
+            let reach = lsp.tlvs.iter().filter_map(|t| match t {
                 Tlv::ExtendedIsReachability(reach) => Some(reach),
                 _ => None,
-            })
+            });
+            reach.flatten().cloned().collect::<Vec<_>>()
         });
         match listed {
             None => self.originates_pseudonode(idx, li),
             Some(listed) => {
-                !self.originates_pseudonode(idx, li) || listed != Some(&self.lan_members(idx, li))
+                !self.originates_pseudonode(idx, li) || listed != self.lan_members(idx, li)
             }
         }
     }
@@ -1977,12 +1991,12 @@ impl Isis {
     fn lan_hello(&self, iface: &Iface, level: IsLevel) -> Vec<u8> {
         let li = lidx(level);
         let mut tlvs = self.hello_tlvs(iface);
-        let snpas: Vec<[u8; 6]> = iface
-            .neighbors
-            .values()
-            .filter(|n| n.adj[li].is_some())
-            .map(|n| n.snpa)
-            .collect();
+        let mut heard: Vec<&Nbr> = iface.neighbors.values().collect();
+        heard.retain(|n| n.adj[li].is_some());
+        // Those that are up come first, for a neighbour that is not listed goes down.
+        heard.sort_by_key(|n| (!n.up(li), n.snpa));
+        heard.truncate(MAX_HELLO_NEIGHBORS);
+        let snpas: Vec<[u8; 6]> = heard.iter().map(|n| n.snpa).collect();
         if !snpas.is_empty() {
             tlvs.push(Tlv::LanNeighbors(snpas));
         }
@@ -2493,20 +2507,24 @@ impl LevelSet for IsLevel {
 
 fn area_addresses(tlvs: &[Tlv]) -> Vec<AreaAddress> {
     tlvs.iter()
-        .find_map(|t| match t {
-            Tlv::AreaAddresses(a) => Some(a.clone()),
+        .filter_map(|t| match t {
+            Tlv::AreaAddresses(a) => Some(a),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 fn lan_neighbors(tlvs: &[Tlv]) -> Vec<[u8; 6]> {
     tlvs.iter()
-        .find_map(|t| match t {
-            Tlv::LanNeighbors(m) => Some(m.clone()),
+        .filter_map(|t| match t {
+            Tlv::LanNeighbors(m) => Some(m),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// The RFC 5303 three-way fields read off a point-to-point Hello: the sender's
@@ -3726,6 +3744,87 @@ mod tests {
         isis.cfg.level = level;
         isis.ifaces[0].is_dis = [false, false];
         isis
+    }
+
+    /// The runner decodes its LSP before it stores it, so a malformed LSP is not stored.
+    #[tokio::test]
+    async fn our_lsp_describes_more_than_one_tlv_holds() {
+        let mut isis = dis_instance();
+        let addrs: Vec<Ipv4Addr> = (1..=70).map(|i| [10, 1, 0, i].into()).collect();
+        isis.ifaces[0].v4 = addrs.clone();
+        let v4: Vec<Prefix> = (0..60)
+            .map(|i| format!("10.9.{i}.0/24").parse().unwrap())
+            .collect();
+        let v6: Vec<Prefix> = (10..50)
+            .map(|i| format!("2001:db8:{i}::/64").parse().unwrap())
+            .collect();
+        isis.ext_v4 = v4.iter().map(|p| (*p, 10)).collect();
+        isis.ext_v6 = v6.iter().map(|p| (*p, 10)).collect();
+        isis.reoriginate(IsLevel::L2).await;
+
+        let id = LspId::new(isis.cfg.system_id, 0, 0);
+        let lsp = isis.dbs[1].get(&id).expect("our LSP is stored");
+        let (mut got_addrs, mut got_v4, mut got_v6) = (vec![], vec![], vec![]);
+        for t in &lsp.tlvs {
+            match t {
+                Tlv::Ipv4InterfaceAddresses(a) => got_addrs.extend(a.iter().copied()),
+                Tlv::ExtendedIpReachability(r) => got_v4.extend(r.iter().map(|r| r.prefix)),
+                Tlv::Ipv6Reachability(r) => got_v6.extend(r.iter().map(|r| r.prefix)),
+                _ => {}
+            }
+        }
+        assert_eq!(got_addrs, addrs);
+        assert_eq!(
+            got_v4,
+            v4.iter().map(|p| as_v4(p.addr())).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            got_v6,
+            v6.iter().map(|p| as_v6(p.addr())).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lan_can_have_more_routers_than_one_tlv_holds() {
+        let mut isis = lan_instance(IsLevel::L2);
+        for n in 2..=60 {
+            hears(&mut isis, IsLevel::L2, n, 0, None).await;
+        }
+        assert!(isis.ifaces[0].is_dis[1]);
+        isis.reoriginate_pseudonode(0, IsLevel::L2).await;
+        // The stored LSP lists all routers. Otherwise every DIS election would originate
+        // it again.
+        assert!(has_our_pseudonode(&isis, IsLevel::L2));
+        assert!(!isis.pseudonode_outdated(0, 1));
+
+        // Each router finds its own address in our Hello.
+        let hello = isis.lan_hello(&isis.ifaces[0], IsLevel::L2);
+        let PduBody::LanHello(h) = Pdu::decode(&hello).expect("a valid Hello").body else {
+            panic!("not a LAN Hello");
+        };
+        let mut heard = lan_neighbors(&h.tlvs);
+        heard.sort_unstable();
+        assert_eq!(heard, (2..=60).map(|n| lan_router(n).0).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_lan_hello_fits_in_a_packet_and_lists_those_that_are_up() {
+        let mut isis = lan_instance(IsLevel::L2);
+        hears(&mut isis, IsLevel::L2, 250, 0, None).await;
+        // More routers that have not listed us.
+        for n in 0..MAX_NEIGHBORS_PER_IFACE as u16 {
+            let [a, b] = n.to_be_bytes();
+            let sys = SystemId([1, 0, 0, 0, a, b]);
+            let mut nbr = Nbr::new(sys.0, 30);
+            nbr.adj[1] = Some(Adjacency::new(sys, IsLevel::L2));
+            isis.ifaces[0].neighbors.insert(sys, nbr);
+        }
+        let hello = isis.lan_hello(&isis.ifaces[0], IsLevel::L2);
+        assert!(hello.len() <= 1492, "{} bytes", hello.len());
+        let PduBody::LanHello(h) = Pdu::decode(&hello).expect("a valid Hello").body else {
+            panic!("not a LAN Hello");
+        };
+        assert!(lan_neighbors(&h.tlvs).contains(&lan_router(250).0));
     }
 
     /// The holding time of router `n` runs out.

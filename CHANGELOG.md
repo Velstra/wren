@@ -13,6 +13,11 @@ follows [Semantic Versioning](https://semver.org/).
   were joined could miss each other's LSPs until the next refresh. A lost LSP was not
   repaired, and FRR sent its LSPs repeatedly on point-to-point links. Update the routers
   at both ends of a link, because the fault is in the router that sends the PDU.
+- **IS-IS: a router can announce more than 31 IPv4 or 18 IPv6 prefixes.** Before, its LSP
+  was malformed with more /24 or /64 prefixes than that. Wren neighbours refused it and
+  had no routes to that router, or outdated ones. FRR installed only some of the prefixes.
+  The LSP for a LAN with more than 23 routers had the same fault, and so did the Hellos
+  on a LAN with more than 43 routers. On such a LAN, update all wren routers.
 
 ## [0.7.0] — 2026-12-28
 
